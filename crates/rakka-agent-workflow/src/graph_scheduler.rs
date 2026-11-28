@@ -532,6 +532,8 @@ impl AgentGraphScheduler {
             )?;
             state.terminal_status = Some(AgentGraphTerminalStatus::Failed);
             changed_node_ids.extend(cancel_graph_work_after_failure(&mut state, &node_id, now));
+            changed_node_ids.sort();
+            changed_node_ids.dedup();
             return Ok(AgentGraphSchedulerTransition::new(state, changed_node_ids));
         }
 

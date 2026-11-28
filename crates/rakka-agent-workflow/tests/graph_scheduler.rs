@@ -1543,7 +1543,10 @@ fn body_iteration_waiting(
     (plan, state)
 }
 
-/// `input` feeds both `iterate` and `sibling`; both feed `join`, then `terminal`.
+/// `input` feeds both `iterate` and `alpha`; both feed `join`, then `terminal`.
+///
+/// The sibling's id, `alpha`, sorts before the iterator's, so a transition that
+/// lists both shows whether it sorts its changed nodes.
 fn iterator_with_sibling_plan(max_iterations: u32) -> AgentCompiledExecutionPlan {
     let mut plan = iterator_plan(max_iterations);
     plan.nodes[0].output_ports.push(AgentCompiledPlanPort::new(
@@ -1551,7 +1554,7 @@ fn iterator_with_sibling_plan(max_iterations: u32) -> AgentCompiledExecutionPlan
         AgentCompiledPortDirection::Output,
         "side-in",
     ));
-    let sibling = AgentCompiledPlanNode::new("sibling", AgentCompiledNodeKind::Transform)
+    let sibling = AgentCompiledPlanNode::new("alpha", AgentCompiledNodeKind::Transform)
         .input_port(AgentCompiledPlanPort::new(
             "payload",
             AgentCompiledPortDirection::Input,
@@ -1588,10 +1591,10 @@ fn iterator_with_sibling_plan(max_iterations: u32) -> AgentCompiledExecutionPlan
     plan.node(sibling)
         .node(join)
         .edge(AgentCompiledPlanEdge::new(
-            "edge-input-sibling",
+            "edge-input-alpha",
             "input",
             "side",
-            "sibling",
+            "alpha",
             "payload",
         ))
         .edge(
@@ -1599,7 +1602,7 @@ fn iterator_with_sibling_plan(max_iterations: u32) -> AgentCompiledExecutionPlan
                 .merge_behavior(AgentCompiledEdgeMergeBehavior::WaitForAll),
         )
         .edge(
-            AgentCompiledPlanEdge::new("edge-sibling-join", "sibling", "result", "join", "right")
+            AgentCompiledPlanEdge::new("edge-alpha-join", "alpha", "result", "join", "right")
                 .merge_behavior(AgentCompiledEdgeMergeBehavior::WaitForAll),
         )
         .edge(AgentCompiledPlanEdge::new(
@@ -1628,11 +1631,11 @@ fn the_bound_cancels_the_graphs_other_unresolved_nodes() {
         .expect("iterator should start")
         .state;
     let state = scheduler
-        .start_node(&plan, state, "sibling", ts(161))
+        .start_node(&plan, state, "alpha", ts(161))
         .expect("sibling should start")
         .state;
     assert_eq!(
-        node_state(&state, "sibling").status,
+        node_state(&state, "alpha").status,
         AgentGraphNodeStatus::Running
     );
     let state = scheduler
@@ -1661,16 +1664,18 @@ fn the_bound_cancels_the_graphs_other_unresolved_nodes() {
         Some(AgentGraphTerminalStatus::Failed)
     );
     assert_eq!(
-        node_state(&state, "sibling").status,
+        node_state(&state, "alpha").status,
         AgentGraphNodeStatus::Cancelled
     );
     assert_eq!(
         node_state(&state, "terminal").status,
         AgentGraphNodeStatus::Cancelled
     );
-    for id in ["iterate", "sibling", "join", "terminal"] {
-        assert!(node_ids(&transition.changed_node_ids).contains(&id), "{id}");
-    }
+    assert_eq!(
+        node_ids(&transition.changed_node_ids),
+        vec!["alpha", "iterate", "join", "terminal"],
+        "the changed nodes are sorted by stable node id"
+    );
 }
 
 #[test]
