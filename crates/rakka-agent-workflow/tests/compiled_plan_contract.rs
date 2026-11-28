@@ -1,12 +1,15 @@
 //! Compiled execution plan contract tests.
 
 use rakka_agent_workflow::{
-    validate_compiled_execution_plan, AgentCompiledEdgeMergeBehavior, AgentCompiledExecutionPlan,
-    AgentCompiledIteratorPolicy, AgentCompiledNodeKind, AgentCompiledNodeKindCatalog,
-    AgentCompiledNodeTarget, AgentCompiledPlanCompatibility, AgentCompiledPlanEdge,
-    AgentCompiledPlanFingerprint, AgentCompiledPlanId, AgentCompiledPlanNode,
-    AgentCompiledPlanPort, AgentCompiledPlanSchemaVersion, AgentCompiledPortDirection,
-    AgentCredentialBindingRef, AgentWorkflowId, WorkflowDefinitionVersion,
+    validate_compiled_execution_plan, validate_compiled_execution_plan_with_catalog,
+    AgentCompiledEdgeMergeBehavior, AgentCompiledExecutionPlan, AgentCompiledIteratorPolicy,
+    AgentCompiledNodeKind, AgentCompiledNodeKindCatalog, AgentCompiledNodeTarget,
+    AgentCompiledPlanCompatibility, AgentCompiledPlanEdge, AgentCompiledPlanFingerprint,
+    AgentCompiledPlanId, AgentCompiledPlanNode, AgentCompiledPlanPort,
+    AgentCompiledPlanRuntimeCapabilities, AgentCompiledPlanSchemaVersion,
+    AgentCompiledPortDirection, AgentCredentialBindingRef, AgentWorkflowId,
+    WorkflowDefinitionVersion, AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS,
+    COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY,
 };
 
 #[test]
@@ -502,4 +505,120 @@ fn validation_refuses_the_effect_attribute_values_the_bridge_would() {
         with_attribute("target_class", "payments;gen=3"),
         "invalid-effect-target-class",
     );
+}
+
+/// `input -> iterate (Iterator with a body, a tool target) -> terminal`,
+/// requiring the body capability.
+fn iterator_body_plan(
+    kind: AgentCompiledNodeKind,
+    max_iterations: u32,
+) -> AgentCompiledExecutionPlan {
+    let mut plan = iterator_plan();
+    plan.nodes[1].iterator_policy =
+        Some(AgentCompiledIteratorPolicy::new(max_iterations).body(kind));
+    plan.nodes[1].target = Some(AgentCompiledNodeTarget::new("tool", "search.items"));
+    plan.compatibility = AgentCompiledPlanCompatibility::new()
+        .min_runtime_version("0.1.0")
+        .required_capability("compiled-graph-v1")
+        .required_capability(COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY);
+    plan
+}
+
+#[test]
+fn an_iterator_with_a_tool_body_validates_and_round_trips() {
+    let plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    validate_compiled_execution_plan(&plan).expect("a tool-body iterator should validate");
+
+    let json = serde_json::to_string(&plan).expect("plan should serialize");
+    let decoded: AgentCompiledExecutionPlan =
+        serde_json::from_str(&json).expect("plan should deserialize");
+    assert_eq!(decoded, plan);
+    let policy = decoded.nodes[1].iterator_policy.expect("policy survives");
+    assert_eq!(policy.body_kind(), Some(AgentCompiledNodeKind::ToolCall));
+    assert_eq!(policy.max_iterations, 3);
+    assert!(json.contains("\"body_kind\":\"tool-call\""), "{json}");
+}
+
+#[test]
+fn an_iterator_body_needs_its_kinds_target() {
+    let mut plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    plan.nodes[1].target = None;
+    assert_validation_code(plan, "missing_required_node_target");
+}
+
+#[test]
+fn an_iterator_body_must_be_a_schedulable_effect_kind() {
+    for kind in [
+        AgentCompiledNodeKind::AuditEvent,
+        AgentCompiledNodeKind::Branch,
+        AgentCompiledNodeKind::HumanCheckpoint,
+    ] {
+        assert_validation_code(iterator_body_plan(kind, 3), "invalid_iterator_policy");
+    }
+    for kind in [
+        AgentCompiledNodeKind::ModelCall,
+        AgentCompiledNodeKind::ToolCall,
+        AgentCompiledNodeKind::ProcessCall,
+        AgentCompiledNodeKind::HttpCall,
+        AgentCompiledNodeKind::GrpcCall,
+        AgentCompiledNodeKind::StreamPublish,
+        AgentCompiledNodeKind::ArtifactWrite,
+        AgentCompiledNodeKind::Notification,
+        AgentCompiledNodeKind::ChildWorkflowCommand,
+    ] {
+        validate_compiled_execution_plan(&iterator_body_plan(kind, 3))
+            .unwrap_or_else(|error| panic!("{kind:?} body should validate: {error}"));
+    }
+}
+
+#[test]
+fn an_iterator_body_is_bounded() {
+    assert_eq!(AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS, 128);
+    validate_compiled_execution_plan(&iterator_body_plan(AgentCompiledNodeKind::ToolCall, 128))
+        .expect("128 iterations should validate");
+    assert_validation_code(
+        iterator_body_plan(AgentCompiledNodeKind::ToolCall, 129),
+        "invalid_iterator_policy",
+    );
+}
+
+#[test]
+fn a_plan_with_an_iterator_body_must_require_its_capability() {
+    let mut plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    plan.compatibility = AgentCompiledPlanCompatibility::new()
+        .min_runtime_version("0.1.0")
+        .required_capability("compiled-graph-v1");
+    assert_validation_code(plan, "invalid_iterator_policy");
+}
+
+#[test]
+fn a_catalog_without_the_capability_refuses_a_plan_with_a_body() {
+    let older = AgentCompiledNodeKindCatalog::for_capabilities(
+        AgentCompiledPlanRuntimeCapabilities::new("0.1.0").capability("compiled-graph-v1"),
+    );
+    let error = validate_compiled_execution_plan_with_catalog(
+        &iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3),
+        &older,
+    )
+    .expect_err("an older build must refuse a plan with a body");
+    assert_eq!(error.code(), "missing_runtime_capability", "{error}");
+    assert!(AgentCompiledPlanRuntimeCapabilities::current()
+        .has_capability(COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY));
+}
+
+#[test]
+fn an_iterator_without_a_body_encodes_as_before() {
+    let plan = iterator_plan();
+    let mut with_policy = plan.clone();
+    with_policy.nodes[1].iterator_policy = Some(AgentCompiledIteratorPolicy::new(3));
+    let json = serde_json::to_string(&with_policy).expect("plan should serialize");
+    assert!(!json.contains("body_kind"), "{json}");
+    assert_eq!(
+        AgentCompiledIteratorPolicy::new(3).body_kind(),
+        None,
+        "new(n) keeps no body"
+    );
+
+    with_policy.nodes[1].target = Some(AgentCompiledNodeTarget::new("tool", "search.items"));
+    assert_validation_code(with_policy, "unsupported_node_target");
 }

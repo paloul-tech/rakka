@@ -116,7 +116,8 @@ pub use compiled_plan::{
     AgentCompiledPlanRuntimeCapabilities, AgentCompiledPlanSchemaVersion,
     AgentCompiledPlanValidationError, AgentCompiledPlanValidationResult,
     AgentCompiledPortDirection, AgentCompiledPortId, AgentCompiledPortPolicy,
-    AgentCredentialBindingRef, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
+    AgentCredentialBindingRef, AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS,
+    COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
 };
 pub use credentials::{
     credential_binding_ref_from_effect, AgentCredentialError, AgentCredentialResolutionRequest,
