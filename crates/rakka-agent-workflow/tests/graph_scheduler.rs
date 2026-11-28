@@ -1793,6 +1793,39 @@ fn a_failed_iteration_fails_the_node_and_the_graph_and_cancels_the_rest() {
     assert!(node_ids(&transition.changed_node_ids).contains(&"terminal"));
 }
 
+/// A wrong wait reason, or a node that is not waiting, is refused under
+/// `invalid-graph-node-transition`; a wrong iteration index under
+/// `invalid-iterator-transition`. None of them changes the state.
+#[test]
+fn a_failed_iteration_is_refused_on_a_wrong_reason_or_index() {
+    let scheduler = AgentGraphScheduler::new();
+    let (plan, waiting) = body_iteration_waiting(&scheduler);
+    let fail = |state, reason, index| {
+        scheduler.fail_iterator_iteration(&plan, state, "iterate", reason, index, "x", ts(190))
+    };
+
+    let error = fail(waiting.clone(), AgentGraphWaitReason::Reconciliation, 0)
+        .expect_err("a wrong wait reason is refused");
+    assert_eq!(error.code(), "invalid-graph-node-transition", "{error}");
+
+    let error = fail(waiting.clone(), AgentGraphWaitReason::Effect, 1)
+        .expect_err("a wrong index is refused");
+    assert_eq!(error.code(), "invalid-iterator-transition", "{error}");
+
+    let running = scheduler
+        .start_iterator_iteration(&plan, start_iterator(&scheduler, &plan), "iterate", ts(170))
+        .expect("iteration 0 should start")
+        .state;
+    let error = fail(running, AgentGraphWaitReason::Effect, 0)
+        .expect_err("a node that is not waiting is refused");
+    assert_eq!(error.code(), "invalid-graph-node-transition", "{error}");
+
+    let state = fail(waiting.clone(), AgentGraphWaitReason::Effect, 0)
+        .expect("the right reason and index fail the iteration")
+        .state;
+    assert_eq!(state.loop_instances[0].status, AgentGraphNodeStatus::Failed);
+}
+
 #[test]
 fn a_parked_iteration_resumes_on_its_own_next_generation() {
     let scheduler = AgentGraphScheduler::new();

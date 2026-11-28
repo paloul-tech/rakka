@@ -7,7 +7,8 @@ use rakka_agent_workflow::{
     AgentCompiledPlanCompatibility, AgentCompiledPlanEdge, AgentCompiledPlanFingerprint,
     AgentCompiledPlanId, AgentCompiledPlanNode, AgentCompiledPlanPort,
     AgentCompiledPlanRuntimeCapabilities, AgentCompiledPlanSchemaVersion,
-    AgentCompiledPortDirection, AgentCredentialBindingRef, AgentWorkflowId,
+    AgentCompiledPlanValidationError, AgentCompiledPortDirection, AgentCredentialBindingRef,
+    AgentTimestampMillis, AgentWorkflowId, ArtifactKind, ArtifactRef, RedactionStatus,
     WorkflowDefinitionVersion, AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS,
     COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY,
 };
@@ -544,6 +545,110 @@ fn an_iterator_body_needs_its_kinds_target() {
     let mut plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
     plan.nodes[1].target = None;
     assert_validation_code(plan, "missing_required_node_target");
+}
+
+/// A logical policy artifact ref, `policy/<name>`.
+fn policy_ref(name: &str) -> ArtifactRef {
+    ArtifactRef {
+        artifact_id: format!("policy-{name}"),
+        kind: ArtifactKind::Other,
+        uri: format!("memory://policies/{name}"),
+        checksum: None,
+        content_type: None,
+        byte_len: None,
+        retention_class: None,
+        encryption: None,
+        redaction: RedactionStatus::ReferenceOnly,
+        created_at: AgentTimestampMillis::new(1),
+        metadata: Default::default(),
+    }
+}
+
+/// An iterator with a body takes the credential binding and the retry,
+/// timeout and concurrency policy refs of its body kind's descriptor. An
+/// iterator without a body is held to the iterator kind's own descriptor: it
+/// refuses a credential binding and the retry and concurrency refs, and keeps
+/// the timeout ref that descriptor supports. Both descriptors take a timeout
+/// ref, so a catalog whose tool-call descriptor drops it shows that the
+/// body's is the one read.
+#[test]
+fn an_iterator_body_takes_its_kinds_credential_binding_and_policy_refs() {
+    let mut plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let node = &mut plan.nodes[1];
+    node.credential_binding_ref = Some(AgentCredentialBindingRef::new("binding/search"));
+    node.retry_policy_ref = Some(policy_ref("retry"));
+    node.timeout_policy_ref = Some(policy_ref("timeout"));
+    node.concurrency_policy_ref = Some(policy_ref("concurrency"));
+    validate_compiled_execution_plan(&plan)
+        .expect("a tool body takes the tool kind's binding and policy refs");
+
+    let body_less = || {
+        let mut plan = iterator_plan();
+        plan.nodes[1].iterator_policy = Some(AgentCompiledIteratorPolicy::new(3));
+        plan
+    };
+    validate_compiled_execution_plan(&body_less()).expect("the bare iterator validates");
+
+    let mut binding = body_less();
+    binding.nodes[1].credential_binding_ref =
+        Some(AgentCredentialBindingRef::new("binding/search"));
+    assert_validation_code(binding, "unsupported_credential_binding");
+
+    let mut retry = body_less();
+    retry.nodes[1].retry_policy_ref = Some(policy_ref("retry"));
+    assert_refuses_policy(
+        validate_compiled_execution_plan(&retry),
+        AgentCompiledNodeKind::Iterator,
+        "retry_policy_ref",
+    );
+
+    let mut concurrency = body_less();
+    concurrency.nodes[1].concurrency_policy_ref = Some(policy_ref("concurrency"));
+    assert_refuses_policy(
+        validate_compiled_execution_plan(&concurrency),
+        AgentCompiledNodeKind::Iterator,
+        "concurrency_policy_ref",
+    );
+
+    let mut timeout = body_less();
+    timeout.nodes[1].timeout_policy_ref = Some(policy_ref("timeout"));
+    validate_compiled_execution_plan(&timeout)
+        .expect("the iterator kind's own descriptor takes a timeout policy ref");
+
+    let mut catalog = AgentCompiledNodeKindCatalog::current();
+    catalog
+        .node_kinds
+        .iter_mut()
+        .find(|descriptor| descriptor.kind == AgentCompiledNodeKind::ToolCall)
+        .expect("the catalog describes tool calls")
+        .supports_timeout_policy_ref = false;
+    let mut timed_body = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    timed_body.nodes[1].timeout_policy_ref = Some(policy_ref("timeout"));
+    assert_refuses_policy(
+        validate_compiled_execution_plan_with_catalog(&timed_body, &catalog),
+        AgentCompiledNodeKind::ToolCall,
+        "timeout_policy_ref",
+    );
+}
+
+fn assert_refuses_policy(
+    result: Result<(), AgentCompiledPlanValidationError>,
+    kind: AgentCompiledNodeKind,
+    policy: &str,
+) {
+    let error = result.expect_err("the policy ref is refused");
+    assert_eq!(error.code(), "unsupported_policy_ref", "{error}");
+    assert!(
+        matches!(
+            error,
+            AgentCompiledPlanValidationError::UnsupportedPolicyRef {
+                kind: refused_kind,
+                policy: refused,
+                ..
+            } if refused_kind == kind && refused == policy
+        ),
+        "{policy}: {error:?}"
+    );
 }
 
 #[test]

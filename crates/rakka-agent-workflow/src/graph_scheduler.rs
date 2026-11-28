@@ -672,11 +672,12 @@ impl AgentGraphScheduler {
     ///
     /// The node must be `Waiting` on `reason` (the check
     /// [`Self::complete_waiting_node`] makes), so a parked node can be
-    /// completed by a late completion. `iteration_index` must be the node's
-    /// active, `Running` iteration; any other index, and an iterator without a
-    /// body, is refused under `invalid-iterator-transition`. The node's wait
-    /// reason and error code are cleared and the iteration gets
-    /// `completed_at`.
+    /// completed by a late completion; a node that is not `Waiting`, or waits
+    /// on another reason, is refused under `invalid-graph-node-transition`.
+    /// `iteration_index` must be the node's active, `Running` iteration; any
+    /// other index, and an iterator without a body, is refused under
+    /// `invalid-iterator-transition`. The node's wait reason and error code
+    /// are cleared and the iteration gets `completed_at`.
     #[allow(clippy::too_many_arguments)]
     pub fn complete_iterator_iteration_from_effect(
         &self,
@@ -717,9 +718,11 @@ impl AgentGraphScheduler {
     /// The iteration is marked `Failed` (with `completed_at`), then the node
     /// and the graph fail as [`Self::fail_waiting_node`] fails them, and the
     /// graph's other unresolved nodes and loop instances are cancelled. The
-    /// node must be `Waiting` on `reason`; `iteration_index` must be its
-    /// active, `Running` iteration. Anything else, and an iterator without a
-    /// body, is refused under `invalid-iterator-transition`.
+    /// node must be `Waiting` on `reason`: a node that is not `Waiting`, or
+    /// waits on another reason, is refused under
+    /// `invalid-graph-node-transition`. `iteration_index` must be its active,
+    /// `Running` iteration; any other index, and an iterator without a body,
+    /// is refused under `invalid-iterator-transition`.
     #[allow(clippy::too_many_arguments)]
     pub fn fail_iterator_iteration(
         &self,

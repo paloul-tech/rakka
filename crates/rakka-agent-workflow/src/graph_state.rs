@@ -27,20 +27,34 @@ use crate::domain::{
 /// The schema version a new graph state, a park and a node resume stamp.
 ///
 /// Version 2 is the first version that carries the reconciliation wait reason
-/// and a node's `effect_generation`. It is what every write stamps unless the
-/// content it wrote needs [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`]: a
-/// write raises a lower version to this one and never lowers a higher one, so
-/// a build that reads version 2 reads every state these writes produce.
+/// and a node's `effect_generation`. A new state ([`AgentGraphRunState::new`])
+/// starts at it, and every write that stamps a version stamps it, raising a
+/// lower version to it and never lowering a higher one: a park
+/// ([`AgentGraphScheduler::park_waiting_node`]) and a node resume
+/// ([`AgentGraphScheduler::resume_parked_node`]). The one exception is an
+/// iteration's resume ([`AgentGraphScheduler::resume_parked_iteration`]),
+/// which stamps [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`]. Every other
+/// write stamps nothing and keeps the version the state has, so a version-1
+/// state stays at 1 until its first park or resume.
+///
+/// [`AgentGraphScheduler::park_waiting_node`]: crate::AgentGraphScheduler::park_waiting_node
+/// [`AgentGraphScheduler::resume_parked_node`]: crate::AgentGraphScheduler::resume_parked_node
+/// [`AgentGraphScheduler::resume_parked_iteration`]: crate::AgentGraphScheduler::resume_parked_iteration
 pub const INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION: AgentGraphStateSchemaVersion =
     AgentGraphStateSchemaVersion::new(2);
 
 /// Current durable graph run state schema version: the newest version this
 /// build reads.
 ///
-/// Version 3 adds a loop instance's `effect_generation`. It is stamped only by
-/// a write that re-offers an iteration; everything else stamps
-/// [`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION`]. A state newer than this
-/// constant is refused as unsupported.
+/// Version 3 adds a loop instance's `effect_generation`. The one write that
+/// stamps it is an iteration's resume
+/// ([`AgentGraphScheduler::resume_parked_iteration`]), which re-offers the
+/// iteration under its next generation. Every other write that stamps a
+/// version stamps [`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION`], and most
+/// writes stamp none. A state newer than this constant is refused as
+/// unsupported.
+///
+/// [`AgentGraphScheduler::resume_parked_iteration`]: crate::AgentGraphScheduler::resume_parked_iteration
 pub const CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION: AgentGraphStateSchemaVersion =
     AgentGraphStateSchemaVersion::new(3);
 

@@ -735,6 +735,244 @@ async fn an_abandoned_iteration_fails_the_graph() {
     assert_eq!(state.loop_instances[0].status, AgentGraphNodeStatus::Failed);
 }
 
+/// A late `EffectCompleted` of a parked iteration's own id completes the
+/// iteration from the park: the node runs again with its wait reason and
+/// error code cleared, and a `NotExecuted` on that id after it is a no-op.
+#[tokio::test]
+async fn a_late_completion_of_a_parked_iteration_completes_it() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-late-completion");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (first_id, parked) = park_iteration(
+        &bridge,
+        &plan,
+        &run_id,
+        &mut inbox,
+        running(&plan, &["iterate"]),
+        0,
+    )
+    .await;
+    assert_eq!(
+        node_state(&parked, "iterate").error_code.as_deref(),
+        Some("effect-outcome-unknown")
+    );
+
+    let transition = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            parked,
+            completed(&bridge, &plan, &run_id, "cmd-late-0", &first_id, "late-0"),
+            &mut inbox,
+        )
+        .await
+        .expect("a late completion completes the parked iteration")
+        .transition;
+    assert_eq!(transition.changed_node_ids, vec![node_id("iterate")]);
+    let state = transition.state;
+    let node = node_state(&state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Running);
+    assert_eq!(node.wait_reason, None);
+    assert_eq!(node.error_code, None);
+    assert_eq!(node.effect_generation, 0);
+    assert_eq!(
+        state.loop_instances[0].status,
+        AgentGraphNodeStatus::Completed
+    );
+    assert_eq!(state.loop_instances[0].output_refs, item_output("late-0"));
+    assert_eq!(state.terminal_status, None);
+
+    let outcome = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            state.clone(),
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-not-executed-after-late-0",
+                &first_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("a decision after the late completion is a no-op");
+    assert!(outcome.transition.changed_node_ids.is_empty());
+    assert_eq!(outcome.transition.state, state);
+}
+
+/// A late exhausted failure of a parked iteration's own id fails the
+/// iteration, the node and the graph from the park.
+#[tokio::test]
+async fn a_late_exhaustion_of_a_parked_iteration_fails_it() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-late-exhaustion");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (first_id, parked) = park_iteration(
+        &bridge,
+        &plan,
+        &run_id,
+        &mut inbox,
+        running(&plan, &["iterate"]),
+        0,
+    )
+    .await;
+
+    let state = bridge
+        .accept_and_apply_effect_failed(
+            &plan,
+            parked,
+            failed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-late-exhausted-0",
+                &first_id,
+                "retry-budget-exhausted",
+                AgentGraphEffectFailureDisposition::Exhausted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("a late exhaustion fails the parked iteration")
+        .transition
+        .state;
+    assert_eq!(
+        state.terminal_status,
+        Some(AgentGraphTerminalStatus::Failed)
+    );
+    let node = node_state(&state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Failed);
+    assert_eq!(node.wait_reason, None);
+    assert_eq!(node.error_code.as_deref(), Some("retry-budget-exhausted"));
+    assert_eq!(state.loop_instances[0].status, AgentGraphNodeStatus::Failed);
+    assert!(state.loop_instances[0].completed_at.is_some());
+}
+
+/// A retry report naming a parked iteration's own id is stale (its entry was
+/// terminal when the park was accepted) and changes nothing.
+#[tokio::test]
+async fn a_retry_report_for_a_parked_iteration_is_a_no_op() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-parked-retry");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (first_id, parked) = park_iteration(
+        &bridge,
+        &plan,
+        &run_id,
+        &mut inbox,
+        running(&plan, &["iterate"]),
+        0,
+    )
+    .await;
+
+    let outcome = bridge
+        .accept_and_apply_effect_failed(
+            &plan,
+            parked.clone(),
+            failed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-parked-retry-0",
+                &first_id,
+                "tool-timeout",
+                AgentGraphEffectFailureDisposition::RetryScheduled,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("a retry report for a parked iteration is a no-op");
+    assert!(outcome.transition.changed_node_ids.is_empty());
+    assert_eq!(outcome.transition.state, parked);
+    assert!(outcome.settled_entries.is_empty());
+    let node = node_state(&parked, "iterate");
+    assert_eq!(node.wait_reason, Some(AgentGraphWaitReason::Reconciliation));
+    assert_eq!(node.error_code.as_deref(), Some("effect-outcome-unknown"));
+}
+
+/// A retry report naming the active iteration's own id keeps the node
+/// waiting on the effect with the error recorded; the later completion
+/// completes the iteration and clears the error.
+#[tokio::test]
+async fn a_retry_report_for_the_active_iteration_keeps_it_waiting() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-active-retry");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let scheduled = schedule(
+        &bridge,
+        &plan,
+        start_iteration(&plan, running(&plan, &["iterate"]), 0),
+        request(&run_id, at(0, 10)),
+        &mut inbox,
+    )
+    .await
+    .expect("iteration 0 schedules");
+    let effect_id = scheduled.effect.effect_id.clone();
+
+    let transition = bridge
+        .accept_and_apply_effect_failed(
+            &plan,
+            scheduled.transition.state,
+            failed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-active-retry-0",
+                &effect_id,
+                "tool-timeout",
+                AgentGraphEffectFailureDisposition::RetryScheduled,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("a retry report for the active iteration applies")
+        .transition;
+    assert_eq!(transition.changed_node_ids, vec![node_id("iterate")]);
+    let retrying = transition.state;
+    let node = node_state(&retrying, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Waiting);
+    assert_eq!(node.wait_reason, Some(AgentGraphWaitReason::Effect));
+    assert_eq!(node.error_code.as_deref(), Some("tool-timeout"));
+    assert_eq!(
+        retrying.loop_instances[0].status,
+        AgentGraphNodeStatus::Running
+    );
+    assert_eq!(retrying.terminal_status, None);
+
+    let state = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            retrying,
+            completed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-retried-0",
+                &effect_id,
+                "out-0",
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("the completion after the retry completes the iteration")
+        .transition
+        .state;
+    let node = node_state(&state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Running);
+    assert_eq!(node.wait_reason, None);
+    assert_eq!(node.error_code, None);
+    assert_eq!(
+        state.loop_instances[0].status,
+        AgentGraphNodeStatus::Completed
+    );
+    assert_eq!(state.loop_instances[0].output_refs, item_output("out-0"));
+}
+
 /// A child-workflow body waits as a child-workflow node does, and its
 /// iterations complete and fail from that wait.
 #[tokio::test]
@@ -1275,7 +1513,7 @@ async fn an_iterator_without_a_body_is_still_refused_as_an_effect_node() {
     assert!(inbox.due_effects().expect("due effects read").is_empty());
 }
 
-// ---- fixtures ----
+// ---- the run core ----
 
 /// The run core drives a body iterator end to end: start the node, then per
 /// item start the iteration, schedule its effect, dispatch and apply the
@@ -1376,6 +1614,8 @@ async fn the_bound_through_the_core_settles_the_siblings_entry() {
         OutboxStatus::Cancelled
     );
 }
+
+// ---- fixtures ----
 
 fn node_id(id: &str) -> AgentCompiledNodeId {
     AgentCompiledNodeId::new(id)
@@ -1863,7 +2103,7 @@ fn settled_pairs(
         .collect()
 }
 
-// ---- the run core ----
+// ---- run core fixtures ----
 
 /// An outbox dispatcher that answers success for every entry.
 struct SucceedingDispatcher;
@@ -2006,6 +2246,9 @@ async fn dispatch_all(core: &mut TestCore) {
 }
 
 /// Applies `effect_id`'s completion and persists the graph.
+///
+/// The command id (and so its dedupe key) is derived from the effect id, so
+/// each effect's completion is accepted as a new command.
 async fn core_apply_completion(
     core: &mut TestCore,
     plan: &AgentCompiledExecutionPlan,
@@ -2015,17 +2258,22 @@ async fn core_apply_completion(
     let bridge = AgentGraphEffectBridge::new();
     core.refresh_if_stale().await.expect("the core is fresh");
     let parts = core.parts_mut();
-    let state = bridge
+    let command_id = format!("cmd-core-complete:{}", effect_id.as_str());
+    let outcome = bridge
         .accept_and_apply_effect_completed(
             plan,
             graph_of(parts.runner),
-            completed(&bridge, plan, run_id, "cmd-core-complete", effect_id, "out"),
+            completed(&bridge, plan, run_id, &command_id, effect_id, "out"),
             &mut *parts.inbox,
         )
         .await
-        .expect("the completion applies")
-        .transition
-        .state;
+        .expect("the completion applies");
+    assert!(
+        outcome.acceptance.is_accepted(),
+        "the completion of {} is a new command, not a duplicate",
+        effect_id.as_str()
+    );
+    let state = outcome.transition.state;
     parts
         .runner
         .update_graph_state(state, ts(450))
