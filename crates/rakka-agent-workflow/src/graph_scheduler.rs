@@ -6,10 +6,16 @@
 //!
 //! Two transitions serve the reconciliation park:
 //! [`AgentGraphScheduler::park_waiting_node`] moves a waiting node onto a
-//! person (`Waiting` on `Reconciliation`, cause recorded, schema version
-//! raised to the current one) and [`AgentGraphScheduler::resume_parked_node`]
-//! moves it back to `Running` on its next effect generation. Abandoning a
-//! parked node is the ordinary `fail_waiting_node` on `Reconciliation`.
+//! person (`Waiting` on `Reconciliation`, cause recorded) and
+//! [`AgentGraphScheduler::resume_parked_node`] moves it back to `Running` on
+//! its next effect generation. Both stamp the state
+//! [`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION`] (2), raising a lower version
+//! and never lowering a higher one. Only
+//! [`AgentGraphScheduler::resume_parked_iteration`], which resumes a parked
+//! iterator with an effect body, stamps
+//! [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`] (3). Abandoning a parked node
+//! is the ordinary `fail_waiting_node` on `Reconciliation`, and abandoning a
+//! parked iteration is [`AgentGraphScheduler::fail_iterator_iteration`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -900,7 +906,11 @@ impl AgentGraphScheduler {
     /// `error_code`. The node must currently wait on `from_reason` (a parked
     /// node is re-parked under a new cause with `from_reason` set to
     /// `Reconciliation`). This is the transition that writes a version-2 wait
-    /// reason, so the state's schema version is raised to the current one.
+    /// reason, so it stamps the state
+    /// [`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION`] (2), raising a lower
+    /// version and never lowering a higher one. Only
+    /// [`Self::resume_parked_iteration`] stamps
+    /// [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`] (3).
     pub fn park_waiting_node(
         &self,
         plan: &AgentCompiledExecutionPlan,

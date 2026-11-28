@@ -377,7 +377,8 @@ settles the iteration's entry (#71 item 4) with no further change.
 Commits `18c46841` (the plan field), `a067fc7a` (the loop instance's
 generation and the stamp by need), `cdd904e0` and `06b8f17f` (the scheduler
 and the bound), `94088af3` (the refusals' docs), `d4f18dd0` and `ed8ef25c`
-(the bridge), `95fd06ce` (the run core), and the docs commit on top.
+(the bridge), `95fd06ce` (the run core), the docs commit, and a doc-comment
+fix on top that says which version a park and a resume stamp.
 
 **Section 8's choices.**
 - **Names.** The capability is `compiled-graph-iterator-body`
@@ -539,6 +540,16 @@ reverted:
 | `complete_waiting_node` admits an iterator with a body | `node_level_waiting_transitions_refuse_a_body_iterator` |
 | A body iterator always waits on `Effect` | `a_child_workflow_body_waits_as_a_child_workflow` |
 
+**Doc comments corrected after the docs commit.** The module doc of
+`graph_scheduler.rs` and `park_waiting_node`'s said a park raises the state's
+schema version to the current one. A park, like a node resume, stamps
+`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION` (2), raising a lower version and
+never lowering a higher one; only `resume_parked_iteration` stamps the current
+version (3). Both comments now say so, and the module doc names
+`fail_iterator_iteration` as the abandon of a parked iteration. No other doc
+comment in the crate ties a park, a node resume or a new state to the current
+version.
+
 **Not done.**
 - **Changed-node order.** The bound's transition lists the iterator first and
   the cancelled nodes after it, sorted; `fail_iterator_iteration` sorts its
@@ -552,9 +563,5 @@ reverted:
   generation is.
 - **`complete_graph_iterator`'s doc** does not say that its successor becomes
   runnable only at the next `mark_graph_ready`.
-- **Two doc comments in `graph_scheduler.rs` are false:** the module doc and
-  `park_waiting_node`'s say a park raises the state's schema version to the
-  current one. It raises a lower version to 2
-  (`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION`), and the current one is 3.
 - **Older builds** can still drop an iteration's generation, or link an
   entry this build leaves alone (the corrections above).
