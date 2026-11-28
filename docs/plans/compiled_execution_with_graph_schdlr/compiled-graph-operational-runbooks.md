@@ -184,11 +184,13 @@ Actions:
   Re-Linking" above before intervening.
 - An iterator with an effect body runs one iteration's effect at a time. The
   node is `Waiting` on that effect, then `Running` again until its owner
-  schedules the next iteration's effect or completes the iterator, so a
-  `Running` iterator with no effect out waits on its owner, not on Rakka. The run query
-  sees the node as `AgentCompiledNodeKind::Iterator`; the dispatch index lists
-  its iterations' effects under its node id (`graph_node_id`) and the body's
-  kind (`graph_node_kind`), each with the loop instance id `<node>:<index>`.
+  starts the next iteration (`start_graph_iteration`) and schedules its
+  effect, or completes the iterator (`complete_graph_iterator`), so a
+  `Running` iterator with no effect out waits on its owner, not on Rakka. The
+  run query sees the node as `AgentCompiledNodeKind::Iterator`; the dispatch
+  index lists its iterations' effects under its node id (`graph_node_id`) and
+  the body's kind (`graph_node_kind`), each with the loop instance id
+  `<node>:<index>`.
 
 ## Runbook: Effects Due Under Cancelled Nodes
 

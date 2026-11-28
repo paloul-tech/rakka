@@ -377,8 +377,9 @@ settles the iteration's entry (#71 item 4) with no further change.
 Commits `18c46841` (the plan field), `a067fc7a` (the loop instance's
 generation and the stamp by need), `cdd904e0` and `06b8f17f` (the scheduler
 and the bound), `94088af3` (the refusals' docs), `d4f18dd0` and `ed8ef25c`
-(the bridge), `95fd06ce` (the run core), the docs commit, and a doc-comment
-fix on top that says which version a park and a resume stamp.
+(the bridge), `95fd06ce` (the run core), the docs commit, a doc-comment
+fix on top that says which version a park and a resume stamp, and the final
+review's fixes (below).
 
 **Section 8's choices.**
 - **Names.** The capability is `compiled-graph-iterator-body`
@@ -407,9 +408,10 @@ fix on top that says which version a park and a resume stamp.
   (for example `tool:tool-call`), as a node of the body kind would get.
 - **No actor command.** `AgentRunActorCommand` has no arm for
   `start_graph_iteration` or `complete_graph_iterator`.
-- **Tests** live in the new `tests/iterator_body.rs` (20 tests), and in
+- **Tests** live in the new `tests/iterator_body.rs` (24 tests), and in
   additions to `graph_scheduler.rs`, `compiled_plan_contract.rs`,
-  `graph_state_contract.rs` and `run_core.rs` (the two phase names).
+  `graph_state_contract.rs`, `run_core.rs` (the two phase names) and
+  `operational_runbooks.rs` (the runbook's `iterator_body` command).
 
 **Calls made while building** (each in the ledger):
 - **A body kind the catalog lacks, or marks unavailable,** is refused with the
@@ -488,17 +490,17 @@ fix on top that says which version a park and a resume stamp.
 
 | Row | Test |
 | --- | --- |
-| A plan with a body | `compiled_plan_contract.rs`: `an_iterator_with_a_tool_body_validates_and_round_trips`, `an_iterator_body_needs_its_kinds_target`, `an_iterator_body_must_be_a_schedulable_effect_kind`, `an_iterator_body_is_bounded`, `a_plan_with_an_iterator_body_must_require_its_capability`, `an_iterator_without_a_body_encodes_as_before` |
+| A plan with a body | `compiled_plan_contract.rs`: `an_iterator_with_a_tool_body_validates_and_round_trips`, `an_iterator_body_needs_its_kinds_target`, `an_iterator_body_takes_its_kinds_credential_binding_and_policy_refs`, `an_iterator_body_must_be_a_schedulable_effect_kind`, `an_iterator_body_is_bounded`, `a_plan_with_an_iterator_body_must_require_its_capability`, `an_iterator_without_a_body_encodes_as_before` |
 | The fail-closed registration | `a_catalog_without_the_capability_refuses_a_plan_with_a_body`, against a catalog that advertises only `compiled-graph-v1` |
 | Three iterations, one at a time | `iterator_body.rs::three_iterations_run_one_effect_each_in_turn`; through the core, `the_core_drives_an_iterator_end_to_end` |
 | Scheduling while an iteration's effect is out | `an_iteration_cannot_schedule_while_its_effect_is_out`; the repeat, `a_repeated_schedule_of_the_active_iteration_is_idempotent` |
 | A request naming another loop instance | `a_request_naming_another_loop_instance_is_refused`, `scheduling_without_an_active_iteration_is_refused` |
 | A duplicate `EffectCompleted` for iteration 0 | `a_duplicate_completion_of_an_earlier_iteration_is_a_no_op`, `a_stale_retry_report_for_an_earlier_iteration_changes_nothing` |
 | An exhausted failure in iteration 1 | `an_exhausted_iteration_fails_the_graph_and_settles_its_siblings_entry`; `Abandon`, `an_abandoned_iteration_fails_the_graph` |
-| A reconciliation park in iteration 0 | `a_parked_iteration_is_re_offered_under_its_own_generation` |
+| A reconciliation park in iteration 0 | `a_parked_iteration_is_re_offered_under_its_own_generation`; a late result of the parked iteration, `a_late_completion_of_a_parked_iteration_completes_it` and `a_late_exhaustion_of_a_parked_iteration_fails_it`; a retry report, `a_retry_report_for_a_parked_iteration_is_a_no_op` |
 | A crash between the outbox write and the graph write | `recovery_links_an_iterations_effect_lost_before_the_graph_write`, `recovery_links_a_re_offered_iterations_effect_lost_before_the_graph_write`; left alone, `recovery_leaves_an_earlier_iterations_entry_alone`, `recovery_leaves_an_iteration_entry_alone_when_its_start_was_never_persisted` |
 | The bound, through `start_graph_iteration` | `the_bound_through_the_core_settles_the_siblings_entry` |
-| The bound, through the scheduler alone, without a body | `graph_scheduler.rs::the_bound_cancels_the_graphs_other_unresolved_nodes`, with a running sibling |
+| The bound, through the scheduler alone, without a body | `graph_scheduler.rs::the_bound_cancels_the_graphs_other_unresolved_nodes`, with a running sibling whose id sorts before the iterator's |
 | A cancel during an iteration | `a_cancel_while_an_iterations_effect_is_out_settles_its_entry`, `a_cancel_while_an_iteration_is_parked_cancels_it_and_leaves_its_exhausted_entry` |
 | Byte stability | `graph_state_contract.rs::a_loop_instance_never_re_offered_encodes_as_before` (the field is omitted at zero) and `a_new_graph_state_is_stamped_the_initial_version`; `graph_scheduler.rs::a_park_and_a_node_resume_stamp_the_initial_version` |
 | An older build's view | see the correction above |
@@ -507,10 +509,12 @@ The scheduler's transitions have their own tests in `graph_scheduler.rs`:
 `an_iteration_starts_with_its_item`,
 `a_body_iteration_completes_from_its_effect_and_the_node_runs_on`,
 `a_failed_iteration_fails_the_node_and_the_graph_and_cancels_the_rest`,
+`a_failed_iteration_is_refused_on_a_wrong_reason_or_index`,
 `a_parked_iteration_resumes_on_its_own_next_generation`,
 `the_old_iteration_completion_is_refused_on_a_body_iterator`,
 `node_level_waiting_transitions_refuse_a_body_iterator` and
 `an_iterator_completes_with_its_collected_outputs`. `iterator_body.rs` adds
+`a_retry_report_for_the_active_iteration_keeps_it_waiting`,
 `a_child_workflow_body_waits_as_a_child_workflow` and
 `an_iterator_without_a_body_is_still_refused_as_an_effect_node`.
 
@@ -539,6 +543,17 @@ reverted:
 | A failed iteration is left unmarked | `a_failed_iteration_fails_the_node_and_the_graph_and_cancels_the_rest` |
 | `complete_waiting_node` admits an iterator with a body | `node_level_waiting_transitions_refuse_a_body_iterator` |
 | A body iterator always waits on `Effect` | `a_child_workflow_body_waits_as_a_child_workflow` |
+| *The final review's breaks, each run against `iterator_body.rs`, `graph_scheduler.rs`, `compiled_plan_contract.rs` and `effect_bridge.rs`:* | |
+| The bound lists the iterator first, unsorted | `the_bound_cancels_the_graphs_other_unresolved_nodes` |
+| The bridge's iteration completion passes the kind's wait reason, not the node's | `a_late_completion_of_a_parked_iteration_completes_it` |
+| The bridge's iteration failure passes the kind's wait reason, not the node's | `a_late_exhaustion_of_a_parked_iteration_fails_it` |
+| The bridge reads a failure's wait reason from the kind, not the node | `a_late_exhaustion_of_a_parked_iteration_fails_it`, `a_retry_report_for_a_parked_iteration_is_a_no_op`; and, since every effect node shares the read, `effect_bridge.rs`'s `parked_node_fails_on_a_definitive_effect_failed`, `parked_node_ignores_a_retry_scheduled_report` and `reconcile_twice_is_a_no_op_and_a_new_cause_replaces` |
+| A retry report for the active iteration is a no-op | `a_retry_report_for_the_active_iteration_keeps_it_waiting` |
+| An iteration's completion keeps the node's error code | `a_late_completion_of_a_parked_iteration_completes_it`, `a_retry_report_for_the_active_iteration_keeps_it_waiting` |
+| `fail_iterator_iteration` skips the wait-reason check | `a_failed_iteration_is_refused_on_a_wrong_reason_or_index` |
+| The active-iteration check takes any index | `a_failed_iteration_is_refused_on_a_wrong_reason_or_index`, `a_body_iteration_completes_from_its_effect_and_the_node_runs_on` |
+| Read the credential binding, or the retry, timeout or concurrency flag, from the iterator's descriptor (each in turn) | `an_iterator_body_takes_its_kinds_credential_binding_and_policy_refs`, for each of the four |
+| Drop the runbook's `iterator_body` command (run against `operational_runbooks.rs` instead) | `graph_operational_runbook_links_to_existing_docs_and_gates` |
 
 **Doc comments corrected after the docs commit.** The module doc of
 `graph_scheduler.rs` and `park_waiting_node`'s said a park raises the state's
@@ -550,18 +565,47 @@ version (3). Both comments now say so, and the module doc names
 comment in the crate ties a park, a node resume or a new state to the current
 version.
 
+**The final review's fixes.**
+- **The bound's changed nodes are sorted** by stable node id, as the field's
+  doc says and every other multi-node transition does. The bound listed the
+  iterator first and the cancelled nodes after it, sorted.
+- **Tests added:** a late completion and a late exhaustion of a parked
+  iteration, a retry report for a parked iteration and for the active one,
+  `fail_iterator_iteration`'s refusals by code, and the iterator's credential
+  binding and policy refs read from the body kind's descriptor. Both
+  descriptors take a timeout ref, so that test reads the timeout flag through
+  a catalog whose tool-call descriptor drops it. The run core's test fixture
+  derives each completion's command id from its effect id, so no completion
+  after the first is a duplicate applied anyway.
+- **Docs corrected:** `fail_iterator_iteration`'s refusal codes (a wrong
+  wait reason answers `invalid-graph-node-transition`, which
+  `complete_iterator_iteration_from_effect`'s doc now names too), the schema
+  constants' account of which writes stamp a version, the stale `reconcile`
+  in the compatibility doc (below), the runbook's start step, and the
+  compatibility window (below).
+
 **Not done.**
-- **Changed-node order.** The bound's transition lists the iterator first and
-  the cancelled nodes after it, sorted; `fail_iterator_iteration` sorts its
-  whole list.
 - **Refusal order.** The plan-level capability checks run before any node's
   shape is checked, so a plan with a body that also has a malformed node
   answers the capability's refusal first.
-- **A stale `reconcile`** naming an earlier iteration's unfinished entry is
-  refused `graph-effect-not-terminal` before acceptance, rather than being a
-  no-op, as one naming an unfinished entry of any node's superseded
-  generation is.
+- **A stale `reconcile`** naming an earlier iteration's entry is refused
+  `graph-effect-not-terminal` before acceptance whenever that entry is not
+  `Exhausted` or `Cancelled` (a `Dispatched` one included), rather than being
+  a no-op.
 - **`complete_graph_iterator`'s doc** does not say that its successor becomes
   runnable only at the next `mark_graph_ready`.
-- **Older builds** can still drop an iteration's generation, or link an
-  entry this build leaves alone (the corrections above).
+- **Section 3's second anti-goal is not met for re-offered iterations.** An
+  older build, rolled back to, can change a run with a re-offered iteration
+  into one this build mishandles. Its runner writes that do not check the
+  graph state's version re-encode the state and drop the iteration's
+  generation (the corrections above). Back on this build, the commands naming
+  the re-offered effect are no-ops; or, when the generation was dropped
+  after the resume and before the re-schedule, the next schedule mints the
+  generation-0 id again, which dedupes onto its `Exhausted` entry, and the
+  node waits on an entry that is never dispatched and never completes. Those
+  older builds are already deployed, and nothing on this branch can change
+  them. The compatibility doc puts a rollback below this build after plans
+  with a body are registered (rollout step 2) outside the compatibility
+  window.
+- **Older builds** can also link an entry this build leaves alone (the
+  corrections above).
