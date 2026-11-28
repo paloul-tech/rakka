@@ -943,6 +943,10 @@ impl AgentGraphScheduler {
     /// wait reason and cause are cleared, `effect_generation` moves by one,
     /// and `attempt` and `started_at` stay what they were. The caller's next
     /// effect schedule mints the new generation.
+    ///
+    /// An iterator with an effect body is refused under
+    /// `invalid-iterator-transition`: its active iteration, not the node,
+    /// opens the next generation, through [`Self::resume_parked_iteration`].
     pub fn resume_parked_node(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -975,6 +979,10 @@ impl AgentGraphScheduler {
     }
 
     /// Transitions a waiting node to completed and records output artifact refs.
+    ///
+    /// An iterator with an effect body is refused under
+    /// `invalid-iterator-transition`: its iteration completes from the effect,
+    /// through [`Self::complete_iterator_iteration_from_effect`].
     pub fn complete_waiting_node(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1007,6 +1015,10 @@ impl AgentGraphScheduler {
     }
 
     /// Transitions a waiting node to failed and marks the graph failed.
+    ///
+    /// An iterator with an effect body is refused under
+    /// `invalid-iterator-transition`: its iteration fails from the effect,
+    /// through [`Self::fail_iterator_iteration`].
     pub fn fail_waiting_node(
         &self,
         plan: &AgentCompiledExecutionPlan,
