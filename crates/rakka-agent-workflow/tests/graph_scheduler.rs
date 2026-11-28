@@ -1543,11 +1543,98 @@ fn body_iteration_waiting(
     (plan, state)
 }
 
+/// `input` feeds both `iterate` and `sibling`; both feed `join`, then `terminal`.
+fn iterator_with_sibling_plan(max_iterations: u32) -> AgentCompiledExecutionPlan {
+    let mut plan = iterator_plan(max_iterations);
+    plan.nodes[0].output_ports.push(AgentCompiledPlanPort::new(
+        "side",
+        AgentCompiledPortDirection::Output,
+        "side-in",
+    ));
+    let sibling = AgentCompiledPlanNode::new("sibling", AgentCompiledNodeKind::Transform)
+        .input_port(AgentCompiledPlanPort::new(
+            "payload",
+            AgentCompiledPortDirection::Input,
+            "side-in",
+        ))
+        .output_port(AgentCompiledPlanPort::new(
+            "result",
+            AgentCompiledPortDirection::Output,
+            "side-result",
+        ));
+    let join = AgentCompiledPlanNode::new("join", AgentCompiledNodeKind::Join)
+        .input_port(AgentCompiledPlanPort::new(
+            "left",
+            AgentCompiledPortDirection::Input,
+            "item",
+        ))
+        .input_port(AgentCompiledPlanPort::new(
+            "right",
+            AgentCompiledPortDirection::Input,
+            "side-result",
+        ))
+        .output_port(AgentCompiledPlanPort::new(
+            "joined",
+            AgentCompiledPortDirection::Output,
+            "joined",
+        ));
+    plan.edges
+        .retain(|edge| edge.edge_id.as_str() != "edge-iterator-terminal");
+    for node in &mut plan.nodes {
+        if node.node_id.as_str() == "terminal" {
+            node.input_ports[0].payload_type = "joined".to_string();
+        }
+    }
+    plan.node(sibling)
+        .node(join)
+        .edge(AgentCompiledPlanEdge::new(
+            "edge-input-sibling",
+            "input",
+            "side",
+            "sibling",
+            "payload",
+        ))
+        .edge(
+            AgentCompiledPlanEdge::new("edge-iterator-join", "iterate", "item", "join", "left")
+                .merge_behavior(AgentCompiledEdgeMergeBehavior::WaitForAll),
+        )
+        .edge(
+            AgentCompiledPlanEdge::new("edge-sibling-join", "sibling", "result", "join", "right")
+                .merge_behavior(AgentCompiledEdgeMergeBehavior::WaitForAll),
+        )
+        .edge(AgentCompiledPlanEdge::new(
+            "edge-join-terminal",
+            "join",
+            "joined",
+            "terminal",
+            "result",
+        ))
+}
+
 #[test]
 fn the_bound_cancels_the_graphs_other_unresolved_nodes() {
     let scheduler = AgentGraphScheduler::new();
-    let plan = iterator_plan(1);
-    let state = start_iterator(&scheduler, &plan);
+    let plan = iterator_with_sibling_plan(1);
+    let state = scheduler
+        .initialize_state(&plan, ts(100))
+        .expect("graph state should initialize");
+    let state = run_node(&scheduler, &plan, state, "input", ts(110));
+    let state = scheduler
+        .mark_ready_nodes_runnable(&plan, state, ts(150))
+        .expect("the fan-out should become runnable")
+        .state;
+    let state = scheduler
+        .start_node(&plan, state, "iterate", ts(160))
+        .expect("iterator should start")
+        .state;
+    let state = scheduler
+        .start_node(&plan, state, "sibling", ts(161))
+        .expect("sibling should start")
+        .state;
+    assert_eq!(
+        node_state(&state, "sibling").status,
+        AgentGraphNodeStatus::Running
+    );
     let state = scheduler
         .start_iterator_iteration(&plan, state, "iterate", ts(170))
         .expect("iteration 0 should start")
@@ -1574,11 +1661,16 @@ fn the_bound_cancels_the_graphs_other_unresolved_nodes() {
         Some(AgentGraphTerminalStatus::Failed)
     );
     assert_eq!(
+        node_state(&state, "sibling").status,
+        AgentGraphNodeStatus::Cancelled
+    );
+    assert_eq!(
         node_state(&state, "terminal").status,
         AgentGraphNodeStatus::Cancelled
     );
-    assert!(node_ids(&transition.changed_node_ids).contains(&"terminal"));
-    assert!(node_ids(&transition.changed_node_ids).contains(&"iterate"));
+    for id in ["iterate", "sibling", "join", "terminal"] {
+        assert!(node_ids(&transition.changed_node_ids).contains(&id), "{id}");
+    }
 }
 
 #[test]
