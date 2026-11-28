@@ -18,7 +18,7 @@ use rakka_agent_workflow::{
     AgentWorkflowId, ArtifactEncryptionRef, ArtifactKind, ArtifactRef, HumanCheckpoint,
     HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, PrincipalRef, RedactionStatus,
     WorkflowDefinitionVersion, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
-    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION, INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 use rakka_persistence::InMemoryDurableStateStore;
 use rakka_workflow::{
@@ -1043,7 +1043,8 @@ async fn bridge_refuses_a_graph_state_from_a_newer_schema() {
         "research",
     );
     let mut running_state = running_effect_state(&plan);
-    running_state.graph_schema_version = AgentGraphStateSchemaVersion::new(3);
+    running_state.graph_schema_version =
+        AgentGraphStateSchemaVersion::new(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1);
     let run_id = AgentRunId::new("run-graph-newer-schema");
     let store = TestStore::new();
     let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(100));
@@ -1061,12 +1062,14 @@ async fn bridge_refuses_a_graph_state_from_a_newer_schema() {
         .expect_err("a newer schema version should be refused");
     assert!(
         matches!(
-            &error,
-            AgentGraphEffectBridgeError::Scheduler {
-                error: AgentGraphSchedulerError::UnsupportedSchemaVersion { found, supported }
-            } if *found == AgentGraphStateSchemaVersion::new(3)
-                && *supported == CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
-        ),
+                &error,
+                AgentGraphEffectBridgeError::Scheduler {
+                    error: AgentGraphSchedulerError::UnsupportedSchemaVersion { found, supported }
+                } if *found == AgentGraphStateSchemaVersion::new(
+            CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1,
+        )
+                    && *supported == CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+            ),
         "{error:?}"
     );
     assert_eq!(error.code(), "graph-state-schema-unsupported");
@@ -1733,7 +1736,7 @@ async fn a_version_one_state_parks_and_is_written_at_version_two() {
 
     assert_eq!(
         outcome.transition.state.graph_schema_version,
-        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
     assert_eq!(
         node_state(&outcome.transition.state, "effect").wait_reason,
@@ -1809,7 +1812,7 @@ async fn not_executed_decision_resumes_the_node_running_with_the_next_generation
     );
     assert_eq!(
         outcome.transition.state.graph_schema_version,
-        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
     assert_eq!(outcome.transition.state.terminal_status, None);
 }

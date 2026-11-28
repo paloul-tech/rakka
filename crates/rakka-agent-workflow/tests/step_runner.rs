@@ -613,13 +613,15 @@ async fn update_graph_state_refuses_a_newer_graph_schema() {
         AgentCompiledPlanId::new("plan-x"),
         AgentCompiledPlanFingerprint::new("sha256:x"),
     );
-    graph.graph_schema_version = AgentGraphStateSchemaVersion::new(3);
+    graph.graph_schema_version =
+        AgentGraphStateSchemaVersion::new(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1);
 
     let error = runner
         .update_graph_state(graph, ts(300))
         .await
         .expect_err("a newer graph schema should be refused");
     let supported = format!("<= {}", CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get());
+    let newer = (CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1).to_string();
     assert!(
         matches!(
             &error,
@@ -628,7 +630,7 @@ async fn update_graph_state_refuses_a_newer_graph_schema() {
                 expected,
                 actual,
                 ..
-            } if *expected == supported && actual == "3"
+            } if *expected == supported && *actual == newer
         ),
         "{error:?}"
     );

@@ -24,9 +24,25 @@ use crate::domain::{
     AgentEffectId, AgentTimerId, AgentTimestampMillis, ArtifactRef, HumanCheckpointId,
 };
 
-/// Current durable graph run state schema version.
-pub const CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION: AgentGraphStateSchemaVersion =
+/// The schema version a new graph state, a park and a node resume stamp.
+///
+/// Version 2 is the first version that carries the reconciliation wait reason
+/// and a node's `effect_generation`. It is what every write stamps unless the
+/// content it wrote needs [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`]: a
+/// write raises a lower version to this one and never lowers a higher one, so
+/// a build that reads version 2 reads every state these writes produce.
+pub const INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION: AgentGraphStateSchemaVersion =
     AgentGraphStateSchemaVersion::new(2);
+
+/// Current durable graph run state schema version: the newest version this
+/// build reads.
+///
+/// Version 3 adds a loop instance's `effect_generation`. It is stamped only by
+/// a write that re-offers an iteration; everything else stamps
+/// [`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION`]. A state newer than this
+/// constant is refused as unsupported.
+pub const CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION: AgentGraphStateSchemaVersion =
+    AgentGraphStateSchemaVersion::new(3);
 
 /// Serialized durable graph state schema version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -91,7 +107,7 @@ impl AgentGraphRunState {
         Self {
             plan_id,
             plan_fingerprint,
-            graph_schema_version: CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+            graph_schema_version: INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
             node_states: BTreeMap::new(),
             selected_branch_paths: BTreeMap::new(),
             loop_instances: Vec::new(),
@@ -557,6 +573,17 @@ pub struct AgentGraphLoopInstanceState {
     /// Iteration terminal timestamp.
     #[serde(default)]
     pub completed_at: Option<AgentTimestampMillis>,
+    /// Effect generation this iteration is on: zero until a reconciliation
+    /// decision of `not-executed` re-offers it, then one more per re-offer.
+    /// Written only when non-zero, so an iteration never re-offered keeps its
+    /// bytes; a state carrying a non-zero value is stamped schema version 3.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub effect_generation: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl AgentGraphLoopInstanceState {
@@ -575,6 +602,7 @@ impl AgentGraphLoopInstanceState {
             output_refs: BTreeMap::new(),
             created_at,
             completed_at: None,
+            effect_generation: 0,
         }
     }
 

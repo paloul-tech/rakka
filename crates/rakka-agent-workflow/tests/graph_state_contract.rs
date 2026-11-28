@@ -9,6 +9,7 @@ use rakka_agent_workflow::{
     AgentGraphTerminalStatus, AgentGraphWaitReason, AgentTimestampMillis, ArtifactEncryptionRef,
     ArtifactKind, ArtifactRef, HumanCheckpointId, InlineState, RedactionStatus,
     CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION, DEFAULT_AGENT_INLINE_STATE_LIMIT_BYTES,
+    INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 use serde_json::json;
 
@@ -22,11 +23,54 @@ fn graph_run_state_round_trips() {
     assert_eq!(decoded, state);
     assert_eq!(
         decoded.graph_schema_version,
-        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
     assert_eq!(decoded.node_states.len(), 3);
     assert_eq!(decoded.scheduler_revision, 7);
     assert_eq!(decoded.last_event_sequence, 42);
+}
+
+#[test]
+fn a_new_graph_state_is_stamped_the_initial_version() {
+    let state = AgentGraphRunState::new(
+        AgentCompiledPlanId::new("plan-x"),
+        AgentCompiledPlanFingerprint::new("sha256:x"),
+    );
+    assert_eq!(INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION.get(), 2);
+    assert_eq!(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get(), 3);
+    assert_eq!(
+        state.graph_schema_version,
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn a_loop_instance_never_re_offered_encodes_as_before() {
+    let instance = AgentGraphLoopInstanceState::new(
+        AgentCompiledNodeId::new("each"),
+        0,
+        AgentTimestampMillis::new(10),
+    );
+    assert_eq!(instance.effect_generation, 0);
+    let value = serde_json::to_value(&instance).expect("instance should serialize");
+    assert!(value.get("effect_generation").is_none(), "{value}");
+
+    let mut re_offered = instance.clone();
+    re_offered.effect_generation = 2;
+    let value = serde_json::to_value(&re_offered).expect("instance should serialize");
+    assert_eq!(value["effect_generation"], json!(2));
+    let decoded: AgentGraphLoopInstanceState =
+        serde_json::from_value(value).expect("instance should deserialize");
+    assert_eq!(decoded, re_offered);
+
+    // A record written before the field existed decodes to zero.
+    let mut old = serde_json::to_value(&instance).expect("instance should serialize");
+    old.as_object_mut()
+        .expect("object")
+        .remove("effect_generation");
+    let decoded: AgentGraphLoopInstanceState =
+        serde_json::from_value(old).expect("old instance should deserialize");
+    assert_eq!(decoded.effect_generation, 0);
 }
 
 #[test]

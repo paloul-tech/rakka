@@ -21,7 +21,7 @@ use crate::{
     AgentCompiledPlanNode, AgentCompiledPortId, AgentGraphLoopInstanceState, AgentGraphNodeState,
     AgentGraphNodeStatus, AgentGraphRunState, AgentGraphStateSchemaVersion,
     AgentGraphTerminalStatus, AgentGraphWaitReason, AgentTimestampMillis, ArtifactRef,
-    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION, INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 
 /// Result type for graph scheduler operations.
@@ -716,7 +716,9 @@ impl AgentGraphScheduler {
                 node_state.error_code = Some(cause_code);
             },
         )?;
-        state.graph_schema_version = CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION;
+        state.graph_schema_version = state
+            .graph_schema_version
+            .max(INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION);
         Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]))
     }
 
@@ -751,7 +753,9 @@ impl AgentGraphScheduler {
                 node_state.effect_generation = node_state.effect_generation.saturating_add(1);
             },
         )?;
-        state.graph_schema_version = CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION;
+        state.graph_schema_version = state
+            .graph_schema_version
+            .max(INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION);
         Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]))
     }
 

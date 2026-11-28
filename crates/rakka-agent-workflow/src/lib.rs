@@ -184,6 +184,7 @@ pub use graph_state::{
     AgentGraphNodeState, AgentGraphNodeStatus, AgentGraphReconciliationDecision,
     AgentGraphRunProjection, AgentGraphRunState, AgentGraphStateSchemaVersion,
     AgentGraphTerminalStatus, AgentGraphWaitReason, CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 pub use inbox::{
     agent_run_workflow_id, AgentInboxAcceptance, AgentInboxDuplicateReason, AgentInboxError,

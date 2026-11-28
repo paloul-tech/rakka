@@ -9,6 +9,7 @@ use rakka_agent_workflow::{
     AgentGraphStateSchemaVersion, AgentGraphTerminalStatus, AgentGraphWaitReason,
     AgentTimestampMillis, AgentWorkflowId, WorkflowDefinitionVersion,
     CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION, CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 
 #[test]
@@ -1167,18 +1168,21 @@ fn scheduler_refuses_a_graph_state_from_a_newer_schema() {
     let mut state = scheduler
         .initialize_state(&plan, ts(100))
         .expect("graph state should initialize");
-    state.graph_schema_version = AgentGraphStateSchemaVersion::new(3);
+    state.graph_schema_version =
+        AgentGraphStateSchemaVersion::new(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1);
 
     let error = scheduler
         .mark_ready_nodes_runnable(&plan, state, ts(110))
         .expect_err("a newer schema version should be refused");
     assert!(
         matches!(
-            &error,
-            AgentGraphSchedulerError::UnsupportedSchemaVersion { found, supported }
-                if *found == AgentGraphStateSchemaVersion::new(3)
-                    && *supported == CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
-        ),
+                &error,
+                AgentGraphSchedulerError::UnsupportedSchemaVersion { found, supported }
+                    if *found == AgentGraphStateSchemaVersion::new(
+            CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1,
+        )
+                        && *supported == CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+            ),
         "{error:?}"
     );
     assert_eq!(error.code(), "graph-state-schema-unsupported");
@@ -1227,7 +1231,7 @@ fn cancel_graph_run_cancels_a_parked_node() {
     assert_eq!(parked.state.scheduler_revision, waiting_revision + 1);
     assert_eq!(
         parked.state.graph_schema_version,
-        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
     assert!(parked.runnable_node_ids.is_empty());
 
@@ -1243,6 +1247,74 @@ fn cancel_graph_run_cancels_a_parked_node() {
     assert_eq!(
         state.terminal_status,
         Some(AgentGraphTerminalStatus::Cancelled)
+    );
+}
+
+#[test]
+fn a_park_and_a_node_resume_stamp_the_initial_version() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = linear_plan();
+    let waiting = |version: AgentGraphStateSchemaVersion| {
+        let state = scheduler
+            .initialize_state(&plan, ts(100))
+            .expect("graph state should initialize");
+        let state = scheduler
+            .mark_ready_nodes_runnable(&plan, state, ts(110))
+            .expect("input should become runnable")
+            .state;
+        let state = scheduler
+            .start_node(&plan, state, "input", ts(120))
+            .expect("input should start")
+            .state;
+        let mut state = scheduler
+            .wait_node(&plan, state, "input", AgentGraphWaitReason::Effect, ts(130))
+            .expect("input should wait for effect")
+            .state;
+        state.graph_schema_version = version;
+        state
+    };
+    let park = |state| {
+        scheduler
+            .park_waiting_node(
+                &plan,
+                state,
+                "input",
+                AgentGraphWaitReason::Effect,
+                "effect-outcome-unknown",
+                ts(140),
+            )
+            .expect("input should park")
+            .state
+    };
+
+    // A version-1 state is raised to the initial version, not to current.
+    let parked = park(waiting(AgentGraphStateSchemaVersion::new(1)));
+    assert_eq!(
+        parked.graph_schema_version,
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+    let resumed = scheduler
+        .resume_parked_node(&plan, parked, "input", ts(150))
+        .expect("input should resume")
+        .state;
+    assert_eq!(
+        resumed.graph_schema_version,
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+
+    // A higher version is never lowered.
+    let parked = park(waiting(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION));
+    assert_eq!(
+        parked.graph_schema_version,
+        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+    let resumed = scheduler
+        .resume_parked_node(&plan, parked, "input", ts(150))
+        .expect("input should resume")
+        .state;
+    assert_eq!(
+        resumed.graph_schema_version,
+        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
 }
 
@@ -1394,7 +1466,8 @@ fn cancel_graph_state_matches_cancel_graph_run() {
     let mut newer = scheduler
         .initialize_state(&linear, ts(100))
         .expect("graph state should initialize");
-    newer.graph_schema_version = AgentGraphStateSchemaVersion::new(3);
+    newer.graph_schema_version =
+        AgentGraphStateSchemaVersion::new(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1);
     let refused = scheduler
         .cancel_graph_state(newer.clone(), ts(300))
         .expect_err("a newer schema is refused");
