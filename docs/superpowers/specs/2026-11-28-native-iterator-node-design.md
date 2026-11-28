@@ -371,3 +371,190 @@ settles the iteration's entry (#71 item 4) with no further change.
 - Whether the actor gains commands for the two new core operations.
 - Where the tests live: a new file for the iterator body, plus additions to
   the scheduler, plan-contract, graph-state and run-core suites.
+
+## 9. As built
+
+Commits `18c46841` (the plan field), `a067fc7a` (the loop instance's
+generation and the stamp by need), `cdd904e0` and `06b8f17f` (the scheduler
+and the bound), `94088af3` (the refusals' docs), `d4f18dd0` and `ed8ef25c`
+(the bridge), `95fd06ce` (the run core), and the docs commit on top.
+
+**Section 8's choices.**
+- **Names.** The capability is `compiled-graph-iterator-body`
+  (`COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY`) and the cap
+  `AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS`. The field is set with
+  `AgentCompiledIteratorPolicy::body(kind)` and read with `body_kind()`. The
+  version a new state stamps is the new constant
+  `INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION` (2).
+- **The scheduler's iteration methods are public**, since an owner that
+  composes its own writes may need them: `active_iteration`,
+  `start_iterator_iteration_with_item`,
+  `complete_iterator_iteration_from_effect`, `fail_iterator_iteration`,
+  `resume_parked_iteration` and `complete_iterator_node_with_outputs`.
+  `start_iterator_iteration` and `complete_iterator_node` call the new ones
+  with no item and no outputs.
+- **Refusal codes.** No code is new.
+  - 5.4's refusals answer `invalid-iterator-transition`, the scheduler's code,
+    wrapped by the bridge: a schedule with no active iteration, a request
+    naming another loop instance, and the stateless `effect_from_node`.
+  - A schedule on a parked node answers `invalid-graph-effect-node-status`, as
+    for any effect node.
+  - A wrong wait reason on the iteration transitions answers
+    `invalid-graph-node-transition`, as on the waiting-node transitions.
+- **The attributes.** An iteration's effect carries the body kind's label as
+  `node_kind`, and a default `target_class` of `{target_type}:{body label}`
+  (for example `tool:tool-call`), as a node of the body kind would get.
+- **No actor command.** `AgentRunActorCommand` has no arm for
+  `start_graph_iteration` or `complete_graph_iterator`.
+- **Tests** live in the new `tests/iterator_body.rs` (20 tests), and in
+  additions to `graph_scheduler.rs`, `compiled_plan_contract.rs`,
+  `graph_state_contract.rs` and `run_core.rs` (the two phase names).
+
+**Calls made while building** (each in the ledger):
+- **A body kind the catalog lacks, or marks unavailable,** is refused with the
+  code a node of that kind would get (`unsupported_node_kind`,
+  `unavailable_node_kind`), naming the iterator (R1). The allowed-kind check
+  runs first, so a `Branch` or `HumanCheckpoint` body answers
+  `invalid_iterator_policy`, not `unsupported_node_target`.
+- **The stamp assertions moved** (R2): every existing test that a new, parked
+  or node-resumed state is stamped the current version now expects the
+  initial one, and every "newer than this build" fixture uses the current
+  version plus one.
+- **The iteration's completion and failure take the node's wait reason**
+  after `node_id` (R4), as `complete_waiting_node` and `fail_waiting_node`
+  do, so a parked iteration is completed by a late result and failed by
+  `Abandon`. Both carry `#[allow(clippy::too_many_arguments)]`.
+- **`complete_waiting_node`, `fail_waiting_node` and `resume_parked_node`
+  refuse an iterator with a body** under `invalid-iterator-transition` (R5).
+  The node's generation stays 0 by construction, not only by the bridge's
+  routing.
+- **The stateless `effect_from_node` refuses an iterator with a body** under
+  `invalid-iterator-transition`, where it refused every iterator under
+  `unsupported-graph-effect-node-kind`. With no state it cannot know the
+  active iteration, and the loop key never comes from a request.
+- **Recovery's rule is keyed off the effect,** not off the node's loop
+  instances. An effect whose `loop_instance_id` names its own node as exactly
+  `<node>:<u32>` links only when that is the node's active, running
+  iteration at the generation its id carries; any other is left alone. The
+  bridge's first version (`d4f18dd0`) kept the old rule for a node with no
+  loop instances, and that linked an entry whose iteration start was never
+  persisted: the node waited
+  with no active iteration, its completion was a no-op, and no iteration
+  could start. Left alone, such an entry is recovered by re-driving the
+  start and the schedule, which mint the same id. The cost: an ordinary node
+  `X` whose effect's loop id is exactly `X:<u32>` is now left alone too.
+  Upstream sets no such key.
+- **Section 6's first falsification,** "keep the old scheduling guard", was
+  read as restoring the iterator's refusal in the kind and wait-reason
+  mapping. `ensure_node_can_schedule_effect` needed no change: with an id per
+  iteration, its existing guard already allows one effect per iteration at a
+  time. The per-iteration identity is held by the separate "take the loop key
+  from the request" break.
+- **A cancel while an iteration is parked** has nothing of the iteration's to
+  settle: a park needs the entry `Exhausted` or `Cancelled` already. The cancel
+  case is two tests, one with the effect out (its entry settled) and one
+  parked (its finished entry left alone).
+
+**Corrections to this design.**
+- 6 names the older build's refusal `missing-runtime-capability`. The stable
+  code of `MissingRuntimeCapability` (5.1) is `missing_runtime_capability`,
+  the plan validator's form.
+- 5.2 says an older build "cannot re-encode [a state stamped 3] and drop the
+  generation". Its version gate runs in its scheduler, its bridge, and its
+  runner's `update_graph_state` and `cancel_with_graph_state`. Its other
+  runner writes (`request_cancellation`, `fail_run` and the rest) write back
+  the graph state they decoded, and the decode drops a loop instance's
+  `effect_generation`. The compatibility doc lists this under "Not covered".
+- 5.2 says an older build's recovery re-link "is the same link this build
+  makes". It is, except for an unlisted entry whose iteration start was never
+  persisted, which this build leaves alone and an older build links. Only an
+  owner's own composed writes leave such an entry.
+- 5.2 says an older build's bridge "refuses every command on the run". Its
+  scheduler and bridge refuse every transition they compute from the plan
+  (`invalid-compiled-plan`). Its `Cancel` (`cancel_graph_state`) and its
+  recovery take no plan, and still run on a state at version 2.
+- 6 says `complete_graph_iterator` makes the successor runnable.
+  `complete_graph_iterator`'s transition lists no runnable successor: as after
+  `complete_graph_node`, the next `mark_graph_ready` makes it runnable, and the
+  end-to-end test calls it.
+- 6's "an older build's view" row has no test of its own: this build cannot
+  cap a runner at version 2. The build before this change pinned the refusal
+  of exactly version 3 (`step_runner.rs::update_graph_state_refuses_a_newer_graph_schema`
+  and `effect_bridge.rs::bridge_refuses_a_graph_state_from_a_newer_schema` at
+  `e1cf9af3`). Those fixtures now use the current version plus one.
+
+**Section 6's rows and their tests** (`crates/rakka-agent-workflow/tests/`):
+
+| Row | Test |
+| --- | --- |
+| A plan with a body | `compiled_plan_contract.rs`: `an_iterator_with_a_tool_body_validates_and_round_trips`, `an_iterator_body_needs_its_kinds_target`, `an_iterator_body_must_be_a_schedulable_effect_kind`, `an_iterator_body_is_bounded`, `a_plan_with_an_iterator_body_must_require_its_capability`, `an_iterator_without_a_body_encodes_as_before` |
+| The fail-closed registration | `a_catalog_without_the_capability_refuses_a_plan_with_a_body`, against a catalog that advertises only `compiled-graph-v1` |
+| Three iterations, one at a time | `iterator_body.rs::three_iterations_run_one_effect_each_in_turn`; through the core, `the_core_drives_an_iterator_end_to_end` |
+| Scheduling while an iteration's effect is out | `an_iteration_cannot_schedule_while_its_effect_is_out`; the repeat, `a_repeated_schedule_of_the_active_iteration_is_idempotent` |
+| A request naming another loop instance | `a_request_naming_another_loop_instance_is_refused`, `scheduling_without_an_active_iteration_is_refused` |
+| A duplicate `EffectCompleted` for iteration 0 | `a_duplicate_completion_of_an_earlier_iteration_is_a_no_op`, `a_stale_retry_report_for_an_earlier_iteration_changes_nothing` |
+| An exhausted failure in iteration 1 | `an_exhausted_iteration_fails_the_graph_and_settles_its_siblings_entry`; `Abandon`, `an_abandoned_iteration_fails_the_graph` |
+| A reconciliation park in iteration 0 | `a_parked_iteration_is_re_offered_under_its_own_generation` |
+| A crash between the outbox write and the graph write | `recovery_links_an_iterations_effect_lost_before_the_graph_write`, `recovery_links_a_re_offered_iterations_effect_lost_before_the_graph_write`; left alone, `recovery_leaves_an_earlier_iterations_entry_alone`, `recovery_leaves_an_iteration_entry_alone_when_its_start_was_never_persisted` |
+| The bound, through `start_graph_iteration` | `the_bound_through_the_core_settles_the_siblings_entry` |
+| The bound, through the scheduler alone, without a body | `graph_scheduler.rs::the_bound_cancels_the_graphs_other_unresolved_nodes`, with a running sibling |
+| A cancel during an iteration | `a_cancel_while_an_iterations_effect_is_out_settles_its_entry`, `a_cancel_while_an_iteration_is_parked_cancels_it_and_leaves_its_exhausted_entry` |
+| Byte stability | `graph_state_contract.rs::a_loop_instance_never_re_offered_encodes_as_before` (the field is omitted at zero) and `a_new_graph_state_is_stamped_the_initial_version`; `graph_scheduler.rs::a_park_and_a_node_resume_stamp_the_initial_version` |
+| An older build's view | see the correction above |
+
+The scheduler's transitions have their own tests in `graph_scheduler.rs`:
+`an_iteration_starts_with_its_item`,
+`a_body_iteration_completes_from_its_effect_and_the_node_runs_on`,
+`a_failed_iteration_fails_the_node_and_the_graph_and_cancels_the_rest`,
+`a_parked_iteration_resumes_on_its_own_next_generation`,
+`the_old_iteration_completion_is_refused_on_a_body_iterator`,
+`node_level_waiting_transitions_refuse_a_body_iterator` and
+`an_iterator_completes_with_its_collected_outputs`. `iterator_body.rs` adds
+`a_child_workflow_body_waits_as_a_child_workflow` and
+`an_iterator_without_a_body_is_still_refused_as_an_effect_node`.
+
+**Falsification.** Each break was applied, the suites run, and the break
+reverted:
+
+| Break | Tests that failed |
+| --- | --- |
+| Keep the old scheduling guard (the kind and wait-reason mapping refuse the iterator again) | `three_iterations_run_one_effect_each_in_turn` and 13 more `iterator_body.rs` tests |
+| Complete the node instead of the iteration | `three_iterations_run_one_effect_each_in_turn` and 9 more, on R5's refusal |
+| Match a command against the node's generation | `a_parked_iteration_is_re_offered_under_its_own_generation`, `a_duplicate_completion_of_an_earlier_iteration_is_a_no_op`, `a_stale_retry_report_for_an_earlier_iteration_changes_nothing` |
+| Take the loop key from the request | `a_request_naming_another_loop_instance_is_refused`, `an_iteration_cannot_schedule_while_its_effect_is_out` |
+| Drop the capability requirement | `a_plan_with_an_iterator_body_must_require_its_capability` |
+| Stamp a new state with the current version | `a_new_graph_state_is_stamped_the_initial_version`, `graph_run_state_round_trips` |
+| Drop the sibling cancellation at the bound | `the_bound_cancels_the_graphs_other_unresolved_nodes`, on the running sibling |
+| Skip the settle in `start_graph_iteration` | `the_bound_through_the_core_settles_the_siblings_entry` |
+| Skip the expected-id link in recovery | `recovery_links_an_iterations_effect_lost_before_the_graph_write`, `recovery_leaves_an_earlier_iterations_entry_alone` |
+| Recovery keeps the old rule for a node with no loop instances | `recovery_leaves_an_iteration_entry_alone_when_its_start_was_never_persisted` |
+| Recovery links every unlisted effect | `recovery_leaves_an_earlier_iterations_entry_alone`, `recovery_leaves_an_iteration_entry_alone_when_its_start_was_never_persisted` |
+| Validate the body's target rules from the iterator's descriptor | `an_iterator_body_needs_its_kinds_target`, `an_iterator_with_a_tool_body_validates_and_round_trips`, `an_iterator_body_must_be_a_schedulable_effect_kind`, `an_iterator_body_is_bounded` |
+| Drop the 128 cap | `an_iterator_body_is_bounded` |
+| Write a loop instance's generation at zero | `a_loop_instance_never_re_offered_encodes_as_before` |
+| A park stamps the current version | `a_park_and_a_node_resume_stamp_the_initial_version`, `cancel_graph_run_cancels_a_parked_node` |
+| A node resume stamps the current version | `a_park_and_a_node_resume_stamp_the_initial_version` |
+| An iteration's resume bumps the node's generation | `a_parked_iteration_resumes_on_its_own_next_generation` |
+| A failed iteration is left unmarked | `a_failed_iteration_fails_the_node_and_the_graph_and_cancels_the_rest` |
+| `complete_waiting_node` admits an iterator with a body | `node_level_waiting_transitions_refuse_a_body_iterator` |
+| A body iterator always waits on `Effect` | `a_child_workflow_body_waits_as_a_child_workflow` |
+
+**Not done.**
+- **Changed-node order.** The bound's transition lists the iterator first and
+  the cancelled nodes after it, sorted; `fail_iterator_iteration` sorts its
+  whole list.
+- **Refusal order.** The plan-level capability checks run before any node's
+  shape is checked, so a plan with a body that also has a malformed node
+  answers the capability's refusal first.
+- **A stale `reconcile`** naming an earlier iteration's unfinished entry is
+  refused `graph-effect-not-terminal` before acceptance, rather than being a
+  no-op, as one naming an unfinished entry of any node's superseded
+  generation is.
+- **`complete_graph_iterator`'s doc** does not say that its successor becomes
+  runnable only at the next `mark_graph_ready`.
+- **Two doc comments in `graph_scheduler.rs` are false:** the module doc and
+  `park_waiting_node`'s say a park raises the state's schema version to the
+  current one. It raises a lower version to 2
+  (`INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION`), and the current one is 3.
+- **Older builds** can still drop an iteration's generation, or link an
+  entry this build leaves alone (the corrections above).

@@ -602,6 +602,26 @@ Implementation notes:
   iterations, bound-exceeded failure, and recovery of an active running
   iteration after a crash.
 
+Later changes (issue #71 item 2, with #229; design in
+`docs/superpowers/specs/2026-11-28-native-iterator-node-design.md`):
+
+- The bound now also cancels the graph's other unresolved nodes and loop
+  instances, for every iterator, as every other terminal failure does.
+- An iterator can declare an effect body
+  (`AgentCompiledIteratorPolicy.body_kind`, behind the runtime capability
+  `compiled-graph-iterator-body`, at most 128 iterations). The effect bridge
+  schedules one effect per iteration under the loop instance id
+  `<iterator node>:<index>` and routes its outcomes to the active iteration;
+  each iteration counts its own effect generation
+  (`AgentGraphLoopInstanceState.effect_generation`, graph state schema
+  version 3).
+- `start_iterator_iteration_with_item` records an item ref on the new
+  iteration, and `complete_iterator_node_with_outputs` records the iterator's
+  collected outputs. The run core drives both through `start_graph_iteration`
+  and `complete_graph_iterator`.
+- Tests: `crates/rakka-agent-workflow/tests/iterator_body.rs`, plus additions
+  to the scheduler, compiled-plan and graph-state suites.
+
 ### Slice 3.4: Cancellation And Terminal Policy
 
 Status: implemented.
