@@ -1277,6 +1277,106 @@ async fn an_iterator_without_a_body_is_still_refused_as_an_effect_node() {
 
 // ---- fixtures ----
 
+/// The run core drives a body iterator end to end: start the node, then per
+/// item start the iteration, schedule its effect, dispatch and apply the
+/// completion; then complete the iterator with its collected outputs and the
+/// successor is runnable.
+#[tokio::test]
+async fn the_core_drives_an_iterator_end_to_end() {
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-core-end-to-end");
+    let mut core = core_with_iterator_started(&run_id, &plan).await;
+
+    for index in 0..2 {
+        core.start_graph_iteration(
+            &plan,
+            node_id("iterate"),
+            Some(artifact(&format!("item-{index}"))),
+            ts(at(index, 0)),
+        )
+        .await
+        .expect("the iteration starts");
+        let effect_id = core
+            .schedule_graph_node_effect(&plan, request(&run_id, at(index, 10)))
+            .await
+            .expect("the iteration's effect schedules")
+            .effect_outcome
+            .effect
+            .effect_id;
+        dispatch_all(&mut core).await;
+        core_apply_completion(&mut core, &plan, &run_id, &effect_id).await;
+    }
+
+    let transition = core
+        .complete_graph_iterator(&plan, node_id("iterate"), item_output("collected"), ts(900))
+        .await
+        .expect("the iterator completes");
+
+    assert_eq!(
+        node_state(&transition.graph_transition.state, "iterate").status,
+        AgentGraphNodeStatus::Completed
+    );
+    let ready = core
+        .mark_graph_ready(&plan, ts(910))
+        .await
+        .expect("the successor is marked ready");
+    assert_eq!(
+        ready.graph_transition.runnable_node_ids,
+        vec![node_id("terminal")]
+    );
+}
+
+/// The bound reached through the core fails the graph and settles the
+/// running sibling's entry before the graph is persisted.
+#[tokio::test]
+async fn the_bound_through_the_core_settles_the_siblings_entry() {
+    let plan = sibling_plan();
+    let run_id = AgentRunId::new("run-iterator-core-bound");
+    let mut core = core_with_iterator_started(&run_id, &plan).await;
+    core.start_graph_node(&plan, node_id("sibling"), ts(155))
+        .await
+        .expect("the sibling starts");
+    let sibling_id = core
+        .schedule_graph_node_effect(&plan, request_for(&run_id, "sibling", 160))
+        .await
+        .expect("the sibling's effect schedules")
+        .effect_outcome
+        .effect
+        .effect_id;
+    for index in 0..3 {
+        core.start_graph_iteration(&plan, node_id("iterate"), None, ts(at(index, 0)))
+            .await
+            .expect("the iteration starts");
+        let effect_id = core
+            .schedule_graph_node_effect(&plan, request(&run_id, at(index, 10)))
+            .await
+            .expect("the iteration's effect schedules")
+            .effect_outcome
+            .effect
+            .effect_id;
+        core_apply_completion(&mut core, &plan, &run_id, &effect_id).await;
+    }
+
+    let transition = core
+        .start_graph_iteration(&plan, node_id("iterate"), None, ts(2_000))
+        .await
+        .expect("the bound fails the graph, not the call");
+
+    let state = &transition.graph_transition.state;
+    assert_eq!(
+        state.terminal_status,
+        Some(AgentGraphTerminalStatus::Failed)
+    );
+    assert_eq!(
+        node_state(state, "sibling").status,
+        AgentGraphNodeStatus::Cancelled
+    );
+    assert_eq!(
+        entry(core.parts_mut().inbox, &sibling_id).status(),
+        OutboxStatus::Cancelled
+    );
+}
+
 fn node_id(id: &str) -> AgentCompiledNodeId {
     AgentCompiledNodeId::new(id)
 }

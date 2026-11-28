@@ -1327,6 +1327,16 @@ async fn every_operation_records_its_errors_under_the_actors_phase_names() {
     );
     fails_under!(
         &registry,
+        "start-graph-iteration",
+        empty.start_graph_iteration(&plan, node_id("input"), None, at(200))
+    );
+    fails_under!(
+        &registry,
+        "complete-graph-iterator",
+        empty.complete_graph_iterator(&plan, node_id("input"), BTreeMap::new(), at(200))
+    );
+    fails_under!(
+        &registry,
         "schedule-graph-node-effect",
         empty.schedule_graph_node_effect(&plan, effect_request(run_id.clone(), "effect", 200))
     );
