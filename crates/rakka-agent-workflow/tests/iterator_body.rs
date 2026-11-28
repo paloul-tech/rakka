@@ -962,22 +962,181 @@ async fn recovery_leaves_an_earlier_iterations_entry_alone() {
     assert_eq!(transition.state, re_offered);
 }
 
+/// An iteration's entry whose iteration start was never persisted (the
+/// state has no loop instances) is left alone by recovery: the node stays
+/// running with nothing linked. Once the iteration starts, the same
+/// schedule dedupes onto that entry and its completion completes the
+/// iteration.
+#[tokio::test]
+async fn recovery_leaves_an_iteration_entry_alone_when_its_start_was_never_persisted() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-recovery-unstarted");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let never_started = running(&plan, &["iterate"]);
+    let lost = schedule(
+        &bridge,
+        &plan,
+        start_iteration(&plan, never_started.clone(), 0),
+        request(&run_id, 210),
+        &mut inbox,
+    )
+    .await
+    .expect("iteration 0 schedules");
+    let lost_id = lost.effect.effect_id.clone();
+    assert!(never_started.loop_instances.is_empty());
+
+    let effects = unlisted_effects(&inbox, &never_started);
+    assert_eq!(
+        effects
+            .iter()
+            .map(|effect| effect.effect_id.clone())
+            .collect::<Vec<_>>(),
+        vec![lost_id.clone()]
+    );
+    let transition = bridge.reconcile_recovered_effects(never_started.clone(), &effects);
+    assert!(transition.changed_node_ids.is_empty());
+    assert_eq!(transition.state, never_started);
+    let node = node_state(&transition.state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Running);
+    assert!(node.scheduled_effect_ids.is_empty());
+
+    let again = schedule(
+        &bridge,
+        &plan,
+        start_iteration(&plan, transition.state, 0),
+        request(&run_id, 210),
+        &mut inbox,
+    )
+    .await
+    .expect("the started iteration schedules again");
+    assert!(again.acceptance.is_duplicate());
+    assert_eq!(again.effect.effect_id, lost_id);
+    let node = node_state(&again.transition.state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Waiting);
+    assert_eq!(node.scheduled_effect_ids, vec![lost_id.clone()]);
+
+    let state = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            again.transition.state,
+            completed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-unstarted-0",
+                &lost_id,
+                "out-0",
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("the completion completes iteration 0")
+        .transition
+        .state;
+    assert_eq!(
+        state.loop_instances[0].status,
+        AgentGraphNodeStatus::Completed
+    );
+    assert_eq!(state.loop_instances[0].output_refs, item_output("out-0"));
+    assert_eq!(
+        node_state(&state, "iterate").status,
+        AgentGraphNodeStatus::Running
+    );
+}
+
+/// After a persisted `NotExecuted` resume, the re-offered iteration's
+/// generation-1 entry whose graph write was lost is linked by recovery, and
+/// its completion completes the iteration.
+#[tokio::test]
+async fn recovery_links_a_re_offered_iterations_effect_lost_before_the_graph_write() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-recovery-re-offer");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (first_id, parked) = park_iteration(
+        &bridge,
+        &plan,
+        &run_id,
+        &mut inbox,
+        running(&plan, &["iterate"]),
+        0,
+    )
+    .await;
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            parked,
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-not-executed-0",
+                &first_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("not-executed resumes the iteration")
+        .transition
+        .state;
+    assert_eq!(resumed.loop_instances[0].effect_generation, 1);
+    let lost_id = schedule(
+        &bridge,
+        &plan,
+        resumed.clone(),
+        request(&run_id, 300),
+        &mut inbox,
+    )
+    .await
+    .expect("generation 1 schedules")
+    .effect
+    .effect_id;
+    assert!(lost_id.as_str().ends_with(";gen=1"), "{lost_id}");
+
+    let effects = unlisted_effects(&inbox, &resumed);
+    assert_eq!(
+        effects
+            .iter()
+            .map(|effect| effect.effect_id.clone())
+            .collect::<Vec<_>>(),
+        vec![lost_id.clone()]
+    );
+    let transition = bridge.reconcile_recovered_effects(resumed, &effects);
+    assert_eq!(transition.changed_node_ids, vec![node_id("iterate")]);
+    let node = node_state(&transition.state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Waiting);
+    assert_eq!(node.wait_reason, Some(AgentGraphWaitReason::Effect));
+    assert_eq!(node.scheduled_effect_ids, vec![first_id, lost_id.clone()]);
+
+    let state = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            transition.state,
+            completed(&bridge, &plan, &run_id, "cmd-re-offer-1", &lost_id, "out-0"),
+            &mut inbox,
+        )
+        .await
+        .expect("the generation-1 completion completes iteration 0")
+        .transition
+        .state;
+    assert_eq!(
+        state.loop_instances[0].status,
+        AgentGraphNodeStatus::Completed
+    );
+    assert_eq!(state.loop_instances[0].output_refs, item_output("out-0"));
+}
+
 // ---- cancellation ----
 
-/// The run's cancel, through [`AgentRunCore::cancel`], settles an
-/// iteration's entry and cancels its loop instance and the node.
-///
-/// - **Its effect out:** the iteration's pending entry is cancelled; the
-///   earlier iteration's dispatched entry is left alone.
-/// - **Parked:** the park needs the iteration's entry exhausted, so the
-///   settle finds it finished and leaves it alone, reporting nothing; the
-///   loop instance and the node are cancelled, and nothing of the run is
-///   left due.
+/// The run's cancel, through [`AgentRunCore::cancel`], while an
+/// iteration's effect is out: the iteration's pending entry is settled and
+/// its loop instance cancelled, and the earlier iteration's dispatched entry
+/// and completed loop instance are left alone.
 #[tokio::test]
-async fn a_cancel_while_an_iteration_is_parked_settles_its_entry() {
+async fn a_cancel_while_an_iterations_effect_is_out_settles_its_entry() {
     let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
-
-    // Its effect out.
     let run_id = AgentRunId::new("run-iterator-cancel-out");
     let mut core = core_with_iterator_started(&run_id, &plan).await;
     let first_id = core_schedule_iteration(&mut core, &plan, &run_id, 0).await;
@@ -1017,8 +1176,15 @@ async fn a_cancel_while_an_iteration_is_parked_settles_its_entry() {
     let inbox = core.parts_mut().inbox;
     assert_eq!(entry(inbox, &second_id).status(), OutboxStatus::Cancelled);
     assert_eq!(entry(inbox, &first_id).status(), OutboxStatus::Dispatched);
+}
 
-    // Parked.
+/// The run's cancel, through [`AgentRunCore::cancel`], while an iteration is
+/// parked: the node and its loop instance are cancelled. The park needed the
+/// iteration's entry exhausted, so the settle finds it finished, leaves it
+/// exhausted and reports nothing, and nothing of the run is left due.
+#[tokio::test]
+async fn a_cancel_while_an_iteration_is_parked_cancels_it_and_leaves_its_exhausted_entry() {
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
     let run_id = AgentRunId::new("run-iterator-cancel-parked");
     let mut core = core_with_iterator_started(&run_id, &plan).await;
     let parked_id = core_schedule_iteration(&mut core, &plan, &run_id, 0).await;

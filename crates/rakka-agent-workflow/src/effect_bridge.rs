@@ -30,17 +30,20 @@
 //!
 //! [`AgentGraphEffectBridge::effect_from_node_in_state`] mints the effect
 //! under the node's `effect_generation` (an iterator with an effect body:
-//! under its active iteration's, below). Generation zero is exactly what
-//! [`AgentGraphEffectBridge::effect_from_node`] yields, so no stored id
-//! moves; from generation one the effect id and dedupe key carry `;gen={g}`,
-//! a new outbox entry with a fresh retry budget, while the idempotency key
-//! follows the target's declared safety class
-//! ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]). Every effect-keyed command is fenced
-//! by the generation read back from its effect id: a superseded generation's
-//! command is a no-op. An iterator with an effect body is fenced by its
-//! active iteration's expected id instead (below). A node's attempt bound
-//! travels as the target attribute [`crate::ATTR_AGENT_EFFECT_MAX_ATTEMPTS`],
-//! validated here and applied by the shared outbox conversion.
+//! under its active iteration's, below). For a node without an effect body,
+//! generation zero is exactly what [`AgentGraphEffectBridge::effect_from_node`]
+//! yields, so no stored id moves; an iterator with an effect body has no
+//! stateless mapping (`effect_from_node` refuses it), and an iteration's
+//! generation zero carries no suffix either. From generation one the effect
+//! id and dedupe key carry `;gen={g}`, a new outbox entry with a fresh retry
+//! budget, while the idempotency key follows the target's declared safety
+//! class ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]). Every effect-keyed command is
+//! fenced by the generation read back from its effect id: a superseded
+//! generation's command is a no-op. An iterator with an effect body is fenced
+//! by its active iteration's expected id instead (below). A node's attempt
+//! bound travels as the target attribute
+//! [`crate::ATTR_AGENT_EFFECT_MAX_ATTEMPTS`], validated here and applied by
+//! the shared outbox conversion.
 //!
 //! # An iterator with an effect body
 //!
@@ -62,8 +65,13 @@
 //!   earlier iteration's, or a superseded generation's) is a no-op. That
 //!   replaces the node-generation fence, and the command completes, fails or
 //!   resumes the iteration through the scheduler's iteration transitions.
-//! - **Recovery** links an unlisted effect of the iterator only when its
-//!   loop key and generation are the active iteration's.
+//! - **Recovery** treats an effect whose `loop_instance_id` attribute names
+//!   its own node as exactly `<node>:<index>` as an iteration's: it is
+//!   linked only when the node's active, running iteration has that index
+//!   and the generation its id carries is that iteration's
+//!   `effect_generation`, and is otherwise left alone. An effect whose loop
+//!   attribute does not name its own node that way keeps the rule every
+//!   effect node has.
 //!
 //! An iterator without a body maps to no effect, as before.
 
@@ -949,18 +957,20 @@ impl AgentGraphEffectBridge {
     /// Maps a compiled graph node to a scheduled effect under the effect
     /// generation the durable state has opened for it.
     ///
-    /// At generation zero this is exactly [`Self::effect_from_node`]. From
-    /// generation one (opened by a `not-executed` reconciliation decision)
-    /// the effect id and dedupe key carry a `;gen={g}` suffix, so the
-    /// re-offer is a new outbox entry with a fresh retry budget, and the
-    /// idempotency key follows the target's declared safety class
-    /// ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]).
+    /// For a node without an effect body, at generation zero this is exactly
+    /// [`Self::effect_from_node`]. From generation one (opened by a
+    /// `not-executed` reconciliation decision) the effect id and dedupe key
+    /// carry a `;gen={g}` suffix, so the re-offer is a new outbox entry with
+    /// a fresh retry budget, and the idempotency key follows the target's
+    /// declared safety class ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]).
     ///
-    /// An iterator with an effect body is mapped for its active, running
-    /// iteration: under the loop key `<node>:<index>` and that iteration's
-    /// own `effect_generation` (the node's stays 0). With no active iteration,
-    /// or a request naming another loop instance, it is refused under
-    /// `invalid-iterator-transition`.
+    /// An iterator with an effect body, which [`Self::effect_from_node`]
+    /// refuses, is mapped for its active, running iteration: under the loop
+    /// key `<node>:<index>` and that iteration's own `effect_generation` (the
+    /// node's stays 0), so an iteration's generation zero carries no suffix
+    /// and its later generations carry `;gen={g}` as a node's do. With no
+    /// active iteration, or a request naming another loop instance, it is
+    /// refused under `invalid-iterator-transition`.
     pub fn effect_from_node_in_state(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1070,12 +1080,14 @@ impl AgentGraphEffectBridge {
     /// `scheduled_effect_ids`; they are owned by the human-checkpoint path and
     /// skipped here.
     ///
-    /// A node with loop instances (an iterator) links an unlisted effect only
-    /// when the effect is its active, running iteration's: the effect's
-    /// `loop_instance_id` attribute is that iteration's `<node>:<index>` and
-    /// the generation its id carries is the iteration's `effect_generation`.
-    /// Any other unlisted effect of such a node (an earlier iteration's, or a
-    /// superseded generation's) is left alone, as one for a resolved node is.
+    /// An effect whose `loop_instance_id` attribute names its own node as
+    /// `<node>:<index>` (an iteration's effect) is linked only when the
+    /// node's active, running iteration has that index and the generation
+    /// its id carries is that iteration's `effect_generation`. Any other such
+    /// effect (an earlier iteration's, a superseded generation's, or one
+    /// whose iteration start was never persisted) is left alone, as one for
+    /// a resolved node is. An effect whose loop attribute does not name its
+    /// own node that way keeps the rule above.
     #[must_use = "the reconciled transition must be persisted to the durable run store"]
     pub fn reconcile_recovered_effects(
         &self,
@@ -1095,7 +1107,7 @@ impl AgentGraphEffectBridge {
             else {
                 continue;
             };
-            if !recovered_effect_is_active_iterations(&state, &node_id, effect) {
+            if !recovered_effect_may_link(&state, &node_id, effect) {
                 continue;
             }
             let Some(node_state) = state.node_states.get_mut(&node_id) else {
@@ -2751,33 +2763,45 @@ fn invalid_iteration(node: &AgentCompiledPlanNode, reason: &str) -> AgentGraphEf
     }
 }
 
-/// Recovery's rule for a node with loop instances: an unlisted effect is its
-/// active, running iteration's, its `loop_instance_id` attribute that
-/// iteration's `<node>:<index>` and the generation its id carries the
-/// iteration's own. A node without loop instances admits every effect, as
-/// before, and the caller's other checks decide whether it links.
-fn recovered_effect_is_active_iterations(
+/// Recovery's rule for an iteration's effect, keyed off the effect.
+///
+/// An effect whose `loop_instance_id` attribute names its own node as
+/// `<node>:<index>` ([`iteration_index_named`]) is an iteration's: it may
+/// link only when the node's active, running iteration has that index and
+/// the generation its id carries is that iteration's `effect_generation`.
+/// Otherwise it is left alone, whatever the node's loop instances, so an
+/// entry whose iteration start was never persisted links nothing. Every
+/// other effect keeps the rule it had, which the caller's other checks
+/// apply.
+fn recovered_effect_may_link(
     state: &AgentGraphRunState,
     node_id: &AgentCompiledNodeId,
     effect: &AgentEffect,
 ) -> bool {
-    if !state
-        .loop_instances
-        .iter()
-        .any(|instance| instance.node_id == *node_id)
-    {
-        return true;
-    }
-    let Some(iteration) = active_body_iteration(state, node_id) else {
-        return false;
-    };
-    let loop_key = iteration_loop_key(node_id, iteration.iteration_index);
-    effect
+    let Some(index) = effect
         .target
         .attributes
         .get(ATTR_LOOP_INSTANCE_ID)
-        .is_some_and(|value| *value == loop_key)
-        && effect_generation_of(&effect.effect_id) == iteration.effect_generation
+        .and_then(|loop_key| iteration_index_named(node_id, loop_key))
+    else {
+        return true;
+    };
+    active_body_iteration(state, node_id).is_some_and(|iteration| {
+        iteration.iteration_index == index
+            && effect_generation_of(&effect.effect_id) == iteration.effect_generation
+    })
+}
+
+/// The iteration index `loop_key` names for the node `node_id`, when it is
+/// exactly the `<node>:<index>` [`iteration_loop_key`] writes: the node's own
+/// id, a colon, and a `u32` in its canonical decimal form.
+fn iteration_index_named(node_id: &AgentCompiledNodeId, loop_key: &str) -> Option<u32> {
+    let index = loop_key
+        .strip_prefix(node_id.as_str())?
+        .strip_prefix(':')?
+        .parse::<u32>()
+        .ok()?;
+    (iteration_loop_key(node_id, index) == loop_key).then_some(index)
 }
 
 /// Maps a recovered effect kind to the wait reason its graph node should carry.
