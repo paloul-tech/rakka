@@ -437,12 +437,55 @@ impl AgentGraphScheduler {
         current_iterator_iteration_index(state, &node_id)
     }
 
+    /// Returns the active iteration of an iterator node, when one exists.
+    ///
+    /// The active iteration is the lowest-indexed one still `Pending` or
+    /// `Running`.
+    #[must_use]
+    pub fn active_iteration<'a>(
+        &self,
+        state: &'a AgentGraphRunState,
+        node_id: impl Into<AgentCompiledNodeId>,
+    ) -> Option<&'a AgentGraphLoopInstanceState> {
+        let node_id = node_id.into();
+        let index = current_iterator_iteration_index(state, &node_id)?;
+        state
+            .loop_instances
+            .iter()
+            .find(|instance| instance.node_id == node_id && instance.iteration_index == index)
+    }
+
     /// Starts the next deterministic iteration for a running iterator node.
+    ///
+    /// It is [`Self::start_iterator_iteration_with_item`] with no item
+    /// reference. When the next index reaches the iterator's `max_iterations`
+    /// (with or without an effect body) the node fails under
+    /// `iterator-bound-exceeded` and the graph fails; the graph's other
+    /// unresolved nodes and loop instances are cancelled, as
+    /// [`Self::fail_node`] cancels them, and listed in the transition's
+    /// changed nodes.
     pub fn start_iterator_iteration(
+        &self,
+        plan: &AgentCompiledExecutionPlan,
+        state: AgentGraphRunState,
+        node_id: impl Into<AgentCompiledNodeId>,
+        now: AgentTimestampMillis,
+    ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
+        self.start_iterator_iteration_with_item(plan, state, node_id, None, now)
+    }
+
+    /// Starts the next deterministic iteration, recording `item_ref` on the new
+    /// loop instance.
+    ///
+    /// The bound behaves as in [`Self::start_iterator_iteration`]: reaching it
+    /// fails the node under `iterator-bound-exceeded` and the graph, and
+    /// cancels the graph's other unresolved nodes and loop instances.
+    pub fn start_iterator_iteration_with_item(
         &self,
         plan: &AgentCompiledExecutionPlan,
         mut state: AgentGraphRunState,
         node_id: impl Into<AgentCompiledNodeId>,
+        item_ref: Option<ArtifactRef>,
         now: AgentTimestampMillis,
     ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
         ensure_not_terminal(&state)?;
@@ -468,6 +511,7 @@ impl AgentGraphScheduler {
             .max_iterations;
         let iteration_index = next_iterator_iteration_index(&state, &node_id);
         if iteration_index >= max_iterations {
+            let mut changed_node_ids = vec![node_id.clone()];
             transition_node(
                 &mut state,
                 &node_id,
@@ -481,13 +525,14 @@ impl AgentGraphScheduler {
                 },
             )?;
             state.terminal_status = Some(AgentGraphTerminalStatus::Failed);
-            return Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]));
+            changed_node_ids.extend(cancel_graph_work_after_failure(&mut state, &node_id, now));
+            return Ok(AgentGraphSchedulerTransition::new(state, changed_node_ids));
         }
 
-        state.loop_instances.push(
-            AgentGraphLoopInstanceState::new(node_id.clone(), iteration_index, now)
-                .status(AgentGraphNodeStatus::Running),
-        );
+        let mut iteration = AgentGraphLoopInstanceState::new(node_id.clone(), iteration_index, now)
+            .status(AgentGraphNodeStatus::Running);
+        iteration.item_ref = item_ref;
+        state.loop_instances.push(iteration);
         state.scheduler_revision += 1;
         state.blocked_reason = None;
 
@@ -495,6 +540,10 @@ impl AgentGraphScheduler {
     }
 
     /// Completes one active iterator iteration.
+    ///
+    /// Refused on an iterator with an effect body: there the iteration
+    /// completes from its effect, through
+    /// [`Self::complete_iterator_iteration_from_effect`].
     pub fn complete_iterator_iteration(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -506,7 +555,8 @@ impl AgentGraphScheduler {
         ensure_not_terminal(&state)?;
         let node_id = node_id.into();
         validate_plan_state(plan, &state)?;
-        ensure_iterator_node(plan, &node_id)?;
+        let node = ensure_iterator_node(plan, &node_id)?;
+        ensure_body_less_iterator(node)?;
         ensure_node_status(
             &state,
             &node_id,
@@ -540,11 +590,30 @@ impl AgentGraphScheduler {
     }
 
     /// Completes a running iterator node after zero or more iterations.
+    ///
+    /// It is [`Self::complete_iterator_node_with_outputs`] with no outputs.
     pub fn complete_iterator_node(
+        &self,
+        plan: &AgentCompiledExecutionPlan,
+        state: AgentGraphRunState,
+        node_id: impl Into<AgentCompiledNodeId>,
+        now: AgentTimestampMillis,
+    ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
+        self.complete_iterator_node_with_outputs(plan, state, node_id, BTreeMap::new(), now)
+    }
+
+    /// Completes a running iterator node after zero or more iterations and
+    /// records the owner's collected `output_refs`, keyed by output port, as
+    /// the outputs its successors read.
+    ///
+    /// No iteration may be active, and the recorded iterations must be within
+    /// the iterator's bound.
+    pub fn complete_iterator_node_with_outputs(
         &self,
         plan: &AgentCompiledExecutionPlan,
         mut state: AgentGraphRunState,
         node_id: impl Into<AgentCompiledNodeId>,
+        output_refs: BTreeMap<AgentCompiledPortId, ArtifactRef>,
         now: AgentTimestampMillis,
     ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
         ensure_not_terminal(&state)?;
@@ -580,12 +649,157 @@ impl AgentGraphScheduler {
             AgentGraphNodeStatus::Completed,
             now,
             |node_state| {
+                node_state.output_refs.extend(output_refs);
                 node_state.completed_at = Some(now);
                 node_state.wait_reason = None;
                 node_state.error_code = None;
             },
         )?;
 
+        Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]))
+    }
+
+    /// Completes the active iteration of an iterator with an effect body from
+    /// its effect's `output_refs`, and returns the node to `Running`.
+    ///
+    /// The node must be `Waiting` on `reason` (the check
+    /// [`Self::complete_waiting_node`] makes), so a parked node can be
+    /// completed by a late completion. `iteration_index` must be the node's
+    /// active, `Running` iteration; any other index, and an iterator without a
+    /// body, is refused under `invalid-iterator-transition`. The node's wait
+    /// reason and error code are cleared and the iteration gets
+    /// `completed_at`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_iterator_iteration_from_effect(
+        &self,
+        plan: &AgentCompiledExecutionPlan,
+        mut state: AgentGraphRunState,
+        node_id: impl Into<AgentCompiledNodeId>,
+        reason: AgentGraphWaitReason,
+        iteration_index: u32,
+        output_refs: BTreeMap<AgentCompiledPortId, ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
+        ensure_not_terminal(&state)?;
+        let node_id = node_id.into();
+        validate_plan_state(plan, &state)?;
+        let node = ensure_iterator_node(plan, &node_id)?;
+        ensure_body_iterator(node)?;
+        ensure_node_wait_reason(&state, &node_id, reason)?;
+        let iteration = active_running_iteration(&mut state, &node_id, iteration_index)?;
+        iteration.status = AgentGraphNodeStatus::Completed;
+        iteration.completed_at = Some(now);
+        iteration.output_refs.extend(output_refs);
+        transition_node(
+            &mut state,
+            &node_id,
+            AgentGraphNodeStatus::Waiting,
+            AgentGraphNodeStatus::Running,
+            now,
+            |node_state| {
+                node_state.wait_reason = None;
+                node_state.error_code = None;
+            },
+        )?;
+        Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]))
+    }
+
+    /// Fails the active iteration of an iterator with an effect body.
+    ///
+    /// The iteration is marked `Failed` (with `completed_at`), then the node
+    /// and the graph fail as [`Self::fail_waiting_node`] fails them, and the
+    /// graph's other unresolved nodes and loop instances are cancelled. The
+    /// node must be `Waiting` on `reason`; `iteration_index` must be its
+    /// active, `Running` iteration. Anything else, and an iterator without a
+    /// body, is refused under `invalid-iterator-transition`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fail_iterator_iteration(
+        &self,
+        plan: &AgentCompiledExecutionPlan,
+        mut state: AgentGraphRunState,
+        node_id: impl Into<AgentCompiledNodeId>,
+        reason: AgentGraphWaitReason,
+        iteration_index: u32,
+        error_code: impl Into<String>,
+        now: AgentTimestampMillis,
+    ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
+        ensure_not_terminal(&state)?;
+        let node_id = node_id.into();
+        validate_plan_state(plan, &state)?;
+        let node = ensure_iterator_node(plan, &node_id)?;
+        ensure_body_iterator(node)?;
+        ensure_node_wait_reason(&state, &node_id, reason)?;
+        let error_code = error_code.into();
+        let iteration = active_running_iteration(&mut state, &node_id, iteration_index)?;
+        iteration.status = AgentGraphNodeStatus::Failed;
+        iteration.completed_at = Some(now);
+        let mut changed_node_ids = vec![node_id.clone()];
+        transition_node(
+            &mut state,
+            &node_id,
+            AgentGraphNodeStatus::Waiting,
+            AgentGraphNodeStatus::Failed,
+            now,
+            |node_state| {
+                node_state.completed_at = Some(now);
+                node_state.error_code = Some(error_code);
+                node_state.wait_reason = None;
+            },
+        )?;
+        state.terminal_status = Some(AgentGraphTerminalStatus::Failed);
+        changed_node_ids.extend(cancel_graph_work_after_failure(&mut state, &node_id, now));
+        changed_node_ids.sort();
+        changed_node_ids.dedup();
+        Ok(AgentGraphSchedulerTransition::new(state, changed_node_ids))
+    }
+
+    /// Resumes a parked iterator with an effect body as running: the person
+    /// decided the call never ran, so the active iteration opens its next
+    /// effect generation.
+    ///
+    /// As [`Self::resume_parked_node`], except that the bumped
+    /// `effect_generation` is the active iteration's, never the node's (which
+    /// stays what it was), and the state is stamped
+    /// [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`], the version that writes an
+    /// iteration's generation. The node must wait on
+    /// [`AgentGraphWaitReason::Reconciliation`] and have an active, `Running`
+    /// iteration; an iterator without a body is refused under
+    /// `invalid-iterator-transition`.
+    pub fn resume_parked_iteration(
+        &self,
+        plan: &AgentCompiledExecutionPlan,
+        mut state: AgentGraphRunState,
+        node_id: impl Into<AgentCompiledNodeId>,
+        now: AgentTimestampMillis,
+    ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
+        ensure_not_terminal(&state)?;
+        let node_id = node_id.into();
+        validate_plan_state(plan, &state)?;
+        let node = ensure_iterator_node(plan, &node_id)?;
+        ensure_body_iterator(node)?;
+        ensure_node_wait_reason(&state, &node_id, AgentGraphWaitReason::Reconciliation)?;
+        let Some(index) = current_iterator_iteration_index(&state, &node_id) else {
+            return Err(AgentGraphSchedulerError::InvalidIteratorTransition {
+                node_id,
+                reason: "no iteration is active".to_string(),
+            });
+        };
+        let iteration = active_running_iteration(&mut state, &node_id, index)?;
+        iteration.effect_generation = iteration.effect_generation.saturating_add(1);
+        transition_node(
+            &mut state,
+            &node_id,
+            AgentGraphNodeStatus::Waiting,
+            AgentGraphNodeStatus::Running,
+            now,
+            |node_state| {
+                node_state.wait_reason = None;
+                node_state.error_code = None;
+            },
+        )?;
+        state.graph_schema_version = state
+            .graph_schema_version
+            .max(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION);
         Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]))
     }
 
@@ -739,7 +953,8 @@ impl AgentGraphScheduler {
         ensure_not_terminal(&state)?;
         let node_id = node_id.into();
         validate_plan_state(plan, &state)?;
-        ensure_known_node(plan, &node_id)?;
+        let node = ensure_known_node(plan, &node_id)?;
+        ensure_not_body_iterator(node)?;
         ensure_node_wait_reason(&state, &node_id, AgentGraphWaitReason::Reconciliation)?;
         transition_node(
             &mut state,
@@ -772,7 +987,8 @@ impl AgentGraphScheduler {
         ensure_not_terminal(&state)?;
         let node_id = node_id.into();
         validate_plan_state(plan, &state)?;
-        ensure_known_node(plan, &node_id)?;
+        let node = ensure_known_node(plan, &node_id)?;
+        ensure_not_body_iterator(node)?;
         ensure_node_wait_reason(&state, &node_id, reason)?;
         transition_node(
             &mut state,
@@ -803,7 +1019,8 @@ impl AgentGraphScheduler {
         ensure_not_terminal(&state)?;
         let node_id = node_id.into();
         validate_plan_state(plan, &state)?;
-        ensure_known_node(plan, &node_id)?;
+        let node = ensure_known_node(plan, &node_id)?;
+        ensure_not_body_iterator(node)?;
         ensure_node_wait_reason(&state, &node_id, reason)?;
         let error_code = error_code.into();
         let mut changed_node_ids = vec![node_id.clone()];
@@ -957,6 +1174,90 @@ fn ensure_iterator_node<'a>(
         });
     }
     Ok(node)
+}
+
+fn ensure_body_iterator(node: &AgentCompiledPlanNode) -> AgentGraphSchedulerResult<()> {
+    if node
+        .iterator_policy
+        .and_then(|policy| policy.body_kind())
+        .is_none()
+    {
+        return Err(AgentGraphSchedulerError::InvalidIteratorTransition {
+            node_id: node.node_id.clone(),
+            reason: "iterator has no effect body".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_body_less_iterator(node: &AgentCompiledPlanNode) -> AgentGraphSchedulerResult<()> {
+    if node
+        .iterator_policy
+        .and_then(|policy| policy.body_kind())
+        .is_some()
+    {
+        return Err(AgentGraphSchedulerError::InvalidIteratorTransition {
+            node_id: node.node_id.clone(),
+            reason: "an iteration of an iterator with an effect body completes from its effect"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuses an iterator with an effect body: its iteration, not the node,
+/// completes, fails and resumes.
+fn ensure_not_body_iterator(node: &AgentCompiledPlanNode) -> AgentGraphSchedulerResult<()> {
+    if node.kind == AgentCompiledNodeKind::Iterator {
+        ensure_body_less_iterator(node)?;
+    }
+    Ok(())
+}
+
+fn active_running_iteration<'a>(
+    state: &'a mut AgentGraphRunState,
+    node_id: &AgentCompiledNodeId,
+    iteration_index: u32,
+) -> AgentGraphSchedulerResult<&'a mut AgentGraphLoopInstanceState> {
+    if current_iterator_iteration_index(state, node_id) != Some(iteration_index) {
+        return Err(AgentGraphSchedulerError::InvalidIteratorTransition {
+            node_id: node_id.clone(),
+            reason: format!("iteration `{iteration_index}` is not the active iteration"),
+        });
+    }
+    let iteration = state
+        .loop_instances
+        .iter_mut()
+        .find(|instance| {
+            instance.node_id == *node_id && instance.iteration_index == iteration_index
+        })
+        .expect("the active iteration exists");
+    if iteration.status != AgentGraphNodeStatus::Running {
+        return Err(AgentGraphSchedulerError::InvalidIteratorTransition {
+            node_id: node_id.clone(),
+            reason: format!(
+                "iteration `{iteration_index}` is `{}`",
+                iteration.status.as_label()
+            ),
+        });
+    }
+    Ok(iteration)
+}
+
+/// Cancels every unresolved node (except `failed_node_id`) and loop instance
+/// of a graph that just failed, answering the nodes it changed.
+fn cancel_graph_work_after_failure(
+    state: &mut AgentGraphRunState,
+    failed_node_id: &AgentCompiledNodeId,
+    now: AgentTimestampMillis,
+) -> Vec<AgentCompiledNodeId> {
+    let mut excluded_node_ids = BTreeSet::new();
+    excluded_node_ids.insert(failed_node_id.clone());
+    let mut changed_node_ids = cancel_unresolved_nodes(state, now, &excluded_node_ids);
+    changed_node_ids.extend(cancel_unresolved_loop_instances(state, now));
+    changed_node_ids.sort();
+    changed_node_ids.dedup();
+    changed_node_ids
 }
 
 fn sorted_nodes(plan: &AgentCompiledExecutionPlan) -> Vec<&AgentCompiledPlanNode> {
