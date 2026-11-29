@@ -843,12 +843,17 @@ pub async fn terminate_agent_in(agents: &AgentStore, scope: AgentScope) {
 /// A durable store whose every load fails while it is armed, and which
 /// otherwise passes through to the crash-armable store it wraps: an outage of
 /// one entity class's store, seen by one reader.
+///
+/// It also counts the loads asked of it, failed or not. The store it wraps
+/// counts every reader's loads together, so a test that hands this store to
+/// one entity alone can tell that entity's reads from every other's.
 pub struct FailingLoadStore<S>
 where
     S: rakka_persistence::DurableState,
 {
     inner: CrashingStateStore<S>,
     failing: Arc<std::sync::atomic::AtomicBool>,
+    loads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<S> Clone for FailingLoadStore<S>
@@ -859,6 +864,7 @@ where
         Self {
             inner: self.inner.clone(),
             failing: self.failing.clone(),
+            loads: self.loads.clone(),
         }
     }
 }
@@ -873,12 +879,19 @@ where
         Self {
             inner,
             failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            loads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     /// Makes every later load fail (`true`) or pass through again (`false`).
     pub fn fail_loads(&self, failing: bool) {
         self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// How many loads were asked of this store, failed ones included. A load
+    /// that passes through is counted by the wrapped store too.
+    pub fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
     }
 }
 
@@ -894,6 +907,7 @@ where
         &'a self,
         persistence_id: &'a rakka_persistence::PersistenceId,
     ) -> rakka_persistence::StoreFuture<'a, Option<rakka_persistence::StateRecord<S>>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         if self.failing.load(Ordering::SeqCst) {
             return Box::pin(async {
                 Err(rakka_persistence::DurableError::store(

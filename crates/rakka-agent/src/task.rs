@@ -6586,10 +6586,29 @@ fn task_lifecycle_agent(task: &AgentTask) -> Option<AgentId> {
         .or_else(|| task.assignee.clone())
 }
 
+/// The agent a continuous root reads when it accepts a cancelled epoch's
+/// result (issue #231): its epoch spec's assignee, the agent every epoch is
+/// assigned to.
+///
+/// It names none for a root that is terminal or already carries a
+/// cancellation marker, and none for a task that is not continuous or whose
+/// goal has no epoch spec. An agent-owned root's own agent is
+/// [`task_lifecycle_agent`]'s, which the settle pass reads instead.
+fn continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
+    if task.status.is_terminal() || task.cancellation.is_some() {
+        return None;
+    }
+    task.goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+        .map(|epoch| epoch.assignee.clone())
+}
+
 /// The operation id a task's cancellation for its terminated agent is
 /// recorded under (issue #231), derived from the task alone: the settle
-/// pass's terminated-agent step and the assignment decision — whichever
-/// reaches the task — record the same request.
+/// pass's terminated-agent step, the assignment decision, and a continuous
+/// root's cancelled-epoch step — whichever reaches the task — record the
+/// same request.
 fn agent_terminated_operation_id(scope: &AgentTaskScope) -> AgentTaskResult<AgentOperationId> {
     Ok(AgentOperationId::new(
         AgentOperationKind::Command,
@@ -7208,6 +7227,9 @@ fn continuous_task_mut(state: &mut AgentTaskState) -> AgentTaskResult<&mut Agent
 /// Epoch completion returns evidence to the controller and never by itself
 /// terminates the continuous goal; the controller releases the wake, settles
 /// the epoch's escrow, and promotes whatever the release makes admittable.
+/// A result that reports `Cancelled` also has the controller read its epoch
+/// agent once the result has committed, and a terminated one ends the goal
+/// (issue #231): its every later epoch would be cancelled too.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentEpochResult {
     /// The wake whose epoch completed.
@@ -12145,11 +12167,13 @@ fn settle_assignment(
 /// The durable facade over one typed-task entity.
 ///
 /// It owns what a bounded transition cannot do for itself: the durable reads
-/// of agent state — the admission state an assignment decision needs, and the
-/// lifecycle the settle pass reads to cancel a task whose agent is terminated
-/// (issue #231) — the flush of the history the task owes its sink, and the
-/// courier that drives the exchanges it owes. Every decision is still a pure
-/// transition, and the actor is a thin shell over this type.
+/// of agent state — the admission state an assignment decision needs, the
+/// lifecycle the settle pass reads to cancel a task whose agent is
+/// terminated, and the epoch agent's a continuous root reads on accepting a
+/// cancelled epoch's result (issue #231) — the flush of the history the task
+/// owes its sink, and the courier that drives the exchanges it owes. Every
+/// decision is still a pure transition, and the actor is a thin shell over
+/// this type.
 pub struct AgentTaskEntityStore<Store, Agents, History>
 where
     Store: DurableStateStore<AgentTaskState>,
@@ -12870,9 +12894,14 @@ where
                 )
             }
             // Wake transitions never change assignability, so they read no
-            // agent state at all: a scanner delivering to a passivated
-            // controller costs one entity transition, not an extra durable
-            // read.
+            // agent state before the transition: a scanner delivering to a
+            // passivated controller costs one entity transition, not an extra
+            // durable read. The settle pass that ends the command reads none
+            // for a control root either, which is not agent-owned. An
+            // agent-owned root's settle reads its own agent, as any
+            // agent-owned task's does (`observe_agent_termination`, issue
+            // #231). A root reads its epoch agent only when it accepts a
+            // cancelled epoch's result (`observe_cancelled_epoch`).
             // A human-owned task never assigns, so its submission reads no
             // agent state either; the ownership refusal for an agent-owned
             // target needs no readiness to answer.
@@ -12964,12 +12993,13 @@ where
         self.record_epoch_settlement(envelope, &reply);
         self.record_dependency_outcomes(resolved_before);
         // Accepting a delivered exchange makes *local* progress only: it may
-        // decide an assignment freed escrow now permits and flush the history it
-        // owes, both of which touch only the task's own state and its history
-        // sink. It does **not** deliver the cross-entity exchanges that decision
-        // committed (the assignment to the run). Those are drained by the
-        // courier — a command's settle pass, a recovery sweep, `pump` — never
-        // synchronously from inside a delivery.
+        // cancel a continuous root whose cancelled epoch shows its epoch agent
+        // terminated, decide an assignment freed escrow now permits, and flush
+        // the history it owes, all of which write only the task's own state
+        // and its history sink. It does **not** deliver the cross-entity
+        // exchanges those decisions committed (the assignment to the run).
+        // Those are drained by the courier — a command's settle pass, a
+        // recovery sweep, `pump` — never synchronously from inside a delivery.
         //
         // The initiator of `envelope` is mid-delivery to this task right now, so
         // driving an owed exchange back to it here would re-enter its `accept`
@@ -12977,6 +13007,9 @@ where
         // a task that re-drives that run's still-outstanding assignment, would
         // otherwise recurse without bound (see [`crate::run`]'s `accept`).
         let _ = router;
+        if reply.result().is_accepted() {
+            self.observe_cancelled_epoch(envelope, now).await?;
+        }
         self.make_local_progress(now).await?;
         Ok(reply)
     }
@@ -13461,7 +13494,13 @@ where
     /// marker is set included, so a sweep over a cancelling task burns no
     /// revision. The step runs on the settle pass only — a command's or a
     /// sweep's — and not on the local progress a delivered exchange makes,
-    /// so it adds no agent read to a delivery.
+    /// so it adds no agent read to a delivery. The one delivery that reads an
+    /// agent is a continuous root's acceptance of a cancelled epoch's result,
+    /// whose epoch agent [`Self::observe_cancelled_epoch`] reads.
+    ///
+    /// A continuous root's own agent is read here when the root is
+    /// agent-owned, on every settle, a wake's included. A control root is
+    /// not agent-owned, so its settle reads none.
     async fn observe_agent_termination(
         &mut self,
         now: AgentTimestampMillis,
@@ -13494,6 +13533,97 @@ where
         if !terminated {
             return Ok(());
         }
+        self.request_agent_terminated_cancellation(&agent, task_lifecycle_agent, now)
+            .await
+    }
+
+    /// Cancels a continuous root whose epoch agent is terminated (issue
+    /// #231), observed when the root accepts an epoch's result that reports
+    /// `Cancelled`. An epoch of a terminated agent is cancelled by its own
+    /// assignment decision, so that result is how the root learns of it.
+    ///
+    /// Wakes stay read-free. Neither an admission nor a control root's settle
+    /// pass reads an agent, so the first wake after a terminate still admits
+    /// one epoch. That epoch is created for the terminated agent and cancels
+    /// itself before it dispatches anything, and its result brings the root
+    /// here. The root reads its epoch spec's assignee
+    /// ([`continuous_epoch_agent`]) with [`load_agent_entity_state`]. A
+    /// terminated one requests the root's cancellation under the settle
+    /// step's operation id and reason, and the request retires the wake gate
+    /// ([`close_admission_on_cancellation`]), so no later wake admits an
+    /// epoch. A suspended agent, or one that was never instantiated, does
+    /// not end the goal, and the goal goes on.
+    ///
+    /// It runs after the exchange's own transition commits, and only for an
+    /// accepted epoch result that reports `Cancelled`, so a completed or a
+    /// failed epoch costs no read. A replayed delivery reads too, unless the
+    /// root is already marked: a crash between the result's commit and the
+    /// read leaves the result unanswered, and its epoch delivers it again.
+    /// Until a delivery reads the agent, the next wake still admits an
+    /// epoch, which ends the same way.
+    ///
+    /// A failed read skips the step, with a warning, as the settle pass's
+    /// [`Self::observe_agent_termination`] does: the result's settlement has
+    /// committed, and an outage of the agents store must not fail its
+    /// delivery. The next cancelled epoch's result reads again.
+    async fn observe_cancelled_epoch(
+        &mut self,
+        accepted: &AgentExchangeEnvelope,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<()> {
+        if accepted.kind() != AgentExchangeKind::EpochResult {
+            return Ok(());
+        }
+        let cancelled = accepted
+            .payload()
+            .decode::<AgentEpochResult>(AGENT_EPOCH_RESULT_PAYLOAD_TYPE)
+            .is_ok_and(|result| result.status == AgentTaskStatus::Cancelled);
+        if !cancelled {
+            return Ok(());
+        }
+        let Some(agent) = self.state()?.task().and_then(continuous_epoch_agent) else {
+            return Ok(());
+        };
+        let agent_scope = AgentScope::new(self.scope.tenant().clone(), agent.clone())?;
+        let terminated =
+            match load_agent_entity_state(&self.agents, &agent_scope, &self.policy).await {
+                Ok(state) => {
+                    state.is_some_and(|state| state.status() == AgentLifecycleStatus::Terminated)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        task = self.scope.task().as_str(),
+                        agent = agent.as_str(),
+                        code = error.code(),
+                        "the root could not read its epoch agent on accepting a cancelled \
+                         epoch's result; it skips the terminated-agent check until the next \
+                         cancelled epoch"
+                    );
+                    return Ok(());
+                }
+            };
+        if !terminated {
+            return Ok(());
+        }
+        self.request_agent_terminated_cancellation(&agent, continuous_epoch_agent, now)
+            .await
+    }
+
+    /// Requests the task's own cancellation because `agent` is terminated
+    /// (issue #231): the commit of [`Self::observe_agent_termination`] and
+    /// [`Self::observe_cancelled_epoch`] alike, under the derived
+    /// [`agent_terminated_operation_id`] and the reason `agent-terminated`.
+    ///
+    /// The agent was read outside the transition, so `names` — the pure step
+    /// that chose it — is asked again inside the commit: a task that no
+    /// longer names that agent, because it ended, was marked, or moved on
+    /// meanwhile, commits nothing.
+    async fn request_agent_terminated_cancellation(
+        &mut self,
+        agent: &AgentId,
+        names: fn(&AgentTask) -> Option<AgentId>,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<()> {
         let operation_id = agent_terminated_operation_id(&self.scope)?;
         let goal_before = self.goal_contract_status();
         let mut rejection = None;
@@ -13502,12 +13632,10 @@ where
             .initiate(now, |state| {
                 let step =
                     |state: &mut AgentTaskState| -> AgentTaskResult<Vec<AgentExchangeEnvelope>> {
-                        // The agent was read outside the transition, so the
-                        // task it was read for must still name it.
                         let Some(task) = state.task.as_ref() else {
                             return Ok(Vec::new());
                         };
-                        if task_lifecycle_agent(task).as_ref() != Some(&agent) {
+                        if names(task).as_ref() != Some(agent) {
                             return Ok(Vec::new());
                         }
                         request_task_cancellation(
