@@ -2676,8 +2676,8 @@ impl Display for AgentAssignmentRefusalReason {
 /// A refusal is not terminal: the task stays logically available and assignable,
 /// so resuming a suspended agent or widening its envelope lets the next
 /// assignment attempt succeed without re-creating the task. A terminated agent
-/// is the exception: no attempt can succeed, and the task cancels itself on its
-/// settle pass instead (issue #231).
+/// is the exception: no attempt can succeed, and the task is cancelled instead
+/// (issue #231).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAssignmentRefusal {
     /// The agent that was refused.
@@ -9524,6 +9524,13 @@ fn assignment_refusal_is_current(
 /// deduplicates against the one on record, because the decision runs inside the
 /// command transition and again on every settle pass, and the same agent
 /// refused for the same reason is not a new fact.
+///
+/// A terminated agent is the exception: no later decision can succeed for it,
+/// so its task is cancelled with reason `agent-terminated` rather than left
+/// assignable (issue #231). Until the decision itself requests that
+/// cancellation, the refusal is still recorded here first, and the settle
+/// pass's terminated-agent step — which reads an unassigned task's assignee —
+/// cancels the task.
 fn refuse_assignment(
     state: &mut AgentTaskState,
     readiness: &AgentAssignmentReadiness,
@@ -12086,11 +12093,12 @@ fn settle_assignment(
 
 /// The durable facade over one typed-task entity.
 ///
-/// It owns the three things a bounded transition cannot do for itself: the
-/// durable read of the agent's admission state that an assignment decision needs,
-/// the flush of the history the task owes its sink, and the courier that drives
-/// the exchanges it owes. Every decision is still a pure transition, and the
-/// actor is a thin shell over this type.
+/// It owns what a bounded transition cannot do for itself: the durable reads
+/// of agent state — the admission state an assignment decision needs, and the
+/// lifecycle the settle pass reads to cancel a task whose agent is terminated
+/// (issue #231) — the flush of the history the task owes its sink, and the
+/// courier that drives the exchanges it owes. Every decision is still a pure
+/// transition, and the actor is a thin shell over this type.
 pub struct AgentTaskEntityStore<Store, Agents, History>
 where
     Store: DurableStateStore<AgentTaskState>,
@@ -13365,7 +13373,10 @@ where
     /// machinery whole ([`request_task_cancellation`]): the marker carries
     /// `CancellationRequested { reason: "agent-terminated" }`, an accepted
     /// run is owed its run-cancel under that reason, and the task finalizes
-    /// `Cancelled` once its escrow closes.
+    /// `Cancelled` once its escrow closes. It runs after
+    /// [`Self::settle_requested_cancellation`], so a goal decision that is
+    /// recorded but not yet marked gets its own marker first and keeps its
+    /// reason.
     ///
     /// A failed read skips the step for this pass, with a warning: the settle
     /// pass read no agent for an assigned task before this step, and an
@@ -13377,7 +13388,7 @@ where
     /// marker is set included, so a sweep over a cancelling task burns no
     /// revision. The step runs on the settle pass only — a command's or a
     /// sweep's — and not on the local progress a delivered exchange makes,
-    /// so a delivery costs no agent read.
+    /// so it adds no agent read to a delivery.
     async fn observe_agent_termination(
         &mut self,
         now: AgentTimestampMillis,
@@ -13608,8 +13619,12 @@ where
         self.require_history_headroom(now).await?;
         self.observe_goal_deadline(now).await?;
         self.observe_unclaimed_expiry(now).await?;
-        self.observe_agent_termination(now).await?;
+        // After the requested-cancellation settle, so a goal decision that
+        // is recorded but not yet marked — a passed deadline observed just
+        // above, a recorded evaluation, a crash between the two — gets its
+        // own marker first and keeps its reason.
         self.settle_requested_cancellation(now).await?;
+        self.observe_agent_termination(now).await?;
         self.settle_handoff_resolution(now).await?;
         self.settle_team_claim_resolution(now).await?;
         self.settle_team_terminal_notice(now).await?;
@@ -16316,5 +16331,199 @@ mod handoff_envelope_tests {
         )));
 
         assert_eq!(delegation_envelope_for(&task), None);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_agent_tests {
+    //! Which agent the settle pass reads to observe a termination (issue
+    //! #231), over each posture of a constructed task. Every transition keeps
+    //! a task's assignee and its assignment's agent equal, so only a direct
+    //! call can pin that the assignment's agent is the one read.
+
+    use super::*;
+    use crate::identity::{AgentHandoffId, AgentTeamClaimId, AgentTeamId, AgentTeamScope};
+
+    fn agent(name: &str) -> AgentId {
+        AgentId::new(name).expect("the agent id is valid")
+    }
+
+    /// An agent-owned task created for `support`, with no assignment yet.
+    fn assigned_to_support() -> (AgentTaskScope, AgentTask) {
+        let scope = AgentTaskScope::new(
+            TenantId::new("acme"),
+            AgentTaskId::new("lifecycle-task").expect("the task id is valid"),
+        )
+        .expect("the scope is valid");
+        let mut state = AgentTaskState::uncreated(scope.clone(), AgentTimestampMillis::new(1));
+        let definition = AgentTaskDefinition::new(
+            AgentTaskDefinitionId::new("triage").expect("the definition id is valid"),
+            "Triage one ticket.",
+            AgentSchemaRef::new(
+                AgentSchemaId::new("in").expect("the schema id is valid"),
+                AgentRevisionNumber::INITIAL,
+            ),
+            AgentSchemaRef::new(
+                AgentSchemaId::new("out").expect("the schema id is valid"),
+                AgentRevisionNumber::INITIAL,
+            ),
+        )
+        .expect("the definition is valid");
+        create_task(
+            &mut state,
+            &AgentOperationId::new(
+                AgentOperationKind::TaskCreation,
+                ["acme", "lifecycle-task", "1"],
+            )
+            .expect("the operation id derives"),
+            AgentTaskCreation {
+                definition,
+                input: AgentTaskContent::inline(serde_json::json!({ "ticket": 1 }))
+                    .expect("the input is inline-bounded"),
+                assignee: Some(agent("support")),
+                team: None,
+                goal: None,
+                goal_mode: Default::default(),
+                goal_spec: None,
+                parent: None,
+                dependencies: Vec::new(),
+                escrow: None,
+                wake: None,
+                delegation: None,
+                telemetry: Default::default(),
+            },
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the task creates");
+        let task = state.task.expect("the task exists");
+        assert!(task.assignment.is_none());
+        (scope, task)
+    }
+
+    fn assignment(scope: &AgentTaskScope, to: &str) -> AgentTaskAssignment {
+        let generation = AgentAssignmentGeneration::new(1);
+        AgentTaskAssignment {
+            generation,
+            agent: agent(to),
+            run: run_id_for_assignment(scope.task(), generation).expect("the run id derives"),
+            status: AgentAssignmentStatus::Accepted,
+            agent_definition_revision: AgentRevisionNumber::INITIAL,
+            agent_settings_revision: AgentRevisionNumber::INITIAL,
+            operation_id: assignment_operation_id(scope, generation)
+                .expect("the operation id derives"),
+            assigned_at: AgentTimestampMillis::new(2),
+        }
+    }
+
+    fn handoff(scope: &AgentTaskScope, status: AgentTaskHandoffStatus) -> AgentTaskHandoff {
+        AgentTaskHandoff {
+            handoff: AgentHandoffId::new("handoff-1").expect("the handoff id is valid"),
+            source_assignment: Box::new(assignment(scope, "support")),
+            target: agent("billing"),
+            target_generation: None,
+            reason: "needs billing authority".to_string(),
+            policy_revision: AgentRevisionNumber::INITIAL,
+            context: Vec::new(),
+            knowledge_spaces: BTreeSet::new(),
+            read_capabilities: BTreeSet::new(),
+            status,
+            result_settled: false,
+            recorded_at: AgentTimestampMillis::new(3),
+            settled_at: None,
+        }
+    }
+
+    fn claim(status: AgentTaskTeamClaimStatus) -> AgentTaskTeamClaim {
+        AgentTaskTeamClaim {
+            claim: AgentTeamClaimId::new("claim-1").expect("the claim id is valid"),
+            team: AgentTeamScope::new(
+                TenantId::new("acme"),
+                AgentTeamId::new("support-team").expect("the team id is valid"),
+            )
+            .expect("the team scope is valid"),
+            member: agent("support"),
+            epoch: 1,
+            target_generation: None,
+            status,
+            result_settled: false,
+            recorded_at: AgentTimestampMillis::new(3),
+            settled_at: None,
+        }
+    }
+
+    #[test]
+    fn an_unassigned_task_reads_its_assignee() {
+        let (_, task) = assigned_to_support();
+        assert_eq!(task_lifecycle_agent(&task), Some(agent("support")));
+    }
+
+    #[test]
+    fn an_assigned_task_reads_its_assignments_agent_not_its_assignee() {
+        let (scope, mut task) = assigned_to_support();
+        task.assignment = Some(assignment(&scope, "worker"));
+        assert_eq!(task_lifecycle_agent(&task), Some(agent("worker")));
+    }
+
+    #[test]
+    fn a_task_with_neither_reads_no_agent() {
+        let (_, mut task) = assigned_to_support();
+        task.assignee = None;
+        assert_eq!(task_lifecycle_agent(&task), None);
+    }
+
+    #[test]
+    fn a_terminal_task_reads_no_agent() {
+        let (scope, mut task) = assigned_to_support();
+        task.assignment = Some(assignment(&scope, "support"));
+        task.status = AgentTaskStatus::Cancelled;
+        assert_eq!(task_lifecycle_agent(&task), None);
+    }
+
+    #[test]
+    fn a_task_with_a_marker_reads_no_agent() {
+        let (scope, mut task) = assigned_to_support();
+        task.assignment = Some(assignment(&scope, "support"));
+        task.cancellation = Some(Box::new(AgentTaskCancellation {
+            reason: AgentTaskTerminalReason::CancellationRequested {
+                reason: "user".to_string(),
+            },
+            requested_at: AgentTimestampMillis::new(4),
+        }));
+        assert_eq!(task_lifecycle_agent(&task), None);
+    }
+
+    #[test]
+    fn a_task_a_human_owns_reads_no_agent() {
+        let (_, mut task) = assigned_to_support();
+        task.definition = task
+            .definition
+            .clone()
+            .with_ownership(AgentTaskOwnership::Human);
+        assert_eq!(task_lifecycle_agent(&task), None);
+    }
+
+    #[test]
+    fn a_pending_handoff_reads_no_agent_and_a_settled_one_does() {
+        let (scope, mut task) = assigned_to_support();
+        task.handoff = Some(Box::new(handoff(&scope, AgentTaskHandoffStatus::Initiated)));
+        assert_eq!(task_lifecycle_agent(&task), None);
+
+        task.handoff = Some(Box::new(handoff(
+            &scope,
+            AgentTaskHandoffStatus::Refused {
+                code: "agent-not-active".to_string(),
+            },
+        )));
+        assert_eq!(task_lifecycle_agent(&task), Some(agent("support")));
+    }
+
+    #[test]
+    fn a_pending_claim_reads_no_agent_and_a_settled_one_does() {
+        let (_, mut task) = assigned_to_support();
+        task.team_claim = Some(Box::new(claim(AgentTaskTeamClaimStatus::Initiated)));
+        assert_eq!(task_lifecycle_agent(&task), None);
+
+        task.team_claim = Some(Box::new(claim(AgentTaskTeamClaimStatus::Accepted)));
+        assert_eq!(task_lifecycle_agent(&task), Some(agent("support")));
     }
 }

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use common::{
     agent_scope, committed_children, create_fan_out_task, create_real_child, fan_out_fixture,
-    goal_spec_draft, goal_spec_with_handoff, goal_task_creation_command, handoff_config,
+    goal_spec, goal_spec_draft, goal_spec_with_handoff, goal_task_creation_command, handoff_config,
     handoff_target_id, handoff_target_run_scope, handoff_target_scope, handoff_tool_id, run_scope,
     task_definition, task_scope, tenant, terminate_agent_in, AgentStore, ApplyingHandoffExecutor,
     FailingLoadStore, Fixture, SkillNamedExecutor, AGENT, HANDOFF_SKILL, SKILL, SKILL_2, TASK,
@@ -1005,6 +1005,11 @@ async fn a_second_settle_adds_nothing() {
     );
 }
 
+/// The run failed before the terminate, and its escrow is still open: the
+/// settlement it owes its task was lost in flight, so the ledger has not
+/// closed when the agent is terminated. The cancellation is requested at
+/// once, finalization waits for the escrow, and the run's re-driven
+/// settlement closes it.
 #[tokio::test]
 async fn a_task_whose_run_already_failed_ends_cancelled() {
     let fx = Fixture::new(
@@ -1014,8 +1019,11 @@ async fn a_task_whose_run_already_failed_ends_cancelled() {
     );
     fx.instantiate_agent().await;
     fx.create_task().await;
+    // The first exchange the run delivers to its task is the settlement its
+    // failure owes; it is lost.
+    fx.task_transport
+        .inject(rakka_agent::testkit::ExchangeFault::LoseEnvelope);
     fx.pump().await.expect("the loop stops");
-    settle_world(&fx).await;
     let run = fx.run_snapshot().await.expect("the run exists");
     assert_eq!(run.status, AgentRunStatus::Failed);
     let Some(AgentRunTerminalReason::EffectFailed { code, .. }) = run.terminal_reason.clone()
@@ -1023,56 +1031,21 @@ async fn a_task_whose_run_already_failed_ends_cancelled() {
         panic!("expected a failed effect, got {:?}", run.terminal_reason);
     };
     assert_eq!(code, "tool-unavailable");
+    assert_eq!(
+        run.settlement,
+        rakka_agent::AgentRunSettlementStatus::Owed,
+        "the run still owes its settlement"
+    );
     let task = fx.task_snapshot().await;
     assert_eq!(
         task.status,
         AgentTaskStatus::InProgress,
         "a failed run leaves its task open"
     );
+    assert_eq!(task.outstanding_escrow, 1, "the escrow is still open");
 
-    fx.terminate_agent().await;
-    settle_world(&fx).await;
-
-    let task = fx.task_snapshot().await;
-    assert_eq!(task.status, AgentTaskStatus::Cancelled);
-    assert_eq!(task.terminal_reason, Some(terminated()));
-    assert_eq!(task.outstanding_escrow, 0, "the ledger closed");
-    let run = fx.run_snapshot().await.expect("the run exists");
-    assert_eq!(run.status, AgentRunStatus::Failed, "the run's end stands");
-}
-
-/// The agent a task reads is its current assignment's, not its assignee's.
-/// The two agree in every state the transitions reach, so the record is
-/// rewritten to make them differ.
-#[tokio::test]
-async fn the_agent_read_is_the_current_assignments_agent() {
-    use rakka_persistence::DurableStateStore;
-
-    let fx = proposing_fixture();
-    in_progress_world(&fx).await;
-    fx.instantiate_agent_at(handoff_target_scope()).await;
-
-    let record = DurableStateStore::load(&fx.tasks, &task_scope().persistence_id())
-        .await
-        .expect("the record loads")
-        .expect("the task exists");
-    let mut raw = serde_json::to_value(&record.state).expect("the state serializes");
-    raw["task"]["assignee"] = json!(handoff_target_id().as_str());
-    let rewritten = serde_json::from_value(raw).expect("the rewritten record parses");
-    DurableStateStore::compare_and_set(
-        &fx.tasks,
-        &task_scope().persistence_id(),
-        record.revision,
-        rewritten,
-    )
-    .await
-    .expect("the rewritten record is written");
-    let task = fx.task_snapshot().await;
-    assert_eq!(
-        task.assignment.as_ref().map(|a| a.agent.as_str()),
-        Some(AGENT)
-    );
-
+    // The terminate lands while the escrow is open: the task requests its
+    // cancellation, and finalization waits for the ledger.
     fx.terminate_agent().await;
     fx.settle_task_at(&task_scope())
         .await
@@ -1082,7 +1055,61 @@ async fn the_agent_read_is_the_current_assignments_agent() {
         task.cancellation
             .as_ref()
             .map(|marker| marker.reason.clone()),
-        Some(terminated()),
-        "the assignment's agent is terminated, whoever the assignee names"
+        Some(terminated())
     );
+    assert!(!task.status.is_terminal(), "the escrow is not closed yet");
+    assert_eq!(task.outstanding_escrow, 1);
+
+    // The run re-drives its settlement; the ledger closes and the task ends.
+    settle_world(&fx).await;
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+    assert_eq!(task.outstanding_escrow, 0, "the ledger closed");
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Failed, "the run's end stands");
+}
+
+/// A goal decision recorded before the terminate is observed keeps its
+/// reason: the passed deadline is decided and marked first, so the task ends
+/// under the goal's reason, not `agent-terminated`.
+#[tokio::test]
+async fn a_goal_decision_recorded_first_keeps_its_reason() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    let mut spec = goal_spec();
+    spec.deadline = Some(rakka_agent_workflow::AgentTimestampMillis::new(5_000));
+    fx.apply_task_command(goal_task_creation_command(
+        task_definition(),
+        goal_spec_draft(spec, true),
+    ))
+    .await
+    .expect("the goal task creates");
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::InProgress);
+    assert!(task.cancellation.is_none());
+
+    // The deadline passes and the agent is terminated before the next
+    // settle; that one pass sees both.
+    fx.clock.store(6_000, Ordering::SeqCst);
+    fx.terminate_agent().await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+
+    let expired = AgentTaskTerminalReason::CancellationRequested {
+        reason: "goal-deadline-expired".to_string(),
+    };
+    let task = fx.task_snapshot().await;
+    assert_eq!(
+        task.cancellation
+            .as_ref()
+            .map(|marker| marker.reason.clone()),
+        Some(expired.clone()),
+        "the goal's decision is marked before the terminated agent is read"
+    );
+    settle_world(&fx).await;
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(expired));
 }
