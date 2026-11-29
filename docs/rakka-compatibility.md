@@ -1355,7 +1355,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 
   **What a deployment sees.**
   - **At most one agent read per settle pass** of each open agent-owned task. A task that awaits assignment already read its agent there, and still reads it once. An assigned or a blocked task now reads it too. A task whose agent is not terminated costs the read and no write, and a marked task reads nothing.
-  - **A failed read** logs a warning with the task, the agent and the error code, and skips the step. The next pass reads again.
+  - **A failed read** logs a warning that carries the error's code and no tenant, task or agent id, and skips the step. The next pass reads again.
   - **Wakes admit epochs until the root cancels itself.** The root cancels itself in the first delivery of a cancelled epoch's result whose read of the epoch agent succeeds. That result reaches the root later than the terminate, through the epoch's courier, and every wake before it is admitted as before.
     - **Under the default overlap policy** (`ForbidAndCoalesce`), a wake admits an epoch when none is active, and the wakes that come while one is active coalesce into one pending occurrence. The cancelled result's own transition releases the wake and promotes that occurrence, when one is pending, owing its epoch's creation (`apply_epoch_result`), before the root reads its agent. So one more epoch is created even though the root then cancels itself.
     - **Under `Parallel`,** each wake within the concurrency bound admits its own epoch.

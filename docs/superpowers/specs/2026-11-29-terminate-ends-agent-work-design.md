@@ -242,6 +242,7 @@ Built on branch `terminate-ends-agent-work`, off main `804b824e`, in commits `d3
   - **What the tests show.** `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end` sends no wake inside that window, so its "the next `AdmitWake` admits none" is the case with nothing in between. `a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epoch`, added by the final review's fix wave, drives a wake inside it under `ForbidAndCoalesce`. The second wake coalesces behind the first epoch, the first epoch's cancelled result promotes it, and the root ends with two epochs admitted and released, both `Cancelled` / `agent-terminated`, and nothing dispatched.
 - **Review Focus 1: a failed agent read skips the step** (ruling R2). The design did not say what a failed read does.
   - **On the settle pass,** a failed read logs a warning and skips the step for that pass, and every later step runs (`a_failed_agent_read_skips_the_step_and_the_pass_completes`).
+  - **The warning carries the error's code and no tenant, task or agent id.** The host's review of PR #235 asked for this: a host exports these logs and keeps application ids out of its observability, and the warning fires on every pass of every open task while the agents store fails. Both failed-read tests assert it (`assert_skip_warnings_carry_no_ids`).
   - **On the root's read of a cancelled epoch result,** the same holds, and the delivery is still answered.
 - **§5.3: the run keys on the code and the marker together, on `Failed` only.** The design said the run keys "on the marker, not the code", in the `Failed | Exhausted` arm.
   - **As built,** `is_own_lifecycle_refusal` asks for a `Failed` outcome with the code `agent-terminated` and the reason `agent-lifecycle` (`AGENT_LIFECYCLE_REFUSAL_REASON`). `Failed` is the only outcome the dispatcher delivers for a refusal.
@@ -379,7 +380,6 @@ Each break was applied to the source, and the task's suites were run with `--no-
   - **The settle step's derived operation id is not pinned by a test.** It is `[tenant, task, "agent-terminated"]` under `Command`, and it appears on the task's history entries.
   - **The lifecycle rule is restated in about nine doc comments,** which can drift apart. They could point at `lifecycle_refusal` instead.
 - **Deferred minors that are test-only.**
-  - The failed-read test does not assert the warning.
   - Some test helpers duplicate a literal, or are stringly typed.
   - The one-read test counts the suspended case only.
   - No test drives the delivery path's decision cancel directly; the epoch tests exercise it.

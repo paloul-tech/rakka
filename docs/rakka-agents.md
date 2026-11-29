@@ -861,7 +861,8 @@ runs, so each task notices on its own settle pass, a command's or a sweep's.
     `agent-not-active`, so the task goes back to its source or the board
     entry reopens.
   - A reason recorded first, a goal decision's or a cancel's, is kept.
-  - A failed read of the agent skips the step for that pass, with a warning.
+  - A failed read of the agent skips the step for that pass, with a warning
+    that carries the error's code and no tenant, task or agent id.
 - **Its run** winds down as a cancel does. Approvals and authorizations close,
   a reconciliation checkpoint stays for a person, and delegated children are
   chased with the same reason. So a child ends `agent-terminated` even when

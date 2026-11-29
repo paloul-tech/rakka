@@ -13636,7 +13636,10 @@ where
     /// `skipped` is the warning it logs: neither the settle pass of an
     /// assigned task nor a delivery's local progress read an agent's
     /// lifecycle before issue #231, so an outage of the agents store must not
-    /// start failing either.
+    /// start failing either. The warning carries the error's code and no
+    /// tenant, task or agent id, as the crate's other warnings keep
+    /// application identity out of logs: a host exports them, and it fires on
+    /// every pass of every open task while the store fails.
     async fn agent_terminated(
         &self,
         agent: &AgentId,
@@ -13648,12 +13651,7 @@ where
                 state.status() == AgentLifecycleStatus::Terminated
             }))),
             Err(error) => {
-                tracing::warn!(
-                    task = self.scope.task().as_str(),
-                    agent = agent.as_str(),
-                    code = error.code(),
-                    "{skipped}"
-                );
+                tracing::warn!(code = error.code(), "{skipped}");
                 Ok(None)
             }
         }

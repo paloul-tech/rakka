@@ -67,8 +67,8 @@ use common::{
     WORKFLOW_TOOL,
 };
 use rakka_agent::testkit::{
-    DeterministicModelAdapter, InProcessTaskEntityTransport, RecordingToolExecutor,
-    ScriptedDispatcher,
+    CapturingSubscriber, DeterministicModelAdapter, InProcessTaskEntityTransport,
+    RecordingToolExecutor, ScriptedDispatcher,
 };
 use rakka_agent::{
     child_workflow_run_id, claim_append_operation_id, epoch_result_operation_id,
@@ -1046,6 +1046,41 @@ async fn a_suspended_agents_in_progress_task_stays_open() {
     assert!(!run.status.is_terminal());
 }
 
+/// Asserts that the skip was warned, and that every warning with `message`
+/// carries the error's code and no tenant, task or agent id. A host exports
+/// these logs and keeps application ids out of its observability (PR #235,
+/// the host's review).
+///
+/// The capture is global to this test binary, so a warning another test's
+/// failed read logged is checked too: no such warning may carry an id either.
+fn assert_skip_warnings_carry_no_ids(logs: &CapturingSubscriber, message: &str) {
+    let warnings: Vec<String> = logs
+        .events()
+        .into_iter()
+        .filter(|event| event.contains(message))
+        .collect();
+    assert!(!warnings.is_empty(), "the skipped read was warned");
+    for warning in &warnings {
+        assert!(warning.contains("|WARN|"), "a warning: {warning}");
+        assert!(
+            warning.contains("code="),
+            "the warning carries the error's code: {warning}"
+        );
+        for field in ["tenant=", "task=", "agent="] {
+            assert!(
+                !warning.contains(field),
+                "the warning carries no {field} field: {warning}"
+            );
+        }
+        for id in [TENANT, TASK, AGENT] {
+            assert!(
+                !warning.contains(&format!("{id:?}")),
+                "the warning carries no id {id:?}: {warning}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_failed_agent_read_skips_the_step_and_the_pass_completes() {
     let fx = proposing_fixture();
@@ -1064,6 +1099,7 @@ async fn a_failed_agent_read_skips_the_step_and_the_pass_completes() {
     };
     assert!(pending > 0, "the world owes history for the pass to flush");
 
+    let logs = CapturingSubscriber::install_global();
     let agents = FailingLoadStore::over(fx.agents.clone());
     agents.fail_loads(true);
     let mut task = AgentTaskEntityStore::new(
@@ -1078,6 +1114,7 @@ async fn a_failed_agent_read_skips_the_step_and_the_pass_completes() {
         .settle_side_effects(&fx.router, fx.now())
         .await
         .expect("a failed agent read does not fail the settle pass");
+    assert_skip_warnings_carry_no_ids(&logs, "the settle pass could not read the task's agent");
     assert_eq!(
         progress.history_flushed, pending,
         "the pass's later steps still ran"
@@ -3771,6 +3808,7 @@ async fn a_failed_epoch_agent_read_costs_one_more_epoch() {
         AgentTaskStatus::Cancelled
     );
 
+    let logs = CapturingSubscriber::install_global();
     let agents = FailingLoadStore::over(fx.agents.clone());
     agents.fail_loads(true);
     let mut entity = AgentTaskEntityStore::new(
@@ -3784,6 +3822,7 @@ async fn a_failed_epoch_agent_read_costs_one_more_epoch() {
         .settle_side_effects(&router_over(&fx, agents.clone()), fx.now())
         .await
         .expect("the epoch settles");
+    assert_skip_warnings_carry_no_ids(&logs, "the root could not read its epoch agent");
     assert_eq!(
         (progress.settled, progress.failed, progress.outstanding),
         (1, 0, 0),
