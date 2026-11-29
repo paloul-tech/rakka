@@ -14,15 +14,22 @@
 //! - **A code, never text.** The value is whatever the deciding party
 //!   already answers under its own stable-code contract. No message, no
 //!   detail, no evidence reference.
-//! - **Observability, with one guarded exception.** Nothing reads a stored
+//! - **Observability, with two guarded exceptions.** Nothing reads a stored
 //!   reason to decide anything, which is why the records that gain one keep
 //!   their schema versions: a record written before the field decodes with
-//!   none, and a record without one serializes exactly as before. One
-//!   decision reads the definitive marker of a *live* outcome: a handoff send
-//!   whose budget a definitive refusal spends on the generation's first
-//!   attempt fails the call instead of parking (issue #107). It reads the
-//!   outcome the dispatcher delivers, never a stored record, and a missing
-//!   marker falls to the park, so a record written without one stays safe.
+//!   none, and a record without one serializes exactly as before. Two
+//!   decisions read the reason of a *live* outcome, the one being applied,
+//!   never a stored record:
+//!   - a handoff send whose budget a definitive refusal spends on the
+//!     generation's first attempt fails the call instead of parking (issue
+//!     #107). A missing marker falls to the park, so a record written without
+//!     one stays safe;
+//!   - a refusal under the code `agent-terminated` whose reason is the
+//!     dispatch authority's lifecycle marker
+//!     ([`crate::tools::AGENT_LIFECYCLE_REFUSAL_REASON`]) winds the run down
+//!     as a cancel instead of failing it (issue #231). A missing marker falls
+//!     to the failure handling, which an older build's refusal and a
+//!     delegation whose child was refused under the same code both get.
 //! - **Never a metric label.** A deployment's own codes are length-bounded,
 //!   not value-bounded.
 //!

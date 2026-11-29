@@ -14,6 +14,13 @@
 //! A task that awaits assignment is cancelled by its assignment decision
 //! instead, which reads the same agent, so a pass reads it once. A creation
 //! for a terminated agent is refused, and commits nothing.
+//!
+//! A run whose own dispatch is refused because its own agent is terminated,
+//! before its task's settle pass reaches it, winds down as a cancel under the
+//! same reason. The refusal is told apart by the dispatch authority's
+//! lifecycle marker, not by its code: a delegation whose child's creation is
+//! refused `agent-terminated` reaches the delegating run under that code with
+//! no marker, and stays a failed delegation.
 
 mod common;
 
@@ -21,27 +28,31 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use common::{
-    agent_id, agent_scope, committed_children, create_fan_out_task, create_real_child,
-    fan_out_fixture, goal_spec, goal_spec_draft, goal_spec_with_handoff,
-    goal_task_creation_command, handoff_config, handoff_target_id, handoff_target_run_scope,
-    handoff_target_scope, handoff_tool_id, run_scope, task_definition, task_scope, tenant,
-    terminate_agent_in, AgentStore, ApplyingHandoffExecutor, FailingLoadStore, Fixture,
-    SkillNamedExecutor, AGENT, HANDOFF_SKILL, SKILL, SKILL_2, TASK, TENANT,
+    agent_id, agent_scope, child_task_for, committed_children, create_fan_out_task,
+    create_real_child, delegation_config, delegation_tool_id, fan_out_fixture, goal_spec,
+    goal_spec_draft, goal_spec_with_delegation, goal_spec_with_handoff, goal_task_creation_command,
+    handoff_config, handoff_target_id, handoff_target_run_scope, handoff_target_scope,
+    handoff_tool_id, run_scope, task_definition, task_scope, tenant, terminate_agent_in,
+    tool_binding_for_spec, tool_registry_for_spec, AgentStore, ApplyingHandoffExecutor,
+    AuthorityFixture, FailingLoadStore, Fixture, SkillNamedExecutor, TaskStore, AGENT,
+    HANDOFF_SKILL, SKILL, SKILL_2, SPECIALIST, SPECIALIST_2, TASK, TENANT,
 };
-use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
+use rakka_agent::testkit::{DeterministicModelAdapter, RecordingToolExecutor, ScriptedDispatcher};
 use rakka_agent::{
-    AgentA2aHandoffFinding, AgentA2aHandoffSendExecutor, AgentAssignmentStatus, AgentCheckpoint,
-    AgentCheckpointDecision, AgentCheckpointKind, AgentCheckpointStatus,
+    AgentA2aHandoffFinding, AgentA2aHandoffSendExecutor, AgentA2aSendExecutor, AgentA2aSendFinding,
+    AgentAssignmentStatus, AgentCheckpoint, AgentCheckpointDecision, AgentCheckpointKind,
+    AgentCheckpointStatus, AgentDelegationRecord, AgentDelegationStatus,
     AgentDependencyFailurePolicy, AgentDispatchFuture, AgentEffectPolicies, AgentEffectResolution,
-    AgentEffectSpec, AgentEntityCommand, AgentEntityStore, AgentHandoffRecord, AgentModelTurn,
-    AgentOperationId, AgentOperationKind, AgentReconciliationDecision, AgentRunEffect,
-    AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
-    AgentRunTerminalReason, AgentTaskContent, AgentTaskCreation, AgentTaskDependencyDeclaration,
-    AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError,
-    AgentTaskHandoffStatus, AgentTaskHistoryCursor, AgentTaskHistoryKind, AgentTaskId,
-    AgentTaskOwnership, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId,
-    AgentToolCallRequest, AgentToolId, InMemoryAgentRunEffectSink,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentEffectSpec, AgentEntityCommand, AgentEntityStore, AgentFailureReason, AgentHandoffRecord,
+    AgentLoopPhase, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentReconciliationDecision, AgentRunEffect, AgentRunEffectOutcome, AgentRunEffectStatus,
+    AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentRunTerminalReason, AgentTaskContent,
+    AgentTaskCreation, AgentTaskDependencyDeclaration, AgentTaskEntityCommand,
+    AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
+    AgentTaskHistoryCursor, AgentTaskHistoryKind, AgentTaskId, AgentTaskOwnership, AgentTaskScope,
+    AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    AgentToolRegistry, InMemoryAgentRunEffectSink, AGENT_LIFECYCLE_REFUSAL_REASON,
+    AGENT_TERMINATED_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, HumanCheckpointId, PrincipalRef};
 use rakka_persistence::DurableStateStore;
@@ -1534,4 +1545,582 @@ async fn a_settle_pass_reads_an_unassigned_tasks_agent_once() {
         .await
         .expect("the task settles");
     assert_eq!(fx.agents.loads(), 1, "the pass read the agent once");
+}
+
+// --- the run's own lifecycle refusal -----------------------------------------
+
+/// The tool the two-call turn gates behind an approval.
+const GATED: &str = "wire-funds";
+
+/// A turn that calls the gated tool and the ungated one.
+fn gated_and_ungated_turn() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Let me wire the funds and charge the card.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-1").expect("call id is valid"),
+                AgentToolId::new(GATED).expect("the tool id is valid"),
+                json!({ "amount": 7 }),
+            )
+            .expect("the tool call is bounded"),
+        )
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-2").expect("call id is valid"),
+                tool_id(),
+                json!({ "amount": 42 }),
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
+/// A world over the production dispatcher and its real dispatch authority,
+/// whose first turn calls [`GATED`] and [`TOOL`]: the gated call waits
+/// behind its approval while the other is sent.
+fn gated_and_ungated_world() -> AuthorityFixture {
+    let registry = AgentToolRegistry::new()
+        .register(
+            tool_binding_for_spec(GATED, &AgentEffectSpec::non_idempotent())
+                .with_checkpoint_required(),
+        )
+        .expect("the gated tool registers")
+        .register(tool_binding_for_spec(
+            TOOL,
+            &AgentEffectSpec::non_idempotent(),
+        ))
+        .expect("the tool registers");
+    AuthorityFixture::over(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, gated_and_ungated_turn())
+            .with_turn_for(2, proposing_turn()),
+        registry,
+        None,
+    )
+}
+
+/// The run's durable state, read exactly as recovery reads it.
+async fn pipeline_run_state(fx: &AuthorityFixture) -> rakka_agent::AgentRunState {
+    rakka_agent::load_agent_run_state(
+        &fx.fx.runs,
+        &run_scope(),
+        &rakka_agent::AgentSchemaPolicy::default(),
+    )
+    .await
+    .expect("the run state loads")
+    .expect("the run exists")
+}
+
+/// The run's call to `tool`.
+async fn call_to(fx: &AuthorityFixture, tool: &str) -> AgentRunEffect {
+    pipeline_run_state(fx)
+        .await
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .iter()
+        .find(|effect| {
+            effect
+                .request
+                .tool_call()
+                .is_some_and(|call| call.tool.as_str() == tool)
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("the run holds a call to {tool}"))
+}
+
+/// Every checkpoint the run holds, open or closed.
+async fn pipeline_checkpoints(fx: &AuthorityFixture) -> Vec<AgentCheckpoint> {
+    pipeline_run_state(fx)
+        .await
+        .loop_state()
+        .expect("the loop exists")
+        .open_checkpoints()
+        .to_vec()
+}
+
+/// Settles the task and the run, then dispatches, until the ungated call's
+/// ticket is ready to claim; the gated call waits on its approval.
+async fn ungated_call_ready(fx: &AuthorityFixture) {
+    fx.start().await;
+    for _round in 0..8 {
+        fx.settle().await;
+        let held = pipeline_run_state(fx)
+            .await
+            .loop_state()
+            .is_some_and(|loop_state| {
+                loop_state.effects().iter().any(|effect| {
+                    effect
+                        .request
+                        .tool_call()
+                        .is_some_and(|call| call.tool.as_str() == TOOL)
+                        && effect.status == AgentRunEffectStatus::Ready
+                })
+            });
+        if held {
+            // Flush the ticket once more (idempotent), so a pass can claim it.
+            fx.settle().await;
+            return;
+        }
+        let _pass = fx
+            .pipeline()
+            .pump_run(&run_scope())
+            .await
+            .expect("the pass runs");
+    }
+    panic!("the ungated call never became ready");
+}
+
+/// A run whose own dispatch is refused because its agent is terminated, before
+/// its task's settle pass reaches it, winds down as a cancel does: it ends
+/// `Cancelled` under `agent-terminated`, its open approval closes, and the
+/// refused call's record still says what refused it. The task's settle that
+/// follows cancels the task, whose `RunCancel` the ended run answers from its
+/// record, and the task ends `Cancelled`. The run used to end `Failed` with
+/// `effect-failed`.
+#[tokio::test]
+async fn a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel() {
+    let fx = gated_and_ungated_world();
+    ungated_call_ready(&fx).await;
+    let waiting = pipeline_checkpoints(&fx).await;
+    assert_eq!(waiting.len(), 1, "the gated call waits on its approval");
+    assert_eq!(waiting[0].kind, AgentCheckpointKind::Approval);
+    assert!(waiting[0].status.is_waiting());
+
+    fx.fx.terminate_agent().await;
+    // The dispatcher reaches the run first: no task settles before it.
+    let _pass = fx
+        .pipeline()
+        .pump_run(&run_scope())
+        .await
+        .expect("the pass runs");
+
+    assert!(
+        fx.fx.task_snapshot().await.cancellation.is_none(),
+        "the task has not settled since the terminate"
+    );
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason.clone()),
+        (AgentRunStatus::Cancelled, Some(run_terminated())),
+        "the run winds down as a cancel, not as a failed effect"
+    );
+    let closed = pipeline_checkpoints(&fx).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(
+        closed[0].status,
+        AgentCheckpointStatus::Cancelled,
+        "the approval no longer waits for a person"
+    );
+    let refused = call_to(&fx, TOOL).await;
+    assert_eq!(refused.status, AgentRunEffectStatus::Failed);
+    assert_eq!(
+        refused.last_error_code.as_deref(),
+        Some(AGENT_TERMINATED_CODE),
+        "the call's record says what refused it"
+    );
+    assert_eq!(
+        refused.last_error_reason,
+        Some(AgentFailureReason::definitive(
+            AGENT_LIFECYCLE_REFUSAL_REASON
+        ))
+    );
+    assert_eq!(
+        call_to(&fx, GATED).await.status,
+        AgentRunEffectStatus::Cancelled,
+        "the gated call was never sent"
+    );
+    assert_eq!(fx.tools.invocation_count(TOOL), 0);
+    assert_eq!(fx.tools.invocation_count(GATED), 0);
+
+    // The task's settle reaches the ended run, which keeps its reason.
+    for _round in 0..4 {
+        fx.settle().await;
+    }
+    let task = fx.fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+    assert_eq!(task.outstanding_escrow, 0, "the ledger closed");
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Cancelled);
+    assert_eq!(run.terminal_reason, Some(run_terminated()));
+}
+
+/// A retry refused because the run's agent is terminated, after an earlier
+/// attempt of the generation started, still parks `Indeterminate` behind a
+/// reconciliation checkpoint: that attempt may have reached the target, so
+/// the refusal cannot say nothing ran. The run is not wound down by it. The
+/// task's cancel that follows keeps the reconciliation for a person.
+#[tokio::test]
+async fn a_possibly_started_generation_still_parks_for_reconciliation() {
+    let mut fx = AuthorityFixture::over(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, tool_calling_turn())
+            .with_turn_for(2, proposing_turn()),
+        tool_registry_for_spec(
+            TOOL,
+            &AgentEffectSpec::idempotent(3).expect("the spec is valid"),
+        ),
+        None,
+    );
+    fx.tools = RecordingToolExecutor::new().with_failure(TOOL, "upstream-unavailable", "later");
+    fx.start().await;
+    fx.pump_until_tool_ticket().await;
+    fx.expire_lease();
+    let first = fx.one_pass().await;
+    assert_eq!(
+        (first.invoked, first.failed_attempts),
+        (1, 1),
+        "the first attempt ran and failed"
+    );
+
+    fx.fx.terminate_agent().await;
+    fx.expire_lease();
+    let _pass = fx
+        .pipeline()
+        .pump_run(&run_scope())
+        .await
+        .expect("the pass runs");
+
+    assert_eq!(fx.tools.invocation_count(TOOL), 1, "the retry was refused");
+    let parked = call_to(&fx, TOOL).await;
+    assert_eq!(parked.status, AgentRunEffectStatus::Indeterminate);
+    assert_eq!(
+        parked.last_error_code.as_deref(),
+        Some(AGENT_TERMINATED_CODE)
+    );
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::WaitingForReconciliation);
+    assert_eq!(run.terminal_reason, None, "the park is not a wind-down");
+    let open = pipeline_checkpoints(&fx).await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        open[0].kind,
+        AgentCheckpointKind::IndeterminateEffectReconciliation
+    );
+    assert!(open[0].status.is_waiting());
+
+    for _round in 0..4 {
+        fx.settle().await;
+    }
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::WaitingForReconciliation);
+    assert_eq!(run.terminal_reason, Some(run_terminated()));
+    assert!(
+        pipeline_checkpoints(&fx).await[0].status.is_waiting(),
+        "the reconciliation still waits for a person"
+    );
+    let task = fx.fx.task_snapshot().await;
+    assert!(!task.status.is_terminal(), "the task waits for the person");
+    assert_eq!(
+        task.cancellation
+            .as_ref()
+            .map(|marker| marker.reason.clone()),
+        Some(terminated())
+    );
+}
+
+/// Creates each delegated child through the task entity, as the in-process
+/// A2A send executor does, and maps a refusal onto its finding exactly as
+/// that executor does (`rakka-a2a`'s `agents/delegation.rs`): the task
+/// error's own code, and no reason. A child whose agent is terminated is
+/// refused `agent-terminated` at its creation.
+struct CreatingChildExecutor {
+    tasks: TaskStore,
+    agents: AgentStore,
+    history: rakka_agent::InMemoryAgentTaskHistoryStore,
+    router: rakka_agent::AgentExchangeRouter,
+    clock: Arc<AtomicU64>,
+}
+
+impl CreatingChildExecutor {
+    fn over(fx: &Fixture) -> Arc<Self> {
+        Arc::new(Self {
+            tasks: fx.tasks.clone(),
+            agents: fx.agents.clone(),
+            history: fx.history.clone(),
+            router: fx.router.clone(),
+            clock: fx.clock.clone(),
+        })
+    }
+}
+
+impl AgentA2aSendExecutor for CreatingChildExecutor {
+    fn execute<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _intent: &'a AgentRunEffect,
+        delegation: &'a AgentDelegationRecord,
+        _credential: Option<&'a AgentEphemeralCredential>,
+    ) -> AgentDispatchFuture<'a, AgentA2aSendFinding> {
+        Box::pin(async move {
+            let child = child_task_for(delegation.requested_skill.as_str());
+            let scope = AgentTaskScope::new(tenant(), child.clone()).expect("the scope is valid");
+            let now = rakka_agent_workflow::AgentTimestampMillis::new(
+                self.clock.fetch_add(1, Ordering::SeqCst),
+            );
+            let mut task = AgentTaskEntityStore::new(
+                scope,
+                self.tasks.clone(),
+                self.agents.clone(),
+                self.history.clone(),
+            );
+            task.recover(now).await.expect("the child entity recovers");
+            let created = task
+                .apply(
+                    AgentTaskEntityCommand::Create {
+                        operation_id: AgentOperationId::new(
+                            AgentOperationKind::TaskCreation,
+                            [TENANT, child.as_str(), "1"],
+                        )
+                        .expect("the operation id derives"),
+                        creation: Box::new(AgentTaskCreation {
+                            definition: task_definition(),
+                            input: delegation.input.clone(),
+                            assignee: Some(delegation.resolved.agent.clone()),
+                            team: None,
+                            goal: None,
+                            goal_mode: Default::default(),
+                            goal_spec: None,
+                            parent: None,
+                            dependencies: Vec::new(),
+                            escrow: None,
+                            wake: None,
+                            delegation: None,
+                            telemetry: Default::default(),
+                        }),
+                    },
+                    &self.router,
+                    now,
+                )
+                .await;
+            Ok(match created {
+                Ok(_) => AgentA2aSendFinding::Sent {
+                    child_task: child,
+                    child_run: None,
+                    peer_status: "submitted".to_string(),
+                },
+                Err(error) => AgentA2aSendFinding::Refused {
+                    code: error.code().to_string(),
+                    message: error.to_string(),
+                    reason: None,
+                },
+            })
+        })
+    }
+}
+
+/// The turn that delegates one translation.
+fn delegating_turn() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Delegating the translation.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-1").expect("call id is valid"),
+                delegation_tool_id(),
+                json!({ "skill": SKILL, "input": { "text": "hello" } }),
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
+fn specialist_scope(agent: &str) -> rakka_agent::AgentScope {
+    rakka_agent::AgentScope::new(
+        tenant(),
+        rakka_agent::AgentId::new(agent).expect("the agent id is valid"),
+    )
+    .expect("the agent scope is valid")
+}
+
+/// The one delegation cell for `skill`'s child.
+async fn delegation_cell_status(fx: &Fixture, skill: &str) -> AgentDelegationStatus {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    let state = run.state().expect("state reads");
+    state
+        .loop_state()
+        .expect("the loop exists")
+        .delegations()
+        .values()
+        .find(|cell| cell.record.requested_skill.as_str() == skill)
+        .map(|cell| cell.status.clone())
+        .unwrap_or_else(|| panic!("the run holds a delegation of {skill}"))
+}
+
+/// An active agent's run that delegates to a terminated agent is not wound
+/// down: the child's creation is refused `agent-terminated`, which reaches
+/// the delegating run under that code with no lifecycle marker, so the send
+/// stays a failed delegation. A single send's failure is the call's failed
+/// tool result and the run goes on to its own result; a fan-out member's is
+/// a failed tool result its coordinator survives, waiting on the child it
+/// has.
+#[tokio::test]
+async fn a_delegation_to_a_terminated_agent_stays_a_failed_delegation() {
+    let refused = AgentDelegationStatus::Failed {
+        code: AGENT_TERMINATED_CODE.to_string(),
+        reason: None,
+    };
+
+    // A single send.
+    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, delegating_turn())
+            .with_turn_for(2, proposing_turn()),
+    ))
+    .with_delegation(delegation_config());
+    let _ = fx
+        .dispatcher
+        .clone()
+        .with_a2a_send_executor(CreatingChildExecutor::over(&fx));
+    fx.instantiate_agent().await;
+    fx.instantiate_agent_at(specialist_scope(SPECIALIST)).await;
+    fx.terminate_agent_at(specialist_scope(SPECIALIST)).await;
+    fx.apply_task_command(goal_task_creation_command(
+        task_definition(),
+        goal_spec_draft(goal_spec_with_delegation(), true),
+    ))
+    .await
+    .expect("the goal task creates");
+    fx.pump().await.expect("the loop converges");
+
+    assert_eq!(delegation_cell_status(&fx, SKILL).await, refused);
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (
+            AgentRunStatus::Completed,
+            Some(AgentRunTerminalReason::ResultAccepted)
+        ),
+        "the delegating run is not wound down by its child's refusal"
+    );
+
+    // A fan-out member's send: the summarizer is terminated, the translator
+    // never instantiated, so its child is created and waits for an agent.
+    let fx = fan_out_fixture(SkillNamedExecutor::new());
+    let _ = fx
+        .dispatcher
+        .clone()
+        .with_a2a_send_executor(CreatingChildExecutor::over(&fx));
+    fx.instantiate_agent_at(specialist_scope(SPECIALIST_2))
+        .await;
+    fx.terminate_agent_at(specialist_scope(SPECIALIST_2)).await;
+    create_fan_out_task(&fx, None).await;
+    fx.pump().await.expect("the fan-out parks");
+
+    assert_eq!(delegation_cell_status(&fx, SKILL_2).await, refused);
+    assert!(matches!(
+        delegation_cell_status(&fx, SKILL).await,
+        AgentDelegationStatus::ChildCreated { .. }
+    ));
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    let state = run.state().expect("state reads");
+    assert_eq!(
+        state.status(),
+        Some(AgentRunStatus::Running),
+        "the coordinator survives its member's refusal"
+    );
+    assert_eq!(state.run().expect("the run exists").terminal_reason, None);
+    let loop_state = state.loop_state().expect("the loop exists");
+    assert_eq!(loop_state.phase(), AgentLoopPhase::AwaitingChildren);
+    let failed = loop_state
+        .tool_results()
+        .iter()
+        .find(|result| result.call_id.as_str() == "delegate-2")
+        .expect("the refused send is the call's tool result");
+    let AgentTaskContent::Inline(content) = &failed.content else {
+        panic!("the failed send's result is inline: {:?}", failed.content);
+    };
+    assert_eq!(content["error"], json!(AGENT_TERMINATED_CODE));
+}
+
+/// A run's own delegation send refused because the run's own agent is
+/// terminated settles its delegation cell failed as it winds down, so the
+/// cancelled run ends rather than waiting `Cancelling` on a child that was
+/// never sent. The cell keeps the code and the marker that refused it.
+#[tokio::test]
+async fn a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends() {
+    let executor = SkillNamedExecutor::new();
+    let fx = AuthorityFixture::over(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, delegating_turn())
+            .with_turn_for(2, proposing_turn()),
+        AgentToolRegistry::new(),
+        None,
+    )
+    .with_delegation(delegation_config())
+    .with_a2a_send_executor(executor.clone());
+    fx.fx
+        .instantiate_agent_with_envelope(fx.envelope.clone())
+        .await;
+    fx.fx
+        .apply_task_command(goal_task_creation_command(
+            task_definition(),
+            goal_spec_draft(goal_spec_with_delegation(), true),
+        ))
+        .await
+        .expect("the goal task creates");
+    let mut ready = false;
+    for _round in 0..8 {
+        fx.settle().await;
+        ready = pipeline_run_state(&fx)
+            .await
+            .loop_state()
+            .is_some_and(|loop_state| {
+                loop_state.effects().iter().any(|effect| {
+                    effect.kind() == rakka_agent::AgentRunEffectKind::A2aSendCall
+                        && effect.status == AgentRunEffectStatus::Ready
+                })
+            });
+        if ready {
+            fx.settle().await;
+            break;
+        }
+        let _pass = fx
+            .pipeline()
+            .pump_run(&run_scope())
+            .await
+            .expect("the pass runs");
+    }
+    assert!(ready, "the send's ticket became ready");
+
+    fx.fx.terminate_agent().await;
+    let _pass = fx
+        .pipeline()
+        .pump_run(&run_scope())
+        .await
+        .expect("the pass runs");
+
+    // The sweeps that follow settle the task and the run; none of them can
+    // settle a cell its effect left behind.
+    for _round in 0..4 {
+        fx.settle().await;
+    }
+
+    assert_eq!(executor.invocations(), 0, "the send never left the run");
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (AgentRunStatus::Cancelled, Some(run_terminated())),
+        "the run ends; no child holds it open"
+    );
+    let task = fx.fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+    let state = pipeline_run_state(&fx).await;
+    let cell = state
+        .loop_state()
+        .expect("the loop exists")
+        .delegations()
+        .values()
+        .next()
+        .expect("the cell exists");
+    assert_eq!(
+        cell.status,
+        AgentDelegationStatus::Failed {
+            code: AGENT_TERMINATED_CODE.to_string(),
+            reason: Some(AgentFailureReason::definitive(
+                AGENT_LIFECYCLE_REFUSAL_REASON
+            )),
+        }
+    );
 }

@@ -70,7 +70,7 @@ use rakka_agent_workflow::{AgentEffectId, AgentTimestampMillis};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agent::{AgentEntityState, AgentLifecycleStatus};
+use crate::agent::{AgentEntityState, AgentLifecycleStatus, AGENT_TERMINATED_CODE};
 use crate::checkpoints::{AgentCheckpointGrant, AgentCheckpointKind};
 use crate::definition::{
     AgentAuthorityEnvelope, AgentCapabilityId, AgentCredentialBindingRef, AgentDefinitionRevision,
@@ -1115,6 +1115,16 @@ pub struct AgentGrantedDispatch {
     pub checkpoint: Option<Box<crate::checkpoints::AgentCheckpointGrant>>,
 }
 
+/// The reason code that marks a dispatch refusal as the dispatch authority's
+/// own lifecycle decision: the run's own agent is terminated
+/// ([`AgentAuthorityRefusal::agent_terminated`], issue #231).
+///
+/// It rides the refusal's [`crate::failure::AgentFailureReason`], marked
+/// definitive, beside the code [`AGENT_TERMINATED_CODE`]. The run keys on
+/// the two together: the code alone also reaches a run from a delegation
+/// whose child's agent is terminated.
+pub const AGENT_LIFECYCLE_REFUSAL_REASON: &str = "agent-lifecycle";
+
 /// A dispatch the authority refused, with a stable reason code.
 ///
 /// `retryable` distinguishes a condition that may clear (a suspension) from a
@@ -1134,8 +1144,9 @@ pub struct AgentAuthorityRefusal {
     /// setup, or reconfiguration.
     pub retryable: bool,
     /// Which decision refused, when one party decided: a guardrail's stage
-    /// and reason code. It reaches the failed effect's outcome and the run's
-    /// records beside `code`; the message does not.
+    /// and reason code, or the authority's own lifecycle marker
+    /// ([`AGENT_LIFECYCLE_REFUSAL_REASON`]). It reaches the failed effect's
+    /// outcome and the run's records beside `code`; the message does not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<crate::failure::AgentFailureReason>,
 }
@@ -1160,6 +1171,31 @@ impl AgentAuthorityRefusal {
             message: message.into(),
             retryable: true,
             reason: None,
+        }
+    }
+
+    /// The refusal of a dispatch because the run's own agent is terminated:
+    /// definitive, under [`AGENT_TERMINATED_CODE`], and marked as the dispatch
+    /// authority's own lifecycle decision by its reason,
+    /// [`AGENT_LIFECYCLE_REFUSAL_REASON`] (issue #231).
+    ///
+    /// The run reads the marker, not the code. A run whose dispatch is refused
+    /// with it winds down as a cancel, under the reason `agent-terminated`,
+    /// instead of failing on the effect. The code alone does not say whose
+    /// agent: a delegation whose child's creation was refused because the
+    /// child's agent is terminated reaches the parent under the same code,
+    /// with no marker, and stays a failed delegation. A custom
+    /// [`crate::dispatch::AgentDispatchAuthority`] refuses a terminated agent
+    /// through this constructor too, so its runs wind down the same way.
+    #[must_use]
+    pub fn agent_terminated(message: impl Into<String>) -> Self {
+        Self {
+            code: AGENT_TERMINATED_CODE.to_string(),
+            message: message.into(),
+            retryable: false,
+            reason: Some(crate::failure::AgentFailureReason::definitive(
+                AGENT_LIFECYCLE_REFUSAL_REASON,
+            )),
         }
     }
 
@@ -1879,10 +1915,11 @@ impl AgentToolAuthority {
         now: AgentTimestampMillis,
     ) -> Result<AgentGrantedDispatch, AgentAuthorityRefusal> {
         // Immediate safety first: a terminated agent never dispatches again,
-        // and a suspended one dispatches nothing until resumed.
+        // and a suspended one dispatches nothing until resumed. The
+        // terminated agent's refusal carries the lifecycle marker its run
+        // winds down on (issue #231).
         if context.status.is_terminal() {
-            return Err(AgentAuthorityRefusal::of(
-                "agent-terminated",
+            return Err(AgentAuthorityRefusal::agent_terminated(
                 "the agent is terminated and dispatches nothing",
             ));
         }
@@ -4778,6 +4815,57 @@ mod tests {
             .expect_err("a terminated agent dispatches nothing");
         assert_eq!(refusal.code, "agent-terminated");
         assert!(!refusal.retryable);
+    }
+
+    /// The preamble's refusal of a terminated agent carries the lifecycle
+    /// marker the run winds down on, and a suspension's does not (issue
+    /// #231): the run keys on the marker, never on the code alone.
+    #[test]
+    fn the_lifecycle_refusal_carries_its_marker() {
+        let registry = AgentToolRegistry::new();
+        let definition = definition_with(BTreeMap::new());
+        let settings = settings_for(&definition);
+        let authority = AgentToolAuthority::new(registry);
+        let intent = tool_intent("charge-card", &AgentEffectSpec::non_idempotent());
+        let refusal_for = |status| {
+            let context = AgentAuthorityContext {
+                status,
+                definition: &definition,
+                settings: &settings,
+                setup: None,
+                checkpoint_grant: None,
+                delegation: None,
+            };
+            authority
+                .authorize(
+                    &context,
+                    &scope(),
+                    None,
+                    None,
+                    &intent,
+                    1,
+                    AgentTimestampMillis::new(2),
+                )
+                .expect_err("a stopped agent dispatches nothing")
+        };
+
+        let terminated = refusal_for(AgentLifecycleStatus::Terminated);
+        assert_eq!(terminated.code, AGENT_TERMINATED_CODE);
+        assert!(!terminated.retryable);
+        let marker = terminated
+            .reason
+            .as_ref()
+            .expect("the refusal names the deciding party");
+        assert_eq!(marker.code(), AGENT_LIFECYCLE_REFUSAL_REASON);
+        assert!(marker.is_definitive());
+        assert_eq!(
+            terminated,
+            AgentAuthorityRefusal::agent_terminated(terminated.message.clone()),
+            "the preamble refuses through the public constructor"
+        );
+
+        let suspended = refusal_for(AgentLifecycleStatus::Suspended);
+        assert_eq!(suspended.reason, None, "a suspension carries no marker");
     }
 
     #[test]
