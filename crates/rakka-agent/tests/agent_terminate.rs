@@ -10,6 +10,10 @@
 //! the task ends `Cancelled` once its escrow closes. A suspended agent
 //! changes nothing, a pending handoff is left to its own decision, and a
 //! failed read of the agent skips the step rather than failing the pass.
+//!
+//! A task that awaits assignment is cancelled by its assignment decision
+//! instead, which reads the same agent, so a pass reads it once. A creation
+//! for a terminated agent is refused, and commits nothing.
 
 mod common;
 
@@ -17,12 +21,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use common::{
-    agent_scope, committed_children, create_fan_out_task, create_real_child, fan_out_fixture,
-    goal_spec, goal_spec_draft, goal_spec_with_handoff, goal_task_creation_command, handoff_config,
-    handoff_target_id, handoff_target_run_scope, handoff_target_scope, handoff_tool_id, run_scope,
-    task_definition, task_scope, tenant, terminate_agent_in, AgentStore, ApplyingHandoffExecutor,
-    FailingLoadStore, Fixture, SkillNamedExecutor, AGENT, HANDOFF_SKILL, SKILL, SKILL_2, TASK,
-    TENANT,
+    agent_id, agent_scope, committed_children, create_fan_out_task, create_real_child,
+    fan_out_fixture, goal_spec, goal_spec_draft, goal_spec_with_handoff,
+    goal_task_creation_command, handoff_config, handoff_target_id, handoff_target_run_scope,
+    handoff_target_scope, handoff_tool_id, run_scope, task_definition, task_scope, tenant,
+    terminate_agent_in, AgentStore, ApplyingHandoffExecutor, FailingLoadStore, Fixture,
+    SkillNamedExecutor, AGENT, HANDOFF_SKILL, SKILL, SKILL_2, TASK, TENANT,
 };
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
@@ -33,12 +37,14 @@ use rakka_agent::{
     AgentOperationId, AgentOperationKind, AgentReconciliationDecision, AgentRunEffect,
     AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
     AgentRunTerminalReason, AgentTaskContent, AgentTaskCreation, AgentTaskDependencyDeclaration,
-    AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskHandoffStatus, AgentTaskHistoryCursor,
-    AgentTaskHistoryKind, AgentTaskId, AgentTaskOwnership, AgentTaskScope, AgentTaskStatus,
-    AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId,
-    InMemoryAgentRunEffectSink, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError,
+    AgentTaskHandoffStatus, AgentTaskHistoryCursor, AgentTaskHistoryKind, AgentTaskId,
+    AgentTaskOwnership, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId,
+    AgentToolCallRequest, AgentToolId, InMemoryAgentRunEffectSink,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, HumanCheckpointId, PrincipalRef};
+use rakka_persistence::DurableStateStore;
 use serde_json::json;
 
 const TOOL: &str = "charge-card";
@@ -161,6 +167,15 @@ async fn open_checkpoints(fx: &Fixture) -> Vec<AgentCheckpoint> {
 }
 
 async fn suspend_agent(fx: &Fixture) {
+    apply_lifecycle(fx, "suspend").await;
+}
+
+async fn resume_agent(fx: &Fixture) {
+    apply_lifecycle(fx, "resume").await;
+}
+
+/// Suspends or resumes the fixture agent through its lifecycle protocol.
+async fn apply_lifecycle(fx: &Fixture, kind: &str) {
     let mut agent = AgentEntityStore::new(agent_scope(), fx.agents.clone());
     agent.recover().await.expect("the agent recovers");
     let expected_lifecycle_revision = agent
@@ -168,19 +183,27 @@ async fn suspend_agent(fx: &Fixture) {
         .expect("the state reads")
         .expect("the agent exists")
         .lifecycle_revision();
-    agent
-        .apply(AgentEntityCommand::Suspend {
-            operation_id: AgentOperationId::for_agent(
-                AgentOperationKind::LifecycleCommand,
-                &agent_scope(),
-                "suspend",
-            )
-            .expect("operation id should be derivable"),
+    let operation_id =
+        AgentOperationId::for_agent(AgentOperationKind::LifecycleCommand, &agent_scope(), kind)
+            .expect("operation id should be derivable");
+    let provenance = Box::new(common::provenance(91));
+    let command = match kind {
+        "suspend" => AgentEntityCommand::Suspend {
+            operation_id,
             expected_lifecycle_revision,
-            provenance: Box::new(common::provenance(91)),
-        })
+            provenance,
+        },
+        "resume" => AgentEntityCommand::Resume {
+            operation_id,
+            expected_lifecycle_revision,
+            provenance,
+        },
+        other => panic!("no lifecycle command {other}"),
+    };
+    agent
+        .apply(command)
         .await
-        .expect("the suspend applies");
+        .expect("the lifecycle command applies");
 }
 
 fn user_cancel() -> AgentTaskEntityCommand {
@@ -502,6 +525,110 @@ async fn create_upstream(fx: &Fixture) {
     )
     .await
     .expect("the upstream creates");
+}
+
+// --- the unassigned worlds ---------------------------------------------------
+
+/// The fixture task's creation — the operation id the fixture's own
+/// `create_task` uses — for the fixture agent, depending on `dependencies`.
+fn create_command(dependencies: Vec<AgentTaskDependencyDeclaration>) -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::Create {
+        operation_id: AgentOperationId::new(AgentOperationKind::TaskCreation, [TENANT, TASK, "1"])
+            .expect("the operation id derives"),
+        creation: Box::new(AgentTaskCreation {
+            definition: task_definition(),
+            input: AgentTaskContent::inline(json!({ "ticket": 1 }))
+                .expect("the input is inline-bounded"),
+            assignee: Some(agent_id()),
+            team: None,
+            goal: None,
+            goal_mode: Default::default(),
+            goal_spec: None,
+            parent: None,
+            dependencies,
+            escrow: None,
+            wake: None,
+            delegation: None,
+            telemetry: Default::default(),
+        }),
+    }
+}
+
+/// A dependency on the upstream that lets the dependent go on whatever the
+/// upstream's end.
+fn upstream_dependency() -> AgentTaskDependencyDeclaration {
+    AgentTaskDependencyDeclaration::new(scope_for(UPSTREAM).task().clone())
+        .with_policy(AgentDependencyFailurePolicy::ContinueWithEvidence)
+}
+
+/// Ends the upstream, so a task that depends on it is no longer blocked.
+async fn end_upstream(fx: &Fixture) {
+    fx.apply_task_command_at(
+        &scope_for(UPSTREAM),
+        AgentTaskEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Cancellation,
+                [TENANT, UPSTREAM, "operator"],
+            )
+            .expect("the operation id derives"),
+            reason: "abandoned".to_string(),
+        },
+    )
+    .await
+    .expect("the upstream cancels");
+    for _round in 0..2 {
+        fx.settle_task_at(&scope_for(UPSTREAM))
+            .await
+            .expect("the upstream settles");
+    }
+}
+
+/// Creates the fixture task while its agent is suspended: the creation
+/// commits, and its assignment is refused `agent-not-active`, so the task
+/// stays `Created` and assignable.
+async fn refused_while_suspended(fx: &Fixture) {
+    fx.instantiate_agent().await;
+    suspend_agent(fx).await;
+    fx.apply_task_command(create_command(Vec::new()))
+        .await
+        .expect("a suspended agent's task creates");
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Created);
+    assert!(task.assignment.is_none());
+    let refusal = task
+        .last_refusal
+        .as_ref()
+        .expect("the assignment is refused");
+    assert_eq!(refusal.reason.code(), "agent-not-active");
+    assert_eq!(refusal.detail, format!("agent {AGENT} is suspended"));
+}
+
+/// Rewrites the stored task's refusal into the one an earlier build recorded
+/// once the agent was terminated: `agent-not-active`, "agent … is
+/// terminated". This build cancels such a task instead, so it can no longer
+/// write that refusal itself.
+async fn record_an_earlier_builds_terminated_refusal(fx: &Fixture) {
+    let id = task_scope().persistence_id();
+    let record = fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the task record loads")
+        .expect("the task record exists");
+    let mut value = serde_json::to_value(&record.state).expect("the task state serializes");
+    let refusal = value["task"]["last_refusal"]
+        .as_object_mut()
+        .expect("the task holds a refusal");
+    assert_eq!(refusal["reason"], json!("agent-not-active"));
+    refusal.insert(
+        "detail".to_string(),
+        json!(format!("agent {AGENT} is terminated")),
+    );
+    let rewritten = serde_json::from_value(value).expect("the rewritten record deserializes");
+    fx.tasks
+        .compare_and_set(&id, record.revision, rewritten)
+        .await
+        .expect("the rewritten record persists");
 }
 
 // --- the tests ---------------------------------------------------------------
@@ -1112,4 +1239,299 @@ async fn a_goal_decision_recorded_first_keeps_its_reason() {
     let task = fx.task_snapshot().await;
     assert_eq!(task.status, AgentTaskStatus::Cancelled);
     assert_eq!(task.terminal_reason, Some(expired));
+}
+
+// --- an unassigned task, and the creation door ---------------------------------
+
+/// An unassigned task's assignment decision reads its agent, and a
+/// terminated one cancels the task rather than refusing it again: no later
+/// decision could succeed for it.
+#[tokio::test]
+async fn an_unassigned_task_of_a_terminated_agent_ends_cancelled() {
+    let fx = proposing_fixture();
+    refused_while_suspended(&fx).await;
+
+    fx.terminate_agent().await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+    assert!(task.assignment.is_none(), "no run was ever assigned");
+    assert_eq!(
+        history_count(&fx, AgentTaskHistoryKind::AssignmentRefused).await,
+        1,
+        "the terminated agent is not refused again: only the suspension's refusal is on record"
+    );
+    assert_eq!(
+        history_count(&fx, AgentTaskHistoryKind::CancellationRequested).await,
+        1
+    );
+    assert_eq!(fx.dispatcher.model_calls(), 0);
+}
+
+/// A task an earlier build refused once its agent was terminated — the
+/// refusal `agent-not-active … is terminated` on record — is cancelled on the
+/// next settle: the pass's skip of a refusal already on record does not hold
+/// it back.
+#[tokio::test]
+async fn a_task_refused_before_the_terminate_is_not_skipped() {
+    let fx = proposing_fixture();
+    refused_while_suspended(&fx).await;
+    fx.terminate_agent().await;
+    record_an_earlier_builds_terminated_refusal(&fx).await;
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Created);
+    assert_eq!(
+        task.last_refusal.map(|refusal| refusal.detail),
+        Some(format!("agent {AGENT} is terminated"))
+    );
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+}
+
+/// A task blocked on a dependency awaits no assignment, so no decision reads
+/// its agent; the settle pass's terminated-agent step does, and cancels it.
+#[tokio::test]
+async fn a_blocked_task_of_a_terminated_agent_ends_cancelled() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    create_upstream(&fx).await;
+    fx.apply_task_command(create_command(vec![upstream_dependency()]))
+        .await
+        .expect("the blocked task creates");
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Blocked);
+    assert!(task.assignment.is_none());
+
+    fx.terminate_agent().await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+    assert!(task.assignment.is_none(), "no run was ever assigned");
+}
+
+/// A handoff whose target is already terminated is refused by the
+/// transfer's own decision: the target is not the task's agent, so the task
+/// is not cancelled, and its source takes it back and completes it.
+#[tokio::test]
+async fn a_handoff_to_a_terminated_target_is_refused_and_the_task_goes_on_with_its_source() {
+    let fx = handoff_fixture();
+    let executor = ApplyingHandoffExecutor::over(&fx);
+    let _ = fx.dispatcher.clone().with_a2a_handoff_executor(executor);
+    fx.instantiate_agent_at(handoff_target_scope()).await;
+    fx.terminate_agent_at(handoff_target_scope()).await;
+    create_handoff_task(&fx).await;
+
+    fx.pump().await.expect("the loop converges");
+    for _round in 0..2 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+    }
+
+    let task = fx.task_snapshot().await;
+    let handoff = task.handoff.as_deref().expect("the transfer is recorded");
+    assert!(
+        matches!(&handoff.status, AgentTaskHandoffStatus::Refused { code } if code == "agent-not-active"),
+        "the transfer resolved refused: {:?}",
+        handoff.status
+    );
+    assert!(task.cancellation.is_none(), "{:?}", task.cancellation);
+    assert_eq!(task.status, AgentTaskStatus::Completed);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::ResultAccepted)
+    );
+    let source = fx.run_snapshot().await.expect("the source run exists");
+    assert_eq!(
+        source.status,
+        AgentRunStatus::Completed,
+        "the source completed the task itself"
+    );
+}
+
+/// A creation for a terminated agent is refused, and nothing is written: no
+/// task, no history.
+#[tokio::test]
+async fn create_refuses_a_terminated_assignee() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.terminate_agent().await;
+    fx.tasks.reset_writes();
+
+    let error = fx
+        .apply_task_command(create_command(Vec::new()))
+        .await
+        .expect_err("the creation is refused");
+    assert_eq!(error.code(), "agent-terminated");
+    assert!(
+        matches!(&error, AgentTaskError::AgentTerminated { agent } if agent.as_str() == AGENT),
+        "{error:?}"
+    );
+
+    assert_eq!(fx.tasks.writes(), 0, "the refusal committed nothing");
+    let state = rakka_agent::load_agent_task_state(&fx.tasks, &task_scope(), &Default::default())
+        .await
+        .expect("the state loads");
+    assert!(
+        state.is_none_or(|state| state.task().is_none()),
+        "a refused creation persists no task"
+    );
+    let page = rakka_agent::AgentTaskHistoryStore::read(
+        &fx.history,
+        &task_scope(),
+        AgentTaskHistoryCursor::start(),
+    )
+    .await
+    .expect("the history reads");
+    assert!(page.entries.is_empty(), "no history: {:?}", page.entries);
+}
+
+/// A creation committed before the terminate, replayed after it, answers
+/// its original outcome: the replay is answered before the agent is read.
+#[tokio::test]
+async fn a_create_replayed_after_the_terminate_answers_duplicate() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_task().await;
+    assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::InProgress);
+    fx.terminate_agent().await;
+
+    let reply = fx
+        .apply_task_command(create_command(Vec::new()))
+        .await
+        .expect("the replay converges");
+    assert!(
+        matches!(reply, AgentTaskEntityReply::Duplicate { .. }),
+        "{reply:?}"
+    );
+}
+
+/// A creation of a task that already exists, under a fresh operation id,
+/// still answers `task-already-created` after the terminate: the
+/// terminated-agent refusal comes after that check.
+#[tokio::test]
+async fn a_create_of_an_existing_task_after_the_terminate_answers_already_created() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_task().await;
+    fx.terminate_agent().await;
+
+    let AgentTaskEntityCommand::Create { creation, .. } = create_command(Vec::new()) else {
+        unreachable!("the command is a creation");
+    };
+    let error = fx
+        .apply_task_command(AgentTaskEntityCommand::Create {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::TaskCreation,
+                [TENANT, TASK, "2"],
+            )
+            .expect("the operation id derives"),
+            creation,
+        })
+        .await
+        .expect_err("the second creation is refused");
+    assert_eq!(error.code(), "task-already-created");
+}
+
+/// An agent that was never instantiated has no lifecycle, so it is not
+/// terminated: its task is neither refused at creation nor cancelled —
+/// blocked, where the settle pass's step reads the agent, or unblocked,
+/// where the assignment decision does. It stays assignable, and the agent's
+/// instantiation assigns it.
+#[tokio::test]
+async fn an_agent_never_instantiated_ends_nothing() {
+    let fx = proposing_fixture();
+    create_upstream(&fx).await;
+    fx.apply_task_command(create_command(vec![upstream_dependency()]))
+        .await
+        .expect("a task for an agent with no state creates");
+    for _round in 0..2 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+    }
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Blocked);
+    assert!(task.cancellation.is_none(), "{:?}", task.cancellation);
+
+    end_upstream(&fx).await;
+    for _round in 0..2 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+    }
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Created);
+    assert!(task.dependencies_satisfied);
+    assert!(task.cancellation.is_none(), "{:?}", task.cancellation);
+    assert_eq!(
+        task.last_refusal.map(|refusal| refusal.reason.code()),
+        Some("agent-not-instantiated")
+    );
+
+    fx.instantiate_agent().await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+    let task = fx.task_snapshot().await;
+    assert!(task.assignment.is_some(), "the task is assigned");
+    assert!(task.cancellation.is_none());
+}
+
+/// A suspended agent is not terminated: its unassigned task stays
+/// assignable, refused once however often it settles, and the resume
+/// assigns it.
+#[tokio::test]
+async fn a_suspended_agents_unassigned_task_stays_assignable() {
+    let fx = proposing_fixture();
+    refused_while_suspended(&fx).await;
+    for _round in 0..3 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+    }
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Created);
+    assert!(task.cancellation.is_none(), "{:?}", task.cancellation);
+    assert_eq!(
+        history_count(&fx, AgentTaskHistoryKind::AssignmentRefused).await,
+        1
+    );
+
+    resume_agent(&fx).await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+    let task = fx.task_snapshot().await;
+    assert!(task.assignment.is_some(), "the resume lets it be assigned");
+    assert!(task.cancellation.is_none());
+}
+
+/// A settle pass reads an unassigned task's agent once: the assignment
+/// decision reads it, and the terminated-agent step leaves a task that
+/// awaits assignment to that decision rather than reading the agent too.
+#[tokio::test]
+async fn a_settle_pass_reads_an_unassigned_tasks_agent_once() {
+    let fx = proposing_fixture();
+    refused_while_suspended(&fx).await;
+
+    fx.agents.reset_loads();
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+    assert_eq!(fx.agents.loads(), 1, "the pass read the agent once");
 }

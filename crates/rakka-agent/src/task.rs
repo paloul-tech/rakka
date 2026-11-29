@@ -4007,7 +4007,17 @@ impl AgentAssignmentReadiness {
         }
     }
 
+    /// Whether the agent is terminated (issue #231): no decision about it can
+    /// ever succeed. An agent that was never instantiated is not.
+    fn agent_terminated(&self) -> bool {
+        self.status == Some(AgentLifecycleStatus::Terminated)
+    }
+
     /// Why the decision must refuse this agent, when it must.
+    ///
+    /// A terminated agent is reported `AgentNotActive`. That is the code a
+    /// handoff to it, or a board claim by it, resolves refused under; a task
+    /// whose own agent it is is cancelled instead (issue #231).
     #[must_use]
     pub fn refusal(&self) -> Option<(AgentAssignmentRefusalReason, String)> {
         let Some(status) = self.status else {
@@ -6574,6 +6584,21 @@ fn task_lifecycle_agent(task: &AgentTask) -> Option<AgentId> {
         .as_ref()
         .map(|assignment| assignment.agent.clone())
         .or_else(|| task.assignee.clone())
+}
+
+/// The operation id a task's cancellation for its terminated agent is
+/// recorded under (issue #231), derived from the task alone: the settle
+/// pass's terminated-agent step and the assignment decision — whichever
+/// reaches the task — record the same request.
+fn agent_terminated_operation_id(scope: &AgentTaskScope) -> AgentTaskResult<AgentOperationId> {
+    Ok(AgentOperationId::new(
+        AgentOperationKind::Command,
+        [
+            scope.tenant().as_str(),
+            scope.task().as_str(),
+            AGENT_TERMINATED_CODE,
+        ],
+    )?)
 }
 
 /// The bounded outcome echo one applied team-claim exchange returns.
@@ -9488,12 +9513,19 @@ fn task_budget_refusal(task: &AgentTask) -> Option<(AgentAssignmentRefusalReason
 ///
 /// It mirrors [`decide_assignment`]'s order, so the settle pass can predict the
 /// decision without running it. It deliberately reports nothing when the
-/// decision would *terminate* the task: an exhausted assignment limit is a
-/// change worth a transition, not a refusal to deduplicate against.
+/// decision would *end* the task: an exhausted assignment limit, or a
+/// terminated agent (issue #231), is a change worth a transition, not a
+/// refusal to deduplicate against. The terminated agent matters because an
+/// earlier build refused it — `agent-not-active`, "agent … is terminated" — so
+/// that refusal may be on record, and reporting it would let the settle pass
+/// skip the decision that now cancels the task.
 fn pending_assignment_refusal(
     task: &AgentTask,
     readiness: &AgentAssignmentReadiness,
 ) -> Option<(AgentAssignmentRefusalReason, String)> {
+    if readiness.agent_terminated() {
+        return None;
+    }
     if let Some(refusal) = readiness.refusal() {
         return Some(refusal);
     }
@@ -9525,12 +9557,10 @@ fn assignment_refusal_is_current(
 /// command transition and again on every settle pass, and the same agent
 /// refused for the same reason is not a new fact.
 ///
-/// A terminated agent is the exception: no later decision can succeed for it,
-/// so its task is cancelled with reason `agent-terminated` rather than left
-/// assignable (issue #231). Until the decision itself requests that
-/// cancellation, the refusal is still recorded here first, and the settle
-/// pass's terminated-agent step — which reads an unassigned task's assignee —
-/// cancels the task.
+/// A terminated agent is the exception, and never reaches here: no later
+/// decision could succeed for it, so [`decide_assignment`] requests the task's
+/// cancellation with reason `agent-terminated` instead of leaving it
+/// assignable (issue #231).
 fn refuse_assignment(
     state: &mut AgentTaskState,
     readiness: &AgentAssignmentReadiness,
@@ -9576,6 +9606,12 @@ fn refuse_assignment(
 /// task's assignments instead — the terminal reports the newly terminal task
 /// owes upward, from this same compare-and-set.
 ///
+/// A terminated agent cancels the task instead of being refused (issue
+/// #231), and the decision returns what that cancellation owes. A pending
+/// handoff's target or a pending claim's claimant is not the task's own
+/// agent, so a terminated one is refused like any other, and the transfer or
+/// the claim resolves.
+///
 /// The transition is idempotent on the task's own state: a task that already has
 /// an assignment is not assignable, so a replay produces no second generation.
 fn decide_assignment(
@@ -9608,6 +9644,21 @@ fn decide_assignment(
         }
         if team_claim_pending {
             return resolve_team_claim_refusal(state, reason.code(), now);
+        }
+        if readiness.agent_terminated() {
+            // Final: no later decision could succeed, so a refusal would
+            // only repeat on every settle. The task asks for its own
+            // cancellation, under the reason and the derived operation id
+            // the settle pass's terminated-agent step uses (issue #231).
+            let operation_id = agent_terminated_operation_id(&scope)?;
+            return request_task_cancellation(
+                state,
+                &operation_id,
+                AgentTaskTerminalReason::CancellationRequested {
+                    reason: AGENT_TERMINATED_CODE.to_string(),
+                },
+                now,
+            );
         }
         return Ok(refuse_assignment(state, readiness, reason, detail, now)?
             .into_iter()
@@ -12358,8 +12409,21 @@ where
                 operation_id,
                 creation,
             } => {
+                // A terminated assignee could never be assigned, so the
+                // creation is refused rather than committed (issue #231). It
+                // is refused after the replay probe above and after the
+                // already-created check in `create_task`, so a replay and an
+                // existing task answer as they always have, and the refusal
+                // writes nothing.
+                let terminated = readiness
+                    .as_ref()
+                    .filter(|readiness| readiness.agent_terminated())
+                    .map(|readiness| readiness.agent.clone());
                 self.transition(now, readiness, records_decision, move |state| {
                     create_task(state, &operation_id, *creation, now)?;
+                    if let Some(agent) = terminated {
+                        return Err(AgentTaskError::AgentTerminated { agent });
+                    }
                     // The declared forward edges register with their
                     // upstreams in this same compare-and-set.
                     let owed = owed_dependency_registrations(state, now)?;
@@ -12771,7 +12835,9 @@ where
     /// could make the task assignable.
     ///
     /// A task that is human-owned, already assigned, or terminal can never be
-    /// assigned by this command, so its agent is not read at all.
+    /// assigned by this command, so its agent is not read at all. A
+    /// creation's read also answers whether its assignee is terminated, which
+    /// refuses the creation (issue #231).
     async fn resolve_readiness(
         &self,
         command: &AgentTaskEntityCommand,
@@ -13378,6 +13444,13 @@ where
     /// recorded but not yet marked gets its own marker first and keeps its
     /// reason.
     ///
+    /// A task that awaits assignment is left to the assignment decision later
+    /// in the same pass ([`Self::decide_assignment`]). That decision reads the
+    /// same agent, the task's assignee, and a terminated one requests the same
+    /// cancellation under the same operation id, so the pass reads the agent
+    /// once. A failed read there fails the pass, as it always has for a task
+    /// that awaits assignment.
+    ///
     /// A failed read skips the step for this pass, with a warning: the settle
     /// pass read no agent for an assigned task before this step, and an
     /// outage of the agents store must not start failing it. The next pass
@@ -13393,7 +13466,12 @@ where
         &mut self,
         now: AgentTimestampMillis,
     ) -> AgentTaskResult<()> {
-        let Some(agent) = self.state()?.task().and_then(task_lifecycle_agent) else {
+        let Some(agent) = self
+            .state()?
+            .task()
+            .filter(|task| !task.awaits_assignment())
+            .and_then(task_lifecycle_agent)
+        else {
             return Ok(());
         };
         let agent_scope = AgentScope::new(self.scope.tenant().clone(), agent.clone())?;
@@ -13416,14 +13494,7 @@ where
         if !terminated {
             return Ok(());
         }
-        let operation_id = AgentOperationId::new(
-            AgentOperationKind::Command,
-            [
-                self.scope.tenant().as_str(),
-                self.scope.task().as_str(),
-                AGENT_TERMINATED_CODE,
-            ],
-        )?;
+        let operation_id = agent_terminated_operation_id(&self.scope)?;
         let goal_before = self.goal_contract_status();
         let mut rejection = None;
         let committed = self
@@ -13750,6 +13821,11 @@ where
     /// This is the recovery path: a task whose earlier decision was refused —
     /// because its agent was suspended, or did not exist yet — is decided here
     /// when that changes, with no new command and no lost work.
+    ///
+    /// It is also where a task that awaits assignment is cancelled once its
+    /// agent is terminated (issue #231). The skip below never holds such a
+    /// task back, even under a refusal of that agent an earlier build
+    /// recorded, because [`pending_assignment_refusal`] reports none for it.
     async fn decide_assignment(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<bool> {
         let Some((assignee, definition)) = self.pending_assignment()? else {
             return Ok(false);
@@ -14190,6 +14266,12 @@ pub enum AgentTaskEntityCommand {
     /// ([specification 9.8](../../../docs/plans/rakka-agent/spec.md)); a
     /// delegating run creates a child task through the equivalent
     /// [`AgentExchangeKind::Creation`] exchange instead.
+    ///
+    /// A creation whose assignee is terminated is refused
+    /// [`AgentTaskError::AgentTerminated`] and commits nothing (issue #231).
+    /// The exchange reads no agent when it creates, so it is not refused; the
+    /// task it creates is cancelled afterwards, as any task of a terminated
+    /// agent is.
     Create {
         /// The stable operation id this command deduplicates on.
         operation_id: AgentOperationId,
@@ -15027,6 +15109,18 @@ pub enum AgentTaskError {
     },
     /// An agent-owned task was created without an assignee.
     MissingAssignee,
+    /// A creation named an assignee that is terminated (issue #231): no
+    /// assignment of it could ever be decided.
+    ///
+    /// Non-committing. It is answered after the replay probe, so a creation
+    /// committed before the terminate still answers its original outcome, and
+    /// after the already-created check, so an existing task still answers
+    /// `task-already-created`. Its code is [`AGENT_TERMINATED_CODE`], the code
+    /// the agent entity refuses a terminated agent's own commands with.
+    AgentTerminated {
+        /// The terminated assignee.
+        agent: AgentId,
+    },
     /// A human-owned creation carried a team binding: a board claim exists to
     /// name the *agent* that serves a task, so it can never resolve a
     /// human-owned one.
@@ -15253,6 +15347,7 @@ impl AgentTaskError {
             Self::AlreadyCreated { .. } => "task-already-created",
             Self::Terminal { .. } => "task-terminal",
             Self::MissingAssignee => "task-missing-assignee",
+            Self::AgentTerminated { .. } => AGENT_TERMINATED_CODE,
             Self::TeamNotAgentOwned => "task-team-not-agent-owned",
             Self::HandoffRefused { code, .. } => code,
             Self::SubmissionRefused { code, .. } => code,
@@ -15315,6 +15410,10 @@ impl Display for AgentTaskError {
             Self::MissingAssignee => {
                 write!(f, "an agent-owned task must name the agent it is created for")
             }
+            Self::AgentTerminated { agent } => write!(
+                f,
+                "agent {agent} is terminated, so no task may be created for it"
+            ),
             Self::TeamNotAgentOwned => write!(
                 f,
                 "a board-governed creation requires an agent-owned definition; a human-owned \
