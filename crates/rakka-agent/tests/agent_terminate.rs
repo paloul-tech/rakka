@@ -48,7 +48,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use common::{
-    agent_id, agent_scope, child_task_for, committed_children, continuous_goal_mode,
+    agent_id, agent_scope, child_task_for, committed_children,
+    continuous_goal_control_creation_command, continuous_goal_mode,
     continuous_goal_mode_with_epoch, create_fan_out_task, create_real_child, delegation_config,
     delegation_config_with_fan_in, delegation_tool_id, envelope_for_registry, epoch_scopes_for,
     fan_in_tool_id, fan_out_fixture, goal_id, goal_spec, goal_spec_draft,
@@ -85,17 +86,19 @@ use rakka_agent::{
     AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryCursor,
     AgentTaskHistoryKind, AgentTaskId, AgentTaskOwnership, AgentTaskScope, AgentTaskStatus,
     AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentToolRegistry,
-    AgentWakeBinding, AgentWakeDisposition, AgentWakeOutcome, AgentWorkflowCancelExecutor,
-    AgentWorkflowCancelFinding, AgentWorkflowInvocationRecord, AgentWorkflowInvocationStatus,
-    AgentWorkflowStartExecutor, AgentWorkflowStartFinding, AgentWorkflowTerminalStatus,
-    InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, ScheduleRevision,
-    AGENT_EPOCH_RESULT_PAYLOAD_TYPE, AGENT_LIFECYCLE_REFUSAL_REASON, AGENT_TERMINATED_CODE,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentWakeBinding, AgentWakeDisposition, AgentWakeLifecyclePolicy, AgentWakeOutcome,
+    AgentWakeRetirementPolicy, AgentWorkflowCancelExecutor, AgentWorkflowCancelFinding,
+    AgentWorkflowInvocationRecord, AgentWorkflowInvocationStatus, AgentWorkflowStartExecutor,
+    AgentWorkflowStartFinding, AgentWorkflowTerminalStatus, InMemoryAgentRunEffectSink,
+    InMemoryAgentTaskHistoryStore, ScheduleRevision, AGENT_EPOCH_RESULT_PAYLOAD_TYPE,
+    AGENT_LIFECYCLE_REFUSAL_REASON, AGENT_TERMINATED_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    METRIC_AGENT_GOAL_LIFECYCLE,
 };
 use rakka_agent_workflow::{
     AgentCorrelationId, AgentEphemeralCredential, AgentTimestampMillis, HumanCheckpointId,
     PrincipalRef,
 };
+use rakka_core::InMemoryMetricsRecorder;
 use rakka_persistence::DurableStateStore;
 use serde_json::json;
 
@@ -3512,4 +3515,191 @@ async fn an_agent_owned_root_ends_when_its_own_agent_is_terminated() {
     );
     let (epoch, _) = epoch_scopes_for(next.wake_id());
     assert!(stored_task(&fx, &epoch).await.is_none());
+}
+
+/// The goal-lifecycle transitions `metrics` counted, in order.
+fn lifecycle_transitions(metrics: &InMemoryMetricsRecorder) -> Vec<String> {
+    metrics
+        .snapshot()
+        .observations_named(METRIC_AGENT_GOAL_LIFECYCLE)
+        .iter()
+        .flat_map(|observation| {
+            observation
+                .attributes()
+                .iter()
+                .filter(|attribute| attribute.key() == "transition")
+                .map(|attribute| attribute.value().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A goal the cancelled result's own transition decides keeps its reason.
+/// The goal retires after one occurrence, and the result is the first
+/// transition to observe that, so it decides the goal `retired`. The
+/// requested-cancellation settle marks the root with that decision's reason
+/// before the terminated-agent step runs, and the step, finding the root
+/// marked, reads nothing.
+#[tokio::test]
+async fn a_goal_decided_by_the_cancelled_result_keeps_its_reason() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    let retires_after_one = wake_policy()
+        .with_lifecycle(AgentWakeLifecyclePolicy {
+            retirement: AgentWakeRetirementPolicy::AfterOccurrences { occurrences: 1 },
+            ..AgentWakeLifecyclePolicy::DEFAULT
+        })
+        .expect("the lifecycle policy is valid");
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(retires_after_one),
+        goal_spec_draft(goal_spec(), true),
+    ))
+    .await
+    .expect("the control task with a goal record is created");
+    fx.terminate_agent().await;
+
+    let first = wake(5);
+    let reply = fx
+        .apply_task_command(admission(&first))
+        .await
+        .expect("the wake applies");
+    assert!(admitted(&reply), "the wake admits its epoch: {reply:?}");
+    assert_eq!(
+        root_controller(&fx).await.0,
+        AgentGoalLifecycleStatus::Active,
+        "the admission itself does not retire the gate"
+    );
+    let (epoch, _) = epoch_scopes_for(first.wake_id());
+    assert_eq!(
+        task_at(&fx, &epoch).await.status,
+        AgentTaskStatus::Cancelled
+    );
+
+    fx.agents.reset_loads();
+    for _round in 0..3 {
+        fx.settle_task_at(&epoch).await.expect("the epoch settles");
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the root settles");
+    }
+
+    let root = task_at(&fx, &task_scope()).await;
+    assert_eq!(
+        root.goal_state
+            .as_deref()
+            .and_then(|goal| goal.terminal())
+            .map(|decision| decision.reason.code()),
+        Some("retired"),
+        "the cancelled result's transition decided the goal"
+    );
+    assert_eq!(
+        (root.status, root.terminal_reason.clone()),
+        (
+            AgentTaskStatus::Cancelled,
+            Some(AgentTaskTerminalReason::CancellationRequested {
+                reason: "goal-retired".to_string(),
+            })
+        ),
+        "the decision recorded first keeps its reason"
+    );
+    assert_eq!(fx.agents.loads(), 0, "the marked root read no agent");
+    assert_eq!(
+        history_count(&fx, AgentTaskHistoryKind::CancellationRequested).await,
+        1
+    );
+}
+
+/// The gate the cancelled-epoch step retires is counted on the
+/// goal-lifecycle metric, as the gate a delivered `DelegationCancel` retires
+/// is. The courier builds its entities with no recorder, so the result is
+/// handed to a root that has one.
+#[tokio::test]
+async fn the_cancelled_epoch_steps_retirement_is_counted() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+    let first = wake(5);
+    fx.apply_task_command(admission(&first))
+        .await
+        .expect("the wake applies");
+
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let mut root = AgentTaskEntityStore::new(
+        task_scope(),
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+    )
+    .with_wake_timers(fx.rewake_parker.clone())
+    .with_metrics(metrics.clone());
+    root.recover(fx.now()).await.expect("the root recovers");
+    let reply = root
+        .accept(
+            &epoch_result(&first, AgentTaskStatus::Cancelled),
+            &fx.router,
+            fx.now(),
+        )
+        .await
+        .expect("the cancelled result lands");
+    assert!(reply.result().is_accepted(), "got {:?}", reply.result());
+
+    assert_eq!(
+        root_controller(&fx).await.0,
+        AgentGoalLifecycleStatus::Retired
+    );
+    assert_eq!(
+        task_at(&fx, &task_scope()).await.status,
+        AgentTaskStatus::Cancelled
+    );
+    assert_eq!(
+        lifecycle_transitions(&metrics),
+        vec!["retired".to_string()],
+        "the retirement is counted once"
+    );
+}
+
+/// A cancelled result the root refuses reads no agent, even with the epoch
+/// agent terminated: only an accepted result is a reason to read. One sent
+/// by a task other than the epoch its wake derives is a forgery.
+#[tokio::test]
+async fn a_refused_cancelled_result_reads_no_agent() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+
+    let honest = epoch_result(&wake(5), AgentTaskStatus::Cancelled);
+    let impostor = AgentTaskScope::new(
+        tenant(),
+        AgentTaskId::new("impostor").expect("the task id is valid"),
+    )
+    .expect("the scope is valid");
+    let forged = AgentExchangeEnvelope::new(
+        honest.operation_id().clone(),
+        AgentExchangeKind::EpochResult,
+        AgentEntityAddress::Task(impostor),
+        AgentEntityAddress::Task(task_scope()),
+        honest.payload().clone(),
+        AgentCorrelationId::new(honest.operation_id().as_str()),
+        AgentTimestampMillis::new(9_000),
+    )
+    .expect("the envelope builds");
+
+    let agents = FailingLoadStore::over(fx.agents.clone());
+    let mut root = task_entity_over(&fx, &task_scope(), agents.clone());
+    root.recover(fx.now()).await.expect("the root recovers");
+    let reply = root
+        .accept(&forged, &fx.router, fx.now())
+        .await
+        .expect("the forged result is answered");
+    assert_eq!(
+        reply.result().status().rejection_code(),
+        Some("task-epoch-forged")
+    );
+    assert_eq!(agents.loads(), 0, "a refused result reads no agent");
+    let root = task_at(&fx, &task_scope()).await;
+    assert!(root.cancellation.is_none(), "{:?}", root.cancellation);
 }
