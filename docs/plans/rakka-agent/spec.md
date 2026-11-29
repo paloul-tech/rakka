@@ -228,11 +228,13 @@ does (Section 8.7). A run whose own dispatch is refused because its own agent
 is terminated winds down the same way. A wind-down MUST still be able to send
 the workflow cancels it owes, for a suspended or a terminated agent, and the
 compensations it owes for a terminated one. A `Create` command for a
-terminated assignee is refused. A continuous goal ends at its first cancelled
-epoch whose epoch agent the controller finds terminated (Section 8.2), so no
-wake after that one admits an epoch. Suspend ends nothing: a suspended agent's
-tasks stay assignable and its runs wait for the resume. The behaviour is
-described in `docs/rakka-agents.md` ("Stopping an agent").
+terminated assignee is refused. A continuous goal ends when its controller,
+accepting a cancelled epoch's result, finds the epoch agent terminated
+(Section 8.2). Wakes before that are admitted as before, and each epoch they
+admit cancels itself before it dispatches anything; from the controller's
+cancellation on, no wake admits an epoch. Suspend ends nothing: a suspended
+agent's tasks stay assignable and its runs wait for the resume. The behaviour
+is described in `docs/rakka-agents.md` ("Stopping an agent").
 
 Routine run creation flows through task assignment (Section 9.8) against the
 agent's durable definition/admission state; it MUST NOT require a synchronous
@@ -416,8 +418,9 @@ Settings MUST be divided by application timing:
 An in-flight model/tool effect uses the revision recorded in its intent.
 Ordinary settings changes MUST NOT silently mutate an already dispatched
 effect. Immediate safety changes MUST be rechecked before dispatch and MAY
-invalidate an existing approval or authorization. A suspend or a terminate
-still lets through the sends a wind-down owes (Section 6.2).
+invalidate an existing approval or authorization. A suspend still lets
+through the workflow cancels a wind-down owes, and a terminate lets through
+its compensations too (Section 6.2).
 
 External settings changes MUST enter through an authenticated application
 command exposed by `rakka-a2a` or an explicitly defined A2A extension/skill.

@@ -127,8 +127,11 @@ leaves behind is the same either way.
    agent's *current* definition and admission: an agent that is suspended, not
    admitted, or whose definition no longer covers the task is refused, and the
    task stays assignable rather than failing. A terminated agent is not
-   refused: its task is cancelled ([Stopping an agent](#stopping-an-agent)),
-   and `Create` refuses a new task for it.
+   refused for a task of its own: the task is cancelled ([Stopping an
+   agent](#stopping-an-agent)), and `Create` refuses a new task for it. A
+   pending handoff's terminated target, or a board claim's terminated
+   claimant, is still refused `agent-not-active`, and the transfer or the
+   claim resolves.
 3. **The loop.** The run persists an immutable memory context snapshot, then
    schedules a model call as a durable effect. The model adapter (Rig behind
    the `rig` feature — `RigModelAdapter` over any Rig completion model, and
@@ -710,16 +713,31 @@ at the task for an event, callback, command, or A2A-trigger occurrence, and the
 courier re-driving an owed exchange at its receiver — a restart by itself never
 does.
 
-A continuous goal whose epoch agent is terminated ends through its next
-cancelled epoch (issue #231). Wakes read no agent, so the first wake after the
-terminate still admits one epoch. That epoch's assignment decision reads its
-agent and cancels it before anything is dispatched. On accepting a result that
-reports `Cancelled`, the root reads its epoch agent, and a terminated one
-cancels the root, which retires its wake gate, so no later wake admits an
-epoch. A completed or failed epoch's result reads no agent. A crash between
-the result and that read, or a failed read, can cost one more epoch, which
-ends the same way. An agent-owned root is also ended by its own agent's
-terminate, on its settle pass, as any task is.
+A continuous goal whose epoch agent is terminated ends through a cancelled
+epoch (issue #231). Wakes read no agent, so wakes after the terminate are
+admitted as before until the root cancels itself. Each epoch they admit is
+created for the terminated agent, and its assignment decision cancels it
+before anything is dispatched. On accepting a result that reports
+`Cancelled`, the root reads its epoch agent, and a terminated one cancels the
+root, which retires its wake gate. From then on no wake admits an epoch.
+
+That result reaches the root later than the terminate, through the epoch's
+courier, so the bound is not the first wake:
+
+- **Under the default overlap policy** (`ForbidAndCoalesce`), the wakes that
+  come while an epoch is active coalesce into one pending occurrence. The
+  cancelled result's own transition releases the wake and promotes that
+  occurrence, when one is pending, before the root reads its agent. So one
+  more epoch is created, and it cancels itself the same way.
+- **Under `Parallel`,** each wake within the bound admits its own epoch.
+- **A crash or a failed read.** A crash between the result and the read puts
+  the root's cancellation off to the result's re-delivery, and a failed read
+  puts it off to the next cancelled result. Wakes until then are admitted the
+  same way.
+
+A completed or failed epoch's result reads no agent. An agent-owned root is
+also ended by its own agent's terminate, on its settle pass, as any task
+is.
 
 An operator asking what a goal or run is doing gets an **authoritative
 operational snapshot** from the durable record, with the revision it read,
@@ -823,6 +841,10 @@ runs, so each task notices on its own settle pass, a command's or a sweep's.
   `Cancelled` once its ledger closes.
   - A task that awaits assignment is cancelled by its assignment decision
     instead, which reads the same agent.
+  - A pending handoff's terminated target, or a board claim's terminated
+    claimant, is not the task's own agent. It is still refused
+    `agent-not-active`, so the task goes back to its source or the board
+    entry reopens.
   - A reason recorded first, a goal decision's or a cancel's, is kept.
   - A failed read of the agent skips the step for that pass, with a warning.
 - **Its run** winds down as a cancel does. Approvals and authorizations close,
@@ -830,9 +852,11 @@ runs, so each task notices on its own settle pass, a command's or a sweep's.
   chased with the same reason. So a child ends `agent-terminated` even when
   its own agent is active.
   - **A run whose own dispatch is refused first,** because its own agent is
-    terminated, winds down the same way instead of failing. The default
-    authority's refusal, `AgentAuthorityRefusal::agent_terminated`, carries
-    the lifecycle marker `agent-lifecycle` beside the code `agent-terminated`.
+    terminated, winds down the same way, whatever the kind. Before, most
+    kinds failed the run, and a few, such as a memory promotion or a fan-in
+    member's send, left it live. The default authority's refusal,
+    `AgentAuthorityRefusal::agent_terminated`, carries the lifecycle marker
+    `agent-lifecycle` beside the code `agent-terminated`.
   - **The run keys on the two together.** A delegation to a terminated agent
     is refused under the same code with no marker, and stays a failed
     delegation.
@@ -845,9 +869,12 @@ runs, so each task notices on its own settle pass, a command's or a sweep's.
   and continuous](#goals-finite-and-continuous)).
 
 The task's `terminal_reason` and snapshot carry `agent-terminated`. Its
-history entries and a parent's delegation report carry only the code
-`cancellation-requested`, as for every cancel. So a reader deciding whether an
-agent's work has ended reads each task's status.
+cancellation and terminal history entries, and a parent's delegation report,
+carry the reason's code, `cancellation-requested`, as for every cancel. A
+root's goal record, when this cancel decides it, is decided
+`root-task-cancelled`, and its `goal-decided` history entry says `cancelled
+root-task-cancelled`. So a reader deciding whether an agent's work has ended
+reads each task's status.
 
 ## Memory
 
