@@ -22,6 +22,13 @@
 //! whose child's creation is refused `agent-terminated` reaches the
 //! delegating run under that code with no marker, and stays a failed
 //! delegation.
+//!
+//! The wind-down's own sends pass the lifecycle check. A workflow cancel
+//! passes for a suspended or a terminated agent, so a cancelled run's child
+//! is told to stop. A compensation passes for a terminated agent; a
+//! suspended agent's waits, deferred, and the terminate releases it. The
+//! task ends whatever the compensation does, and every other kind is still
+//! refused.
 
 mod common;
 
@@ -30,32 +37,37 @@ use std::sync::Arc;
 
 use common::{
     agent_id, agent_scope, child_task_for, committed_children, create_fan_out_task,
-    create_real_child, delegation_config, delegation_tool_id, envelope_for_registry,
-    fan_out_fixture, goal_spec, goal_spec_draft, goal_spec_with_delegation, goal_spec_with_handoff,
-    goal_task_creation_command, handoff_config, handoff_target_id, handoff_target_run_scope,
-    handoff_target_scope, handoff_tool_id, run_scope, task_definition, task_scope, tenant,
-    terminate_agent_in, tool_binding_for_spec, tool_registry_for_spec, workflow_config,
-    workflow_tool_id, AgentStore, ApplyingHandoffExecutor, AuthorityFixture, FailingLoadStore,
-    Fixture, SkillNamedExecutor, TaskStore, AGENT, HANDOFF_SKILL, SKILL, SKILL_2, SPECIALIST,
-    SPECIALIST_2, TASK, TENANT, WORKFLOW_TOOL,
+    create_real_child, delegation_config, delegation_config_with_fan_in, delegation_tool_id,
+    envelope_for_registry, fan_in_tool_id, fan_out_fixture, goal_spec, goal_spec_draft,
+    goal_spec_with_delegation, goal_spec_with_handoff, goal_task_creation_command, handoff_config,
+    handoff_target_id, handoff_target_run_scope, handoff_target_scope, handoff_tool_id, run_scope,
+    task_definition, task_scope, tenant, terminate_agent_in, tool_binding_for_spec, tool_intent,
+    tool_registry_for_spec, workflow_config, workflow_tool_descriptor, workflow_tool_id,
+    AgentStore, ApplyingHandoffExecutor, AuthorityFixture, FailingLoadStore, Fixture,
+    RecordingCompensations, SkillNamedExecutor, TaskStore, AGENT, HANDOFF_SKILL, SKILL, SKILL_2,
+    SPECIALIST, SPECIALIST_2, TASK, TENANT, WORKFLOW_TOOL,
 };
 use rakka_agent::testkit::{DeterministicModelAdapter, RecordingToolExecutor, ScriptedDispatcher};
 use rakka_agent::{
-    claim_append_operation_id, AgentA2aHandoffFinding, AgentA2aHandoffSendExecutor,
-    AgentA2aSendExecutor, AgentA2aSendFinding, AgentAssignmentStatus, AgentCheckpoint,
-    AgentCheckpointDecision, AgentCheckpointKind, AgentCheckpointStatus, AgentDelegationRecord,
-    AgentDelegationStatus, AgentDependencyFailurePolicy, AgentDispatchFuture, AgentEffectPolicies,
-    AgentEffectResolution, AgentEffectSpec, AgentEntityCommand, AgentEntityStore,
-    AgentFailureReason, AgentHandoffRecord, AgentLoopPhase, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentReconciliationDecision, AgentRunEffect, AgentRunEffectKind,
-    AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand, AgentRunScope,
-    AgentRunStatus, AgentRunTerminalReason, AgentTaskContent, AgentTaskCreation,
-    AgentTaskDependencyDeclaration, AgentTaskEntityCommand, AgentTaskEntityReply,
-    AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryCursor,
-    AgentTaskHistoryKind, AgentTaskId, AgentTaskOwnership, AgentTaskScope, AgentTaskStatus,
-    AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentToolRegistry,
-    InMemoryAgentRunEffectSink, AGENT_LIFECYCLE_REFUSAL_REASON, AGENT_TERMINATED_CODE,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    child_workflow_run_id, claim_append_operation_id, AgentA2aHandoffFinding,
+    AgentA2aHandoffSendExecutor, AgentA2aSendExecutor, AgentA2aSendFinding, AgentAssignmentStatus,
+    AgentAuthorityRefusal, AgentCheckpoint, AgentCheckpointDecision, AgentCheckpointKind,
+    AgentCheckpointStatus, AgentCompensationRef, AgentDelegationRecord, AgentDelegationStatus,
+    AgentDependencyFailurePolicy, AgentDispatchAuthority, AgentDispatchDecision,
+    AgentDispatchError, AgentDispatchFuture, AgentDispatchToolExecutor, AgentEffectPolicies,
+    AgentEffectResolution, AgentEffectSpec, AgentEntityAuthority, AgentEntityCommand,
+    AgentEntityStore, AgentFailureReason, AgentHandoffRecord, AgentLifecycleStatus, AgentLoopPhase,
+    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentReconciliationDecision,
+    AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus,
+    AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentRunTerminalReason, AgentTaskContent,
+    AgentTaskCreation, AgentTaskDependencyDeclaration, AgentTaskEntityCommand,
+    AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
+    AgentTaskHistoryCursor, AgentTaskHistoryKind, AgentTaskId, AgentTaskOwnership, AgentTaskScope,
+    AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    AgentToolRegistry, AgentWorkflowCancelExecutor, AgentWorkflowCancelFinding,
+    AgentWorkflowInvocationRecord, AgentWorkflowInvocationStatus, AgentWorkflowStartExecutor,
+    AgentWorkflowStartFinding, AgentWorkflowTerminalStatus, InMemoryAgentRunEffectSink,
+    AGENT_LIFECYCLE_REFUSAL_REASON, AGENT_TERMINATED_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, HumanCheckpointId, PrincipalRef};
 use rakka_persistence::DurableStateStore;
@@ -2375,4 +2387,579 @@ async fn an_own_refusal_settles_a_gated_append_through_the_nested_cancel() {
     let closed = pipeline_checkpoints(&fx).await;
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].status, AgentCheckpointStatus::Cancelled);
+}
+
+// --- the wind-down's sends pass the lifecycle check --------------------------
+
+/// A workflow start executor whose every child starts.
+struct StartingWorkflows;
+
+impl AgentWorkflowStartExecutor for StartingWorkflows {
+    fn execute<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _intent: &'a AgentRunEffect,
+        _invocation: &'a AgentWorkflowInvocationRecord,
+        _credential: Option<&'a AgentEphemeralCredential>,
+    ) -> AgentDispatchFuture<'a, AgentWorkflowStartFinding> {
+        Box::pin(async { Ok(AgentWorkflowStartFinding::Started) })
+    }
+}
+
+/// A workflow cancel executor that counts the cancels it delivers, each of
+/// which the child's inbox accepts.
+#[derive(Clone, Default)]
+struct RecordingWorkflowCancels {
+    delivered: Arc<AtomicU64>,
+}
+
+impl RecordingWorkflowCancels {
+    /// How many cancels reached the child.
+    fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::SeqCst)
+    }
+}
+
+impl AgentWorkflowCancelExecutor for RecordingWorkflowCancels {
+    fn execute<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _intent: &'a AgentRunEffect,
+        _invocation: &'a AgentWorkflowInvocationRecord,
+        _reason: &'a str,
+        _credential: Option<&'a AgentEphemeralCredential>,
+    ) -> AgentDispatchFuture<'a, AgentWorkflowCancelFinding> {
+        self.delivered.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(AgentWorkflowCancelFinding::Requested) })
+    }
+}
+
+/// The turn that starts the refund workflow and awaits it.
+fn workflow_await_turn() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Invoking the refund workflow and awaiting it.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("invoke-1").expect("call id is valid"),
+                AgentToolId::new(WORKFLOW_TOOL).expect("the tool id is valid"),
+                json!({ "order": "o-1" }),
+            )
+            .expect("the tool call is bounded"),
+        )
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("await-1").expect("call id is valid"),
+                fan_in_tool_id(),
+                json!({}),
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
+/// A world over the production dispatcher and its real dispatch authority
+/// whose run started a workflow child that can be cancelled, and rests on
+/// it with nothing outstanding: a cancel of the run owes the child one
+/// `WorkflowCancelCall`. Cancels go to `cancels`.
+async fn resting_on_a_workflow_child(cancels: &RecordingWorkflowCancels) -> AuthorityFixture {
+    let mut envelope = envelope_for_registry(&AgentToolRegistry::new());
+    envelope.workflow_tools.insert(workflow_tool_id());
+    let fx = AuthorityFixture::over(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, workflow_await_turn())
+            .with_turn_for(2, proposing_turn()),
+        AgentToolRegistry::new(),
+        None,
+    )
+    .with_envelope(envelope)
+    .with_delegation(delegation_config_with_fan_in())
+    .with_workflow_tools(
+        rakka_agent::AgentRunWorkflowConfig::new()
+            .with_descriptor(workflow_tool_descriptor().with_cancellation_support())
+            .expect("the workflow configuration accepts the descriptor"),
+    )
+    .with_workflow_start_executor(Arc::new(StartingWorkflows))
+    .with_workflow_cancel_executor(Arc::new(cancels.clone()));
+    fx.start().await;
+    fx.pump().await;
+    let state = pipeline_run_state(&fx).await;
+    let loop_state = state.loop_state().expect("the loop exists");
+    assert_eq!(loop_state.phase(), AgentLoopPhase::AwaitingChildren);
+    assert_eq!(state.status(), Some(AgentRunStatus::Running));
+    assert!(
+        loop_state
+            .workflow_invocations()
+            .values()
+            .all(|cell| matches!(cell.status, AgentWorkflowInvocationStatus::Started { .. })),
+        "the child is started"
+    );
+    assert_eq!(cancels.delivered(), 0);
+    fx
+}
+
+/// The run's cancel of its workflow child, read from durable state.
+async fn workflow_cancel_of(fx: &AuthorityFixture) -> AgentRunEffect {
+    pipeline_run_state(fx)
+        .await
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::WorkflowCancelCall)
+        .cloned()
+        .expect("the run owes its child a cancel")
+}
+
+/// The workflow child's terminal result, relayed to the run as the host's
+/// result relay does.
+async fn the_child_reports(fx: &AuthorityFixture) {
+    let invocation = pipeline_run_state(fx)
+        .await
+        .loop_state()
+        .expect("the loop exists")
+        .workflow_invocations()
+        .keys()
+        .next()
+        .cloned()
+        .expect("the run started one child");
+    let command = AgentRunEntityCommand::record_workflow_result(
+        &tenant(),
+        invocation.clone(),
+        child_workflow_run_id(&invocation),
+        AgentWorkflowTerminalStatus::Cancelled,
+        None,
+        None,
+        Some(rakka_agent::AgentContentDigest::sha256_of_bytes(b"result")),
+    )
+    .expect("the command derives");
+    let mut run = fx.fx.run();
+    run.recover(fx.fx.now()).await.expect("the run recovers");
+    run.apply(command, &fx.fx.router, fx.fx.now())
+        .await
+        .expect("the child's result is taken");
+}
+
+/// A terminated agent's wind-down sends its workflow cancel: a cancel asks
+/// work the agent was earlier authorized to start to stop, and starts
+/// nothing. The run then waits for the child's result, and ends `Cancelled`
+/// under `agent-terminated` with its task. The cancel used to be refused
+/// `agent-terminated`, and the child was never told.
+#[tokio::test]
+async fn a_terminated_agents_workflow_cancel_dispatches() {
+    let cancels = RecordingWorkflowCancels::default();
+    let fx = resting_on_a_workflow_child(&cancels).await;
+
+    fx.fx.terminate_agent().await;
+    fx.pump().await;
+
+    assert_eq!(cancels.delivered(), 1, "the child was told to stop");
+    let cancel = workflow_cancel_of(&fx).await;
+    assert_eq!(cancel.status, AgentRunEffectStatus::Succeeded);
+    assert_eq!(cancel.last_error_code, None);
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (AgentRunStatus::Cancelling, Some(run_terminated())),
+        "the run waits for the child's own result"
+    );
+
+    the_child_reports(&fx).await;
+    for _round in 0..4 {
+        fx.settle().await;
+    }
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (AgentRunStatus::Cancelled, Some(run_terminated()))
+    );
+    let task = fx.fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+    assert_eq!(
+        fx.adapter.calls(),
+        1,
+        "no model call was made after the first"
+    );
+}
+
+/// A suspended agent's wind-down sends its workflow cancel too (the host's
+/// addendum on #231): a task cancelled while its agent is stopped finishes
+/// without a resume, and a resume would let the agent start new work. The
+/// cancel used to be deferred `agent-dispatch-suspended` on every pass,
+/// holding the run `Cancelling` until a resume.
+#[tokio::test]
+async fn a_suspended_agents_workflow_cancel_dispatches() {
+    let cancels = RecordingWorkflowCancels::default();
+    let fx = resting_on_a_workflow_child(&cancels).await;
+
+    fx.set_suspended(true, "suspend-1").await;
+    fx.fx
+        .apply_task_command(user_cancel())
+        .await
+        .expect("the cancel applies");
+    // The task's settle tells the run, which owes its child the cancel.
+    fx.settle().await;
+    fx.settle().await;
+    let pass = fx
+        .pipeline()
+        .pump_run(&run_scope())
+        .await
+        .expect("the pass runs");
+
+    assert_eq!(pass.deferred, 0, "{pass:?}");
+    assert_eq!(cancels.delivered(), 1, "the child was told to stop");
+    assert_eq!(
+        workflow_cancel_of(&fx).await.status,
+        AgentRunEffectStatus::Succeeded
+    );
+
+    the_child_reports(&fx).await;
+    for _round in 0..4 {
+        fx.settle().await;
+    }
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Cancelled);
+    let task = fx.fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "user".to_string(),
+        }),
+        "the user's cancel ended the task, not a terminate"
+    );
+    let mut agent = AgentEntityStore::new(agent_scope(), fx.fx.agents.clone());
+    agent.recover().await.expect("the agent recovers");
+    assert_eq!(
+        agent
+            .state()
+            .expect("the state reads")
+            .expect("the agent exists")
+            .status(),
+        AgentLifecycleStatus::Suspended,
+        "the task ended with the agent still suspended"
+    );
+    assert_eq!(fx.adapter.calls(), 1, "the suspended agent started nothing");
+}
+
+/// The tool route of the compensation worlds: every call is sent and no
+/// answer is read, so its outcome is unknown.
+#[derive(Clone, Default)]
+struct UnknownOutcome {
+    calls: Arc<AtomicU64>,
+}
+
+impl AgentDispatchToolExecutor for UnknownOutcome {
+    fn execute<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _intent: &'a AgentRunEffect,
+        _call: &'a AgentToolCallRequest,
+        _credential: Option<&'a AgentEphemeralCredential>,
+    ) -> AgentDispatchFuture<'a, AgentTaskContent> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Err(AgentDispatchError::outcome_unknown(
+                "scripted-outcome-unknown",
+                "the call was sent and no answer was read",
+            ))
+        })
+    }
+}
+
+/// The compensation a person schedules for the unknown call.
+const COMPENSATION: &str = "refund-charge";
+
+/// The code a failing compensation's target refuses the undo under.
+const REFUND_DECLINED: &str = "refund-declined";
+
+/// A world over the production dispatcher and its real dispatch authority
+/// whose one non-idempotent tool call was sent and never answered: the run
+/// parks for a reconciliation, and only a person's `Compensate` decision
+/// schedules a compensation. Compensations go to `compensations`.
+async fn parked_on_an_unknown_call(compensations: &RecordingCompensations) -> AuthorityFixture {
+    let tool = UnknownOutcome::default();
+    let fx = AuthorityFixture::over(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, tool_calling_turn())
+            .with_turn_for(2, proposing_turn()),
+        tool_registry_for_spec(TOOL, &AgentEffectSpec::non_idempotent()),
+        None,
+    )
+    .with_tool_executor(Arc::new(tool.clone()))
+    .with_compensation_executor(Arc::new(compensations.clone()));
+    fx.start().await;
+    fx.pump_until_tool_ticket().await;
+    let pass = fx.one_pass().await;
+    assert_eq!(pass.parked_indeterminate, 1, "{pass:?}");
+    assert_eq!(tool.calls.load(Ordering::SeqCst), 1, "the call was sent");
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::WaitingForReconciliation);
+    fx
+}
+
+/// A person decides to compensate the unknown call, through the run's open
+/// reconciliation checkpoint.
+async fn decide_to_compensate(fx: &AuthorityFixture) {
+    let checkpoint = pipeline_checkpoints(fx)
+        .await
+        .into_iter()
+        .find(|checkpoint| {
+            checkpoint.kind == AgentCheckpointKind::IndeterminateEffectReconciliation
+                && checkpoint.status.is_waiting()
+        })
+        .expect("the reconciliation waits for a person");
+    let now = fx.fx.now();
+    let mut run = fx.fx.run();
+    run.recover(now).await.expect("the run recovers");
+    run.apply(
+        AgentRunEntityCommand::ResolveCheckpoint {
+            operation_id: AgentOperationId::for_agent(
+                AgentOperationKind::CheckpointResolution,
+                &agent_scope(),
+                "compensate",
+            )
+            .expect("the decision key derives"),
+            checkpoint_id: checkpoint.checkpoint_id,
+            resolver: resolver(),
+            decision: Box::new(AgentCheckpointDecision::Reconciliation(
+                AgentReconciliationDecision::Compensate {
+                    compensation: AgentCompensationRef::new(COMPENSATION)
+                        .expect("the reference is valid"),
+                },
+            )),
+            telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+        },
+        &fx.fx.router,
+        now,
+    )
+    .await
+    .expect("the compensation decision applies");
+}
+
+/// The run's compensation, read from durable state.
+async fn compensation_of(fx: &AuthorityFixture) -> AgentRunEffect {
+    pipeline_run_state(fx)
+        .await
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::CompensationCall)
+        .cloned()
+        .expect("the run holds the compensation")
+}
+
+/// A terminated agent's compensation runs: the person who decided to undo
+/// the call gets the undo, which is part of clearing the agent's unfinished
+/// work. The run and its task end `Cancelled` under `agent-terminated`. The
+/// compensation used to be refused `agent-terminated`, so the undo the person
+/// decided on never ran.
+#[tokio::test]
+async fn a_terminated_agents_compensation_dispatches() {
+    let compensations = RecordingCompensations::default();
+    let fx = parked_on_an_unknown_call(&compensations).await;
+
+    fx.fx.terminate_agent().await;
+    for _round in 0..4 {
+        fx.settle().await;
+    }
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (
+            AgentRunStatus::WaitingForReconciliation,
+            Some(run_terminated())
+        ),
+        "the run is cancelled and still waits for the person"
+    );
+
+    decide_to_compensate(&fx).await;
+    fx.expire_lease();
+    fx.pump().await;
+
+    assert_eq!(compensations.seen(), vec![COMPENSATION], "the undo ran");
+    let compensation = compensation_of(&fx).await;
+    assert_eq!(compensation.status, AgentRunEffectStatus::Succeeded);
+    assert_eq!(compensation.last_error_code, None);
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (AgentRunStatus::Cancelled, Some(run_terminated()))
+    );
+    let task = fx.fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+}
+
+/// Studio's Remove path (#231, condition 1). A compensation scheduled while
+/// the agent is suspended waits: it is deferred, no attempt is spent, and
+/// nothing reaches the executor, as a person who stopped the agent was
+/// promised. The terminate that follows releases it, because a terminated
+/// agent has no later chance to run it: the next pass sends it, and the task
+/// ends `Cancelled` under `agent-terminated`. The terminate used to refuse it
+/// `agent-terminated` instead, and the run read `effect-compensated` though
+/// nothing was compensated.
+#[tokio::test]
+async fn a_suspended_agents_compensation_waits_and_a_terminate_releases_it() {
+    let compensations = RecordingCompensations::default();
+    let fx = parked_on_an_unknown_call(&compensations).await;
+
+    fx.set_suspended(true, "suspend-1").await;
+    decide_to_compensate(&fx).await;
+    fx.expire_lease();
+    let pass = fx.one_pass().await;
+    assert!(pass.deferred >= 1, "the compensation is deferred: {pass:?}");
+    assert_eq!(pass.invoked, 0);
+    assert_eq!(pass.failed_attempts, 0, "no attempt was spent");
+    assert!(
+        compensations.seen().is_empty(),
+        "nothing reached the executor"
+    );
+    let held = compensation_of(&fx).await;
+    assert!(held.is_outstanding(), "the compensation waits: {held:?}");
+    assert_eq!(held.attempts, 0);
+    assert!(
+        fx.fx.task_snapshot().await.cancellation.is_none(),
+        "a suspension ends nothing"
+    );
+
+    fx.fx.terminate_agent().await;
+    fx.expire_lease();
+    fx.pump().await;
+
+    assert_eq!(
+        compensations.seen(),
+        vec![COMPENSATION],
+        "the terminate released it"
+    );
+    assert_eq!(
+        compensation_of(&fx).await.status,
+        AgentRunEffectStatus::Succeeded
+    );
+    // The run was winding down on the person's decision before the
+    // terminate, so it keeps that decision's reason, as a run cancelled
+    // first for another reason does. The task carries `agent-terminated`.
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (
+            run.status,
+            run.terminal_reason
+                .as_ref()
+                .map(AgentRunTerminalReason::code)
+        ),
+        (AgentRunStatus::Failed, Some("effect-compensated"))
+    );
+    let task = fx.fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+}
+
+/// Studio's condition 2 on #231: every task ends, whatever its compensation
+/// does. A compensation released by the terminate whose target refuses the
+/// undo fails, its record keeps the target's code, and the task still ends
+/// `Cancelled` under `agent-terminated`.
+#[tokio::test]
+async fn a_failed_compensation_still_ends_the_task_cancelled() {
+    let compensations = RecordingCompensations::failing(REFUND_DECLINED);
+    let fx = parked_on_an_unknown_call(&compensations).await;
+
+    fx.set_suspended(true, "suspend-1").await;
+    decide_to_compensate(&fx).await;
+    fx.fx.terminate_agent().await;
+    fx.expire_lease();
+    fx.pump().await;
+
+    assert_eq!(
+        compensations.seen(),
+        vec![COMPENSATION],
+        "the undo was attempted"
+    );
+    let compensation = compensation_of(&fx).await;
+    assert!(
+        !compensation.is_outstanding() && compensation.status != AgentRunEffectStatus::Succeeded,
+        "the compensation failed: {compensation:?}"
+    );
+    assert_eq!(
+        (
+            compensation.last_error_code.as_deref(),
+            compensation.last_error_reason
+        ),
+        (
+            Some("dispatch-collaborator-failed"),
+            Some(AgentFailureReason::definitive(REFUND_DECLINED))
+        ),
+        "the record says the target refused, not the lifecycle"
+    );
+    // The run was winding down on the person's decision before the
+    // terminate, so it keeps that decision's reason, as a run cancelled
+    // first for another reason does. The task carries `agent-terminated`.
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (
+            run.status,
+            run.terminal_reason
+                .as_ref()
+                .map(AgentRunTerminalReason::code)
+        ),
+        (AgentRunStatus::Failed, Some("effect-compensated"))
+    );
+    let task = fx.fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(task.terminal_reason, Some(terminated()));
+    assert_eq!(task.outstanding_escrow, 0, "the ledger closed");
+}
+
+/// Only the wind-down's workflow cancels and compensations pass the
+/// lifecycle check. After a terminated agent's run has wound down, its own
+/// dispatch authority still refuses a model call and a tool call
+/// `agent-terminated`, with the lifecycle marker, as before.
+#[tokio::test]
+async fn a_terminated_agents_model_and_tool_calls_are_still_refused() {
+    let fx = AuthorityFixture::over(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, tool_calling_turn())
+            .with_turn_for(2, proposing_turn()),
+        tool_registry_for_spec(TOOL, &AgentEffectSpec::non_idempotent()),
+        None,
+    );
+    fx.start().await;
+    fx.settle().await;
+    let model = pipeline_run_state(&fx)
+        .await
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::ModelCall)
+        .cloned()
+        .expect("the run holds its model call");
+
+    fx.fx.terminate_agent().await;
+    fx.pump().await;
+    let run = fx.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (AgentRunStatus::Cancelled, Some(run_terminated())),
+        "the run wound down"
+    );
+    assert_eq!(fx.adapter.calls(), 0);
+    assert_eq!(fx.tools.invocation_count(TOOL), 0);
+
+    let gate = AgentEntityAuthority::new(fx.fx.agents.clone(), fx.authority.clone());
+    let state = pipeline_run_state(&fx).await;
+    for intent in [model, tool_intent(TOOL)] {
+        let decision = gate
+            .authorize(&run_scope(), &state, &intent, 1, fx.fx.now())
+            .await
+            .expect("the authority answers");
+        let AgentDispatchDecision::Refused(refusal) = decision else {
+            panic!("a {:?} of a terminated agent was granted", intent.kind());
+        };
+        assert_eq!(
+            refusal,
+            AgentAuthorityRefusal::agent_terminated(refusal.message.clone()),
+            "a {:?} is refused as before",
+            intent.kind()
+        );
+    }
 }

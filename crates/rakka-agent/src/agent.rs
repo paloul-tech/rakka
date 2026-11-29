@@ -37,7 +37,9 @@
 //! *immediate safety* control in the sense of
 //! [specification 7.2](../../../docs/plans/rakka-agent/spec.md): slice 1.8
 //! rechecks [`AgentEntityState::is_dispatch_permitted`] before every dispatch,
-//! alongside the immediate-safety settings of the current revision.
+//! alongside the immediate-safety settings of the current revision. A stopped
+//! agent still sends what a wind-down owes: a workflow cancel, suspended or
+//! terminated, and a compensation once terminated (issue #231).
 //!
 //! Because suspension is a safety control, lifecycle transitions are fenced on
 //! a monotonic lifecycle revision, exactly as settings updates are fenced on
@@ -117,7 +119,8 @@ pub enum AgentLifecycleStatus {
     /// The agent may accept work and dispatch effects.
     Active,
     /// The agent stays addressable and recoverable, but no further effect may be
-    /// dispatched until it is resumed.
+    /// dispatched until it is resumed, except a workflow cancel, which asks
+    /// work the agent already started to stop (issue #231).
     Suspended,
     /// The agent is permanently retired. No further transition is accepted.
     Terminated,
@@ -134,7 +137,12 @@ impl AgentLifecycleStatus {
         }
     }
 
-    /// Whether the status permits dispatching further effects.
+    /// Whether the status permits dispatching further effects of every kind.
+    ///
+    /// A status that does not still lets through the two kinds a wind-down
+    /// sends: a workflow cancel for a suspended or a terminated agent, and a
+    /// compensation for a terminated one
+    /// ([`crate::tools::AgentToolAuthority::authorize`], issue #231).
     #[must_use]
     pub const fn permits_dispatch(self) -> bool {
         matches!(self, Self::Active)
@@ -377,12 +385,14 @@ impl AgentEntityState {
         &self.applied_operations
     }
 
-    /// Whether the agent's durable state currently permits dispatching effects.
+    /// Whether the agent's durable state currently permits dispatching effects
+    /// of every kind.
     ///
     /// This is the entity's half of the immediate-safety recheck slice 1.8 runs
     /// before every dispatch. It is deliberately a pure function of durable
     /// state, so a dispatcher can evaluate it from a store read without waking
-    /// the entity.
+    /// the entity. A state that does not still lets through the two kinds a
+    /// wind-down sends ([`AgentLifecycleStatus::permits_dispatch`]).
     #[must_use]
     pub const fn is_dispatch_permitted(&self) -> bool {
         self.status.permits_dispatch()
@@ -521,7 +531,8 @@ pub enum AgentEntityCommand {
         /// Who retracted it, when, and under which audit reference.
         provenance: Box<AgentRevisionProvenance>,
     },
-    /// Suspend the agent. No further effect may be dispatched until it resumes.
+    /// Suspend the agent. No further effect may be dispatched until it
+    /// resumes, except a workflow cancel (issue #231).
     Suspend {
         /// Stable operation id this command deduplicates on.
         operation_id: AgentOperationId,

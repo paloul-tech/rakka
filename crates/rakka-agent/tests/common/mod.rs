@@ -2931,6 +2931,12 @@ pub struct AuthorityFixture {
     /// The executor the pipeline hands scheduled compensations to, when a
     /// test wires one — see [`AuthorityFixture::with_compensation_executor`].
     pub compensation_executor: Option<Arc<dyn rakka_agent::AgentCompensationExecutor>>,
+    /// The executor the pipeline hands workflow starts to, when a test wires
+    /// one — see [`AuthorityFixture::with_workflow_start_executor`].
+    pub workflow_start_executor: Option<Arc<dyn rakka_agent::AgentWorkflowStartExecutor>>,
+    /// The executor the pipeline hands workflow cancels to, when a test wires
+    /// one — see [`AuthorityFixture::with_workflow_cancel_executor`].
+    pub workflow_cancel_executor: Option<Arc<dyn rakka_agent::AgentWorkflowCancelExecutor>>,
 }
 
 impl AuthorityFixture {
@@ -2985,6 +2991,8 @@ impl AuthorityFixture {
             dispatch_segments: None,
             reconciler: None,
             compensation_executor: None,
+            workflow_start_executor: None,
+            workflow_cancel_executor: None,
         }
     }
 
@@ -3166,6 +3174,24 @@ impl AuthorityFixture {
         self
     }
 
+    /// Hands the pipeline's workflow starts to `executor`.
+    pub fn with_workflow_start_executor(
+        mut self,
+        executor: Arc<dyn rakka_agent::AgentWorkflowStartExecutor>,
+    ) -> Self {
+        self.workflow_start_executor = Some(executor);
+        self
+    }
+
+    /// Hands the pipeline's workflow cancels to `executor`.
+    pub fn with_workflow_cancel_executor(
+        mut self,
+        executor: Arc<dyn rakka_agent::AgentWorkflowCancelExecutor>,
+    ) -> Self {
+        self.workflow_cancel_executor = Some(executor);
+        self
+    }
+
     pub fn with_dispatch_segments(mut self, sink: Arc<dyn rakka_agent::AgentSegmentSink>) -> Self {
         self.dispatch_segments = Some(sink);
         self
@@ -3319,6 +3345,12 @@ impl AuthorityFixture {
         }
         if let Some(executor) = &self.compensation_executor {
             pipeline = pipeline.with_compensation_executor(executor.clone());
+        }
+        if let Some(executor) = &self.workflow_start_executor {
+            pipeline = pipeline.with_workflow_start_executor(executor.clone());
+        }
+        if let Some(executor) = &self.workflow_cancel_executor {
+            pipeline = pipeline.with_workflow_cancel_executor(executor.clone());
         }
         pipeline
     }
@@ -3817,13 +3849,24 @@ impl rakka_agent_workflow::AgentArtifactStore for SharedArtifactStore {
 }
 
 /// A compensation executor that records every reference it is handed and
-/// answers each with a small inline receipt.
+/// answers each with a small inline receipt, or, built with
+/// [`RecordingCompensations::failing`], fails each one definitively.
 #[derive(Clone, Default)]
 pub struct RecordingCompensations {
     seen: Arc<std::sync::Mutex<Vec<String>>>,
+    failure: Option<&'static str>,
 }
 
 impl RecordingCompensations {
+    /// An executor that records every reference it is handed, then fails it
+    /// definitively under `code`, as a target that refuses the undo does.
+    pub fn failing(code: &'static str) -> Self {
+        Self {
+            failure: Some(code),
+            ..Self::default()
+        }
+    }
+
     /// Every compensation reference executed, in order.
     pub fn seen(&self) -> Vec<String> {
         self.seen
@@ -3845,7 +3888,14 @@ impl rakka_agent::AgentCompensationExecutor for RecordingCompensations {
             .lock()
             .expect("the compensation log should not be poisoned")
             .push(compensation.as_str().to_string());
-        Box::pin(async {
+        let failure = self.failure;
+        Box::pin(async move {
+            if let Some(code) = failure {
+                return Err(rakka_agent::AgentDispatchError::definitive(
+                    code,
+                    "the compensation's target refused the undo",
+                ));
+            }
             Ok(
                 AgentTaskContent::inline(serde_json::json!({ "compensated": true }))
                     .expect("the receipt is inline-bounded"),

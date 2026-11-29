@@ -1115,6 +1115,56 @@ pub struct AgentGrantedDispatch {
     pub checkpoint: Option<Box<crate::checkpoints::AgentCheckpointGrant>>,
 }
 
+/// The lifecycle preamble's refusal of one request, or `None` when the agent's
+/// lifecycle status lets it through (issue #231).
+///
+/// An active agent's requests all pass. A stopped agent's are refused, except
+/// the two kinds a wind-down sends:
+///
+/// - **A workflow cancel** passes for a suspended agent and for a terminated
+///   one, whether a wind-down or a fan-in's straggler chase committed it. It
+///   asks work the agent was earlier authorized to start to stop, and
+///   exercises no new capability against the world. Refused, it held a
+///   cancelled run `Cancelling` on a child nothing told to stop: until a
+///   resume, which also let the agent start new work, or, for a terminated
+///   agent, for as long as the child ran.
+/// - **A compensation** passes for a terminated agent, which has no later
+///   chance to run it: the undo is part of clearing the work the agent
+///   leaves. A suspended agent's is refused as transient, as everything else
+///   is, so the dispatcher defers it until the agent resumes or is
+///   terminated. A compensation acts on the world, and a person who stopped
+///   the agent was promised nothing would until it resumes.
+///
+/// Every other request is refused: a terminated agent's definitively, with
+/// the lifecycle marker ([`AgentAuthorityRefusal::agent_terminated`]), and a
+/// suspended one's as transient (`agent-dispatch-suspended`), which the
+/// dispatcher defers without spending an attempt.
+fn lifecycle_refusal(
+    status: AgentLifecycleStatus,
+    request: &AgentRunEffectRequest,
+) -> Option<AgentAuthorityRefusal> {
+    if status.permits_dispatch() {
+        return None;
+    }
+    let cancel = matches!(request, AgentRunEffectRequest::WorkflowCancel { .. });
+    let compensation = matches!(request, AgentRunEffectRequest::Compensation { .. });
+    if status.is_terminal() {
+        return (!(cancel || compensation)).then(|| {
+            AgentAuthorityRefusal::agent_terminated(
+                "the agent is terminated; it dispatches nothing but workflow cancels and \
+                 compensations",
+            )
+        });
+    }
+    (!cancel).then(|| {
+        AgentAuthorityRefusal::transient(
+            "agent-dispatch-suspended",
+            "the agent is suspended; nothing but a workflow cancel may be dispatched until it \
+             resumes",
+        )
+    })
+}
+
 /// The reason code that marks a dispatch refusal as the dispatch authority's
 /// own lifecycle decision: the run's own agent is terminated
 /// ([`AgentAuthorityRefusal::agent_terminated`], issue #231).
@@ -1901,6 +1951,15 @@ impl AgentToolAuthority {
     /// ([specification 7.2](../../../docs/plans/rakka-agent/spec.md)), and the
     /// setup/settings envelope of slice 1.2 is enforced where it finally
     /// matters ([specification 7.3](../../../docs/plans/rakka-agent/spec.md)).
+    ///
+    /// A stopped agent's lifecycle refuses every request but the two a
+    /// wind-down sends (issue #231). A workflow cancel passes for a suspended
+    /// or a terminated agent, and a compensation for a terminated one; a
+    /// suspended agent's compensation is refused as transient, so it waits
+    /// for a resume or a terminate. A terminated agent's refusal is
+    /// [`AgentAuthorityRefusal::agent_terminated`]. Every check after the
+    /// lifecycle one applies to the two that pass, as to any request.
+    ///
     /// `attempt` is the 1-based attempt number the dispatch pipeline is about
     /// to make: a checkpoint grant's allowed use count is enforced against it,
     /// so a spent grant does not cover a retry
@@ -1916,20 +1975,13 @@ impl AgentToolAuthority {
         attempt: u32,
         now: AgentTimestampMillis,
     ) -> Result<AgentGrantedDispatch, AgentAuthorityRefusal> {
-        // Immediate safety first: a terminated agent never dispatches again,
-        // and a suspended one dispatches nothing until resumed. The
-        // terminated agent's refusal carries the lifecycle marker its run
-        // winds down on (issue #231).
-        if context.status.is_terminal() {
-            return Err(AgentAuthorityRefusal::agent_terminated(
-                "the agent is terminated and dispatches nothing",
-            ));
-        }
-        if !context.status.permits_dispatch() {
-            return Err(AgentAuthorityRefusal::transient(
-                "agent-dispatch-suspended",
-                "the agent is suspended; no further effect may be dispatched until it resumes",
-            ));
+        // Immediate safety first: a stopped agent dispatches nothing but the
+        // workflow cancels and, once terminated, the compensations a
+        // wind-down sends (`lifecycle_refusal`, issue #231). The terminated
+        // agent's refusal carries the lifecycle marker its run winds down
+        // on. Every check below still applies to the two that pass.
+        if let Some(refusal) = lifecycle_refusal(context.status, &intent.request) {
+            return Err(refusal);
         }
 
         // The third immediate-safety settings field: a guardrail-policy
@@ -2626,6 +2678,15 @@ impl AgentToolAuthority {
     /// credential binding and execution-policy routing are still checked
     /// against the current envelopes and settings, so an immediate revocation
     /// fences it exactly like any other dispatch.
+    ///
+    /// The lifecycle check lets a terminated agent's compensation through
+    /// (issue #231): the undo is part of clearing the work a terminated agent
+    /// leaves, and it has no later chance to run. A suspended agent's is
+    /// refused there as transient, as any dispatch is, so the dispatcher
+    /// defers it, spending nothing, until the agent resumes or is terminated:
+    /// terminating a suspended agent releases the compensations its
+    /// suspension held. The guardrail-policy selection and the argument
+    /// digest are checked before this arm, as for any dispatch.
     fn authorize_compensation(
         &self,
         context: &AgentAuthorityContext<'_>,
@@ -2911,9 +2972,14 @@ impl AgentToolAuthority {
     /// new capability against the world — it asks earlier-authorized work to
     /// stop — so the envelope door is deliberately absent, and dropping the
     /// workflow tool from the definition or setup mid-flight cannot strand a
-    /// winding-down parent on a request it may no longer send. The
-    /// immediate-safety layer every attempt passes — lifecycle, guardrail
-    /// policy, credential class, execution policy — still applies.
+    /// winding-down parent on a request it may no longer send. For the same
+    /// reason the lifecycle check lets it through for a stopped agent,
+    /// suspended or terminated (issue #231): refused, it held a cancelled run
+    /// `Cancelling` on a child nothing told to stop, until a resume that also
+    /// let the agent start new work, or, for a terminated agent, for as long
+    /// as the child ran. The rest of the
+    /// immediate-safety layer every attempt passes — guardrail policy,
+    /// argument digest, credential class, execution policy — still applies.
     #[allow(clippy::too_many_arguments)]
     fn authorize_workflow_cancel(
         &self,
