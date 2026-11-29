@@ -139,10 +139,12 @@ impl AgentLifecycleStatus {
 
     /// Whether the status permits dispatching further effects of every kind.
     ///
-    /// A status that does not still lets through the two kinds a wind-down
-    /// sends: a workflow cancel for a suspended or a terminated agent, and a
-    /// compensation for a terminated one
-    /// ([`crate::tools::AgentToolAuthority::authorize`], issue #231).
+    /// When it does not, the default dispatch authority
+    /// ([`crate::tools::AgentToolAuthority::authorize`]) still passes the two
+    /// kinds a wind-down sends: a workflow cancel for a suspended or a
+    /// terminated agent, and a compensation for a terminated one (issue
+    /// #231). A custom [`crate::dispatch::AgentDispatchAuthority`] decides for
+    /// itself what a stopped agent may send.
     #[must_use]
     pub const fn permits_dispatch(self) -> bool {
         matches!(self, Self::Active)
@@ -391,8 +393,9 @@ impl AgentEntityState {
     /// This is the entity's half of the immediate-safety recheck slice 1.8 runs
     /// before every dispatch. It is deliberately a pure function of durable
     /// state, so a dispatcher can evaluate it from a store read without waking
-    /// the entity. A state that does not still lets through the two kinds a
-    /// wind-down sends ([`AgentLifecycleStatus::permits_dispatch`]).
+    /// the entity. When it answers `false`, the default dispatch authority
+    /// still passes the two kinds a wind-down sends, and a custom authority
+    /// decides for itself ([`AgentLifecycleStatus::permits_dispatch`]).
     #[must_use]
     pub const fn is_dispatch_permitted(&self) -> bool {
         self.status.permits_dispatch()

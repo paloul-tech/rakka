@@ -1139,30 +1139,31 @@ pub struct AgentGrantedDispatch {
 /// the lifecycle marker ([`AgentAuthorityRefusal::agent_terminated`]), and a
 /// suspended one's as transient (`agent-dispatch-suspended`), which the
 /// dispatcher defers without spending an attempt.
+///
+/// The match on the status names every status, so a new one decides its own
+/// exemptions where it is added.
 fn lifecycle_refusal(
     status: AgentLifecycleStatus,
     request: &AgentRunEffectRequest,
 ) -> Option<AgentAuthorityRefusal> {
-    if status.permits_dispatch() {
-        return None;
-    }
     let cancel = matches!(request, AgentRunEffectRequest::WorkflowCancel { .. });
     let compensation = matches!(request, AgentRunEffectRequest::Compensation { .. });
-    if status.is_terminal() {
-        return (!(cancel || compensation)).then(|| {
+    match status {
+        AgentLifecycleStatus::Active => None,
+        AgentLifecycleStatus::Suspended => (!cancel).then(|| {
+            AgentAuthorityRefusal::transient(
+                "agent-dispatch-suspended",
+                "the agent is suspended; nothing but a workflow cancel may be dispatched until \
+                 it resumes",
+            )
+        }),
+        AgentLifecycleStatus::Terminated => (!(cancel || compensation)).then(|| {
             AgentAuthorityRefusal::agent_terminated(
                 "the agent is terminated; it dispatches nothing but workflow cancels and \
                  compensations",
             )
-        });
+        }),
     }
-    (!cancel).then(|| {
-        AgentAuthorityRefusal::transient(
-            "agent-dispatch-suspended",
-            "the agent is suspended; nothing but a workflow cancel may be dispatched until it \
-             resumes",
-        )
-    })
 }
 
 /// The reason code that marks a dispatch refusal as the dispatch authority's
@@ -1179,9 +1180,12 @@ pub const AGENT_LIFECYCLE_REFUSAL_REASON: &str = "agent-lifecycle";
 ///
 /// `retryable` distinguishes a condition that may clear (a suspension) from a
 /// decision that will not (an undeclared tool, a revocation, a digest
-/// mismatch): the dispatch layer burns an attempt for the former and settles
-/// the effect as failed for the latter. Either way the call stays
-/// undispatchable now, which is what
+/// mismatch). The dispatch layer defers the former without spending an
+/// attempt: only the ticket's fleet entry is rescheduled, so the ticket is
+/// claimed again once the condition may have cleared. It settles the effect
+/// as failed for the latter, or parks it `Indeterminate` when an earlier
+/// attempt of the generation may have reached the target. Either way the
+/// call stays undispatchable now, which is what
 /// [specification 18](../../../docs/plans/rakka-agent/spec.md) scenario 54
 /// requires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -4934,6 +4938,92 @@ mod tests {
 
         let suspended = refusal_for(AgentLifecycleStatus::Suspended);
         assert_eq!(suspended.reason, None, "a suspension carries no marker");
+    }
+
+    /// The lifecycle check over every request kind and every status (issue
+    /// #231). An active agent's requests all pass. A suspended agent's pass
+    /// only for a workflow cancel, and the rest are refused as transient,
+    /// `agent-dispatch-suspended`. A terminated agent's pass only for a
+    /// workflow cancel and a compensation, and the rest are refused
+    /// `agent-terminated` with the lifecycle marker. A widened or narrowed
+    /// exemption fails here, whichever kind it moves.
+    #[test]
+    fn the_lifecycle_check_passes_only_a_wind_downs_sends() {
+        // Written out per kind, not derived from the check, and naming every
+        // variant, so a new kind decides here what a stopped agent may send.
+        // The two flags are: passes while suspended, passes once terminated.
+        let expected = |request: &AgentRunEffectRequest| match request {
+            AgentRunEffectRequest::Model { .. } => ("model", false, false),
+            AgentRunEffectRequest::Tool { .. } => ("tool", false, false),
+            AgentRunEffectRequest::Compensation { .. } => ("compensation", false, true),
+            AgentRunEffectRequest::MemoryPromotion { .. } => ("memory-promotion", false, false),
+            AgentRunEffectRequest::Evaluation { .. } => ("evaluation", false, false),
+            AgentRunEffectRequest::A2aSend { .. } => ("a2a-send", false, false),
+            AgentRunEffectRequest::A2aHandoff { .. } => ("a2a-handoff", false, false),
+            AgentRunEffectRequest::WorkflowStart { .. } => ("workflow-start", false, false),
+            AgentRunEffectRequest::WorkflowCancel { .. } => ("workflow-cancel", true, true),
+            AgentRunEffectRequest::ClaimAppend { .. } => ("claim-append", false, false),
+        };
+        let requests: Vec<AgentRunEffectRequest> = crate::effect::tests::guard_fixtures()
+            .into_iter()
+            .map(|(effect, _)| effect.request)
+            .collect();
+        let covered: BTreeSet<&str> = requests.iter().map(|request| expected(request).0).collect();
+        assert_eq!(covered.len(), 10, "one request of every kind: {covered:?}");
+
+        // The match on the status names every status too, so a new one must
+        // say here what it lets through.
+        let statuses = [
+            AgentLifecycleStatus::Active,
+            AgentLifecycleStatus::Suspended,
+            AgentLifecycleStatus::Terminated,
+        ];
+        for request in &requests {
+            let (kind, passes_suspended, passes_terminated) = expected(request);
+            for status in statuses {
+                let refusal = lifecycle_refusal(status, request);
+                match status {
+                    AgentLifecycleStatus::Active => {
+                        assert_eq!(refusal, None, "an active agent's {kind} passes");
+                    }
+                    AgentLifecycleStatus::Suspended if passes_suspended => {
+                        assert_eq!(refusal, None, "a suspended agent's {kind} passes");
+                    }
+                    AgentLifecycleStatus::Suspended => {
+                        let refusal = refusal
+                            .unwrap_or_else(|| panic!("a suspended agent's {kind} is refused"));
+                        assert_eq!(
+                            refusal,
+                            AgentAuthorityRefusal::transient(
+                                "agent-dispatch-suspended",
+                                refusal.message.clone()
+                            ),
+                            "a suspended agent's {kind} is refused as transient, with no marker"
+                        );
+                    }
+                    AgentLifecycleStatus::Terminated if passes_terminated => {
+                        assert_eq!(refusal, None, "a terminated agent's {kind} passes");
+                    }
+                    AgentLifecycleStatus::Terminated => {
+                        let refusal = refusal
+                            .unwrap_or_else(|| panic!("a terminated agent's {kind} is refused"));
+                        assert_eq!(
+                            refusal,
+                            AgentAuthorityRefusal::agent_terminated(refusal.message.clone()),
+                            "a terminated agent's {kind} is refused definitively"
+                        );
+                        assert_eq!(
+                            refusal
+                                .reason
+                                .as_ref()
+                                .map(crate::failure::AgentFailureReason::code),
+                            Some(AGENT_LIFECYCLE_REFUSAL_REASON),
+                            "a terminated agent's {kind} refusal carries the lifecycle marker"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

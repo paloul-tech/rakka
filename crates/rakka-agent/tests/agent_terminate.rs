@@ -27,8 +27,12 @@
 //! passes for a suspended or a terminated agent, so a cancelled run's child
 //! is told to stop. A compensation passes for a terminated agent; a
 //! suspended agent's waits, deferred, and the terminate releases it. The
-//! task ends whatever the compensation does, and every other kind is still
-//! refused.
+//! task ends whatever the compensation does. That every other kind is still
+//! refused, for a suspended and for a terminated agent, is held over every
+//! request kind by the unit test
+//! `tools::tests::the_lifecycle_check_passes_only_a_wind_downs_sends`; the
+//! test here checks a model call and a tool call through the production
+//! gate.
 
 mod common;
 
@@ -2855,9 +2859,11 @@ async fn a_suspended_agents_compensation_waits_and_a_terminate_releases_it() {
 }
 
 /// Studio's condition 2 on #231: every task ends, whatever its compensation
-/// does. A compensation released by the terminate whose target refuses the
-/// undo fails, its record keeps the target's code, and the task still ends
-/// `Cancelled` under `agent-terminated`.
+/// does. A compensation scheduled while the agent is suspended is
+/// dispatched after the terminate, with no pass between the two. Its target
+/// refuses the undo, so it fails, and its record keeps the target's code as
+/// the failure's reason. The task still ends `Cancelled` under
+/// `agent-terminated`.
 #[tokio::test]
 async fn a_failed_compensation_still_ends_the_task_cancelled() {
     let compensations = RecordingCompensations::failing(REFUND_DECLINED);
@@ -2909,10 +2915,11 @@ async fn a_failed_compensation_still_ends_the_task_cancelled() {
     assert_eq!(task.outstanding_escrow, 0, "the ledger closed");
 }
 
-/// Only the wind-down's workflow cancels and compensations pass the
-/// lifecycle check. After a terminated agent's run has wound down, its own
-/// dispatch authority still refuses a model call and a tool call
-/// `agent-terminated`, with the lifecycle marker, as before.
+/// After a terminated agent's run has wound down, its own dispatch authority,
+/// the production gate, still refuses a model call and a tool call
+/// `agent-terminated`, with the lifecycle marker, as before. Every other
+/// request kind, against every status, is held by the unit test
+/// `tools::tests::the_lifecycle_check_passes_only_a_wind_downs_sends`.
 #[tokio::test]
 async fn a_terminated_agents_model_and_tool_calls_are_still_refused() {
     let fx = AuthorityFixture::over(
