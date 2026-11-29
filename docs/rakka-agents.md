@@ -65,7 +65,9 @@ materialized on its shard owner from the store alone:
   budgets, coordination capabilities), setup and settings revisions that may
   only *narrow* the definition's authority, a lifecycle status (`Active`,
   `Suspended`, terminated), and the autonomy admission decision without which
-  it does no unattended work.
+  it does no unattended work. Terminating an agent ends its open work, and
+  suspending one stops it until a resume ([Stopping an
+  agent](#stopping-an-agent)).
 - **Task** — a typed unit of work with a versioned task definition and result
   rules, dependency edges, an assignment with a generation, and the goal
   contract when it is a root. A task is either agent-owned or human-owned; it
@@ -102,10 +104,12 @@ a courier re-drive, and only its result comes back as an exchange. A delegation
 send's exhaustion becomes a fan-in disposition, and a handoff send the task
 definitively refused fails its call while the run survives, as does one whose
 only attempt provably sent nothing (a definitive refusal, or a credential that
-could not be resolved). Any other handoff send that exhausts its budget without
-an answer parks the run behind a reconciliation checkpoint until the task's
-handoff result settles it or a decision does. An exchange is
-a journal entry on the sender, re-driven by a courier
+could not be resolved). A send the run's own dispatch authority refused because
+the run's own agent is terminated is the exception: the run winds down as a
+cancel ([Stopping an agent](#stopping-an-agent)). Any other handoff send that
+exhausts its budget without an answer parks the run behind a reconciliation
+checkpoint until the task's handoff result settles it or a decision does. An
+exchange is a journal entry on the sender, re-driven by a courier
 until the receiver answers from its own record; acceptance makes local
 progress only and never drives an owed exchange of its own, which is what
 keeps the choreography acyclic. The
@@ -122,7 +126,9 @@ leaves behind is the same either way.
 2. **Assignment.** The task's settle pass decides an assignment against the
    agent's *current* definition and admission: an agent that is suspended, not
    admitted, or whose definition no longer covers the task is refused, and the
-   task stays assignable rather than failing.
+   task stays assignable rather than failing. A terminated agent is not
+   refused: its task is cancelled ([Stopping an agent](#stopping-an-agent)),
+   and `Create` refuses a new task for it.
 3. **The loop.** The run persists an immutable memory context snapshot, then
    schedules a model call as a durable effect. The model adapter (Rig behind
    the `rig` feature — `RigModelAdapter` over any Rig completion model, and
@@ -206,7 +212,8 @@ leaves behind is the same either way.
    slower than the lease is asked once by each claim, and the call waits.
    After a failed attempt the dispatch authority is asked before
    the reconciler, unless the wind-down fence applies to the call or no
-   reconciler is wired, and a retry it defers (a suspended agent, say) asks
+   reconciler is wired, and a retry it defers (a suspended agent, say, for
+   any call but a workflow cancel) asks
    the reconciler nothing and spends none of the budget. So while it is
    deferred, a finding that would need no attempt, such as "executed",
    waits too. A claim told "not executed" about a failed attempt reads the
@@ -703,6 +710,17 @@ at the task for an event, callback, command, or A2A-trigger occurrence, and the
 courier re-driving an owed exchange at its receiver — a restart by itself never
 does.
 
+A continuous goal whose epoch agent is terminated ends through its next
+cancelled epoch (issue #231). Wakes read no agent, so the first wake after the
+terminate still admits one epoch. That epoch's assignment decision reads its
+agent and cancels it before anything is dispatched. On accepting a result that
+reports `Cancelled`, the root reads its epoch agent, and a terminated one
+cancels the root, which retires its wake gate, so no later wake admits an
+epoch. A completed or failed epoch's result reads no agent. A crash between
+the result and that read, or a failed read, can cost one more epoch, which
+ends the same way. An agent-owned root is also ended by its own agent's
+terminate, on its settle pass, as any task is.
+
 An operator asking what a goal or run is doing gets an **authoritative
 operational snapshot** from the durable record, with the revision it read,
 correct while every telemetry path is down. Each pending effect names its
@@ -769,6 +787,68 @@ its own lag, and is a projection, never a second state machine.
   does not grant `Team` or `Moderation` is refused at the operation it spends
   that capability on.
 
+## Stopping an agent
+
+An agent is stopped by `Suspend`, which a `Resume` undoes, or by `Terminate`,
+which is final. The dispatch authority reads the agent's lifecycle before
+every attempt. A stopped agent starts no new work, but its wind-down still
+sends what it owes (issue #231):
+
+- **A workflow cancel** passes for a suspended or a terminated agent. It asks
+  work the agent was earlier authorized to start to stop, and exercises no new
+  capability. That holds whether a wind-down or a fan-in's straggler chase
+  committed it.
+- **A compensation** passes for a terminated agent, which has no later chance
+  to run it. A suspended agent's is refused as transient
+  (`agent-dispatch-suspended`), so the dispatcher defers it, spending no
+  attempt, until a resume or a terminate.
+- **Every other call** is refused: as transient for a suspended agent, which
+  defers it, and definitively for a terminated one. The checks after the
+  lifecycle one still apply to the two that pass.
+
+This is the rule of `AgentToolAuthority::authorize`, which `AgentEntityAuthority`
+wraps. A custom `AgentDispatchAuthority` decides for itself.
+
+**Suspending an agent ends nothing.** Its tasks stay assignable, and its runs
+and compensations wait for the resume.
+
+**Terminating an agent ends its work.** Nothing indexes an agent's tasks or
+runs, so each task notices on its own settle pass, a command's or a sweep's.
+
+- **A task** reads its agent's lifecycle there. The agent is the current
+  assignment's, or else the assignee, and none is read while a handoff or a
+  board claim is unsettled. A terminated agent cancels the task with
+  `CancellationRequested { reason: "agent-terminated" }`. That is the request
+  a `Cancel` makes, so the run is told to cancel, and the task ends
+  `Cancelled` once its ledger closes.
+  - A task that awaits assignment is cancelled by its assignment decision
+    instead, which reads the same agent.
+  - A reason recorded first, a goal decision's or a cancel's, is kept.
+  - A failed read of the agent skips the step for that pass, with a warning.
+- **Its run** winds down as a cancel does. Approvals and authorizations close,
+  a reconciliation checkpoint stays for a person, and delegated children are
+  chased with the same reason. So a child ends `agent-terminated` even when
+  its own agent is active.
+  - **A run whose own dispatch is refused first,** because its own agent is
+    terminated, winds down the same way instead of failing. The default
+    authority's refusal, `AgentAuthorityRefusal::agent_terminated`, carries
+    the lifecycle marker `agent-lifecycle` beside the code `agent-terminated`.
+  - **The run keys on the two together.** A delegation to a terminated agent
+    is refused under the same code with no marker, and stays a failed
+    delegation.
+  - **A refusal of a generation that may already have started** still parks
+    for reconciliation.
+  - **A run already winding down** keeps its reason.
+- **`Create`** refuses a terminated assignee with `agent-terminated`, and
+  commits nothing.
+- **A continuous goal** ends through its next cancelled epoch ([Goals: finite
+  and continuous](#goals-finite-and-continuous)).
+
+The task's `terminal_reason` and snapshot carry `agent-terminated`. Its
+history entries and a parent's delegation report carry only the code
+`cancellation-requested`, as for every cancel. So a reader deciding whether an
+agent's work has ended reads each task's status.
+
 ## Memory
 
 Memory is context, never the correctness source: an empty, lagging, or
@@ -791,7 +871,9 @@ incorrectly.
   is fenced by a wind-down, neither is among the effects a turn waits on —
   one committed beside a turn's in-flight tool never holds the turn open,
   and its outcome never rests one — a failure of either stays on the effect
-  record rather than ending the run, and a run that has ended still accepts
+  record rather than ending the run (except that, on a live run, a refusal
+  because the run's own agent is terminated winds the run down as a cancel,
+  issue #231), and a run that has ended still accepts
   both for a deployment-configured window after its terminal stamp, its
   effects riding the ordinary outbox the application keeps pumping. A
   promotion or claim append the deployment's spec gates opens its gate in
@@ -803,7 +885,9 @@ incorrectly.
   a denial or an expiry fails that generation only. A `Cancel` closes the
   gate and, in the same transition, settles the effect `Cancelled` if it is
   still `Pending` and ungranted, releasing its attempt reservation; a
-  granted one still dispatches. A wind-down that is not a cancel, such as
+  granted one still dispatches. A run whose own dispatch is refused because
+  its own agent is terminated winds down through that same cancel, so the
+  gate closes then too. A wind-down that is not a cancel, such as
   one after a failed effect, leaves the gate open, and the open gate keeps
   the run from ending until it is answered, it expires, or a `Cancel`
   arrives. A run already at its bound on open

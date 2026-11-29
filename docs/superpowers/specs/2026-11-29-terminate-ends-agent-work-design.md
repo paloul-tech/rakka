@@ -202,3 +202,177 @@ Nothing in the specification says what terminate does to runs, tasks, goals or w
 - The task error variant for `Create`'s refusal. It answers code `agent-terminated`.
 - How the agent read is shared with `read_readiness`, so a task that awaits assignment reads its agent once per pass.
 - Where the tests live: a new `tests/agent_terminate.rs`, plus additions to the authority and dispatch suites.
+
+## 9. As built
+
+Built on branch `terminate-ends-agent-work`, off main `804b824e`, in commits `d394871d..305f1279`, with this documentation after them. This section records where the build departs from the sections above, and why. Where the two disagree, this section is right.
+
+### 9.1 The owner's decisions
+
+1. **Approach A, the task notices** (§2, §4). Built as designed. The task's settle pass reads its agent, and the existing run-cancel winds the run down. No agents store was wired into the run entity.
+2. **Option B: wakes truly read-free** (§2). The owner was asked twice.
+   - **Why twice.** The first question's premise was wrong, and the review of Task 1 found it. Every task command that applies ends with its settle pass, `AdmitWake` included, so a root settle step that read the epoch agent would have read on every wake. The owner chose option B again on the corrected question.
+   - **Built.** A control root reads its epoch agent only on accepting a `Cancelled` epoch result (`observe_cancelled_epoch`). `AdmitWake` and a control root's settle read none (`an_ordinary_wake_reads_no_agent`).
+
+### 9.2 Corrections to the design
+
+- **§5.3 and §6: "a single send fails the run `effect-failed`" is false.**
+  - **Why.** Every committed delegation send joins the run's fan-in group: `join_fan_in` runs in the commit of every `A2aSend`, in `run.rs`. The `Failed` arm then treats a live run's send that belongs to a group as a member (`group_member_send`).
+  - **So.** On a live run, a single send refused because its child's agent is terminated becomes the call's failed tool result, and the run goes on to its result. A send fails the run only outside any group. In practice that is a run already winding down, which already holds its reason.
+  - **The test asserts what holds** (`a_delegation_to_a_terminated_agent_stays_a_failed_delegation`): the single send's run ends `Completed` / `ResultAccepted`, and the fan-out coordinator is `Running` at `AwaitingChildren`.
+  - **§6's row should read:** a single send, and a fan-in member's send, each become a failed tool result the run survives.
+- **§5.1 "When": the settle step does not read every task with an agent.**
+  - **The partition.** It skips a task that awaits assignment (`!task.awaits_assignment()`). That task's assignment decision, later in the same pass, reads the same agent, its assignee, and requests the same cancellation under the same operation id. So a pass reads each agent once (`a_settle_pass_reads_an_unassigned_tasks_agent_once`). This is §8's read sharing, built as a partition rather than as one read passed between the steps.
+  - **A failed read** for an awaiting task fails the pass, as the decision's read always has. The skip rule below covers every task that read no agent before #231.
+- **§5.1: the step runs after `settle_requested_cancellation`, not before it.** A goal decision that is recorded but not yet marked gets its own marker first and keeps its reason: a passed deadline, a recorded evaluation, or a crash between the two (`a_goal_decision_recorded_first_keeps_its_reason`).
+- **§5.1 and §5.2: one read and one commit serve both steps.** The read is `agent_terminated`, which answers `None` on a failed read. The commit is `request_agent_terminated_cancellation`, which asks again, inside the compare-and-set, the pure step that named the agent, so a task that no longer names it commits nothing.
+- **§5.2: the option-B mechanism, as built.**
+  - **Where it runs.** `observe_cancelled_epoch` runs in the delivery's local progress (`make_local_progress`), right after `settle_requested_cancellation`. It runs only for an exchange the delivery accepted (`reply.result().is_accepted()`).
+    - So a goal that the cancelled result's own transition decided, such as a retirement after its last occurrence, is marked first and keeps its reason. The root then reads nothing (`a_goal_decided_by_the_cancelled_result_keeps_its_reason`).
+    - A refused result, such as a forged one, reads nothing (`a_refused_cancelled_result_reads_no_agent`).
+  - **What triggers it.** An `EpochResult` whose decoded `AgentEpochResult.status` is `Cancelled`. A completed or a failed result reads nothing. The epoch result carries a status only, not the epoch's reason, which is why the root reads the agent rather than the result.
+  - **Replays read.** A replayed delivery reads too, unless the root is already marked. So the result's re-delivery covers a crash between its commit and the read. The one more epoch §5.2 names is the cost only when the next wake comes first, or when the read fails (`a_failed_epoch_agent_read_costs_one_more_epoch`).
+  - **Counted.** The gate retirement this step makes counts one `retired` on `rakka.agent.goal.lifecycle`, as the compatibility doc promises for a request that arrives by an exchange (`the_cancelled_epoch_steps_retirement_is_counted`). §5.2 said nothing about metrics.
+- **Review Focus 1: a failed agent read skips the step** (ruling R2). The design did not say what a failed read does.
+  - **On the settle pass,** a failed read logs a warning and skips the step for that pass, and every later step runs (`a_failed_agent_read_skips_the_step_and_the_pass_completes`).
+  - **On the root's read of a cancelled epoch result,** the same holds, and the delivery is still answered.
+- **§5.3: the run keys on the code and the marker together, on `Failed` only.** The design said the run keys "on the marker, not the code", in the `Failed | Exhausted` arm.
+  - **As built,** `is_own_lifecycle_refusal` asks for a `Failed` outcome with the code `agent-terminated` and the reason `agent-lifecycle` (`AGENT_LIFECYCLE_REFUSAL_REASON`). `Failed` is the only outcome the dispatcher delivers for a refusal.
+  - **The carrier** the design left to the builder is the refusal's `reason`, an `AgentFailureReason`, which older builds decode.
+- **§5.3: the per-kind handling is skipped, but the cell bookkeeping is not.**
+  - **Why.** Skipping the whole per-kind block, as the plan said, left a refused delegation, handoff or workflow-start cell `Pending`, and `awaits_children` held the cancelled run `Cancelling` for good.
+  - **As built,** the own-lifecycle arm drops only the survival decisions: tool results, fan-in resolution, resting the turn, and the fence exemptions. It settles the cell failed through `AgentLoopState::settle_unsent_cell`, the walk the wind-down fence uses (Task 3 ruling).
+- **§3's goal, "the run ends `Cancelled` / `agent-terminated`, whichever reaches it first": a run already winding down keeps its reason.**
+  - **Studio's Remove path** is suspend, then a person decides `Compensate`, then terminate.
+  - **On it,** the run was winding down on the decision first, so it ends `Failed` / `effect-compensated`. Its task ends `Cancelled` / `agent-terminated` (Task 4 ruling; `a_suspended_agents_compensation_waits_and_a_terminate_releases_it`).
+- **§5.4: the exemption is keyed on the request's kind, not on the run winding down.** So a straggler-chase workflow cancel on a suspended agent's live run passes too (Task 4 ruling). A compensation always belongs to a wind-down, because `schedule_compensation` fences and sets the run's reason.
+- **§8, "whether the settle step also runs in `make_local_progress`".** The task's step does not. The root's cancelled-epoch step runs there, and only there.
+
+### 9.3 Rulings
+
+The controller's rulings during the build, each with its stated cost if wrong. The reviews' re-grades each became a test or a doc fix, and their tests are in 9.4.
+
+| Ruling | Decision | Cost if wrong |
+|---|---|---|
+| R1 | Each task's Step 4 test suites were named by the controller, because the plan's names partly did not exist. T1: `agent_terminate`, `task_unclaimed_expiry`, `task_entity`, `agent_entity`, `handoff_record`. T2: T1's, plus `team_claim_assignment`. T3: `agent_terminate`, `dispatch_refused_before_started`, `delegation_dispatch`, `fan_out_fan_in`, `tool_authority`, `agent_entity`. T4: `agent_terminate`, `workflow_tool`, `tool_slot_compensation`, `tool_authority`. T5: `agent_terminate`, `epoch_lifecycle`, `epoch_admission`, `wake_scanner`, `cancel_closes_the_wake_gate` | a suite missed, caught by `validate.sh` |
+| R2 | A failed agent read skips the step (Review Focus 1). It is a plan addition the design did not state, and it binds: a pass that never read the agent must not start failing on it | an operator sees a warning instead of an error on a broken agents store |
+| R3 | Task 6 writes the docs and runs focused checks. The controller runs `scripts/validate.sh` after Task 6's review | none |
+| Task 1 | The settle step runs after `settle_requested_cancellation`, so the decision recorded first keeps its reason. `request_task_cancellation` owes the run-cancel and finalizes on its own, so nothing is lost by running later | one pass later for a task with nothing pending |
+| Task 2 | §5.1's "When" partition is recorded here, not edited into §5.1 | none |
+| Task 2 | A refused `Create` reads the agent twice, left as is: every refused command is answered again once against a freshly recovered record | one extra read per refused `Create` |
+| Task 2 | The brief's "a never-instantiated agent is refused `agent-not-active`" was wrong. The code answers `agent-not-instantiated`, and the test follows the code | none |
+| Task 3 | The plan's "skip the per-kind handling" was a defect. The cell settlement stays and only the survival decisions go, guarded by a fifth test | none |
+| Task 3 | §5.3 and §6's "a single send fails the run `effect-failed`" is false (9.2). The tests assert what holds | none |
+| Task 4 | On Studio's Remove path the run ends `Failed` / `effect-compensated` and the task `Cancelled` / `agent-terminated`, as the docs state | none; the task, which Studio reads, ends as promised |
+| Task 4 | The exemption is keyed on the kind, so a straggler-chase workflow cancel on a suspended agent's live run passes | a suspended agent's live run can stop its own straggler children |
+| Task 4 | A custom `AgentDispatchAuthority` does not inherit the exemption, and the compatibility entry says so | none |
+| Task 4 | Studio's condition 3, that a compensation may wait for a person, gets no new test. A compensation spec cannot be gated (issue #128), so its person-wait is an unknown outcome parked for reconciliation, which is the existing path | none new |
+| Task 5 | A replayed delivery of a cancelled epoch result reads the epoch agent again, unless the root is marked. That covers a crash between the result's commit and the read | one read per re-delivery |
+| Task 5 | Dropping "nothing dispatched" from the agent-owned-root test is accepted. A model call handed to the sink before the cancel is still answered, behaviour older than this change | none |
+| Task 5 | `observe_cancelled_epoch` runs inside `make_local_progress` after `settle_requested_cancellation`, mirroring Task 1's order | none |
+| Task 5 | Its gate retirement counts on `rakka.agent.goal.lifecycle`. Task 1's settle step stays uncounted under the documented settle-pass exemption | a counter that moves where an operator did not expect |
+
+### 9.4 Proof
+
+Each row of §6, and each row the build added, with the test that holds it. The tests are in `crates/rakka-agent/tests/agent_terminate.rs` unless another file is named.
+
+| Case | Test |
+| --- | --- |
+| An in-progress task, its run waiting on an effect | `an_in_progress_tasks_run_winds_down_and_the_task_ends_cancelled` |
+| A run parked on an approval | `a_run_parked_on_an_approval_is_closed_and_the_task_ends` |
+| A run parked on a reconciliation | `a_run_parked_on_a_reconciliation_keeps_it_for_a_person` |
+| A run whose next dispatch is refused before its task settles | `a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel` |
+| A refusal of a possibly started generation | `a_possibly_started_generation_still_parks_for_reconciliation` |
+| A delegation to a terminated agent, as a single send and as a fan-out member (corrected, 9.2) | `a_delegation_to_a_terminated_agent_stays_a_failed_delegation` |
+| A handoff to a terminated target | `a_handoff_to_a_terminated_target_is_refused_and_the_task_goes_on_with_its_source`; `a_handoff_to_a_target_terminated_before_its_decision_goes_back_to_its_source` |
+| A handoff from a terminated source to a live target; also the task handed from A to B with A terminated | `a_handoff_from_a_terminated_source_to_a_live_target_goes_on` |
+| A team claim by a terminated claimant | `team_claim_assignment.rs`: `a_pending_claim_by_a_terminated_claimant_is_refused_and_the_entry_reopens` |
+| An agent-owned continuous root whose own agent is terminated | `an_agent_owned_root_ends_when_its_own_agent_is_terminated` |
+| An unassigned task, including one refused before this change | `an_unassigned_task_of_a_terminated_agent_ends_cancelled`; `a_task_refused_before_the_terminate_is_not_skipped` |
+| A blocked task | `a_blocked_task_of_a_terminated_agent_ends_cancelled` |
+| A suspended agent | `a_suspended_agents_in_progress_task_stays_open`; `a_suspended_agents_unassigned_task_stays_assignable` |
+| A workflow cancel on a terminated agent, and on a suspended one | `a_terminated_agents_workflow_cancel_dispatches`; `a_suspended_agents_workflow_cancel_dispatches` |
+| A compensation on a terminated agent | `a_terminated_agents_compensation_dispatches` |
+| A compensation on a suspended agent, deferred, then released by the terminate (Studio's Remove path) | `a_suspended_agents_compensation_waits_and_a_terminate_releases_it` |
+| A compensation that fails after a terminate | `a_failed_compensation_still_ends_the_task_cancelled` |
+| Any other kind on a terminated agent | `a_terminated_agents_model_and_tool_calls_are_still_refused`; every kind against every status in the unit test `tools::tests::the_lifecycle_check_passes_only_a_wind_downs_sends` |
+| A delegated child of a terminated agent's run | `a_delegated_child_of_a_terminated_agents_run_is_cancelled_and_reports_upward` |
+| A continuous goal's root, and the first `AdmitWake` after a terminate | `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end` |
+| Ordinary wakes read no agent | `an_ordinary_wake_reads_no_agent` |
+| A user-cancelled epoch while the epoch agent is active | `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on` |
+| `Create` for a terminated assignee; a replay; an existing task | `create_refuses_a_terminated_assignee`; `a_create_replayed_after_the_terminate_answers_duplicate`; `a_create_of_an_existing_task_after_the_terminate_answers_already_created` |
+| Added: a failed agent read (Review Focus 1) | `a_failed_agent_read_skips_the_step_and_the_pass_completes`; `a_failed_epoch_agent_read_costs_one_more_epoch` |
+| Added: a task cancelled first keeps its reason (Review Focus 2) | `a_task_cancelled_first_keeps_its_reason` |
+| Added: a second settle adds nothing (Review Focus 3) | `a_second_settle_adds_nothing` |
+| Added: a task whose run already failed (Review Focus 4) | `a_task_whose_run_already_failed_ends_cancelled` |
+| Added: an agent never instantiated (Review Focus 5) | `an_agent_never_instantiated_ends_nothing` |
+| Added: a goal decision recorded first keeps its reason | `a_goal_decision_recorded_first_keeps_its_reason`; `a_goal_decided_by_the_cancelled_result_keeps_its_reason` |
+| Added: a pass reads an unassigned task's agent once | `a_settle_pass_reads_an_unassigned_tasks_agent_once` |
+| Added: which agent the settle pass reads | the 8 unit tests of `task::lifecycle_agent_tests` |
+| Added: the refusal carries its marker | the unit test `tools::tests::the_lifecycle_refusal_carries_its_marker` |
+| Added: an own refusal settles the cell its send holds | `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends`; `an_own_refusal_of_a_handoff_settles_its_cell_and_the_run_ends`; `an_own_refusal_of_a_workflow_start_settles_its_cell_and_the_run_ends` |
+| Added: the nested re-entry through `cancel`, on the default debug stack | `an_own_refusal_settles_a_gated_append_through_the_nested_cancel` |
+| Added: the root's gate retirement is counted | `the_cancelled_epoch_steps_retirement_is_counted` |
+| Added: a refused cancelled result reads nothing | `a_refused_cancelled_result_reads_no_agent` |
+
+### 9.5 Falsification
+
+Each break was applied to the source, and the task's suites were run with `--no-fail-fast`. The file was then restored and compared with the saved copy. Every break failed its own test, and only the tests listed. Each result is as measured at its task's commit.
+
+| Break | Failed |
+| --- | --- |
+| Drop the settle step (at `8c358e43`) | 7 tests: in-progress, approval, reconciliation, delegated child, failed read, second settle, failed run |
+| Read the assignee in place of `assignment.agent` | only the unit test `an_assigned_task_reads_its_assignments_agent_not_its_assignee`. It is an equivalent mutant over reachable states: every write keeps the two equal |
+| Read an agent while a handoff is unsettled | `a_handoff_to_a_target_terminated_before_its_decision_goes_back_to_its_source`; the unit test `a_pending_handoff_reads_no_agent_and_a_settled_one_does` |
+| Read an agent while a claim is unsettled | `team_claim_assignment.rs`: `a_pending_claim_by_a_terminated_claimant_is_refused_and_the_entry_reopens`; the unit test `a_pending_claim_reads_no_agent_and_a_settled_one_does` |
+| Propagate the read error | `a_failed_agent_read_skips_the_step_and_the_pass_completes`; and at `305f1279`, `a_failed_epoch_agent_read_costs_one_more_epoch` too |
+| Run the step before `settle_requested_cancellation` | `a_goal_decision_recorded_first_keeps_its_reason` |
+| Refuse instead of cancel in `decide_assignment` | `an_unassigned_task_of_a_terminated_agent_ends_cancelled`; `a_task_refused_before_the_terminate_is_not_skipped` |
+| Keep the async skip | `a_task_refused_before_the_terminate_is_not_skipped` |
+| Drop `Create`'s refusal | `create_refuses_a_terminated_assignee` |
+| Drop the step's `awaits_assignment` filter | `a_settle_pass_reads_an_unassigned_tasks_agent_once` |
+| Refuse `Create` before the already-created check | `a_create_of_an_existing_task_after_the_terminate_answers_already_created` |
+| Cancel ahead of the handoff and claim checks | `a_handoff_to_a_terminated_target_is_refused_and_the_task_goes_on_with_its_source`; `a_handoff_to_a_target_terminated_before_its_decision_goes_back_to_its_source`; `team_claim_assignment.rs`: `a_pending_claim_by_a_terminated_claimant_is_refused_and_the_entry_reopens` |
+| Count a never-instantiated agent as terminated | `an_agent_never_instantiated_ends_nothing`, and two `task_entity.rs` tests |
+| Count a suspended agent as terminated (`!permits_dispatch()`) | `a_suspended_agents_unassigned_task_stays_assignable`, and three tests built on a suspended refusal |
+| Partition the step on `assignment.is_some()` | `a_blocked_task_of_a_terminated_agent_ends_cancelled` |
+| Fail instead of wind down on the run's own refusal | `a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel`; `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends` |
+| Wind down on the code alone | `a_delegation_to_a_terminated_agent_stays_a_failed_delegation`, on its single send, and separately on its fan-out half |
+| Drop the cell settlement | `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends`: the run stays `Cancelling` after four sweeps |
+| Drop its handoff, workflow-start or delegation branch (at `c1a55ba6`) | the own-refusal test of that cell kind |
+| Refuse a terminated agent without the marker | `the_lifecycle_refusal_carries_its_marker`; `a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel`; `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends` |
+| Drop the workflow-cancel exemption, for both statuses or for either alone | the workflow-cancel test of each status dropped |
+| Drop the compensation exemption | `a_terminated_agents_compensation_dispatches`; `a_suspended_agents_compensation_waits_and_a_terminate_releases_it`; `a_failed_compensation_still_ends_the_task_cancelled` |
+| Let a compensation pass for a suspended agent | `a_suspended_agents_compensation_waits_and_a_terminate_releases_it` |
+| Let every kind pass for a terminated agent | `a_terminated_agents_model_and_tool_calls_are_still_refused`, and the own-refusal tests |
+| Widen the workflow-cancel exemption to `WorkflowStart`, or the terminated one to `ClaimAppend` (at `36533ed6`) | the unit test `the_lifecycle_check_passes_only_a_wind_downs_sends`. The first also fails `an_own_refusal_of_a_workflow_start_settles_its_cell_and_the_run_ends` |
+| Drop the cancelled-epoch step | `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end`; `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on`; `a_failed_epoch_agent_read_costs_one_more_epoch`; `the_cancelled_epoch_steps_retirement_is_counted` |
+| Read the epoch agent on every settle | `an_ordinary_wake_reads_no_agent`; `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on` |
+| Read the epoch agent on every result status | `an_ordinary_wake_reads_no_agent` |
+| Run the cancelled-epoch step before the deadline and cancellation settles | `a_goal_decided_by_the_cancelled_result_keeps_its_reason` |
+| Drop the retirement's count | `the_cancelled_epoch_steps_retirement_is_counted` |
+| Drop the `is_accepted()` gate | `a_refused_cancelled_result_reads_no_agent` |
+
+### 9.6 Deferred
+
+- **Costs a deployment sees, each an owner's decision (9.1) or a ruling (9.3).**
+  - The first wake after a terminate admits one epoch.
+  - An agent-owned root reads its own agent on every settle.
+  - A refused `Create` reads the agent twice.
+  - A replayed cancelled result reads the epoch agent again.
+  - The settle step's gate retirement is not counted.
+  - A suspended agent's live run can still stop its own straggler children.
+  - On the Remove path, the run keeps `effect-compensated`.
+- **Deferred minors a user can see.** None changes behaviour.
+  - **The settle step's derived operation id is not pinned by a test.** It is `[tenant, task, "agent-terminated"]` under `Command`, and it appears on the task's history entries.
+  - **The lifecycle rule is restated in about nine doc comments,** which can drift apart. They could point at `lifecycle_refusal` instead.
+- **Deferred minors that are test-only.**
+  - The failed-read test does not assert the warning.
+  - Some test helpers duplicate a literal, or are stringly typed.
+  - The one-read test counts the suspended case only.
+  - No test drives the delivery path's decision cancel directly; the epoch tests exercise it.
+  - One "reason unchanged" assertion cannot tell an overwrite, since both values are `agent-terminated`.
+  - The agent-owned-root test could assert the one model call.
+  - A source doc comment has a mid-sentence line break.
+  - Before this change, no workflow suite caught the fence losing its workflow-start cell settlement. Only the new own-refusal test does.
+- **Deferred, then closed.** Task 3's first review deferred an untested own refusal of a model call. Its fix round closed it: `an_own_refusal_settles_a_gated_append_through_the_nested_cancel` refuses a model call for its own lifecycle and asserts the call `Failed` / `agent-terminated`.

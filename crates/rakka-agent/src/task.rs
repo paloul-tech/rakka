@@ -9535,12 +9535,14 @@ fn task_budget_refusal(task: &AgentTask) -> Option<(AgentAssignmentRefusalReason
 ///
 /// It mirrors [`decide_assignment`]'s order, so the settle pass can predict the
 /// decision without running it. It deliberately reports nothing when the
-/// decision would *end* the task: an exhausted assignment limit, or a
-/// terminated agent (issue #231), is a change worth a transition, not a
-/// refusal to deduplicate against. The terminated agent matters because an
-/// earlier build refused it — `agent-not-active`, "agent … is terminated" — so
-/// that refusal may be on record, and reporting it would let the settle pass
-/// skip the decision that now cancels the task.
+/// decision would change the task rather than refuse it again: an exhausted
+/// assignment limit ends the task, and a terminated agent (issue #231)
+/// cancels it, or, while a handoff or a board claim is pending, either
+/// resolves that transfer or claim refused. Each is a change worth a
+/// transition, not a refusal to deduplicate against. The terminated agent
+/// matters because an earlier build refused it — `agent-not-active`, "agent …
+/// is terminated" — so that refusal may be on record, and reporting it would
+/// let the settle pass skip the decision that now acts on it.
 fn pending_assignment_refusal(
     task: &AgentTask,
     readiness: &AgentAssignmentReadiness,
