@@ -425,6 +425,35 @@ interpretation asks the scheduler to start or complete each iteration; the
 scheduler enforces the declared bound and recovers the active iteration from
 durable state.
 
+When an iteration would exceed the bound, the iterator node fails with
+`iterator-bound-exceeded`, the graph fails, and the graph's other unresolved
+nodes and loop instances are cancelled, as on every other terminal failure
+(issue #229).
+
+An iterator can also run an effect per iteration (issue #71 item 2). Its
+`AgentCompiledIteratorPolicy.body_kind` names an effect kind (`ModelCall`,
+`ToolCall`, `ProcessCall`, `HttpCall`, `GrpcCall`, `StreamPublish`,
+`ArtifactWrite`, `Notification` or `ChildWorkflowCommand`), and the iterator
+node carries that kind's target, credential binding ref and policy refs. Such
+a plan must require the runtime capability `compiled-graph-iterator-body` and
+declares at most 128 iterations. Iterations still run one at a time under the
+owner's direction:
+
+- the owner starts each iteration with its item ref;
+- the effect bridge schedules the iteration's effect under the loop instance
+  id `<iterator node>:<index>`, derived from durable state, at the iteration's
+  own effect generation (`AgentGraphLoopInstanceState.effect_generation`), so
+  every iteration's first effect is generation 0;
+- the iteration completes, fails, parks for reconciliation and resumes from
+  its effect's commands, which act only when they name the active iteration's
+  expected effect id; any other id of the iterator's is a no-op;
+- the owner completes the iterator with its collected outputs, which its
+  successors read.
+
+Upstream never reads the items or assembles the collected result. Graph state
+schema version 3 carries the iteration's generation, and only a re-offered
+iteration's write stamps it.
+
 ### Cancellation And Terminal Policy
 
 Graph cancellation should stop scheduling new nodes and durably mark unresolved

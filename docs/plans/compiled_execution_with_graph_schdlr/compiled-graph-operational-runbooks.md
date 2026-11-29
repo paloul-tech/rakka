@@ -132,7 +132,18 @@ Operator implications:
   through `checkpoint_ids` and are owned by the human-checkpoint path; durable
   timers use a separate store. A node stuck after a crash that does *not* return
   to `Waiting` despite a due effect is a bug worth escalating, not expected
-  behavior.
+  behavior, with one exception below.
+- An iterator with an effect body (issue #71 item 2): an effect whose
+  `loop_instance_id` names its own node as `<node>:<index>` is re-linked only
+  when that iteration is the node's active, running one and the effect's
+  generation is the iteration's. Any other is left alone. The exception: an
+  entry whose iteration start was never persisted, which only an owner's own
+  composed writes leave, keeps the iterator `Running` beside a due entry. The
+  owner re-drives that iteration's start and its schedule, which mints the same
+  effect id; the outbox answers it as a duplicate and the node waits on it. The
+  same rule leaves alone an ordinary node's effect whose loop id is exactly
+  `<that node>:<number>`, which only a schedule request can set; re-driving
+  that node's schedule links it the same way.
 
 ## Runbook: Stuck Graph Nodes
 
@@ -171,6 +182,15 @@ Actions:
 - If a node sits in `Running` with a due outbox effect right after a restart, it
   should self-heal back to `Waiting`; see "Recovery: In-Flight Effect
   Re-Linking" above before intervening.
+- An iterator with an effect body runs one iteration's effect at a time. The
+  node is `Waiting` on that effect, then `Running` again until its owner
+  starts the next iteration (`start_graph_iteration`) and schedules its
+  effect, or completes the iterator (`complete_graph_iterator`), so a
+  `Running` iterator with no effect out waits on its owner, not on Rakka. The
+  run query sees the node as `AgentCompiledNodeKind::Iterator`; the dispatch
+  index lists its iterations' effects under its node id (`graph_node_id`) and
+  the body's kind (`graph_node_kind`), each with the loop instance id
+  `<node>:<index>`.
 
 ## Runbook: Effects Due Under Cancelled Nodes
 
@@ -187,8 +207,11 @@ cancels them is persisted, on these paths:
 
 - `AgentRunCore::cancel`, or the actor's `Cancel`, on a cancelling graph run;
 - the core's `complete_graph_node`, when a terminal node ends the graph;
+- the core's `start_graph_iteration`, when an iterator reaches its bound and
+  fails the graph (issue #229);
 - `accept_and_apply_effect_failed` and `accept_and_apply_reconciliation_decision`
-  (`Abandon`), when they fail the graph.
+  (`Abandon`), when they fail the graph, an iterator's failed iteration among
+  them.
 
 An entry whose attempt had started is cancelled with that attempt counted
 under `DISPATCH_CANCELLED_IN_FLIGHT_LINE`: the attempt may have reached its
@@ -202,23 +225,26 @@ Actions:
 
 - An entry of a `Cancelled` node that is still due was persisted by a write
   the owner composed without settling: a scheduler call persisted through
-  `update_graph_state`, `AgentGraphRuntime::complete_node`, or a build before
-  this change. Fix the write to call
-  `AgentGraphEffectBridge::settle_cancelled_nodes` on the transition before
-  persisting it.
+  `update_graph_state` (an iterator's start at its bound among them),
+  `AgentGraphRuntime::complete_node`, or a build before this change. Fix the
+  write to call `AgentGraphEffectBridge::settle_cancelled_nodes` on the
+  transition before persisting it.
 - A run an earlier build cancelled through `Cancel` left its graph unended:
   the run is `Cancelled` while its nodes are still `Running` or `Waiting`.
   Their entries are those nodes' `scheduled_effect_ids`.
+- An iterator that reached its bound on a build before issue #229's fix
+  failed the graph and left its other nodes as they were: the graph is
+  `Failed` while they are unresolved, and the entries left due are in the
+  `scheduled_effect_ids` of those still `Running` or `Waiting`.
 - To clear entries already left due, call `settle_cancelled_outbox_entries`
   on the run's inbox with the `scheduled_effect_ids` of the `Cancelled`
-  nodes, or of the unresolved nodes of a run an earlier build cancelled. It
+  nodes, or of the unresolved nodes an earlier build left. It
   cancels only what is still cancellable, and is safe to repeat. Call it
   only where nothing else dispatches the run's entries, or after leaving
   out any entry under a live attempt: a `Dispatching` entry it cancels is
   rewritten by an outcome recorded later.
-- Two cases are not settled by Rakka: a cancelled run with no graph (its
-  `schedule_effect` entries), and an iterator that exceeds its bound, which
-  fails the graph without cancelling its siblings.
+- One case is not settled by Rakka: a cancelled run with no graph (its
+  `schedule_effect` entries).
 
 ## Runbook: Failed Graph Effects
 
@@ -437,6 +463,7 @@ quality:
 cargo test -p rakka-agent-workflow --test compiled_plan_contract
 cargo test -p rakka-agent-workflow --test graph_state_contract
 cargo test -p rakka-agent-workflow --test graph_scheduler
+cargo test -p rakka-agent-workflow --test iterator_body
 cargo test -p rakka-agent-workflow --test effect_bridge
 cargo test -p rakka-agent-workflow --test runtime_events
 cargo test -p rakka-agent-workflow --test failure_injection

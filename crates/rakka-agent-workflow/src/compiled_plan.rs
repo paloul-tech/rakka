@@ -21,6 +21,16 @@ use crate::{
 const DEFAULT_COMPILED_PLAN_RUNTIME_VERSION: &str = "0.1.0";
 const COMPILED_GRAPH_V1_CAPABILITY: &str = "compiled-graph-v1";
 
+/// Runtime capability a plan must require when an iterator node declares an
+/// effect body. A build without it refuses such a plan at validation.
+pub const COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY: &str = "compiled-graph-iterator-body";
+
+/// Largest `max_iterations` an iterator node with an effect body may declare.
+///
+/// Each iteration leaves an effect id on the node state and a loop instance in
+/// the run's durable record, so this bounds that record's growth.
+pub const AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS: u32 = 128;
+
 /// Current compiled execution plan schema version supported by registration.
 pub const CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION: AgentCompiledPlanSchemaVersion =
     AgentCompiledPlanSchemaVersion::new(1);
@@ -384,13 +394,34 @@ impl AgentCompiledPlanNode {
 pub struct AgentCompiledIteratorPolicy {
     /// Maximum iteration count allowed for this iterator node.
     pub max_iterations: u32,
+    /// Effect kind each iteration runs, when the iterator has a body.
+    ///
+    /// Serialized only when set, so an iterator without a body keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_kind: Option<AgentCompiledNodeKind>,
 }
 
 impl AgentCompiledIteratorPolicy {
     /// Creates an iterator policy.
     #[must_use]
     pub const fn new(max_iterations: u32) -> Self {
-        Self { max_iterations }
+        Self {
+            max_iterations,
+            body_kind: None,
+        }
+    }
+
+    /// Gives the iterator an effect body of the given kind.
+    #[must_use]
+    pub const fn body(mut self, kind: AgentCompiledNodeKind) -> Self {
+        self.body_kind = Some(kind);
+        self
+    }
+
+    /// Returns the effect kind each iteration runs, if the iterator has a body.
+    #[must_use]
+    pub const fn body_kind(&self) -> Option<AgentCompiledNodeKind> {
+        self.body_kind
     }
 }
 
@@ -761,7 +792,9 @@ impl AgentCompiledPlanRuntimeCapabilities {
     /// Returns the current default runtime capabilities.
     #[must_use]
     pub fn current() -> Self {
-        Self::new(DEFAULT_COMPILED_PLAN_RUNTIME_VERSION).capability(COMPILED_GRAPH_V1_CAPABILITY)
+        Self::new(DEFAULT_COMPILED_PLAN_RUNTIME_VERSION)
+            .capability(COMPILED_GRAPH_V1_CAPABILITY)
+            .capability(COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY)
     }
 
     /// Adds a supported runtime capability.
@@ -1487,6 +1520,23 @@ pub fn validate_compiled_execution_plan_with_catalog(
         }
     }
 
+    if !plan
+        .compatibility
+        .required_capabilities
+        .iter()
+        .any(|required| required == COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY)
+    {
+        if let Some(node) = plan.nodes.iter().find(|node| {
+            node.iterator_policy
+                .is_some_and(|policy| policy.body_kind.is_some())
+        }) {
+            return Err(AgentCompiledPlanValidationError::InvalidIteratorPolicy {
+                node_id: node.node_id.clone(),
+                reason: "an iterator body requires the compiled-graph-iterator-body capability",
+            });
+        }
+    }
+
     let mut nodes_by_id = BTreeMap::new();
     for node in &plan.nodes {
         validate_node_shape(node, catalog)?;
@@ -1633,46 +1683,48 @@ fn validate_node_shape(
             required_feature: descriptor.required_feature.clone(),
         });
     }
-    if descriptor.requires_target && node.target.is_none() {
+    let effect_descriptor =
+        iterator_body_descriptor(node, descriptor, catalog)?.unwrap_or(descriptor);
+    if effect_descriptor.requires_target && node.target.is_none() {
         return Err(
             AgentCompiledPlanValidationError::MissingRequiredNodeTarget {
                 node_id: node.node_id.clone(),
-                kind: node.kind,
+                kind: effect_descriptor.kind,
             },
         );
     }
-    if !descriptor.requires_target && node.target.is_some() {
+    if !effect_descriptor.requires_target && node.target.is_some() {
         return Err(AgentCompiledPlanValidationError::UnsupportedNodeTarget {
             node_id: node.node_id.clone(),
-            kind: node.kind,
+            kind: effect_descriptor.kind,
         });
     }
-    if !descriptor.supports_credential_binding && node.credential_binding_ref.is_some() {
+    if !effect_descriptor.supports_credential_binding && node.credential_binding_ref.is_some() {
         return Err(
             AgentCompiledPlanValidationError::UnsupportedCredentialBinding {
                 node_id: node.node_id.clone(),
-                kind: node.kind,
+                kind: effect_descriptor.kind,
             },
         );
     }
-    if !descriptor.supports_retry_policy_ref && node.retry_policy_ref.is_some() {
+    if !effect_descriptor.supports_retry_policy_ref && node.retry_policy_ref.is_some() {
         return Err(AgentCompiledPlanValidationError::UnsupportedPolicyRef {
             node_id: node.node_id.clone(),
-            kind: node.kind,
+            kind: effect_descriptor.kind,
             policy: "retry_policy_ref",
         });
     }
-    if !descriptor.supports_timeout_policy_ref && node.timeout_policy_ref.is_some() {
+    if !effect_descriptor.supports_timeout_policy_ref && node.timeout_policy_ref.is_some() {
         return Err(AgentCompiledPlanValidationError::UnsupportedPolicyRef {
             node_id: node.node_id.clone(),
-            kind: node.kind,
+            kind: effect_descriptor.kind,
             policy: "timeout_policy_ref",
         });
     }
-    if !descriptor.supports_concurrency_policy_ref && node.concurrency_policy_ref.is_some() {
+    if !effect_descriptor.supports_concurrency_policy_ref && node.concurrency_policy_ref.is_some() {
         return Err(AgentCompiledPlanValidationError::UnsupportedPolicyRef {
             node_id: node.node_id.clone(),
-            kind: node.kind,
+            kind: effect_descriptor.kind,
             policy: "concurrency_policy_ref",
         });
     }
@@ -1699,6 +1751,63 @@ fn validate_node_shape(
     }
     validate_ports(node)?;
     validate_iterator_policy(node, descriptor)
+}
+
+/// The kinds an iterator body may take: the effect kinds the graph effect
+/// bridge can schedule. `AuditEvent` is out, as it takes no target.
+const fn is_iterator_body_kind(kind: AgentCompiledNodeKind) -> bool {
+    matches!(
+        kind,
+        AgentCompiledNodeKind::ModelCall
+            | AgentCompiledNodeKind::ToolCall
+            | AgentCompiledNodeKind::ProcessCall
+            | AgentCompiledNodeKind::HttpCall
+            | AgentCompiledNodeKind::GrpcCall
+            | AgentCompiledNodeKind::StreamPublish
+            | AgentCompiledNodeKind::ArtifactWrite
+            | AgentCompiledNodeKind::Notification
+            | AgentCompiledNodeKind::ChildWorkflowCommand
+    )
+}
+
+/// The descriptor an iterator's body kind is validated under, when it has one.
+///
+/// The body kind must be one the bridge can schedule, and its descriptor must
+/// be in the catalog and available, refused under the code a node of that kind
+/// would get.
+fn iterator_body_descriptor<'a>(
+    node: &AgentCompiledPlanNode,
+    iterator: &AgentCompiledNodeKindDescriptor,
+    catalog: &'a AgentCompiledNodeKindCatalog,
+) -> AgentCompiledPlanValidationResult<Option<&'a AgentCompiledNodeKindDescriptor>> {
+    let Some(body_kind) = node
+        .iterator_policy
+        .filter(|_| iterator.iterator_semantics)
+        .and_then(|policy| policy.body_kind)
+    else {
+        return Ok(None);
+    };
+    if !is_iterator_body_kind(body_kind) {
+        return Err(AgentCompiledPlanValidationError::InvalidIteratorPolicy {
+            node_id: node.node_id.clone(),
+            reason: "an iterator body must be a schedulable effect kind",
+        });
+    }
+    let body = catalog.descriptor(body_kind).ok_or_else(|| {
+        AgentCompiledPlanValidationError::UnsupportedNodeKind {
+            node_id: node.node_id.clone(),
+            kind: body_kind,
+        }
+    })?;
+    if !body.available {
+        return Err(AgentCompiledPlanValidationError::UnavailableNodeKind {
+            node_id: node.node_id.clone(),
+            kind: body_kind,
+            required_capability: body.required_capability.clone(),
+            required_feature: body.required_feature.clone(),
+        });
+    }
+    Ok(Some(body))
 }
 
 fn validate_node_target(
@@ -1839,6 +1948,14 @@ fn validate_iterator_policy(
             return Err(AgentCompiledPlanValidationError::InvalidIteratorPolicy {
                 node_id: node.node_id.clone(),
                 reason: "max_iterations must be greater than zero",
+            });
+        }
+        if policy.body_kind.is_some()
+            && policy.max_iterations > AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS
+        {
+            return Err(AgentCompiledPlanValidationError::InvalidIteratorPolicy {
+                node_id: node.node_id.clone(),
+                reason: "max_iterations exceeds the iterator body bound",
             });
         }
     } else if node.iterator_policy.is_some() {

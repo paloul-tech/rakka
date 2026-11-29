@@ -22,7 +22,7 @@
 //! starts and when it restarts. A core never recovered refuses an operation
 //! as its runner does (`not-recovered`); it recovers nothing on its own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
@@ -34,12 +34,13 @@ use crate::runtime::{
     AgentRunActorSnapshot, AgentRunRuntimeError, AgentRunRuntimeResult,
 };
 use crate::{
-    AgentCommand, AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentDueEffect, AgentEffect,
-    AgentEffectId, AgentGraphEffectScheduleRequest, AgentGraphNodeStatus, AgentGraphRunProjection,
-    AgentInboxAcceptance, AgentInboxError, AgentOutboxAcceptance, AgentOutboxResult, AgentRunId,
-    AgentRunInbox, AgentRunState, AgentRunStatus, AgentRunTransition, AgentRunWaitReason,
-    AgentSettledOutboxEntry, AgentStepRunner, AgentStepSuccess, AgentTimestampMillis,
-    AgentWorkflow, AgentWorkflowSnapshotRegistry,
+    AgentCommand, AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentCompiledPortId,
+    AgentDueEffect, AgentEffect, AgentEffectId, AgentGraphEffectScheduleRequest,
+    AgentGraphNodeStatus, AgentGraphRunProjection, AgentInboxAcceptance, AgentInboxError,
+    AgentOutboxAcceptance, AgentOutboxResult, AgentRunId, AgentRunInbox, AgentRunState,
+    AgentRunStatus, AgentRunTransition, AgentRunWaitReason, AgentSettledOutboxEntry,
+    AgentStepRunner, AgentStepSuccess, AgentTimestampMillis, AgentWorkflow,
+    AgentWorkflowSnapshotRegistry, ArtifactRef,
 };
 
 /// What a run's cancel did ([`AgentRunCore::cancel`], issue #71 item 4).
@@ -537,6 +538,74 @@ where
                 .complete_node_settling(&mut self.runner, &mut self.inbox, plan, node_id, now)
                 .await;
             self.record_operation_result("complete-graph-node", &result);
+            result
+        })
+        .await
+    }
+
+    /// Starts an iterator's next iteration. Recorded under
+    /// `start-graph-iteration`.
+    ///
+    /// `item_ref` is the item the iteration works on, if the owner has one.
+    /// Reaching the iterator's bound fails the node and the graph and cancels
+    /// the graph's other unresolved nodes. Their outbox entries are settled,
+    /// under the dispatcher fleet's rule, before the graph is persisted, so a
+    /// crash between the two leaves nothing of theirs due.
+    ///
+    /// # Errors
+    ///
+    /// The refresh's recovery failing, the graph runtime refusing the
+    /// transition, or a settle's store write failing.
+    pub async fn start_graph_iteration(
+        &mut self,
+        plan: &AgentCompiledExecutionPlan,
+        node_id: AgentCompiledNodeId,
+        item_ref: Option<ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunRuntimeResult<AgentGraphRuntimeTransition> {
+        Box::pin(async move {
+            self.refresh_if_stale().await?;
+            let result = self
+                .graph_runtime
+                .start_iteration_settling(
+                    &mut self.runner,
+                    &mut self.inbox,
+                    plan,
+                    node_id,
+                    item_ref,
+                    now,
+                )
+                .await;
+            self.record_operation_result("start-graph-iteration", &result);
+            result
+        })
+        .await
+    }
+
+    /// Completes an iterator with its collected outputs. Recorded under
+    /// `complete-graph-iterator`.
+    ///
+    /// No iteration may be active. `output_refs` are the outputs, by port,
+    /// that the iterator's successors read.
+    ///
+    /// # Errors
+    ///
+    /// The refresh's recovery failing, or the graph runtime refusing the
+    /// transition.
+    pub async fn complete_graph_iterator(
+        &mut self,
+        plan: &AgentCompiledExecutionPlan,
+        node_id: AgentCompiledNodeId,
+        output_refs: BTreeMap<AgentCompiledPortId, ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunRuntimeResult<AgentGraphRuntimeTransition> {
+        Box::pin(async move {
+            self.refresh_if_stale().await?;
+            let result = self
+                .graph_runtime
+                .complete_iterator_with_outputs(&mut self.runner, plan, node_id, output_refs, now)
+                .await;
+            self.record_operation_result("complete-graph-iterator", &result);
             result
         })
         .await

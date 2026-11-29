@@ -19,6 +19,7 @@
 //! retries the refused command. A recovery that fails leaves the components
 //! stale and the next command tries again.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
@@ -32,14 +33,14 @@ use rakka_workflow::{SystemWorkflowClock, WorkflowClock, WorkflowState};
 
 use crate::run_core::AgentRunCore;
 use crate::{
-    AgentCommand, AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentDueEffect, AgentEffect,
-    AgentGraphEffectBridge, AgentGraphEffectBridgeError, AgentGraphEffectScheduleOutcome,
-    AgentGraphEffectScheduleRequest, AgentGraphRunProjection, AgentGraphRunState,
-    AgentGraphScheduler, AgentGraphSchedulerError, AgentGraphSchedulerTransition,
-    AgentInboxAcceptance, AgentInboxError, AgentOutboxAcceptance, AgentOutboxError,
-    AgentRunCancellation, AgentRunEngineError, AgentRunId, AgentRunInbox, AgentRunState,
-    AgentRunTransition, AgentRunWaitReason, AgentStepRunner, AgentStepSuccess,
-    AgentTimestampMillis, AgentWorkflow, AgentWorkflowSnapshotRegistry,
+    AgentCommand, AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentCompiledPortId,
+    AgentDueEffect, AgentEffect, AgentGraphEffectBridge, AgentGraphEffectBridgeError,
+    AgentGraphEffectScheduleOutcome, AgentGraphEffectScheduleRequest, AgentGraphRunProjection,
+    AgentGraphRunState, AgentGraphScheduler, AgentGraphSchedulerError,
+    AgentGraphSchedulerTransition, AgentInboxAcceptance, AgentInboxError, AgentOutboxAcceptance,
+    AgentOutboxError, AgentRunCancellation, AgentRunEngineError, AgentRunId, AgentRunInbox,
+    AgentRunState, AgentRunTransition, AgentRunWaitReason, AgentStepRunner, AgentStepSuccess,
+    AgentTimestampMillis, AgentWorkflow, AgentWorkflowSnapshotRegistry, ArtifactRef,
 };
 
 /// Shared result type for actor-backed agent run runtime operations.
@@ -321,6 +322,61 @@ impl AgentGraphRuntime {
         self.effect_bridge
             .settle_cancelled_nodes(inbox, &transition)
             .await?;
+        persist_graph_transition(runner, transition, now).await
+    }
+
+    /// Starts an iterator's next iteration and settles the outbox entries of
+    /// the nodes the start cancelled before persisting (issue #71 item 2).
+    /// Reaching the iterator's bound fails the node and the graph and cancels
+    /// the rest, so the settle matters only there. The run core's
+    /// `start_graph_iteration`.
+    pub(crate) async fn start_iteration_settling<RunStore, WorkflowStore, Clock>(
+        &self,
+        runner: &mut AgentStepRunner<RunStore>,
+        inbox: &mut AgentRunInbox<WorkflowStore, Clock>,
+        plan: &AgentCompiledExecutionPlan,
+        node_id: AgentCompiledNodeId,
+        item_ref: Option<ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunRuntimeResult<AgentGraphRuntimeTransition>
+    where
+        RunStore: DurableStateStore<AgentRunState>,
+        WorkflowStore: DurableStateStore<WorkflowState>,
+        Clock: WorkflowClock,
+    {
+        validate_graph_plan_matches_runner(runner, plan)?;
+        let graph = current_graph_state(runner)?;
+        let transition = self
+            .scheduler
+            .start_iterator_iteration_with_item(plan, graph, node_id, item_ref, now)?;
+        self.effect_bridge
+            .settle_cancelled_nodes(inbox, &transition)
+            .await?;
+        persist_graph_transition(runner, transition, now).await
+    }
+
+    /// Completes an iterator with its collected outputs and persists the run
+    /// state (issue #71 item 2). The run core's `complete_graph_iterator`.
+    pub(crate) async fn complete_iterator_with_outputs<RunStore>(
+        &self,
+        runner: &mut AgentStepRunner<RunStore>,
+        plan: &AgentCompiledExecutionPlan,
+        node_id: AgentCompiledNodeId,
+        output_refs: BTreeMap<AgentCompiledPortId, ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunRuntimeResult<AgentGraphRuntimeTransition>
+    where
+        RunStore: DurableStateStore<AgentRunState>,
+    {
+        validate_graph_plan_matches_runner(runner, plan)?;
+        let graph = current_graph_state(runner)?;
+        let transition = self.scheduler.complete_iterator_node_with_outputs(
+            plan,
+            graph,
+            node_id,
+            output_refs,
+            now,
+        )?;
         persist_graph_transition(runner, transition, now).await
     }
 

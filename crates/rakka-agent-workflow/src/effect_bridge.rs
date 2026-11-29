@@ -29,16 +29,51 @@
 //! # Effect generations
 //!
 //! [`AgentGraphEffectBridge::effect_from_node_in_state`] mints the effect
-//! under the node's `effect_generation`. Generation zero is exactly what
-//! [`AgentGraphEffectBridge::effect_from_node`] yields, so no stored id
-//! moves; from generation one the effect id and dedupe key carry `;gen={g}`,
-//! a new outbox entry with a fresh retry budget, while the idempotency key
-//! follows the target's declared safety class
-//! ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]). Every effect-keyed command is fenced
-//! by the generation read back from its effect id: a superseded generation's
-//! command is a no-op. A node's attempt bound travels as the target attribute
+//! under the node's `effect_generation` (an iterator with an effect body:
+//! under its active iteration's, below). For a node without an effect body,
+//! generation zero is exactly what [`AgentGraphEffectBridge::effect_from_node`]
+//! yields, so no stored id moves; an iterator with an effect body has no
+//! stateless mapping (`effect_from_node` refuses it), and an iteration's
+//! generation zero carries no suffix either. From generation one the effect
+//! id and dedupe key carry `;gen={g}`, a new outbox entry with a fresh retry
+//! budget, while the idempotency key follows the target's declared safety
+//! class ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]). Every effect-keyed command is
+//! fenced by the generation read back from its effect id: a superseded
+//! generation's command is a no-op. An iterator with an effect body is fenced
+//! by its active iteration's expected id instead (below). A node's attempt
+//! bound travels as the target attribute
 //! [`crate::ATTR_AGENT_EFFECT_MAX_ATTEMPTS`], validated here and applied by
 //! the shared outbox conversion.
+//!
+//! # An iterator with an effect body
+//!
+//! An [`AgentCompiledNodeKind::Iterator`] whose policy declares a body kind
+//! (issue #71 item 2) is scheduled as an effect node of that kind, one
+//! iteration at a time:
+//!
+//! - **Its effect** takes the body kind's effect kind and wait reason, and
+//!   its target carries the body kind's label as `node_kind` (and as the
+//!   default target class's kind).
+//! - **Its loop key** is the active iteration's `<node>:<index>`, derived from
+//!   the graph state and never taken from the request: a request naming
+//!   another loop instance is refused, and so is a schedule with no active
+//!   iteration. Its generation is the iteration's own `effect_generation`;
+//!   the node's stays 0.
+//! - **Its commands** (`EffectCompleted`, `EffectFailed`, a reconciliation
+//!   decision) act only when they name the active iteration's expected id,
+//!   the id this bridge would mint for it now; any other id of the node's (an
+//!   earlier iteration's, or a superseded generation's) is a no-op. That
+//!   replaces the node-generation fence, and the command completes, fails or
+//!   resumes the iteration through the scheduler's iteration transitions.
+//! - **Recovery** treats an effect whose `loop_instance_id` attribute names
+//!   its own node as exactly `<node>:<index>` as an iteration's: it is
+//!   linked only when the node's active, running iteration has that index
+//!   and the generation its id carries is that iteration's
+//!   `effect_generation`, and is otherwise left alone. An effect whose loop
+//!   attribute does not name its own node that way keeps the rule every
+//!   effect node has.
+//!
+//! An iterator without a body maps to no effect, as before.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -54,15 +89,15 @@ use crate::{
     AgentCompiledNodeKind, AgentCompiledNodeTarget, AgentCompiledPlanNode, AgentCompiledPortId,
     AgentCorrelationId, AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffect, AgentEffectId,
     AgentEffectKind, AgentEffectMetadata, AgentEffectSchedule, AgentEffectTarget, AgentFacadeError,
-    AgentGraphNodeState, AgentGraphNodeStatus, AgentGraphReconciliationDecision,
-    AgentGraphRunState, AgentGraphScheduler, AgentGraphSchedulerError,
-    AgentGraphSchedulerTransition, AgentGraphTerminalStatus, AgentGraphWaitReason,
-    AgentHumanApprovalRequest, AgentHumanCheckpointError, AgentIdempotencyKey,
-    AgentInboxAcceptance, AgentInboxError, AgentOutboxAcceptance, AgentOutboxError, AgentRunId,
-    AgentRunInbox, AgentTelemetryContext, AgentTenantId, AgentTimerEntry, AgentTimerError,
-    AgentTimerId, AgentTimerPolicy, AgentTimerStore, AgentTimerStoreState, AgentTimestampMillis,
-    ArtifactRef, HumanCheckpoint, HumanCheckpointId, HumanCheckpointStatus,
-    AGENT_CREDENTIAL_BINDING_REF_ATTRIBUTE, ATTR_AGENT_EFFECT_MAX_ATTEMPTS,
+    AgentGraphLoopInstanceState, AgentGraphNodeState, AgentGraphNodeStatus,
+    AgentGraphReconciliationDecision, AgentGraphRunState, AgentGraphScheduler,
+    AgentGraphSchedulerError, AgentGraphSchedulerTransition, AgentGraphTerminalStatus,
+    AgentGraphWaitReason, AgentHumanApprovalRequest, AgentHumanCheckpointError,
+    AgentIdempotencyKey, AgentInboxAcceptance, AgentInboxError, AgentOutboxAcceptance,
+    AgentOutboxError, AgentRunId, AgentRunInbox, AgentTelemetryContext, AgentTenantId,
+    AgentTimerEntry, AgentTimerError, AgentTimerId, AgentTimerPolicy, AgentTimerStore,
+    AgentTimerStoreState, AgentTimestampMillis, ArtifactRef, HumanCheckpoint, HumanCheckpointId,
+    HumanCheckpointStatus, AGENT_CREDENTIAL_BINDING_REF_ATTRIBUTE, ATTR_AGENT_EFFECT_MAX_ATTEMPTS,
     CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 
@@ -413,6 +448,10 @@ pub struct AgentGraphEffectScheduleRequest {
     /// Compiled node id being scheduled.
     pub node_id: AgentCompiledNodeId,
     /// Optional deterministic loop instance id.
+    ///
+    /// For an iterator with an effect body the bridge derives it from the
+    /// active iteration, `<node>:<index>`: `None` takes that key, and a value
+    /// naming any other loop instance is refused.
     pub loop_instance_id: Option<String>,
     /// Optional out-of-line request payload.
     pub payload_ref: Option<ArtifactRef>,
@@ -891,7 +930,14 @@ impl AgentGraphEffectBridge {
         Self
     }
 
-    /// Maps a compiled graph node to a first-class scheduled effect.
+    /// Maps a compiled graph node to a first-class scheduled effect, at
+    /// generation zero under the request's loop instance (`root` when it
+    /// names none).
+    ///
+    /// An iterator with an effect body is refused under
+    /// `invalid-iterator-transition`: its effect is minted from its active
+    /// iteration, which only the run's state holds
+    /// ([`Self::effect_from_node_in_state`]).
     pub fn effect_from_node(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -899,18 +945,32 @@ impl AgentGraphEffectBridge {
     ) -> AgentGraphEffectBridgeResult<AgentEffect> {
         validate_plan(plan)?;
         let node = ensure_known_node(plan, &request.node_id)?;
-        effect_from_node_for_generation(plan, node, request, 0)
+        if body_kind(node).is_some() {
+            return Err(invalid_iteration(
+                node,
+                "an iterator with an effect body mints its effect from its active iteration in the run's state",
+            ));
+        }
+        effect_from_node_for_generation(plan, node, request, loop_instance_key(request), 0)
     }
 
     /// Maps a compiled graph node to a scheduled effect under the effect
     /// generation the durable state has opened for it.
     ///
-    /// At generation zero this is exactly [`Self::effect_from_node`]. From
-    /// generation one (opened by a `not-executed` reconciliation decision)
-    /// the effect id and dedupe key carry a `;gen={g}` suffix, so the
-    /// re-offer is a new outbox entry with a fresh retry budget, and the
-    /// idempotency key follows the target's declared safety class
-    /// ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]).
+    /// For a node without an effect body, at generation zero this is exactly
+    /// [`Self::effect_from_node`]. From generation one (opened by a
+    /// `not-executed` reconciliation decision) the effect id and dedupe key
+    /// carry a `;gen={g}` suffix, so the re-offer is a new outbox entry with
+    /// a fresh retry budget, and the idempotency key follows the target's
+    /// declared safety class ([`ATTR_AGENT_EFFECT_SAFETY_CLASS`]).
+    ///
+    /// An iterator with an effect body, which [`Self::effect_from_node`]
+    /// refuses, is mapped for its active, running iteration: under the loop
+    /// key `<node>:<index>` and that iteration's own `effect_generation` (the
+    /// node's stays 0), so an iteration's generation zero carries no suffix
+    /// and its later generations carry `;gen={g}` as a node's do. With no
+    /// active iteration, or a request naming another loop instance, it is
+    /// refused under `invalid-iterator-transition`.
     pub fn effect_from_node_in_state(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -919,14 +979,38 @@ impl AgentGraphEffectBridge {
     ) -> AgentGraphEffectBridgeResult<AgentEffect> {
         validate_plan(plan)?;
         let node = ensure_known_node(plan, &request.node_id)?;
-        let generation = state
+        let node_generation = state
             .node_states
             .get(&request.node_id)
             .map(|node_state| node_state.effect_generation)
             .ok_or_else(|| AgentGraphEffectBridgeError::MissingNodeState {
                 node_id: request.node_id.clone(),
             })?;
-        effect_from_node_for_generation(plan, node, request, generation)
+        if body_kind(node).is_none() {
+            return effect_from_node_for_generation(
+                plan,
+                node,
+                request,
+                loop_instance_key(request),
+                node_generation,
+            );
+        }
+        let iteration = active_body_iteration(state, &node.node_id)
+            .ok_or_else(|| invalid_iteration(node, "no iteration is active"))?;
+        let loop_key = iteration_loop_key(&node.node_id, iteration.iteration_index);
+        if let Some(requested) = request
+            .loop_instance_id
+            .as_deref()
+            .filter(|requested| *requested != loop_key)
+        {
+            return Err(invalid_iteration(
+                node,
+                &format!(
+                    "the request names loop instance `{requested}`, but the active iteration is `{loop_key}`"
+                ),
+            ));
+        }
+        effect_from_node_for_generation(plan, node, request, &loop_key, iteration.effect_generation)
     }
 
     /// Schedules one running graph node as a durable outbox effect.
@@ -934,6 +1018,14 @@ impl AgentGraphEffectBridge {
     /// The graph node is marked waiting only after
     /// [`AgentRunInbox::schedule_effect`] returns a durable scheduled or
     /// duplicate acceptance.
+    ///
+    /// A `Running` node schedules; a `Waiting` node admits only a repeat of
+    /// the id it already holds under the same wait reason, the dedupe hit.
+    /// For an iterator with an effect body the id is the active iteration's
+    /// ([`Self::effect_from_node_in_state`]), so the node schedules one
+    /// effect per iteration at a time: a repeat of the active iteration's
+    /// schedule is that dedupe hit, and a parked node refuses a schedule until
+    /// its iteration is resumed.
     pub async fn schedule_node_effect<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -987,6 +1079,15 @@ impl AgentGraphEffectBridge {
     /// the same outbox but link through `checkpoint_ids` rather than
     /// `scheduled_effect_ids`; they are owned by the human-checkpoint path and
     /// skipped here.
+    ///
+    /// An effect whose `loop_instance_id` attribute names its own node as
+    /// `<node>:<index>` (an iteration's effect) is linked only when the
+    /// node's active, running iteration has that index and the generation
+    /// its id carries is that iteration's `effect_generation`. Any other such
+    /// effect (an earlier iteration's, a superseded generation's, or one
+    /// whose iteration start was never persisted) is left alone, as one for
+    /// a resolved node is. An effect whose loop attribute does not name its
+    /// own node that way keeps the rule above.
     #[must_use = "the reconciled transition must be persisted to the durable run store"]
     pub fn reconcile_recovered_effects(
         &self,
@@ -1006,6 +1107,9 @@ impl AgentGraphEffectBridge {
             else {
                 continue;
             };
+            if !recovered_effect_may_link(&state, &node_id, effect) {
+                continue;
+            }
             let Some(node_state) = state.node_states.get_mut(&node_id) else {
                 continue;
             };
@@ -1282,7 +1386,14 @@ impl AgentGraphEffectBridge {
     /// Duplicate inbox acceptance is still applied if graph state has not yet
     /// advanced, which covers recovery after a crash between command acceptance
     /// and graph transition persistence. If the node is already completed, the
-    /// returned transition is a no-op.
+    /// returned transition is a no-op, and so is a completion of a superseded
+    /// effect generation.
+    ///
+    /// On an iterator with an effect body the fence is the active iteration's
+    /// expected id, not the node's generation: that id completes the
+    /// iteration with the result as its output, and the node runs again for
+    /// the owner's next iteration. Any other id of the node's, an earlier
+    /// iteration's or a superseded generation's, is a no-op.
     pub async fn accept_and_apply_effect_completed<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1317,7 +1428,16 @@ impl AgentGraphEffectBridge {
     /// disposition parks the node on a person; it is refused before
     /// acceptance, with [`AgentGraphEffectBridgeError::EffectNotTerminal`],
     /// unless the effect's outbox entry is already `Exhausted` or
-    /// `Cancelled`, so a parked node never has a live retry under it.
+    /// `Cancelled`, so a parked node never has a live retry under it. A
+    /// failure of a superseded effect generation is a no-op.
+    ///
+    /// On an iterator with an effect body only the active iteration's
+    /// expected id acts, in place of the node-generation fence: an exhausted
+    /// or terminal failure fails that iteration, the node and the graph, and
+    /// settles the cancelled nodes' entries as above; a retry report keeps
+    /// the node waiting, and a `Reconcile` parks it with the iteration still
+    /// running. Any other id of the node's, an earlier iteration's or a
+    /// superseded generation's, is a no-op.
     pub async fn accept_and_apply_effect_failed<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1356,7 +1476,16 @@ impl AgentGraphEffectBridge {
     /// decision on a node that has resolved is a no-op; one on a node that
     /// was never parked is refused with
     /// [`AgentGraphEffectBridgeError::InvalidNodeStatus`]. An `Abandon`
-    /// whose code is blank is refused before acceptance.
+    /// whose code is blank is refused before acceptance. A decision on a
+    /// superseded effect generation is a no-op.
+    ///
+    /// On an iterator with an effect body only the active iteration's
+    /// expected id acts, in place of the node-generation fence: `NotExecuted`
+    /// resumes the node with that iteration on its next generation (the
+    /// node's stays 0, and the state is stamped
+    /// [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`]), and `Abandon` fails the
+    /// iteration, the node and the graph. Any other id of the node's is a
+    /// no-op.
     pub async fn accept_and_apply_reconciliation_decision<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1771,7 +1900,14 @@ fn apply_reconciliation_decision_command(
             node_id: node_id.clone(),
         }
     })?;
-    if effect_generation_of(effect_id) != node_state.effect_generation {
+    let fence = effect_command_fence(
+        plan,
+        &state,
+        node_state,
+        effect_id,
+        &command.metadata.run_id,
+    )?;
+    if fence == EffectCommandFence::Superseded {
         return Ok(noop_transition(state));
     }
     match node_state.status {
@@ -1786,11 +1922,27 @@ fn apply_reconciliation_decision_command(
     }
 
     let received_at = command.metadata.received_at;
-    match decision {
-        AgentGraphReconciliationDecision::NotExecuted => {
-            Ok(AgentGraphScheduler::new().resume_parked_node(plan, state, node_id, received_at)?)
+    let scheduler = AgentGraphScheduler::new();
+    match (decision, fence) {
+        (AgentGraphReconciliationDecision::NotExecuted, EffectCommandFence::Iteration(_)) => {
+            Ok(scheduler.resume_parked_iteration(plan, state, node_id, received_at)?)
         }
-        AgentGraphReconciliationDecision::Abandon { error_code } => Ok(AgentGraphScheduler::new()
+        (AgentGraphReconciliationDecision::NotExecuted, _) => {
+            Ok(scheduler.resume_parked_node(plan, state, node_id, received_at)?)
+        }
+        (
+            AgentGraphReconciliationDecision::Abandon { error_code },
+            EffectCommandFence::Iteration(index),
+        ) => Ok(scheduler.fail_iterator_iteration(
+            plan,
+            state,
+            node_id,
+            AgentGraphWaitReason::Reconciliation,
+            index,
+            error_code.clone(),
+            received_at,
+        )?),
+        (AgentGraphReconciliationDecision::Abandon { error_code }, _) => Ok(scheduler
             .fail_waiting_node(
                 plan,
                 state,
@@ -1799,6 +1951,54 @@ fn apply_reconciliation_decision_command(
                 error_code.clone(),
                 received_at,
             )?),
+    }
+}
+
+/// What an effect-keyed command acts on, read from the effect id it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectCommandFence {
+    /// The node itself: the id carries the node's current effect generation.
+    Node,
+    /// The active iteration, by index, of an iterator with an effect body:
+    /// the id is that iteration's expected one.
+    Iteration(u32),
+    /// Nothing: a superseded generation's id, or for an iterator with an
+    /// effect body any id but the active iteration's expected one (an
+    /// earlier iteration's, or one arriving with no iteration active). The
+    /// command is a no-op.
+    Superseded,
+}
+
+/// Fences an effect-keyed command naming `effect_id` on its node.
+///
+/// A node is fenced by its own effect generation. An iterator with an effect
+/// body keeps its node generation at 0, so it is fenced by the active
+/// iteration's expected id instead ([`expected_iteration_effect_id`]), built
+/// from the command's run.
+fn effect_command_fence(
+    plan: &AgentCompiledExecutionPlan,
+    state: &AgentGraphRunState,
+    node_state: &AgentGraphNodeState,
+    effect_id: &AgentEffectId,
+    run_id: &AgentRunId,
+) -> AgentGraphEffectBridgeResult<EffectCommandFence> {
+    let node = ensure_known_node(plan, &node_state.node_id)?;
+    if body_kind(node).is_none() {
+        return Ok(
+            if effect_generation_of(effect_id) == node_state.effect_generation {
+                EffectCommandFence::Node
+            } else {
+                EffectCommandFence::Superseded
+            },
+        );
+    }
+    let Some(iteration) = active_body_iteration(state, &node.node_id) else {
+        return Ok(EffectCommandFence::Superseded);
+    };
+    if expected_iteration_effect_id(plan, node, run_id, iteration)? == *effect_id {
+        Ok(EffectCommandFence::Iteration(iteration.iteration_index))
+    } else {
+        Ok(EffectCommandFence::Superseded)
     }
 }
 
@@ -1836,7 +2036,14 @@ fn apply_effect_completed_command(
             node_id: node_id.clone(),
         }
     })?;
-    if effect_generation_of(effect_id) != node_state.effect_generation {
+    let fence = effect_command_fence(
+        plan,
+        &state,
+        node_state,
+        effect_id,
+        &command.metadata.run_id,
+    )?;
+    if fence == EffectCommandFence::Superseded {
         return Ok(noop_transition(state));
     }
     if node_state.status == AgentGraphNodeStatus::Completed {
@@ -1852,13 +2059,26 @@ fn apply_effect_completed_command(
     let wait_reason = node_state.wait_reason.unwrap_or(kind_reason);
 
     let output_refs = first_output_ref(plan, &node_id, command.payload_ref.clone())?;
-    Ok(AgentGraphScheduler::new().complete_waiting_node(
+    let received_at = command.metadata.received_at;
+    let scheduler = AgentGraphScheduler::new();
+    if let EffectCommandFence::Iteration(index) = fence {
+        return Ok(scheduler.complete_iterator_iteration_from_effect(
+            plan,
+            state,
+            node_id,
+            wait_reason,
+            index,
+            output_refs,
+            received_at,
+        )?);
+    }
+    Ok(scheduler.complete_waiting_node(
         plan,
         state,
         node_id,
         wait_reason,
         output_refs,
-        command.metadata.received_at,
+        received_at,
     )?)
 }
 
@@ -1886,7 +2106,14 @@ fn apply_effect_failed_command(
             node_id: node_id.clone(),
         }
     })?;
-    if effect_generation_of(effect_id) != node_state.effect_generation {
+    let fence = effect_command_fence(
+        plan,
+        &state,
+        node_state,
+        effect_id,
+        &command.metadata.run_id,
+    )?;
+    if fence == EffectCommandFence::Superseded {
         return Ok(noop_transition(state));
     }
     if matches!(
@@ -1944,15 +2171,29 @@ fn apply_effect_failed_command(
             })
         }
         AgentGraphEffectFailureDisposition::Exhausted
-        | AgentGraphEffectFailureDisposition::Terminal => Ok(AgentGraphScheduler::new()
-            .fail_waiting_node(
+        | AgentGraphEffectFailureDisposition::Terminal => {
+            let scheduler = AgentGraphScheduler::new();
+            let received_at = command.metadata.received_at;
+            if let EffectCommandFence::Iteration(index) = fence {
+                return Ok(scheduler.fail_iterator_iteration(
+                    plan,
+                    state,
+                    node_id,
+                    wait_reason,
+                    index,
+                    error_code,
+                    received_at,
+                )?);
+            }
+            Ok(scheduler.fail_waiting_node(
                 plan,
                 state,
                 node_id,
                 wait_reason,
                 error_code,
-                command.metadata.received_at,
-            )?),
+                received_at,
+            )?)
+        }
     }
 }
 
@@ -2079,6 +2320,16 @@ fn ensure_known_node<'a>(
         })
 }
 
+/// A `Running` node schedules; a `Waiting` node admits only the id it
+/// already holds under the same wait reason, a repeat that is the outbox's
+/// dedupe hit.
+///
+/// For an iterator with an effect body `effect_id` is always the active
+/// iteration's expected id (the loop key and generation are derived from the
+/// state), so this holds it to one effect per iteration at a time: a repeat
+/// of the active iteration's schedule is admitted, a schedule on a parked
+/// node is refused until the iteration is resumed, and after an iteration
+/// completes the node is `Running` for the next.
 fn ensure_node_can_schedule_effect(
     state: &AgentGraphRunState,
     node_id: &AgentCompiledNodeId,
@@ -2172,21 +2423,78 @@ fn ensure_node_can_open_checkpoint(
     })
 }
 
-fn effect_from_node_for_generation(
+/// What an effect of `node` minted under `loop_key` for `run_id` is, before
+/// its generation: its kind, its target, and its generation-zero identity.
+struct MintedEffect {
+    kind: AgentEffectKind,
+    target: AgentEffectTarget,
+    generation_zero_identity: String,
+}
+
+/// Mints `node`'s effect kind, target and generation-zero identity under
+/// `loop_key`, refusing a target class its own generation fence would
+/// misread. Shared by the schedule and by the expected id a command is
+/// matched against, so the two cannot drift.
+fn mint_effect(
     plan: &AgentCompiledExecutionPlan,
     node: &AgentCompiledPlanNode,
-    request: &AgentGraphEffectScheduleRequest,
-    generation: u32,
-) -> AgentGraphEffectBridgeResult<AgentEffect> {
+    run_id: &AgentRunId,
+    loop_key: &str,
+    max_attempts: Option<u32>,
+) -> AgentGraphEffectBridgeResult<MintedEffect> {
     let kind = effect_kind_for_node(node)?;
-    let target = effect_target_for_node(plan, node, request)?;
-    let target_class = target_class_from_attributes(&target.attributes, node.kind);
-    let generation_zero_identity = effect_identity(plan, node, request, kind, &target_class);
+    let target = effect_target_for_node(plan, node, loop_key, max_attempts)?;
+    let target_class = target_class_from_attributes(&target.attributes, effect_node_kind(node));
+    let generation_zero_identity =
+        effect_identity(plan, node, run_id, loop_key, kind, &target_class);
     ensure_identity_reads_as_generation_zero(
         &node.node_id,
         &target_class,
         &generation_zero_identity,
     )?;
+    Ok(MintedEffect {
+        kind,
+        target,
+        generation_zero_identity,
+    })
+}
+
+/// The effect id an identity names.
+fn effect_id_for(identity: &str) -> AgentEffectId {
+    AgentEffectId::new(format!("graph-effect:{identity}"))
+}
+
+/// The id [`effect_from_node_for_generation`] mints for `iteration` of the
+/// iterator with an effect body `node` now: under the loop key
+/// `<node>:<index>` at the iteration's own generation. Every command naming
+/// one of the iterator's effects is matched against it; nothing about it is
+/// stored.
+pub(crate) fn expected_iteration_effect_id(
+    plan: &AgentCompiledExecutionPlan,
+    node: &AgentCompiledPlanNode,
+    run_id: &AgentRunId,
+    iteration: &AgentGraphLoopInstanceState,
+) -> AgentGraphEffectBridgeResult<AgentEffectId> {
+    let loop_key = iteration_loop_key(&node.node_id, iteration.iteration_index);
+    let minted = mint_effect(plan, node, run_id, &loop_key, None)?;
+    Ok(effect_id_for(&effect_identity_for_generation(
+        &minted.generation_zero_identity,
+        iteration.effect_generation,
+    )))
+}
+
+fn effect_from_node_for_generation(
+    plan: &AgentCompiledExecutionPlan,
+    node: &AgentCompiledPlanNode,
+    request: &AgentGraphEffectScheduleRequest,
+    loop_key: &str,
+    generation: u32,
+) -> AgentGraphEffectBridgeResult<AgentEffect> {
+    let MintedEffect {
+        kind,
+        target,
+        generation_zero_identity,
+    } = mint_effect(plan, node, &request.run_id, loop_key, request.max_attempts)?;
     let identity = effect_identity_for_generation(&generation_zero_identity, generation);
     let safety_class = node
         .target
@@ -2206,7 +2514,7 @@ fn effect_from_node_for_generation(
     )
     .telemetry_context(request.telemetry_context.clone());
     let mut metadata = AgentEffectMetadata::new(
-        AgentEffectId::new(format!("graph-effect:{identity}")),
+        effect_id_for(&identity),
         durability,
         AgentIdempotencyKey::new(idempotency_key),
         request.created_at,
@@ -2344,10 +2652,14 @@ fn human_target_for_node(
     target
 }
 
+/// The effect kind `node` mints: its own kind's, or for an iterator with an
+/// effect body the body kind's ([`effect_node_kind`]). An iterator without a
+/// body, and every other kind that is no effect, is refused.
 fn effect_kind_for_node(
     node: &AgentCompiledPlanNode,
 ) -> AgentGraphEffectBridgeResult<AgentEffectKind> {
-    match node.kind {
+    let kind = effect_node_kind(node);
+    match kind {
         AgentCompiledNodeKind::ModelCall => Ok(AgentEffectKind::ModelCall),
         AgentCompiledNodeKind::ToolCall => Ok(AgentEffectKind::ToolCall),
         AgentCompiledNodeKind::ProcessCall => Ok(AgentEffectKind::ProcessCall),
@@ -2368,18 +2680,22 @@ fn effect_kind_for_node(
         | AgentCompiledNodeKind::Terminal => {
             Err(AgentGraphEffectBridgeError::UnsupportedNodeKind {
                 node_id: node.node_id.clone(),
-                kind: node.kind,
+                kind,
             })
         }
     }
 }
 
+/// The wait reason `node`'s effect holds it on: its own kind's, or for an
+/// iterator with an effect body the body kind's (`ChildWorkflow` for a
+/// child-workflow command, `Effect` otherwise).
 fn wait_reason_for_effect_node(
     plan: &AgentCompiledExecutionPlan,
     node_id: &AgentCompiledNodeId,
 ) -> AgentGraphEffectBridgeResult<AgentGraphWaitReason> {
     let node = ensure_known_node(plan, node_id)?;
-    match node.kind {
+    let kind = effect_node_kind(node);
+    match kind {
         AgentCompiledNodeKind::ChildWorkflowCommand => Ok(AgentGraphWaitReason::ChildWorkflow),
         AgentCompiledNodeKind::ModelCall
         | AgentCompiledNodeKind::ToolCall
@@ -2400,10 +2716,92 @@ fn wait_reason_for_effect_node(
         | AgentCompiledNodeKind::Terminal => {
             Err(AgentGraphEffectBridgeError::UnsupportedNodeKind {
                 node_id: node.node_id.clone(),
-                kind: node.kind,
+                kind,
             })
         }
     }
+}
+
+/// The effect body kind of an iterator that declares one; `None` for every
+/// other node, an iterator without a body among them.
+fn body_kind(node: &AgentCompiledPlanNode) -> Option<AgentCompiledNodeKind> {
+    if node.kind != AgentCompiledNodeKind::Iterator {
+        return None;
+    }
+    node.iterator_policy.and_then(|policy| policy.body_kind())
+}
+
+/// The kind `node`'s effects are minted as: an iterator with an effect body
+/// mints its body kind's, every other node its own.
+fn effect_node_kind(node: &AgentCompiledPlanNode) -> AgentCompiledNodeKind {
+    body_kind(node).unwrap_or(node.kind)
+}
+
+/// The loop key of iteration `index` of the iterator `node_id`.
+fn iteration_loop_key(node_id: &AgentCompiledNodeId, index: u32) -> String {
+    format!("{node_id}:{index}")
+}
+
+/// The active iteration of the iterator `node_id`, when it is running: the
+/// one an effect of an iterator with an effect body is minted for.
+fn active_body_iteration<'a>(
+    state: &'a AgentGraphRunState,
+    node_id: &AgentCompiledNodeId,
+) -> Option<&'a AgentGraphLoopInstanceState> {
+    AgentGraphScheduler::new()
+        .active_iteration(state, node_id.clone())
+        .filter(|iteration| iteration.status == AgentGraphNodeStatus::Running)
+}
+
+/// A refusal of an iterator's effect under `invalid-iterator-transition`.
+fn invalid_iteration(node: &AgentCompiledPlanNode, reason: &str) -> AgentGraphEffectBridgeError {
+    AgentGraphEffectBridgeError::Scheduler {
+        error: AgentGraphSchedulerError::InvalidIteratorTransition {
+            node_id: node.node_id.clone(),
+            reason: reason.to_string(),
+        },
+    }
+}
+
+/// Recovery's rule for an iteration's effect, keyed off the effect.
+///
+/// An effect whose `loop_instance_id` attribute names its own node as
+/// `<node>:<index>` ([`iteration_index_named`]) is an iteration's: it may
+/// link only when the node's active, running iteration has that index and
+/// the generation its id carries is that iteration's `effect_generation`.
+/// Otherwise it is left alone, whatever the node's loop instances, so an
+/// entry whose iteration start was never persisted links nothing. Every
+/// other effect keeps the rule it had, which the caller's other checks
+/// apply.
+fn recovered_effect_may_link(
+    state: &AgentGraphRunState,
+    node_id: &AgentCompiledNodeId,
+    effect: &AgentEffect,
+) -> bool {
+    let Some(index) = effect
+        .target
+        .attributes
+        .get(ATTR_LOOP_INSTANCE_ID)
+        .and_then(|loop_key| iteration_index_named(node_id, loop_key))
+    else {
+        return true;
+    };
+    active_body_iteration(state, node_id).is_some_and(|iteration| {
+        iteration.iteration_index == index
+            && effect_generation_of(&effect.effect_id) == iteration.effect_generation
+    })
+}
+
+/// The iteration index `loop_key` names for the node `node_id`, when it is
+/// exactly the `<node>:<index>` [`iteration_loop_key`] writes: the node's own
+/// id, a colon, and a `u32` in its canonical decimal form.
+fn iteration_index_named(node_id: &AgentCompiledNodeId, loop_key: &str) -> Option<u32> {
+    let index = loop_key
+        .strip_prefix(node_id.as_str())?
+        .strip_prefix(':')?
+        .parse::<u32>()
+        .ok()?;
+    (iteration_loop_key(node_id, index) == loop_key).then_some(index)
 }
 
 /// Maps a recovered effect kind to the wait reason its graph node should carry.
@@ -2411,7 +2809,8 @@ fn wait_reason_for_effect_node(
 /// This mirrors [`wait_reason_for_effect_node`] but keys off the effect kind
 /// (available at recovery without the plan) instead of the node kind; the two
 /// stay consistent because [`effect_kind_for_node`] derives the effect kind from
-/// the node kind.
+/// the node kind (for an iterator with an effect body, from its body kind, as
+/// [`wait_reason_for_effect_node`] does).
 fn effect_wait_reason(kind: AgentEffectKind) -> AgentGraphWaitReason {
     match kind {
         AgentEffectKind::ChildWorkflowCommand => AgentGraphWaitReason::ChildWorkflow,
@@ -2433,10 +2832,14 @@ const fn is_resolved_node_status(status: AgentGraphNodeStatus) -> bool {
     )
 }
 
+/// The target `node`'s effect is minted with under `loop_key`. For an
+/// iterator with an effect body the kind it carries (as `node_kind`, and in
+/// the default target class) is the body kind's.
 fn effect_target_for_node(
     plan: &AgentCompiledExecutionPlan,
     node: &AgentCompiledPlanNode,
-    request: &AgentGraphEffectScheduleRequest,
+    loop_key: &str,
+    max_attempts: Option<u32>,
 ) -> AgentGraphEffectBridgeResult<AgentEffectTarget> {
     let target =
         node.target
@@ -2445,12 +2848,13 @@ fn effect_target_for_node(
                 node_id: node.node_id.clone(),
                 kind: node.kind,
             })?;
-    let target_class = target_class(target, node.kind);
+    let kind = effect_node_kind(node);
+    let target_class = target_class(target, kind);
     let mut attributes = target.attributes.clone();
     attributes
         .entry(ATTR_TARGET_CLASS.to_string())
         .or_insert(target_class);
-    attributes.insert(ATTR_NODE_KIND.to_string(), node.kind.as_label().to_string());
+    attributes.insert(ATTR_NODE_KIND.to_string(), kind.as_label().to_string());
     attributes.insert(
         ATTR_COMPILED_NODE_ID.to_string(),
         node.node_id.as_str().to_string(),
@@ -2459,17 +2863,14 @@ fn effect_target_for_node(
         ATTR_COMPILED_PLAN_FINGERPRINT.to_string(),
         plan.plan_fingerprint.as_str().to_string(),
     );
-    attributes.insert(
-        ATTR_LOOP_INSTANCE_ID.to_string(),
-        loop_instance_key(request).to_string(),
-    );
+    attributes.insert(ATTR_LOOP_INSTANCE_ID.to_string(), loop_key.to_string());
     if let Some(binding_ref) = &node.credential_binding_ref {
         attributes.insert(
             AGENT_CREDENTIAL_BINDING_REF_ATTRIBUTE.to_string(),
             binding_ref.as_str().to_string(),
         );
     }
-    if let Some(max_attempts) = request.max_attempts {
+    if let Some(max_attempts) = max_attempts {
         attributes.insert(
             ATTR_AGENT_EFFECT_MAX_ATTEMPTS.to_string(),
             max_attempts.to_string(),
@@ -2525,19 +2926,23 @@ fn target_class_from_attributes(
         .unwrap_or_else(|| kind.as_label().to_string())
 }
 
+/// The generation-zero identity of `node`'s effect: from the run, the plan's
+/// fingerprint, the node, the loop key, the effect kind and the target class,
+/// and nothing else of a schedule request.
 fn effect_identity(
     plan: &AgentCompiledExecutionPlan,
     node: &AgentCompiledPlanNode,
-    request: &AgentGraphEffectScheduleRequest,
+    run_id: &AgentRunId,
+    loop_key: &str,
     kind: AgentEffectKind,
     target_class: &str,
 ) -> String {
     format!(
         "run={};plan={};node={};loop={};kind={};target_class={}",
-        request.run_id.as_str(),
+        run_id.as_str(),
         plan.plan_fingerprint.as_str(),
         node.node_id.as_str(),
-        loop_instance_key(request),
+        loop_key,
         kind.as_label(),
         target_class
     )
@@ -2662,6 +3067,13 @@ fn human_loop_instance_key(request: &AgentGraphHumanCheckpointScheduleRequest) -
         .unwrap_or(ROOT_LOOP_INSTANCE_ID)
 }
 
+/// Records `effect_id` on the node and holds it `Waiting` on `wait_reason`; a
+/// repeat already recorded changes nothing.
+///
+/// For an iterator with an effect body this is the wait on the active
+/// iteration's effect: its id joins the node's `scheduled_effect_ids` beside
+/// every earlier iteration's, where cancellation's settle and recovery find
+/// them.
 fn record_scheduled_effect(
     mut state: AgentGraphRunState,
     request: &AgentGraphEffectScheduleRequest,

@@ -258,6 +258,7 @@ fn graph_operational_runbook_links_to_existing_docs_and_gates() {
         "cargo test -p rakka-agent-workflow --test compiled_plan_contract",
         "cargo test -p rakka-agent-workflow --test graph_state_contract",
         "cargo test -p rakka-agent-workflow --test graph_scheduler",
+        "cargo test -p rakka-agent-workflow --test iterator_body",
         "cargo test -p rakka-agent-workflow --test effect_bridge",
         "cargo test -p rakka-agent-workflow --test runtime_events",
         "cargo test -p rakka-agent-workflow --test failure_injection",

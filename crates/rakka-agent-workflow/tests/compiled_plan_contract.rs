@@ -1,12 +1,16 @@
 //! Compiled execution plan contract tests.
 
 use rakka_agent_workflow::{
-    validate_compiled_execution_plan, AgentCompiledEdgeMergeBehavior, AgentCompiledExecutionPlan,
-    AgentCompiledIteratorPolicy, AgentCompiledNodeKind, AgentCompiledNodeKindCatalog,
-    AgentCompiledNodeTarget, AgentCompiledPlanCompatibility, AgentCompiledPlanEdge,
-    AgentCompiledPlanFingerprint, AgentCompiledPlanId, AgentCompiledPlanNode,
-    AgentCompiledPlanPort, AgentCompiledPlanSchemaVersion, AgentCompiledPortDirection,
-    AgentCredentialBindingRef, AgentWorkflowId, WorkflowDefinitionVersion,
+    validate_compiled_execution_plan, validate_compiled_execution_plan_with_catalog,
+    AgentCompiledEdgeMergeBehavior, AgentCompiledExecutionPlan, AgentCompiledIteratorPolicy,
+    AgentCompiledNodeKind, AgentCompiledNodeKindCatalog, AgentCompiledNodeTarget,
+    AgentCompiledPlanCompatibility, AgentCompiledPlanEdge, AgentCompiledPlanFingerprint,
+    AgentCompiledPlanId, AgentCompiledPlanNode, AgentCompiledPlanPort,
+    AgentCompiledPlanRuntimeCapabilities, AgentCompiledPlanSchemaVersion,
+    AgentCompiledPlanValidationError, AgentCompiledPortDirection, AgentCredentialBindingRef,
+    AgentTimestampMillis, AgentWorkflowId, ArtifactKind, ArtifactRef, RedactionStatus,
+    WorkflowDefinitionVersion, AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS,
+    COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY,
 };
 
 #[test]
@@ -502,4 +506,224 @@ fn validation_refuses_the_effect_attribute_values_the_bridge_would() {
         with_attribute("target_class", "payments;gen=3"),
         "invalid-effect-target-class",
     );
+}
+
+/// `input -> iterate (Iterator with a body, a tool target) -> terminal`,
+/// requiring the body capability.
+fn iterator_body_plan(
+    kind: AgentCompiledNodeKind,
+    max_iterations: u32,
+) -> AgentCompiledExecutionPlan {
+    let mut plan = iterator_plan();
+    plan.nodes[1].iterator_policy =
+        Some(AgentCompiledIteratorPolicy::new(max_iterations).body(kind));
+    plan.nodes[1].target = Some(AgentCompiledNodeTarget::new("tool", "search.items"));
+    plan.compatibility = AgentCompiledPlanCompatibility::new()
+        .min_runtime_version("0.1.0")
+        .required_capability("compiled-graph-v1")
+        .required_capability(COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY);
+    plan
+}
+
+#[test]
+fn an_iterator_with_a_tool_body_validates_and_round_trips() {
+    let plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    validate_compiled_execution_plan(&plan).expect("a tool-body iterator should validate");
+
+    let json = serde_json::to_string(&plan).expect("plan should serialize");
+    let decoded: AgentCompiledExecutionPlan =
+        serde_json::from_str(&json).expect("plan should deserialize");
+    assert_eq!(decoded, plan);
+    let policy = decoded.nodes[1].iterator_policy.expect("policy survives");
+    assert_eq!(policy.body_kind(), Some(AgentCompiledNodeKind::ToolCall));
+    assert_eq!(policy.max_iterations, 3);
+    assert!(json.contains("\"body_kind\":\"tool-call\""), "{json}");
+}
+
+#[test]
+fn an_iterator_body_needs_its_kinds_target() {
+    let mut plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    plan.nodes[1].target = None;
+    assert_validation_code(plan, "missing_required_node_target");
+}
+
+/// A logical policy artifact ref, `policy/<name>`.
+fn policy_ref(name: &str) -> ArtifactRef {
+    ArtifactRef {
+        artifact_id: format!("policy-{name}"),
+        kind: ArtifactKind::Other,
+        uri: format!("memory://policies/{name}"),
+        checksum: None,
+        content_type: None,
+        byte_len: None,
+        retention_class: None,
+        encryption: None,
+        redaction: RedactionStatus::ReferenceOnly,
+        created_at: AgentTimestampMillis::new(1),
+        metadata: Default::default(),
+    }
+}
+
+/// An iterator with a body takes the credential binding and the retry,
+/// timeout and concurrency policy refs of its body kind's descriptor. An
+/// iterator without a body is held to the iterator kind's own descriptor: it
+/// refuses a credential binding and the retry and concurrency refs, and keeps
+/// the timeout ref that descriptor supports. Both descriptors take a timeout
+/// ref, so a catalog whose tool-call descriptor drops it shows that the
+/// body's is the one read.
+#[test]
+fn an_iterator_body_takes_its_kinds_credential_binding_and_policy_refs() {
+    let mut plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let node = &mut plan.nodes[1];
+    node.credential_binding_ref = Some(AgentCredentialBindingRef::new("binding/search"));
+    node.retry_policy_ref = Some(policy_ref("retry"));
+    node.timeout_policy_ref = Some(policy_ref("timeout"));
+    node.concurrency_policy_ref = Some(policy_ref("concurrency"));
+    validate_compiled_execution_plan(&plan)
+        .expect("a tool body takes the tool kind's binding and policy refs");
+
+    let body_less = || {
+        let mut plan = iterator_plan();
+        plan.nodes[1].iterator_policy = Some(AgentCompiledIteratorPolicy::new(3));
+        plan
+    };
+    validate_compiled_execution_plan(&body_less()).expect("the bare iterator validates");
+
+    let mut binding = body_less();
+    binding.nodes[1].credential_binding_ref =
+        Some(AgentCredentialBindingRef::new("binding/search"));
+    assert_validation_code(binding, "unsupported_credential_binding");
+
+    let mut retry = body_less();
+    retry.nodes[1].retry_policy_ref = Some(policy_ref("retry"));
+    assert_refuses_policy(
+        validate_compiled_execution_plan(&retry),
+        AgentCompiledNodeKind::Iterator,
+        "retry_policy_ref",
+    );
+
+    let mut concurrency = body_less();
+    concurrency.nodes[1].concurrency_policy_ref = Some(policy_ref("concurrency"));
+    assert_refuses_policy(
+        validate_compiled_execution_plan(&concurrency),
+        AgentCompiledNodeKind::Iterator,
+        "concurrency_policy_ref",
+    );
+
+    let mut timeout = body_less();
+    timeout.nodes[1].timeout_policy_ref = Some(policy_ref("timeout"));
+    validate_compiled_execution_plan(&timeout)
+        .expect("the iterator kind's own descriptor takes a timeout policy ref");
+
+    let mut catalog = AgentCompiledNodeKindCatalog::current();
+    catalog
+        .node_kinds
+        .iter_mut()
+        .find(|descriptor| descriptor.kind == AgentCompiledNodeKind::ToolCall)
+        .expect("the catalog describes tool calls")
+        .supports_timeout_policy_ref = false;
+    let mut timed_body = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    timed_body.nodes[1].timeout_policy_ref = Some(policy_ref("timeout"));
+    assert_refuses_policy(
+        validate_compiled_execution_plan_with_catalog(&timed_body, &catalog),
+        AgentCompiledNodeKind::ToolCall,
+        "timeout_policy_ref",
+    );
+}
+
+fn assert_refuses_policy(
+    result: Result<(), AgentCompiledPlanValidationError>,
+    kind: AgentCompiledNodeKind,
+    policy: &str,
+) {
+    let error = result.expect_err("the policy ref is refused");
+    assert_eq!(error.code(), "unsupported_policy_ref", "{error}");
+    assert!(
+        matches!(
+            error,
+            AgentCompiledPlanValidationError::UnsupportedPolicyRef {
+                kind: refused_kind,
+                policy: refused,
+                ..
+            } if refused_kind == kind && refused == policy
+        ),
+        "{policy}: {error:?}"
+    );
+}
+
+#[test]
+fn an_iterator_body_must_be_a_schedulable_effect_kind() {
+    for kind in [
+        AgentCompiledNodeKind::AuditEvent,
+        AgentCompiledNodeKind::Branch,
+        AgentCompiledNodeKind::HumanCheckpoint,
+    ] {
+        assert_validation_code(iterator_body_plan(kind, 3), "invalid_iterator_policy");
+    }
+    for kind in [
+        AgentCompiledNodeKind::ModelCall,
+        AgentCompiledNodeKind::ToolCall,
+        AgentCompiledNodeKind::ProcessCall,
+        AgentCompiledNodeKind::HttpCall,
+        AgentCompiledNodeKind::GrpcCall,
+        AgentCompiledNodeKind::StreamPublish,
+        AgentCompiledNodeKind::ArtifactWrite,
+        AgentCompiledNodeKind::Notification,
+        AgentCompiledNodeKind::ChildWorkflowCommand,
+    ] {
+        validate_compiled_execution_plan(&iterator_body_plan(kind, 3))
+            .unwrap_or_else(|error| panic!("{kind:?} body should validate: {error}"));
+    }
+}
+
+#[test]
+fn an_iterator_body_is_bounded() {
+    assert_eq!(AGENT_GRAPH_ITERATOR_BODY_MAX_ITERATIONS, 128);
+    validate_compiled_execution_plan(&iterator_body_plan(AgentCompiledNodeKind::ToolCall, 128))
+        .expect("128 iterations should validate");
+    assert_validation_code(
+        iterator_body_plan(AgentCompiledNodeKind::ToolCall, 129),
+        "invalid_iterator_policy",
+    );
+}
+
+#[test]
+fn a_plan_with_an_iterator_body_must_require_its_capability() {
+    let mut plan = iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    plan.compatibility = AgentCompiledPlanCompatibility::new()
+        .min_runtime_version("0.1.0")
+        .required_capability("compiled-graph-v1");
+    assert_validation_code(plan, "invalid_iterator_policy");
+}
+
+#[test]
+fn a_catalog_without_the_capability_refuses_a_plan_with_a_body() {
+    let older = AgentCompiledNodeKindCatalog::for_capabilities(
+        AgentCompiledPlanRuntimeCapabilities::new("0.1.0").capability("compiled-graph-v1"),
+    );
+    let error = validate_compiled_execution_plan_with_catalog(
+        &iterator_body_plan(AgentCompiledNodeKind::ToolCall, 3),
+        &older,
+    )
+    .expect_err("an older build must refuse a plan with a body");
+    assert_eq!(error.code(), "missing_runtime_capability", "{error}");
+    assert!(AgentCompiledPlanRuntimeCapabilities::current()
+        .has_capability(COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY));
+}
+
+#[test]
+fn an_iterator_without_a_body_encodes_as_before() {
+    let plan = iterator_plan();
+    let mut with_policy = plan.clone();
+    with_policy.nodes[1].iterator_policy = Some(AgentCompiledIteratorPolicy::new(3));
+    let json = serde_json::to_string(&with_policy).expect("plan should serialize");
+    assert!(!json.contains("body_kind"), "{json}");
+    assert_eq!(
+        AgentCompiledIteratorPolicy::new(3).body_kind(),
+        None,
+        "new(n) keeps no body"
+    );
+
+    with_policy.nodes[1].target = Some(AgentCompiledNodeTarget::new("tool", "search.items"));
+    assert_validation_code(with_policy, "unsupported_node_target");
 }

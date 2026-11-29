@@ -28,7 +28,7 @@ use rakka_agent_workflow::{
     HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, InMemoryAgentRuntimeEventSink,
     InMemoryAgentWorkflowQueryIndex, PrincipalRef, RedactionStatus, StateSchemaVersion,
     WorkflowDefinitionVersion, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
-    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION, CURRENT_AGENT_WORKFLOW_INDEX_SCHEMA_VERSION,
+    CURRENT_AGENT_WORKFLOW_INDEX_SCHEMA_VERSION, INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 use serde_json::json;
 
@@ -329,7 +329,7 @@ fn graph_state_field_is_additive_for_run_state_wire_contract() {
     let mut json = serde_json::to_value(&run).expect("run should serialize");
     assert_eq!(
         json["graph_state"]["graph_schema_version"],
-        json!(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get())
+        json!(INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION.get())
     );
     assert_eq!(
         json["graph_state"]["node_states"]["model"]["status"],
@@ -425,7 +425,7 @@ fn graph_state_json_accepts_current_previous_and_missing_additive_defaults() {
     let mut current = serde_json::to_value(&state).expect("graph state should serialize");
     assert_eq!(
         current["graph_schema_version"],
-        json!(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get())
+        json!(INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION.get())
     );
 
     current["future_graph_state_field"] = json!({"reader": "n"});
@@ -434,17 +434,17 @@ fn graph_state_json_accepts_current_previous_and_missing_additive_defaults() {
         serde_json::from_value(current.clone()).expect("additive graph state should deserialize");
     assert_eq!(
         decoded.graph_schema_version,
-        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
     assert_eq!(decoded.node_states.len(), 1);
 
     let mut previous = current.clone();
-    previous["graph_schema_version"] = json!(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() - 1);
+    previous["graph_schema_version"] = json!(INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() - 1);
     let previous_decoded: AgentGraphRunState =
         serde_json::from_value(previous).expect("previous graph schema value should deserialize");
     assert_eq!(
         previous_decoded.graph_schema_version,
-        AgentGraphStateSchemaVersion::new(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() - 1)
+        AgentGraphStateSchemaVersion::new(INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() - 1)
     );
 
     for field in [

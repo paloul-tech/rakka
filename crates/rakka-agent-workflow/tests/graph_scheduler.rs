@@ -1,14 +1,19 @@
 //! Compiled graph scheduler core tests.
 
+use std::collections::BTreeMap;
+
 use rakka_agent_workflow::{
     AgentCompiledEdgeId, AgentCompiledEdgeMergeBehavior, AgentCompiledExecutionPlan,
-    AgentCompiledIteratorPolicy, AgentCompiledNodeId, AgentCompiledNodeKind, AgentCompiledPlanEdge,
+    AgentCompiledIteratorPolicy, AgentCompiledNodeId, AgentCompiledNodeKind,
+    AgentCompiledNodeTarget, AgentCompiledPlanCompatibility, AgentCompiledPlanEdge,
     AgentCompiledPlanFingerprint, AgentCompiledPlanId, AgentCompiledPlanNode,
-    AgentCompiledPlanPort, AgentCompiledPortDirection, AgentGraphNodeState, AgentGraphNodeStatus,
-    AgentGraphRunState, AgentGraphScheduler, AgentGraphSchedulerError,
+    AgentCompiledPlanPort, AgentCompiledPortDirection, AgentCompiledPortId, AgentGraphNodeState,
+    AgentGraphNodeStatus, AgentGraphRunState, AgentGraphScheduler, AgentGraphSchedulerError,
     AgentGraphStateSchemaVersion, AgentGraphTerminalStatus, AgentGraphWaitReason,
-    AgentTimestampMillis, AgentWorkflowId, WorkflowDefinitionVersion,
+    AgentTimestampMillis, AgentWorkflowId, ArtifactKind, ArtifactRef, RedactionStatus,
+    WorkflowDefinitionVersion, COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY,
     CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION, CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 
 #[test]
@@ -1167,18 +1172,21 @@ fn scheduler_refuses_a_graph_state_from_a_newer_schema() {
     let mut state = scheduler
         .initialize_state(&plan, ts(100))
         .expect("graph state should initialize");
-    state.graph_schema_version = AgentGraphStateSchemaVersion::new(3);
+    state.graph_schema_version =
+        AgentGraphStateSchemaVersion::new(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1);
 
     let error = scheduler
         .mark_ready_nodes_runnable(&plan, state, ts(110))
         .expect_err("a newer schema version should be refused");
     assert!(
         matches!(
-            &error,
-            AgentGraphSchedulerError::UnsupportedSchemaVersion { found, supported }
-                if *found == AgentGraphStateSchemaVersion::new(3)
-                    && *supported == CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
-        ),
+                &error,
+                AgentGraphSchedulerError::UnsupportedSchemaVersion { found, supported }
+                    if *found == AgentGraphStateSchemaVersion::new(
+            CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1,
+        )
+                        && *supported == CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+            ),
         "{error:?}"
     );
     assert_eq!(error.code(), "graph-state-schema-unsupported");
@@ -1227,7 +1235,7 @@ fn cancel_graph_run_cancels_a_parked_node() {
     assert_eq!(parked.state.scheduler_revision, waiting_revision + 1);
     assert_eq!(
         parked.state.graph_schema_version,
-        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
     assert!(parked.runnable_node_ids.is_empty());
 
@@ -1243,6 +1251,74 @@ fn cancel_graph_run_cancels_a_parked_node() {
     assert_eq!(
         state.terminal_status,
         Some(AgentGraphTerminalStatus::Cancelled)
+    );
+}
+
+#[test]
+fn a_park_and_a_node_resume_stamp_the_initial_version() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = linear_plan();
+    let waiting = |version: AgentGraphStateSchemaVersion| {
+        let state = scheduler
+            .initialize_state(&plan, ts(100))
+            .expect("graph state should initialize");
+        let state = scheduler
+            .mark_ready_nodes_runnable(&plan, state, ts(110))
+            .expect("input should become runnable")
+            .state;
+        let state = scheduler
+            .start_node(&plan, state, "input", ts(120))
+            .expect("input should start")
+            .state;
+        let mut state = scheduler
+            .wait_node(&plan, state, "input", AgentGraphWaitReason::Effect, ts(130))
+            .expect("input should wait for effect")
+            .state;
+        state.graph_schema_version = version;
+        state
+    };
+    let park = |state| {
+        scheduler
+            .park_waiting_node(
+                &plan,
+                state,
+                "input",
+                AgentGraphWaitReason::Effect,
+                "effect-outcome-unknown",
+                ts(140),
+            )
+            .expect("input should park")
+            .state
+    };
+
+    // A version-1 state is raised to the initial version, not to current.
+    let parked = park(waiting(AgentGraphStateSchemaVersion::new(1)));
+    assert_eq!(
+        parked.graph_schema_version,
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+    let resumed = scheduler
+        .resume_parked_node(&plan, parked, "input", ts(150))
+        .expect("input should resume")
+        .state;
+    assert_eq!(
+        resumed.graph_schema_version,
+        INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+
+    // A higher version is never lowered.
+    let parked = park(waiting(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION));
+    assert_eq!(
+        parked.graph_schema_version,
+        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+    let resumed = scheduler
+        .resume_parked_node(&plan, parked, "input", ts(150))
+        .expect("input should resume")
+        .state;
+    assert_eq!(
+        resumed.graph_schema_version,
+        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
     );
 }
 
@@ -1394,7 +1470,8 @@ fn cancel_graph_state_matches_cancel_graph_run() {
     let mut newer = scheduler
         .initialize_state(&linear, ts(100))
         .expect("graph state should initialize");
-    newer.graph_schema_version = AgentGraphStateSchemaVersion::new(3);
+    newer.graph_schema_version =
+        AgentGraphStateSchemaVersion::new(CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION.get() + 1);
     let refused = scheduler
         .cancel_graph_state(newer.clone(), ts(300))
         .expect_err("a newer schema is refused");
@@ -1403,4 +1480,499 @@ fn cancel_graph_state_matches_cancel_graph_run() {
         Err(refused),
         scheduler.cancel_graph_run(&linear, newer, ts(300))
     );
+}
+
+fn body_iterator_plan(max_iterations: u32) -> AgentCompiledExecutionPlan {
+    let mut plan = iterator_plan(max_iterations);
+    let iterator = plan
+        .nodes
+        .iter_mut()
+        .find(|node| node.node_id.as_str() == "iterate")
+        .expect("iterator node");
+    iterator.iterator_policy = Some(
+        AgentCompiledIteratorPolicy::new(max_iterations).body(AgentCompiledNodeKind::ToolCall),
+    );
+    iterator.target = Some(AgentCompiledNodeTarget::new("tool", "search.items"));
+    plan.compatibility = AgentCompiledPlanCompatibility::new()
+        .min_runtime_version("0.1.0")
+        .required_capability("compiled-graph-v1")
+        .required_capability(COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY);
+    plan
+}
+
+fn artifact_ref(id: &str) -> ArtifactRef {
+    ArtifactRef {
+        artifact_id: id.to_string(),
+        kind: ArtifactKind::ToolOutput,
+        uri: format!("memory://scheduler-tests/{id}"),
+        checksum: None,
+        content_type: None,
+        byte_len: None,
+        retention_class: None,
+        encryption: None,
+        redaction: RedactionStatus::ReferenceOnly,
+        created_at: ts(90),
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn outputs(id: &str) -> BTreeMap<AgentCompiledPortId, ArtifactRef> {
+    BTreeMap::from([(AgentCompiledPortId::new("item"), artifact_ref(id))])
+}
+
+/// A body-iterator graph with iteration 0 started and the node `Waiting`.
+fn body_iteration_waiting(
+    scheduler: &AgentGraphScheduler,
+) -> (AgentCompiledExecutionPlan, AgentGraphRunState) {
+    let plan = body_iterator_plan(3);
+    let state = start_iterator(scheduler, &plan);
+    let state = scheduler
+        .start_iterator_iteration(&plan, state, "iterate", ts(170))
+        .expect("iteration 0 should start")
+        .state;
+    let state = scheduler
+        .wait_node(
+            &plan,
+            state,
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            ts(180),
+        )
+        .expect("the node should wait on the iteration's effect")
+        .state;
+    (plan, state)
+}
+
+/// `input` feeds both `iterate` and `alpha`; both feed `join`, then `terminal`.
+///
+/// The sibling's id, `alpha`, sorts before the iterator's, so a transition that
+/// lists both shows whether it sorts its changed nodes.
+fn iterator_with_sibling_plan(max_iterations: u32) -> AgentCompiledExecutionPlan {
+    let mut plan = iterator_plan(max_iterations);
+    plan.nodes[0].output_ports.push(AgentCompiledPlanPort::new(
+        "side",
+        AgentCompiledPortDirection::Output,
+        "side-in",
+    ));
+    let sibling = AgentCompiledPlanNode::new("alpha", AgentCompiledNodeKind::Transform)
+        .input_port(AgentCompiledPlanPort::new(
+            "payload",
+            AgentCompiledPortDirection::Input,
+            "side-in",
+        ))
+        .output_port(AgentCompiledPlanPort::new(
+            "result",
+            AgentCompiledPortDirection::Output,
+            "side-result",
+        ));
+    let join = AgentCompiledPlanNode::new("join", AgentCompiledNodeKind::Join)
+        .input_port(AgentCompiledPlanPort::new(
+            "left",
+            AgentCompiledPortDirection::Input,
+            "item",
+        ))
+        .input_port(AgentCompiledPlanPort::new(
+            "right",
+            AgentCompiledPortDirection::Input,
+            "side-result",
+        ))
+        .output_port(AgentCompiledPlanPort::new(
+            "joined",
+            AgentCompiledPortDirection::Output,
+            "joined",
+        ));
+    plan.edges
+        .retain(|edge| edge.edge_id.as_str() != "edge-iterator-terminal");
+    for node in &mut plan.nodes {
+        if node.node_id.as_str() == "terminal" {
+            node.input_ports[0].payload_type = "joined".to_string();
+        }
+    }
+    plan.node(sibling)
+        .node(join)
+        .edge(AgentCompiledPlanEdge::new(
+            "edge-input-alpha",
+            "input",
+            "side",
+            "alpha",
+            "payload",
+        ))
+        .edge(
+            AgentCompiledPlanEdge::new("edge-iterator-join", "iterate", "item", "join", "left")
+                .merge_behavior(AgentCompiledEdgeMergeBehavior::WaitForAll),
+        )
+        .edge(
+            AgentCompiledPlanEdge::new("edge-alpha-join", "alpha", "result", "join", "right")
+                .merge_behavior(AgentCompiledEdgeMergeBehavior::WaitForAll),
+        )
+        .edge(AgentCompiledPlanEdge::new(
+            "edge-join-terminal",
+            "join",
+            "joined",
+            "terminal",
+            "result",
+        ))
+}
+
+#[test]
+fn the_bound_cancels_the_graphs_other_unresolved_nodes() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = iterator_with_sibling_plan(1);
+    let state = scheduler
+        .initialize_state(&plan, ts(100))
+        .expect("graph state should initialize");
+    let state = run_node(&scheduler, &plan, state, "input", ts(110));
+    let state = scheduler
+        .mark_ready_nodes_runnable(&plan, state, ts(150))
+        .expect("the fan-out should become runnable")
+        .state;
+    let state = scheduler
+        .start_node(&plan, state, "iterate", ts(160))
+        .expect("iterator should start")
+        .state;
+    let state = scheduler
+        .start_node(&plan, state, "alpha", ts(161))
+        .expect("sibling should start")
+        .state;
+    assert_eq!(
+        node_state(&state, "alpha").status,
+        AgentGraphNodeStatus::Running
+    );
+    let state = scheduler
+        .start_iterator_iteration(&plan, state, "iterate", ts(170))
+        .expect("iteration 0 should start")
+        .state;
+    let state = scheduler
+        .complete_iterator_iteration(&plan, state, "iterate", 0, ts(180))
+        .expect("iteration 0 should complete")
+        .state;
+    let transition = scheduler
+        .start_iterator_iteration(&plan, state, "iterate", ts(190))
+        .expect("the bound is a durable failure");
+    let state = transition.state;
+
+    assert_eq!(
+        node_state(&state, "iterate").status,
+        AgentGraphNodeStatus::Failed
+    );
+    assert_eq!(
+        node_state(&state, "iterate").error_code.as_deref(),
+        Some("iterator-bound-exceeded")
+    );
+    assert_eq!(
+        state.terminal_status,
+        Some(AgentGraphTerminalStatus::Failed)
+    );
+    assert_eq!(
+        node_state(&state, "alpha").status,
+        AgentGraphNodeStatus::Cancelled
+    );
+    assert_eq!(
+        node_state(&state, "terminal").status,
+        AgentGraphNodeStatus::Cancelled
+    );
+    assert_eq!(
+        node_ids(&transition.changed_node_ids),
+        vec!["alpha", "iterate", "join", "terminal"],
+        "the changed nodes are sorted by stable node id"
+    );
+}
+
+#[test]
+fn an_iteration_starts_with_its_item() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = iterator_plan(2);
+    let state = start_iterator(&scheduler, &plan);
+    let state = scheduler
+        .start_iterator_iteration_with_item(
+            &plan,
+            state,
+            "iterate",
+            Some(artifact_ref("item-0")),
+            ts(170),
+        )
+        .expect("iteration should start with its item")
+        .state;
+    let active = scheduler
+        .active_iteration(&state, "iterate")
+        .expect("an active iteration");
+    assert_eq!(active.iteration_index, 0);
+    assert_eq!(active.item_ref, Some(artifact_ref("item-0")));
+}
+
+#[test]
+fn a_body_iteration_completes_from_its_effect_and_the_node_runs_on() {
+    let scheduler = AgentGraphScheduler::new();
+    let (plan, state) = body_iteration_waiting(&scheduler);
+    let transition = scheduler
+        .complete_iterator_iteration_from_effect(
+            &plan,
+            state,
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            0,
+            outputs("out-0"),
+            ts(190),
+        )
+        .expect("the iteration should complete from its effect");
+    let state = transition.state;
+    assert_eq!(node_ids(&transition.changed_node_ids), vec!["iterate"]);
+    let node = node_state(&state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Running);
+    assert_eq!(node.wait_reason, None);
+    assert_eq!(node.error_code, None);
+    assert_eq!(state.loop_instances.len(), 1);
+    let iteration = &state.loop_instances[0];
+    assert_eq!(iteration.status, AgentGraphNodeStatus::Completed);
+    assert_eq!(iteration.completed_at, Some(ts(190)));
+    assert_eq!(iteration.output_refs, outputs("out-0"));
+    assert_eq!(scheduler.active_iteration(&state, "iterate"), None);
+
+    // Only the active iteration completes, and only on the right reason.
+    let (plan, waiting) = body_iteration_waiting(&scheduler);
+    let error = scheduler
+        .complete_iterator_iteration_from_effect(
+            &plan,
+            waiting.clone(),
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            1,
+            outputs("x"),
+            ts(190),
+        )
+        .expect_err("a wrong index is refused");
+    assert_eq!(error.code(), "invalid-iterator-transition");
+    let error = scheduler
+        .complete_iterator_iteration_from_effect(
+            &plan,
+            waiting,
+            "iterate",
+            AgentGraphWaitReason::Reconciliation,
+            0,
+            outputs("x"),
+            ts(190),
+        )
+        .expect_err("a wrong wait reason is refused");
+    assert_eq!(error.code(), "invalid-graph-node-transition");
+}
+
+#[test]
+fn a_failed_iteration_fails_the_node_and_the_graph_and_cancels_the_rest() {
+    let scheduler = AgentGraphScheduler::new();
+    let (plan, state) = body_iteration_waiting(&scheduler);
+    let transition = scheduler
+        .fail_iterator_iteration(
+            &plan,
+            state,
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            0,
+            "tool-failed",
+            ts(190),
+        )
+        .expect("the iteration should fail");
+    let state = transition.state;
+    assert_eq!(
+        node_state(&state, "iterate").status,
+        AgentGraphNodeStatus::Failed
+    );
+    assert_eq!(
+        node_state(&state, "iterate").error_code.as_deref(),
+        Some("tool-failed")
+    );
+    assert_eq!(
+        state.terminal_status,
+        Some(AgentGraphTerminalStatus::Failed)
+    );
+    assert_eq!(state.loop_instances[0].status, AgentGraphNodeStatus::Failed);
+    assert_eq!(state.loop_instances[0].completed_at, Some(ts(190)));
+    assert_eq!(
+        node_state(&state, "terminal").status,
+        AgentGraphNodeStatus::Cancelled
+    );
+    assert!(node_ids(&transition.changed_node_ids).contains(&"terminal"));
+}
+
+/// A wrong wait reason, or a node that is not waiting, is refused under
+/// `invalid-graph-node-transition`; a wrong iteration index under
+/// `invalid-iterator-transition`. None of them changes the state.
+#[test]
+fn a_failed_iteration_is_refused_on_a_wrong_reason_or_index() {
+    let scheduler = AgentGraphScheduler::new();
+    let (plan, waiting) = body_iteration_waiting(&scheduler);
+    let fail = |state, reason, index| {
+        scheduler.fail_iterator_iteration(&plan, state, "iterate", reason, index, "x", ts(190))
+    };
+
+    let error = fail(waiting.clone(), AgentGraphWaitReason::Reconciliation, 0)
+        .expect_err("a wrong wait reason is refused");
+    assert_eq!(error.code(), "invalid-graph-node-transition", "{error}");
+
+    let error = fail(waiting.clone(), AgentGraphWaitReason::Effect, 1)
+        .expect_err("a wrong index is refused");
+    assert_eq!(error.code(), "invalid-iterator-transition", "{error}");
+
+    let running = scheduler
+        .start_iterator_iteration(&plan, start_iterator(&scheduler, &plan), "iterate", ts(170))
+        .expect("iteration 0 should start")
+        .state;
+    let error = fail(running, AgentGraphWaitReason::Effect, 0)
+        .expect_err("a node that is not waiting is refused");
+    assert_eq!(error.code(), "invalid-graph-node-transition", "{error}");
+
+    let state = fail(waiting.clone(), AgentGraphWaitReason::Effect, 0)
+        .expect("the right reason and index fail the iteration")
+        .state;
+    assert_eq!(state.loop_instances[0].status, AgentGraphNodeStatus::Failed);
+}
+
+#[test]
+fn a_parked_iteration_resumes_on_its_own_next_generation() {
+    let scheduler = AgentGraphScheduler::new();
+    let (plan, state) = body_iteration_waiting(&scheduler);
+    let state = scheduler
+        .park_waiting_node(
+            &plan,
+            state,
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            "outcome-unknown",
+            ts(190),
+        )
+        .expect("the node parks")
+        .state;
+    assert_eq!(
+        state.loop_instances[0].status,
+        AgentGraphNodeStatus::Running
+    );
+    let state = scheduler
+        .resume_parked_iteration(&plan, state, "iterate", ts(200))
+        .expect("the iteration resumes")
+        .state;
+    assert_eq!(state.loop_instances[0].effect_generation, 1);
+    assert_eq!(node_state(&state, "iterate").effect_generation, 0);
+    let node = node_state(&state, "iterate");
+    assert_eq!(node.status, AgentGraphNodeStatus::Running);
+    assert_eq!(node.wait_reason, None);
+    assert_eq!(node.error_code, None);
+    assert_eq!(
+        state.graph_schema_version,
+        CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn the_old_iteration_completion_is_refused_on_a_body_iterator() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = body_iterator_plan(3);
+    let state = start_iterator(&scheduler, &plan);
+    let state = scheduler
+        .start_iterator_iteration(&plan, state, "iterate", ts(170))
+        .expect("iteration 0 should start")
+        .state;
+    let error = scheduler
+        .complete_iterator_iteration(&plan, state, "iterate", 0, ts(180))
+        .expect_err("a body iteration completes from its effect");
+    assert_eq!(error.code(), "invalid-iterator-transition");
+
+    // And the reverse: the effect transitions refuse a body-less iterator.
+    let plan = iterator_plan(3);
+    let state = start_iterator(&scheduler, &plan);
+    let state = scheduler
+        .start_iterator_iteration(&plan, state, "iterate", ts(170))
+        .expect("iteration 0 should start")
+        .state;
+    let state = scheduler
+        .wait_node(
+            &plan,
+            state,
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            ts(175),
+        )
+        .expect("waits")
+        .state;
+    let error = scheduler
+        .complete_iterator_iteration_from_effect(
+            &plan,
+            state.clone(),
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            0,
+            BTreeMap::new(),
+            ts(180),
+        )
+        .expect_err("a body-less iterator has no effect to complete from");
+    assert_eq!(error.code(), "invalid-iterator-transition");
+    let error = scheduler
+        .fail_iterator_iteration(
+            &plan,
+            state,
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            0,
+            "x",
+            ts(180),
+        )
+        .expect_err("a body-less iterator has no effect to fail from");
+    assert_eq!(error.code(), "invalid-iterator-transition");
+}
+
+#[test]
+fn node_level_waiting_transitions_refuse_a_body_iterator() {
+    let scheduler = AgentGraphScheduler::new();
+    let (plan, state) = body_iteration_waiting(&scheduler);
+    let error = scheduler
+        .complete_waiting_node(
+            &plan,
+            state.clone(),
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            BTreeMap::new(),
+            ts(190),
+        )
+        .expect_err("the node does not complete from its effect");
+    assert_eq!(error.code(), "invalid-iterator-transition");
+    let error = scheduler
+        .fail_waiting_node(
+            &plan,
+            state.clone(),
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            "x",
+            ts(190),
+        )
+        .expect_err("the node does not fail from its effect");
+    assert_eq!(error.code(), "invalid-iterator-transition");
+    let parked = scheduler
+        .park_waiting_node(
+            &plan,
+            state,
+            "iterate",
+            AgentGraphWaitReason::Effect,
+            "outcome-unknown",
+            ts(190),
+        )
+        .expect("parking stays open to a body iterator")
+        .state;
+    let error = scheduler
+        .resume_parked_node(&plan, parked, "iterate", ts(200))
+        .expect_err("the node does not resume; its iteration does");
+    assert_eq!(error.code(), "invalid-iterator-transition");
+}
+
+#[test]
+fn an_iterator_completes_with_its_collected_outputs() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = iterator_plan(2);
+    let state = start_iterator(&scheduler, &plan);
+    let state = scheduler
+        .complete_iterator_node_with_outputs(&plan, state, "iterate", outputs("all"), ts(170))
+        .expect("the iterator completes with its outputs")
+        .state;
+    assert_eq!(node_state(&state, "iterate").output_refs, outputs("all"));
+    let ready = scheduler
+        .compute_ready_nodes(&plan, &state)
+        .expect("ready set computes");
+    assert_eq!(node_ids(&ready), vec!["terminal"]);
 }
