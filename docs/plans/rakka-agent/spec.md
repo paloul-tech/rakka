@@ -418,9 +418,11 @@ Settings MUST be divided by application timing:
 An in-flight model/tool effect uses the revision recorded in its intent.
 Ordinary settings changes MUST NOT silently mutate an already dispatched
 effect. Immediate safety changes MUST be rechecked before dispatch and MAY
-invalidate an existing approval or authorization. A suspend still lets
-through the workflow cancels a wind-down owes, and a terminate lets through
-its compensations too (Section 6.2).
+invalidate an existing approval or authorization. The default dispatch
+authority still lets a workflow cancel through for a suspended or a
+terminated agent, whether a wind-down or a fan-in's straggler chase committed
+it, and a compensation through for a terminated agent (Section 6.2). A custom
+authority decides for itself.
 
 External settings changes MUST enter through an authenticated application
 command exposed by `rakka-a2a` or an explicitly defined A2A extension/skill.

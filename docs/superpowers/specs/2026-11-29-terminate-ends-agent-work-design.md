@@ -205,7 +205,7 @@ Nothing in the specification says what terminate does to runs, tasks, goals or w
 
 ## 9. As built
 
-Built on branch `terminate-ends-agent-work`, off main `804b824e`, in commits `d394871d..305f1279`, with this documentation after them. This section records where the build departs from the sections above, and why. Where the two disagree, this section is right.
+Built on branch `terminate-ends-agent-work`, off main `804b824e`, in commits `d394871d..305f1279`, with this documentation after them. The final review's fix wave then added two tests (9.4) and corrected docs, and recorded one gap the final review found (9.7). This section records where the build departs from the sections above, and why. Where the two disagree, this section is right.
 
 ### 9.1 The owner's decisions
 
@@ -236,10 +236,10 @@ Built on branch `terminate-ends-agent-work`, off main `804b824e`, in commits `d3
 - **§2 and §5.2: "no new wake is admitted" holds from the root's cancellation on, not from the next wake.** §5.2 said the first wake after a terminate admits one epoch and the next admits none. That is false, and this correction was found by the review of this documentation.
   - **Why.** The cancelled epoch's result reaches the root later, through the epoch's courier. Any wake before the root accepts it is handled as usual.
   - **Under the default `ForbidAndCoalesce`** (`AgentWakeOverlapPolicy`, `wake.rs`), a wake that comes while the epoch is active coalesces into one pending occurrence. The cancelled result's own accept transition (`apply_epoch_result`) then releases the wake and promotes that occurrence, owing its creation, before `observe_cancelled_epoch` runs in the local progress after it. So that occurrence's epoch is created even though the root then cancels itself.
-  - **Under `Parallel`,** wakes admit directly within the bound.
+  - **Under `Parallel`,** wakes admit directly within the concurrency bound.
   - **Each such epoch** is created for the terminated agent and cancels itself, by its assignment decision, before it dispatches anything.
   - **The true bound.** Every wake before the root accepts the first cancelled result admits an epoch, including an occurrence coalesced behind it, which that result's release promotes. From the root's cancellation on, no wake admits. A crash before the read, or a failed read, moves the root's cancellation to a later delivery, and the bound moves with it.
-  - **What the tests show.** `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end` sends no wake inside that window, so its "the next `AdmitWake` admits none" is the case with nothing in between. No test drives a wake inside the window.
+  - **What the tests show.** `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end` sends no wake inside that window, so its "the next `AdmitWake` admits none" is the case with nothing in between. `a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epoch`, added by the final review's fix wave, drives a wake inside it under `ForbidAndCoalesce`. The second wake coalesces behind the first epoch, the first epoch's cancelled result promotes it, and the root ends with two epochs admitted and released, both `Cancelled` / `agent-terminated`, and nothing dispatched.
 - **Review Focus 1: a failed agent read skips the step** (ruling R2). The design did not say what a failed read does.
   - **On the settle pass,** a failed read logs a warning and skips the step for that pass, and every later step runs (`a_failed_agent_read_skips_the_step_and_the_pass_completes`).
   - **On the root's read of a cancelled epoch result,** the same holds, and the delivery is still answered.
@@ -321,10 +321,12 @@ Each row of §6, and each row the build added, with the test that holds it. The 
 | Added: the nested re-entry through `cancel`, on the default debug stack | `an_own_refusal_settles_a_gated_append_through_the_nested_cancel` |
 | Added: the root's gate retirement is counted | `the_cancelled_epoch_steps_retirement_is_counted` |
 | Added: a refused cancelled result reads nothing | `a_refused_cancelled_result_reads_no_agent` |
+| Added by the final review's fix wave: a wake inside the window, under `ForbidAndCoalesce`, admits one more epoch, and both end with the root | `a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epoch` |
+| Added by the final review's fix wave: a task another agent's live run delegated to the terminated agent, in progress, ends `Cancelled` / `agent-terminated`, its run `Cancelled`, and its report reaches the live parent, which goes on to its own result (the brief's main gap) | `a_task_delegated_to_a_terminated_agent_ends_and_its_live_parent_goes_on` |
 
 ### 9.5 Falsification
 
-Each break was applied to the source, and the task's suites were run with `--no-fail-fast`. The file was then restored and compared with the saved copy. Every break failed its own test, and only the tests listed. Each result is as measured at its task's commit, except two rows re-measured on the source at `5593da41`, which is HEAD's, during this documentation's review.
+Each break was applied to the source, and the task's suites were run with `--no-fail-fast`. The file was then restored and compared with the saved copy. Every break failed its own test, and only the tests listed. Each result is as measured at its task's commit, except the rows marked *fix wave*. The final review's fix wave measured those on `05991279`'s source with its two new tests added to `agent_terminate.rs`, 45 in all. Two of them re-measure rows that this documentation's review had measured at `5593da41`, with 43.
 
 | Break | Failed |
 | --- | --- |
@@ -341,7 +343,7 @@ Each break was applied to the source, and the task's suites were run with `--no-
 | Refuse `Create` before the already-created check | `a_create_of_an_existing_task_after_the_terminate_answers_already_created` |
 | Cancel ahead of the handoff and claim checks | `a_handoff_to_a_terminated_target_is_refused_and_the_task_goes_on_with_its_source`; `a_handoff_to_a_target_terminated_before_its_decision_goes_back_to_its_source`; `team_claim_assignment.rs`: `a_pending_claim_by_a_terminated_claimant_is_refused_and_the_entry_reopens` |
 | Count a never-instantiated agent as terminated | `an_agent_never_instantiated_ends_nothing`; `task_entity.rs`: `an_assignment_is_refused_when_the_agent_cannot_be_admitted`, `a_standing_refusal_is_recorded_once_however_often_the_task_settles` |
-| Count a suspended agent as terminated (`!permits_dispatch()`; re-measured at `5593da41`: 4 of `agent_terminate.rs`'s 43 failed, and `task_entity.rs` and `team_claim_assignment.rs` stayed green) | `a_suspended_agents_unassigned_task_stays_assignable`; `an_unassigned_task_of_a_terminated_agent_ends_cancelled`; `a_task_refused_before_the_terminate_is_not_skipped`; `a_settle_pass_reads_an_unassigned_tasks_agent_once` |
+| Count a suspended agent as terminated (`!permits_dispatch()` in `AgentAssignmentReadiness::agent_terminated`; *fix wave*: 4 of `agent_terminate.rs`'s 45 failed, the same 4 that failed of 43 at `5593da41`, and `task_entity.rs` and `team_claim_assignment.rs` stayed green) | `a_suspended_agents_unassigned_task_stays_assignable`; `an_unassigned_task_of_a_terminated_agent_ends_cancelled`; `a_task_refused_before_the_terminate_is_not_skipped`; `a_settle_pass_reads_an_unassigned_tasks_agent_once` |
 | Partition the step on `assignment.is_some()` | `a_blocked_task_of_a_terminated_agent_ends_cancelled` |
 | Fail instead of wind down on the run's own refusal | `a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel`; `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends` |
 | Wind down on the code alone | `a_delegation_to_a_terminated_agent_stays_a_failed_delegation`, on its single send, and separately on its fan-out half |
@@ -351,14 +353,17 @@ Each break was applied to the source, and the task's suites were run with `--no-
 | Drop the workflow-cancel exemption, for both statuses or for either alone | `a_terminated_agents_workflow_cancel_dispatches` when the terminated one is dropped; `a_suspended_agents_workflow_cancel_dispatches` when the suspended one is |
 | Drop the compensation exemption | `a_terminated_agents_compensation_dispatches`; `a_suspended_agents_compensation_waits_and_a_terminate_releases_it`; `a_failed_compensation_still_ends_the_task_cancelled` |
 | Let a compensation pass for a suspended agent | `a_suspended_agents_compensation_waits_and_a_terminate_releases_it` |
-| Let every kind pass for a terminated agent (re-measured at `5593da41`: 7 of `agent_terminate.rs`'s 43 failed) | `a_terminated_agents_model_and_tool_calls_are_still_refused`; `a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel`; `a_possibly_started_generation_still_parks_for_reconciliation`; `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends`; `an_own_refusal_of_a_handoff_settles_its_cell_and_the_run_ends`; `an_own_refusal_of_a_workflow_start_settles_its_cell_and_the_run_ends`; `an_own_refusal_settles_a_gated_append_through_the_nested_cancel` |
+| Let every kind pass for a terminated agent (*fix wave*: 7 of `agent_terminate.rs`'s 45 failed, the same 7 that failed of 43 at `5593da41`) | `a_terminated_agents_model_and_tool_calls_are_still_refused`; `a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel`; `a_possibly_started_generation_still_parks_for_reconciliation`; `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends`; `an_own_refusal_of_a_handoff_settles_its_cell_and_the_run_ends`; `an_own_refusal_of_a_workflow_start_settles_its_cell_and_the_run_ends`; `an_own_refusal_settles_a_gated_append_through_the_nested_cancel` |
 | Widen the workflow-cancel exemption to `WorkflowStart`, or the terminated one to `ClaimAppend` (at `36533ed6`) | the unit test `the_lifecycle_check_passes_only_a_wind_downs_sends`. The first also fails `an_own_refusal_of_a_workflow_start_settles_its_cell_and_the_run_ends` |
-| Drop the cancelled-epoch step | `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end`; `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on`; `a_failed_epoch_agent_read_costs_one_more_epoch`; `the_cancelled_epoch_steps_retirement_is_counted` |
+| Drop the cancelled-epoch step (*fix wave*; the first four failed at Task 5's commit too) | `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end`; `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on`; `a_failed_epoch_agent_read_costs_one_more_epoch`; `the_cancelled_epoch_steps_retirement_is_counted`; `a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epoch`, whose gate stays `active` |
 | Read the epoch agent on every settle | `an_ordinary_wake_reads_no_agent`; `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on` |
 | Read the epoch agent on every result status | `an_ordinary_wake_reads_no_agent` |
 | Run the cancelled-epoch step before the deadline and cancellation settles | `a_goal_decided_by_the_cancelled_result_keeps_its_reason` |
 | Drop the retirement's count | `the_cancelled_epoch_steps_retirement_is_counted` |
 | Drop the `is_accepted()` gate | `a_refused_cancelled_result_reads_no_agent` |
+| Retire the gate on a cancelled result before its release promotes, as a root that read its agent inside the result's transition would (*fix wave*) | `a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epoch`, which counted one epoch admitted and released, not two; and `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on` and `a_failed_epoch_agent_read_costs_one_more_epoch`, whose gates the break retires too. `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end` stayed green |
+| Drop the settle step (*fix wave*: 19 of 45 failed) | `a_blocked_task_of_a_terminated_agent_ends_cancelled`; `a_delegated_child_of_a_terminated_agents_run_is_cancelled_and_reports_upward`; `a_failed_agent_read_skips_the_step_and_the_pass_completes`; `a_failed_compensation_still_ends_the_task_cancelled`; `a_possibly_started_generation_still_parks_for_reconciliation`; `a_run_parked_on_a_reconciliation_keeps_it_for_a_person`; `a_run_parked_on_an_approval_is_closed_and_the_task_ends`; `a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel`; `a_runs_own_send_refused_for_its_lifecycle_settles_its_cell_and_the_run_ends`; `a_second_settle_adds_nothing`; `a_suspended_agents_compensation_waits_and_a_terminate_releases_it`; `a_task_delegated_to_a_terminated_agent_ends_and_its_live_parent_goes_on`, at the child's missing cancellation marker; `a_task_whose_run_already_failed_ends_cancelled`; `a_terminated_agents_compensation_dispatches`; `a_terminated_agents_workflow_cancel_dispatches`; `an_agent_owned_root_ends_when_its_own_agent_is_terminated`; `an_in_progress_tasks_run_winds_down_and_the_task_ends_cancelled`; `an_own_refusal_of_a_handoff_settles_its_cell_and_the_run_ends`; `an_own_refusal_of_a_workflow_start_settles_its_cell_and_the_run_ends` |
+| Owe no delegation result (`owed_delegation_result` answers `None`; *fix wave*) | `a_delegated_child_of_a_terminated_agents_run_is_cancelled_and_reports_upward`; `a_task_delegated_to_a_terminated_agent_ends_and_its_live_parent_goes_on`, whose parent run never holds the child's report |
 
 ### 9.6 Deferred
 
@@ -380,6 +385,16 @@ Each break was applied to the source, and the task's suites were run with `--no-
   - No test drives the delivery path's decision cancel directly; the epoch tests exercise it.
   - One "reason unchanged" assertion cannot tell an overwrite, since both values are `agent-terminated`.
   - The agent-owned-root test could assert the one model call.
-  - A source doc comment has a mid-sentence line break.
   - Before this change, no workflow suite caught the fence losing its workflow-start cell settlement. Only the new own-refusal test does.
-- **Deferred, then closed.** Task 3's first review deferred an untested own refusal of a model call. Its fix round closed it: `an_own_refusal_settles_a_gated_append_through_the_nested_cancel` refuses a model call for its own lifecycle and asserts the call `Failed` / `agent-terminated`.
+- **Deferred, then closed.** Task 3's first review deferred an untested own refusal of a model call. Its fix round closed it: `an_own_refusal_settles_a_gated_append_through_the_nested_cancel` refuses a model call for its own lifecycle and asserts the call `Failed` / `agent-terminated`. The final review's fix wave closed the mid-sentence line break in `authorize_workflow_cancel`'s doc comment.
+
+### 9.7 Not covered
+
+- **A continuous goal that admits nothing never learns of the terminate** (the final review's I1). The owner's decision is pending.
+  - **Why.** Under option B, a root learns that its epoch agent is terminated only from an admitted epoch's cancelled result. A root whose gate admits nothing gets none.
+  - **Which goals.** A goal whose gate is suspended, by `SuspendContinuousGoal` or by its own policy (a goal created `Proposed` among them), and a goal whose triggers stop arriving, such as an event- or A2A-triggered goal whose triggers a host stops. Studio does not drive continuous goals yet (its answer 2 on #231), so which of these it will meet is open.
+  - **What happens.** The root stays open until an epoch is admitted again, whose cancelled result ends it, or until a `Cancel`. A resume, or the activation of a `Proposed` goal, can admit an occurrence the gate held meanwhile, and so can a later wake. An agent-owned root whose own agent is the terminated one is ended by its settle pass, as any task is.
+  - **`Create` does not close it.** A control root is not agent-owned, so its `Create` reads no agent, and an agent-owned root's reads only its own assignee. So a root whose epoch spec names an agent already terminated is created, unless its own assignee is that agent, and one created `Proposed` is not ended by that terminate before it is activated.
+  - **What it misses.** §3's goal that "a terminated agent's continuous goals end", and Studio's "they end" (§2), hold only for a goal that admits an epoch again.
+  - **The extension for the owner to decide** is the reviewer's, and stays read-free on wakes: a control root's settle reads its epoch agent only while its gate admits nothing. It is not built, and this wave changed no code for it.
+
