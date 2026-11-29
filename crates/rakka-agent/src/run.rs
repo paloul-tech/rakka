@@ -5547,24 +5547,23 @@ fn apply_effect_outcome(
         // does, whatever the kind, instead of taking the per-kind failure
         // handling of the arm below: no kind survives it, and the run does not
         // end `effect-failed`. The effect's record still says what refused it.
-        // A cell the effect holds settles failed under the same code, as the
-        // wind-down fence settles the cell of a send it cancels: the send
+        // A cell the effect holds settles failed under the same code, and a
+        // delegation or handoff cell keeps the reason too, as the wind-down
+        // fence settles the cell of a send it cancels: the send
         // provably never reached its peer, and a cell left `Pending` would
         // hold the cancelled run open for a child that never existed.
         //
-        // A refusal of a generation an earlier attempt of which may have run
-        // never arrives here: the dispatcher parks it `Indeterminate`, and a
-        // cancel keeps the reconciliation for a person.
-        AgentRunEffectOutcome::Failed { code, .. }
-        | AgentRunEffectOutcome::Exhausted { code, .. }
-            if is_own_lifecycle_refusal(outcome) =>
-        {
+        // Only `Failed` qualifies, the one outcome the dispatcher delivers for
+        // a refusal. A refusal of a generation an earlier attempt of which may
+        // have run is delivered `Indeterminate` instead, so it parks as any
+        // such refusal does, and a cancel keeps the reconciliation for a
+        // person.
+        AgentRunEffectOutcome::Failed { code, .. } if is_own_lifecycle_refusal(outcome) => {
             effect.status = outcome.resolved_status();
             effect.last_error_code = Some(bounded_detail(code.clone()));
             effect.last_error_reason = outcome.failure_reason().cloned();
             let run = state.run_mut()?;
-            settle_unsent_cell(
-                &mut run.loop_state,
+            run.loop_state.settle_unsent_cell(
                 effect_id,
                 &bounded_detail(code.clone()),
                 outcome.failure_reason(),
@@ -5887,48 +5886,15 @@ fn apply_effect_outcome(
             // delegation send settles its cell as failed: the winding-down
             // parent never spawned the child, and recovery after the wind-down
             // uses a new delegation, never this one.
-            let cancelled_kind = effect.kind();
             effect.status = AgentRunEffectStatus::Cancelled;
-            if cancelled_kind == AgentRunEffectKind::A2aSendCall {
-                let run = state.run_mut()?;
-                let held =
-                    run.loop_state.delegations().iter().find_map(|(id, cell)| {
-                        (cell.record.effect == *effect_id).then(|| id.clone())
-                    });
-                if let Some(delegation_id) = held {
-                    if let Some(cell) = run.loop_state.delegation_mut(&delegation_id) {
-                        cell.settle_failed("run-winding-down", now);
-                    }
-                }
-                // A fenced handoff send settles its cell the same way: the
-                // winding-down source never recorded the transfer at the
-                // task, and recovery after the wind-down uses a new handoff,
-                // never this one.
-                let handoff_held = run
-                    .loop_state
-                    .handoff()
-                    .is_some_and(|cell| cell.record.effect == *effect_id);
-                if handoff_held {
-                    if let Some(cell) = run.loop_state.handoff_mut() {
-                        cell.settle_failed("run-winding-down", now);
-                    }
-                }
-            }
-            // A fenced workflow start settles its cell the same way: the
-            // winding-down parent never reached the child run.
-            if cancelled_kind == AgentRunEffectKind::WorkflowStartCall {
-                let run = state.run_mut()?;
-                let held = run
-                    .loop_state
-                    .workflow_invocations()
-                    .iter()
-                    .find_map(|(id, cell)| (cell.record.effect == *effect_id).then(|| id.clone()));
-                if let Some(invocation_id) = held {
-                    if let Some(cell) = run.loop_state.workflow_invocation_mut(&invocation_id) {
-                        cell.settle_failed("run-winding-down", now);
-                    }
-                }
-            }
+            // A fenced handoff send settles its cell the same way: the
+            // winding-down source never recorded the transfer at the task,
+            // and recovery after the wind-down uses a new handoff, never this
+            // one. So does a fenced workflow start: the winding-down parent
+            // never reached the child run.
+            let run = state.run_mut()?;
+            run.loop_state
+                .settle_unsent_cell(effect_id, "run-winding-down", None, now);
         }
     }
 
@@ -5966,9 +5932,10 @@ fn apply_effect_outcome(
     // run, which still records the outcome of a kind exempt from the
     // wind-down fence, has nothing left to wind down.
     //
-    // `cancel` re-enters this function only for the ungated `Pending`
-    // effects outside the turn it settles `Cancelled`, which never reach this
-    // branch, so the recursion is one level deep.
+    // `cancel` re-enters this function only for the effects outside the turn
+    // it settles `Cancelled`: `Pending`, gated, and holding no grant. A
+    // `Cancelled` outcome never reaches this branch, so the recursion is one
+    // level deep.
     if wind_down_as_cancel
         && !winding_down
         && state.run().is_some_and(|run| !run.status.is_terminal())
@@ -5985,8 +5952,11 @@ fn apply_effect_outcome(
 /// Whether an outcome is the run's own dispatch authority refusing because
 /// the run's own agent is terminated
 /// ([`crate::tools::AgentAuthorityRefusal::agent_terminated`], issue #231):
-/// the code [`crate::agent::AGENT_TERMINATED_CODE`] *and* the lifecycle
-/// marker [`crate::tools::AGENT_LIFECYCLE_REFUSAL_REASON`] on its reason.
+/// a `Failed` outcome with the code [`crate::agent::AGENT_TERMINATED_CODE`]
+/// *and* the lifecycle marker [`crate::tools::AGENT_LIFECYCLE_REFUSAL_REASON`]
+/// on its reason. `Failed` is the only outcome the dispatcher delivers for a
+/// refusal; one of a possibly started generation is delivered
+/// `Indeterminate`.
 ///
 /// The code alone does not say whose agent. A delegation whose child's
 /// creation is refused because the child's agent is terminated reaches the
@@ -5994,51 +5964,13 @@ fn apply_effect_outcome(
 /// refuses a submit under it, and either stays a failed delegation. The
 /// outcome read is the one being applied, never a stored record.
 fn is_own_lifecycle_refusal(outcome: &AgentRunEffectOutcome) -> bool {
-    let code = match outcome {
-        AgentRunEffectOutcome::Failed { code, .. }
-        | AgentRunEffectOutcome::Exhausted { code, .. } => code,
-        _ => return false,
+    let AgentRunEffectOutcome::Failed { code, .. } = outcome else {
+        return false;
     };
     code == crate::agent::AGENT_TERMINATED_CODE
         && outcome
             .failure_reason()
             .is_some_and(|reason| reason.code() == crate::tools::AGENT_LIFECYCLE_REFUSAL_REASON)
-}
-
-/// Settles failed the cell that holds an effect refused before it was sent:
-/// a delegation, handoff or workflow-start cell, under `code` and `reason`.
-/// The wind-down fence settles the cell of a send it cancels the same way
-/// (`AgentLoopState::fence_unsent_effects`). A cell already settled keeps
-/// its first settlement, and an effect that holds no cell changes nothing.
-fn settle_unsent_cell(
-    loop_state: &mut AgentLoopState,
-    effect_id: &AgentEffectId,
-    code: &str,
-    reason: Option<&crate::failure::AgentFailureReason>,
-    now: AgentTimestampMillis,
-) {
-    let delegation = loop_state
-        .delegations()
-        .iter()
-        .find_map(|(id, cell)| (cell.record.effect == *effect_id).then(|| id.clone()));
-    if let Some(cell) = delegation.and_then(|id| loop_state.delegation_mut(&id)) {
-        cell.settle_failed_because(code, reason.cloned(), now);
-        return;
-    }
-    if let Some(cell) = loop_state
-        .handoff_mut()
-        .filter(|cell| cell.record.effect == *effect_id)
-    {
-        cell.settle_failed_because(code, reason.cloned(), now);
-        return;
-    }
-    let invocation = loop_state
-        .workflow_invocations()
-        .iter()
-        .find_map(|(id, cell)| (cell.record.effect == *effect_id).then(|| id.clone()));
-    if let Some(cell) = invocation.and_then(|id| loop_state.workflow_invocation_mut(&id)) {
-        cell.settle_failed(code, now);
-    }
 }
 
 /// Recomputes where the run stands after effects settled or were resolved.

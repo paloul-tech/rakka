@@ -1081,6 +1081,49 @@ impl AgentLoopState {
             })
     }
 
+    /// Settles failed the cell that holds an effect which never reached its
+    /// peer: the delegation, handoff or workflow-start cell whose record
+    /// names `effect_id`, under `code`. A delegation or handoff cell keeps
+    /// `reason` beside the code. A workflow-start cell records no reason, so
+    /// there `reason` is dropped. A cell already settled keeps its first
+    /// settlement, and an effect no cell holds changes nothing.
+    ///
+    /// It is the one walk every never-sent settlement takes: the wind-down
+    /// fence ([`Self::fence_unsent_effects`]), a generation the dispatch layer
+    /// settled `Cancelled`, and a dispatch the run's own lifecycle refused
+    /// (issue #231).
+    pub(crate) fn settle_unsent_cell(
+        &mut self,
+        effect_id: &AgentEffectId,
+        code: &str,
+        reason: Option<&crate::failure::AgentFailureReason>,
+        now: AgentTimestampMillis,
+    ) {
+        if let Some(cell) = self
+            .delegations
+            .values_mut()
+            .find(|cell| cell.record.effect == *effect_id)
+        {
+            cell.settle_failed_because(code, reason.cloned(), now);
+            return;
+        }
+        if let Some(cell) = self
+            .handoff
+            .as_deref_mut()
+            .filter(|cell| cell.record.effect == *effect_id)
+        {
+            cell.settle_failed_because(code, reason.cloned(), now);
+            return;
+        }
+        if let Some(cell) = self
+            .workflow_invocations
+            .values_mut()
+            .find(|cell| cell.record.effect == *effect_id)
+        {
+            cell.settle_failed(code, now);
+        }
+    }
+
     /// Fences every effect that provably never reached the sink, marking it
     /// cancelled in place.
     ///
@@ -1120,49 +1163,23 @@ impl AgentLoopState {
     /// together.
     pub(crate) fn fence_unsent_effects(&mut self, now: AgentTimestampMillis) -> usize {
         let mut fenced = 0;
-        let mut fenced_sends = Vec::new();
-        let mut fenced_starts = Vec::new();
+        let mut held_by_cells = Vec::new();
         for effect in &mut self.effects {
             if fenced_by_wind_down(effect) {
                 effect.status = crate::effect::AgentRunEffectStatus::Cancelled;
                 self.budget.settle_effect(effect.max_attempts, 0);
-                match effect.kind() {
-                    crate::effect::AgentRunEffectKind::A2aSendCall => {
-                        fenced_sends.push(effect.effect_id.clone());
-                    }
-                    crate::effect::AgentRunEffectKind::WorkflowStartCall => {
-                        fenced_starts.push(effect.effect_id.clone());
-                    }
-                    _ => {}
+                if matches!(
+                    effect.kind(),
+                    crate::effect::AgentRunEffectKind::A2aSendCall
+                        | crate::effect::AgentRunEffectKind::WorkflowStartCall
+                ) {
+                    held_by_cells.push(effect.effect_id.clone());
                 }
                 fenced += 1;
             }
         }
-        for effect_id in fenced_sends {
-            if let Some(cell) = self
-                .delegations
-                .values_mut()
-                .find(|cell| cell.record.effect == effect_id)
-            {
-                cell.settle_failed("run-winding-down", now);
-                continue;
-            }
-            if let Some(cell) = self
-                .handoff
-                .as_deref_mut()
-                .filter(|cell| cell.record.effect == effect_id)
-            {
-                cell.settle_failed("run-winding-down", now);
-            }
-        }
-        for effect_id in fenced_starts {
-            if let Some(cell) = self
-                .workflow_invocations
-                .values_mut()
-                .find(|cell| cell.record.effect == effect_id)
-            {
-                cell.settle_failed("run-winding-down", now);
-            }
+        for effect_id in &held_by_cells {
+            self.settle_unsent_cell(effect_id, "run-winding-down", None, now);
         }
         fenced
     }

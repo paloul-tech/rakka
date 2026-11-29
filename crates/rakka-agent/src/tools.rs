@@ -1179,14 +1179,16 @@ impl AgentAuthorityRefusal {
     /// authority's own lifecycle decision by its reason,
     /// [`AGENT_LIFECYCLE_REFUSAL_REASON`] (issue #231).
     ///
-    /// The run reads the marker, not the code. A run whose dispatch is refused
-    /// with it winds down as a cancel, under the reason `agent-terminated`,
-    /// instead of failing on the effect. The code alone does not say whose
-    /// agent: a delegation whose child's creation was refused because the
-    /// child's agent is terminated reaches the parent under the same code,
-    /// with no marker, and stays a failed delegation. A custom
-    /// [`crate::dispatch::AgentDispatchAuthority`] refuses a terminated agent
-    /// through this constructor too, so its runs wind down the same way.
+    /// The run reads the marker together with the code: a run whose dispatch
+    /// is refused with both winds down as a cancel, under the reason
+    /// `agent-terminated`, instead of failing on the effect. The code alone
+    /// does not say whose agent: a delegation whose child's creation was
+    /// refused because the child's agent is terminated reaches the parent
+    /// under the same code, with no marker, and stays a failed delegation. A
+    /// custom [`crate::dispatch::AgentDispatchAuthority`] refuses a terminated
+    /// agent through this constructor too, which carries both, so its runs
+    /// wind down the same way; a refusal with the code and no marker fails
+    /// the run as before.
     #[must_use]
     pub fn agent_terminated(message: impl Into<String>) -> Self {
         Self {
