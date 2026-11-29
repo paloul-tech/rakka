@@ -7,7 +7,9 @@
 //! own cancellation with the reason `agent-terminated`. The request rides
 //! the cancellation machinery whole: the run is cancelled, approvals close,
 //! a reconciliation stays for a person, delegated children are chased, and
-//! the task ends `Cancelled` once its escrow closes. A suspended agent
+//! the task ends `Cancelled` once its escrow closes. A task another agent's
+//! live run delegated to the terminated agent ends the same way, and its
+//! report reaches that run, which goes on. A suspended agent
 //! changes nothing, a pending handoff is left to its own decision, and a
 //! failed read of the agent skips the step rather than failing the pass.
 //!
@@ -36,10 +38,12 @@
 //!
 //! A continuous goal ends through its cancelled epoch, and wakes stay
 //! read-free: neither an admission nor a control root's settle pass reads an
-//! agent. So the first wake after the epoch agent is terminated still admits
-//! one epoch, whose assignment decision cancels it. The root reads its epoch
-//! agent only on accepting a result that reports `Cancelled`, and a
-//! terminated one cancels the root, which retires its wake gate. An
+//! agent. So every wake before the root accepts the first cancelled result
+//! admits an epoch, including an occurrence coalesced behind the active
+//! epoch, which that result's own release promotes. Each epoch's assignment
+//! decision cancels it. The root reads its epoch agent only on accepting a
+//! result that reports `Cancelled`, and a terminated one cancels the root,
+//! which retires its wake gate, so from then on no wake admits an epoch. An
 //! agent-owned root's own agent is read on its settle pass, as any task's.
 
 mod common;
@@ -2077,6 +2081,235 @@ async fn a_delegation_to_a_terminated_agent_stays_a_failed_delegation() {
     assert_eq!(content["error"], json!(AGENT_TERMINATED_CODE));
 }
 
+/// The turn that delegates one translation and awaits it.
+fn delegating_and_awaiting_turn() -> AgentModelTurn {
+    delegating_turn().with_tool_call(
+        AgentToolCallRequest::new(
+            AgentToolCallId::new("await-1").expect("call id is valid"),
+            fan_in_tool_id(),
+            json!({}),
+        )
+        .expect("the tool call is bounded"),
+    )
+}
+
+/// Creates the delegated child `child_task` for `delegation`, owned by and
+/// assigned to `agent`, under the provenance its creation validated: the
+/// fixture task's run is its parent, so the child reports there.
+async fn create_delegated_child(
+    fx: &Fixture,
+    delegation: &rakka_agent::AgentDelegationId,
+    child_task: &AgentTaskId,
+    agent: &str,
+) {
+    let provenance = rakka_agent::AgentTaskDelegationProvenance {
+        environments: Default::default(),
+        knowledge_spaces: Default::default(),
+        read_capabilities: Default::default(),
+        delegation: delegation.clone(),
+        parent_task: task_scope().task().clone(),
+        parent_run: run_scope(),
+        lineage: Vec::new(),
+        ancestors: Vec::new(),
+        depth: 1,
+        requested_skill: rakka_agent::AgentCapabilityId::new(SKILL)
+            .expect("capability id is valid"),
+        capability_scopes: Default::default(),
+        credential_bindings: Vec::new(),
+        result_schema: None,
+        budget: None,
+        deadline: None,
+    };
+    fx.apply_task_command_at(
+        &scope_for(child_task.as_str()),
+        AgentTaskEntityCommand::Create {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::TaskCreation,
+                [TENANT, child_task.as_str(), "1"],
+            )
+            .expect("the operation id derives"),
+            creation: Box::new(AgentTaskCreation {
+                definition: task_definition(),
+                input: AgentTaskContent::inline(json!({ "text": "hello" }))
+                    .expect("the input is inline-bounded"),
+                assignee: Some(rakka_agent::AgentId::new(agent).expect("the agent id is valid")),
+                team: None,
+                goal: None,
+                goal_mode: Default::default(),
+                goal_spec: None,
+                parent: Some(task_scope().task().clone()),
+                dependencies: Vec::new(),
+                escrow: None,
+                wake: None,
+                delegation: Some(Box::new(provenance)),
+                telemetry: Default::default(),
+            }),
+        },
+    )
+    .await
+    .expect("the delegated child creates");
+}
+
+/// The brief's main gap: a task another agent's live run delegated to the
+/// terminated agent, which no index of the terminated agent names. Agent A's
+/// run delegates a translation to agent B and awaits it, and B's task is in
+/// progress, its run holding its model call. B is terminated. B's task's
+/// settle pass cancels it, B's run winds down and ends `Cancelled`, and B's
+/// task ends `Cancelled` / `agent-terminated`. Its report reaches A's run,
+/// which is still live: the fan-in resolves on the cancelled child, and A's
+/// run goes on to its own result, as it does for a child cancelled for any
+/// other reason.
+///
+/// The test stands in for the peer surface: A's send names the child
+/// (`SkillNamedExecutor`), and the test creates it under the provenance the
+/// peer would, assigned to B.
+#[tokio::test]
+async fn a_task_delegated_to_a_terminated_agent_ends_and_its_live_parent_goes_on() {
+    let fx = Fixture::new(
+        ScriptedDispatcher::with_adapter(
+            DeterministicModelAdapter::new()
+                .with_turn_for(1, delegating_and_awaiting_turn())
+                .with_turn_for(2, proposing_turn()),
+        )
+        .with_a2a_send_executor(SkillNamedExecutor::new()),
+    )
+    .with_delegation(delegation_config_with_fan_in());
+    fx.instantiate_agent().await;
+    fx.instantiate_agent_at(specialist_scope(SPECIALIST)).await;
+    fx.apply_task_command(goal_task_creation_command(
+        task_definition(),
+        goal_spec_draft(goal_spec_with_delegation(), true),
+    ))
+    .await
+    .expect("the parent task creates");
+    fx.pump().await.expect("the parent parks on its child");
+
+    let children = committed_children(&fx).await;
+    assert_eq!(children.len(), 1, "the parent sent one delegation");
+    let (delegation, child_task) = children[0].clone();
+    let child = scope_for(child_task.as_str());
+    create_delegated_child(&fx, &delegation, &child_task, SPECIALIST).await;
+    let child_run = AgentRunScope::new(
+        tenant(),
+        rakka_agent::AgentId::new(SPECIALIST).expect("the agent id is valid"),
+        rakka_agent::run_id_for_assignment(
+            &child_task,
+            rakka_agent::AgentAssignmentGeneration::new(1),
+        )
+        .expect("the run id derives"),
+    )
+    .expect("the run scope is valid");
+
+    // B's run is cranked to the model call it owes, and no further.
+    for _round in 0..4 {
+        fx.settle_task_at(&child).await.expect("the child settles");
+        let mut run = fx.run_at(&child_run);
+        if run.recover(fx.now()).await.is_ok() {
+            run.settle_side_effects(&fx.router, fx.now())
+                .await
+                .expect("the child's run settles");
+        }
+    }
+    let mut run = fx.run_at(&child_run);
+    run.recover(fx.now()).await.expect("the child's run exists");
+    let snapshot = run.snapshot().expect("snapshot").expect("the run exists");
+    assert!(!snapshot.status.is_terminal());
+    assert_eq!(
+        snapshot.outstanding_effects, 1,
+        "B's run waits on its model call"
+    );
+    drop(run);
+    assert_eq!(
+        task_at(&fx, &child).await.status,
+        AgentTaskStatus::InProgress
+    );
+    let parent = fx.run_snapshot().await.expect("the parent run exists");
+    assert!(!parent.status.is_terminal(), "A's run is live");
+    assert_eq!(fx.dispatcher.model_calls(), 1, "only A's first turn ran");
+
+    fx.terminate_agent_at(specialist_scope(SPECIALIST)).await;
+    fx.settle_task_at(&child).await.expect("the child settles");
+    assert_eq!(
+        task_at(&fx, &child)
+            .await
+            .cancellation
+            .map(|marker| marker.reason),
+        Some(terminated()),
+        "B's task's settle pass requested its own cancellation"
+    );
+
+    // B's world converges: its run is cancelled, answered by a dispatcher of
+    // its own, so A's script is not spent on it.
+    let child_dispatcher = ScriptedDispatcher::new();
+    for _round in 0..8 {
+        fx.settle_task_at(&child).await.expect("the child settles");
+        let mut run = fx.run_at(&child_run);
+        run.recover(fx.now())
+            .await
+            .expect("the child's run recovers");
+        run.settle_side_effects(&fx.router, fx.now())
+            .await
+            .expect("the child's run settles");
+        child_dispatcher
+            .drive(&mut run, &fx.router, fx.now())
+            .await
+            .expect("the child's dispatcher drives");
+    }
+
+    let mut run = fx.run_at(&child_run);
+    run.recover(fx.now())
+        .await
+        .expect("the child's run recovers");
+    let snapshot = run.snapshot().expect("snapshot").expect("the run exists");
+    assert_eq!(
+        (snapshot.status, snapshot.terminal_reason),
+        (AgentRunStatus::Cancelled, Some(run_terminated())),
+        "B's run wound down as a cancel"
+    );
+    drop(run);
+    let child_snapshot = task_at(&fx, &child).await;
+    assert_eq!(
+        (child_snapshot.status, child_snapshot.terminal_reason),
+        (AgentTaskStatus::Cancelled, Some(terminated())),
+        "B's task ended for its agent's terminate"
+    );
+
+    // The report reached A's run while it was still live.
+    let mut run = fx.run();
+    run.recover(fx.now())
+        .await
+        .expect("the parent run recovers");
+    let state = run.state().expect("state reads");
+    assert!(
+        !state.status().expect("the run exists").is_terminal(),
+        "A's run is still live when the report lands"
+    );
+    let report = state
+        .loop_state()
+        .expect("the loop exists")
+        .delegation(&delegation)
+        .expect("the cell exists")
+        .result
+        .clone()
+        .expect("B's report reached A's run");
+    assert_eq!(report.status, AgentTaskStatus::Cancelled);
+    drop(run);
+
+    // A's run goes on to its own result.
+    fx.pump().await.expect("the parent converges");
+    let parent = fx.run_snapshot().await.expect("the parent run exists");
+    assert_eq!(
+        (parent.status, parent.terminal_reason),
+        (
+            AgentRunStatus::Completed,
+            Some(AgentRunTerminalReason::ResultAccepted)
+        ),
+        "A's run went on past its cancelled child"
+    );
+    assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::Completed);
+    assert_eq!(fx.dispatcher.model_calls(), 2, "A ran its second turn");
+}
+
 /// A run's own delegation send refused because the run's own agent is
 /// terminated settles its delegation cell failed as it winds down, so the
 /// cancelled run ends rather than waiting `Cancelling` on a child that was
@@ -3157,12 +3390,18 @@ async fn epoch_run_until_its_model_call_is_out(
     panic!("the epoch's run never sent its model call");
 }
 
-/// The first wake after the epoch agent is terminated still admits one
+/// The first wake after the epoch agent is terminated still admits an
 /// epoch, because a wake reads no agent. The epoch is created for the
 /// terminated agent, its assignment decision reads that agent and cancels
 /// it, and its cancelled result reaches the root. The root reads its epoch
 /// agent on accepting that result and cancels itself, which retires its
-/// gate, so the next wake admits nothing. Nothing is dispatched.
+/// gate. Nothing is dispatched.
+///
+/// The test sends no wake while that result is on its way to the root, so
+/// one epoch is admitted, and the wake it sends after the root's
+/// cancellation admits nothing. Under the default overlap policy, a wake
+/// inside that window admits one more epoch
+/// (`a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epoch`).
 #[tokio::test]
 async fn the_first_wake_after_a_terminate_admits_one_epoch_and_both_end() {
     let fx = proposing_fixture();
@@ -3241,6 +3480,147 @@ async fn the_first_wake_after_a_terminate_admits_one_epoch_and_both_end() {
         "the next wake admitted no epoch"
     );
     assert_eq!(root_controller(&fx).await.1, 1);
+}
+
+/// A wake inside the window: every wake before the root accepts the first
+/// cancelled result admits an epoch. Under the default overlap policy
+/// (`ForbidAndCoalesce`), the first wake after the epoch agent is terminated
+/// admits an epoch, which its assignment decision cancels, and a second wake
+/// that comes before that epoch's result reaches the root coalesces behind
+/// it. The result's own release then promotes the coalesced occurrence,
+/// owing its epoch, before the root reads its epoch agent. So two epochs are
+/// admitted, both are created for the terminated agent and end `Cancelled`,
+/// nothing is dispatched, and the root ends `Cancelled` / `agent-terminated`
+/// with its gate retired. From then on no wake admits.
+#[tokio::test]
+async fn a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epoch() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+
+    let first = wake(5);
+    let reply = fx
+        .apply_task_command(admission(&first))
+        .await
+        .expect("the first wake applies");
+    assert!(
+        admitted(&reply),
+        "the first wake admits its epoch: {reply:?}"
+    );
+    let (first_epoch, first_run) = epoch_scopes_for(first.wake_id());
+    // The epoch's assignment decision cancelled it, and its result is owed
+    // on its own journal: only its courier delivers it.
+    assert_eq!(
+        task_at(&fx, &first_epoch).await.status,
+        AgentTaskStatus::Cancelled
+    );
+    assert!(
+        task_at(&fx, &task_scope()).await.cancellation.is_none(),
+        "the cancelled result has not reached the root"
+    );
+    assert_eq!(
+        root_controller(&fx).await,
+        (AgentGoalLifecycleStatus::Active, 1, 0),
+        "the first epoch holds the active slot"
+    );
+
+    let second = wake(1_005);
+    let reply = fx
+        .apply_task_command(admission(&second))
+        .await
+        .expect("the second wake applies");
+    assert!(
+        matches!(
+            &reply,
+            AgentTaskEntityReply::Applied { outcome }
+                if matches!(
+                    outcome.wake,
+                    Some(AgentWakeOutcome::Disposition(AgentWakeDisposition::Coalesced { .. }))
+                )
+        ),
+        "the second wake coalesces behind the active epoch: {reply:?}"
+    );
+    let (second_epoch, second_run) = epoch_scopes_for(second.wake_id());
+    assert!(
+        stored_task(&fx, &second_epoch).await.is_none(),
+        "a coalesced occurrence has no epoch yet"
+    );
+
+    // The first epoch's courier delivers its cancelled result; the root's
+    // courier delivers the promoted epoch's creation; that epoch's courier
+    // delivers its own cancelled result.
+    for _round in 0..4 {
+        fx.settle_task_at(&first_epoch)
+            .await
+            .expect("the first epoch settles");
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the root settles");
+        if stored_task(&fx, &second_epoch).await.is_some() {
+            fx.settle_task_at(&second_epoch)
+                .await
+                .expect("the second epoch settles");
+        }
+    }
+
+    assert_eq!(
+        root_controller(&fx).await,
+        (AgentGoalLifecycleStatus::Retired, 2, 2),
+        "two epochs admitted and released, and the gate retired"
+    );
+    for epoch in [&first_epoch, &second_epoch] {
+        let epoch_task = task_at(&fx, epoch).await;
+        assert_eq!(
+            (epoch_task.status, epoch_task.terminal_reason.clone()),
+            (AgentTaskStatus::Cancelled, Some(terminated())),
+            "each admitted epoch ended cancelled"
+        );
+        assert!(
+            epoch_task.assignment.is_none(),
+            "no epoch was ever assigned"
+        );
+    }
+    let root = task_at(&fx, &task_scope()).await;
+    assert_eq!(
+        (root.status, root.terminal_reason.clone()),
+        (AgentTaskStatus::Cancelled, Some(terminated())),
+        "the root ended on accepting the first cancelled result"
+    );
+    assert_eq!(
+        root.escrow.outstanding().count(),
+        0,
+        "both epochs' results reached the root"
+    );
+    assert_eq!(
+        history_count(&fx, AgentTaskHistoryKind::CancellationRequested).await,
+        1
+    );
+
+    assert_eq!(fx.dispatcher.model_calls(), 0, "nothing was dispatched");
+    for run in [&first_run, &second_run] {
+        assert!(
+            rakka_agent::load_agent_run_state(&fx.runs, run, &Default::default())
+                .await
+                .expect("the run state loads")
+                .is_none(),
+            "no epoch run was ever created"
+        );
+    }
+
+    let third = wake(2_005);
+    assert_eq!(
+        refusal_code(fx.apply_task_command(admission(&third)).await).as_deref(),
+        Some("task-terminal"),
+        "the ended root refuses a later wake"
+    );
+    let (third_epoch, _) = epoch_scopes_for(third.wake_id());
+    assert!(
+        stored_task(&fx, &third_epoch).await.is_none(),
+        "a later wake admitted no epoch"
+    );
+    assert_eq!(root_controller(&fx).await.1, 2);
 }
 
 /// A wake, and the settle pass that ends its command, read no agent for a
