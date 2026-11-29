@@ -20,7 +20,10 @@ Nothing in the specification says what terminate does to runs, tasks, goals or w
 ## 2. Decisions
 
 **From the owner (2026-11-29):**
-- **Wake admission stays read-free.** The first wake after a terminate may admit one epoch, which is cancelled on that same wake before it dispatches anything (5.2). A read of the agent on every wake was rejected, because it would put one more durable read on every wake of every continuous goal.
+- **Wakes stay truly read-free** (option B, asked twice). The first question misstated the cost. Every task command ends with the task's settle pass, wakes included (`apply_once`, `task.rs:12658`). So a root's settle step that read its epoch agent would have cost one read per wake anyway, just after admission rather than before.
+  - **Chosen:** a control root reads its epoch agent only when it accepts an epoch's result reporting `Cancelled` (5.2). That is one read per cancelled epoch and none on ordinary wakes. The first wake after a terminate still admits one epoch, which cancels itself before it dispatches anything.
+  - **Rejected:** a read at admission, which would admit nothing after a terminate but cost one read per wake.
+  - **Accepted cost:** a root that is agent-owned, which is rare, still reads its own agent on every settle, as any agent-owned task does (5.1).
 - **Approach A: the task notices.** A task reads its agent's status on its settle pass and cancels itself, as an unclaimed task already does on expiry. The run is wound down by the existing `RunCancel`. Approach B, where each run reads its agent, was rejected: it needs an agents store wired through the run entity, the actor, the sharding setup and the host's run facades, and it still leaves the task open.
 
 **From Studio and the host, on #231 (comments of 2026-11-28 and 2026-11-29):**
@@ -70,8 +73,8 @@ Nothing in the specification says what terminate does to runs, tasks, goals or w
 
   The next settle then reads whichever agent resulted. So a task handed off from a terminated source to a live target goes on with the target, and one handed to a terminated target goes on with its source. It ends only if that source is terminated too.
 - **A continuous goal's root task has two agents** (my call, from the builder check):
-  - its own, when it is agent-owned (a continuous root can have its own assignee and coordinator run, `task.rs:5308-5326`);
-  - its epoch spec's assignee (`AgentEpochSpec::assignee`, `goal.rs:183`).
+  - its own, when it is agent-owned (a continuous root can have its own assignee and coordinator run, `task.rs:5308-5326`), which the settle step reads as for any task;
+  - its epoch spec's assignee (`AgentEpochSpec::assignee`, `goal.rs:183`), which the settle step never reads. It is read only when the root accepts a cancelled epoch's result (5.2, the owner's option B).
 
   Either being terminated ends the goal. If the root's own agent is terminated, the root would otherwise stay open after its run ends. If the epoch assignee is terminated, every epoch would be cancelled at once, and the goal could make no progress.
 - **How it is read.** `load_agent_entity_state`, as `read_readiness` reads it (`task.rs:12814`), before the transition. The result is passed to a pure step, as the assignment readiness is. An agent that is not instantiated is not terminated.
@@ -83,13 +86,18 @@ Nothing in the specification says what terminate does to runs, tasks, goals or w
 - **That request rides the cancellation machinery whole.** It sets the marker, retires the wake gate (`close_admission_on_cancellation`, #198) and owes `RunCancel` to an accepted run. It resolves an unminted handoff or claim as refused, and finalizes `Cancelled` once the escrow closes. A delegated child then reports upward as any cancelled child does.
 - **An unassigned task.** The pure `decide_assignment` (`task.rs:9544`) requests the same cancellation instead of `refuse_assignment`, when the readiness says the agent is terminated and no handoff or claim is pending. A pending handoff or claim to a terminated target is still refused as today. The task's own agent is not that target.
 - **The async skip.** `pending_assignment_refusal` (`task.rs:9463`) reports nothing for a terminated agent, as it already does for a decision that would end the task (`AssignmentsExhausted`). So a task refused `agent-not-active … is terminated` before this change reaches the cancellation.
-- **A continuous goal's root task** is cancelled by the same step. The cancellation retires its wake gate, so the goal ends and no later wake admits an epoch.
-- **Wake admission stays read-free** (the owner, 2026-11-29). `AdmitWake` reads no agent: a wake costs one entity transition, not an extra durable read (`task.rs:12768-12771`). A root that is parked wakes only for a wake, and wake admission commits before its settle pass runs (`task.rs:12431-12439`, `:12628`). So the first wake after a terminate usually admits one epoch:
-  - its task is created and holds escrow;
-  - the root's settle on that same wake cancels the root;
-  - the epoch's own settle cancels the epoch.
+- **A continuous goal ends through its cancelled epoch** (the owner's option B). Wakes stay truly read-free: `AdmitWake` reads no agent (`task.rs:12768-12771`), and a control root's settle step reads none either, because a control root is not agent-owned. So the first wake after a terminate admits one epoch:
+  - the epoch task is created for the terminated assignee and holds escrow;
+  - the epoch's assignment decision reads its agent, as every assignment decision does, and cancels the epoch (5.2, the unassigned case);
+  - the epoch's `Cancelled` result reaches the root;
+  - on accepting a result that reports `Cancelled`, the root reads its epoch spec's assignee once. If that agent is terminated, the root requests its own cancellation, with reason `agent-terminated`, under the settle step's derived operation id;
+  - the root's cancellation retires its wake gate, so no later wake admits an epoch.
 
-  Nothing dispatches. Studio's "no new wake is admitted" holds from the next wake on, not at the first. The compatibility doc states this.
+  Nothing dispatches.
+  - **Studio's rule.** "No new wake is admitted" holds from the next wake on, not at the first. The compatibility doc states this.
+  - **No new field.** The read is triggered by the accepted exchange itself.
+  - **A crash between the result's commit and the read** costs one more epoch at the next wake, which ends the same way.
+  - **An agent-owned root** whose own agent is terminated is cancelled by the settle step, as any task is.
 - **A suspended agent changes nothing.** The predicate is `Terminated`, not `!permits_dispatch()`.
 
 ### 5.3 The run winds down as a cancel, whichever path reaches it first
@@ -150,7 +158,9 @@ Nothing in the specification says what terminate does to runs, tasks, goals or w
 | **Any other kind** on a terminated agent, after the wind-down | refused as today |
 | **A delegated child** of a terminated agent's run | is cancelled and reports upward `Cancelled` |
 | **A continuous goal's root task** | ends `Cancelled`; its wake gate is retired; a later `AdmitWake` admits no epoch |
-| **The first `AdmitWake` after a terminate**, on a parked root | admits one epoch; on the same wake the root ends `Cancelled`, the epoch ends `Cancelled`, and nothing dispatches; the next `AdmitWake` admits none |
+| **The first `AdmitWake` after a terminate**, on a parked control root | admits one epoch; the epoch ends `Cancelled`; its result reaches the root, which reads its epoch agent once and ends `Cancelled`; nothing dispatches; the next `AdmitWake` admits none |
+| **Ordinary wakes of a control root with an active epoch agent** | read no agent (the agents store records no read across `AdmitWake` and its settle) |
+| **A user-cancelled epoch** while the epoch agent is active | the root reads its agent once and goes on |
 | **`Create`** for a terminated assignee | refused `agent-terminated`, nothing committed; a replay of a `Create` committed before the terminate answers `Duplicate` |
 
 **Falsification.** Each guard is broken in turn, and its own test must fail:

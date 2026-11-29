@@ -26,7 +26,7 @@
   All of these are exported from `rakka_agent`.
 - **The predicate is `AgentLifecycleStatus::Terminated` only.** A suspended agent's tasks and runs behave exactly as today, except that its workflow cancel now passes.
 - **No durable shape change:** no new field, schema version, or variant of a durable enum. A new `AgentTaskError` variant is allowed, because it is a reply, not a record.
-- **Wake admission reads no agent** (the owner). Do not touch `AdmitWake`'s readiness exemption (`src/task.rs:12768-12785`).
+- **Wakes read no agent** (the owner's option B). `AdmitWake`'s readiness exemption stays (`src/task.rs:12768-12785`), and a control root's settle reads no agent. A root reads its epoch agent only on accepting a cancelled epoch's result (Task 5).
 - **Lints:** `missing_docs` is warned, and validation runs clippy with `-D warnings`. Never add `-D warnings` to the doc build.
 - **Validation:** run `scripts/validate.sh > <file> 2>&1; echo "exit=$?"`, and never pipe it. Run `cargo clean` between tasks.
 - **Commits** end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Nothing is pushed without the owner's word.
@@ -219,40 +219,49 @@
 
 - [ ] **Step 6: Lint and commit** `Let a stopped agent's wind-down send its workflow cancels, and a terminated one its compensations (issue #231)`. Then `cargo clean`.
 
-### Task 5: A continuous goal of a terminated agent ends
+### Task 5: A continuous goal of a terminated agent ends through its cancelled epoch
+
+The owner chose option B: wakes stay truly read-free. A control root never reads its epoch agent on a wake or on its settle. It reads that agent only when it accepts an epoch's result reporting `Cancelled`. See design 5.1 and 5.2.
 
 **Files:**
-- Modify: `crates/rakka-agent/src/task.rs` (`task_lifecycle_agent` from Task 1 becomes a list for a continuous root: its own agent when agent-owned, and `goal_mode.continuous().epoch.assignee`)
-- Test: `crates/rakka-agent/tests/agent_terminate.rs`, using `create_continuous_task` / `create_continuous_control_task`, `continuous_goal_mode_with_epoch` and `pump_epoch` from `tests/common/mod.rs`
+- Modify: `crates/rakka-agent/src/task.rs`. After the accepted exchange commits on `AgentTaskEntityStore`'s accept path, a step that runs only when the exchange was an epoch result with status `Cancelled`. It reads `goal_mode.continuous().epoch.assignee` and, when that agent is terminated, requests the root's cancellation. It uses the settle step's operation id, `[tenant, task, "agent-terminated"]`.
+- Modify: the wake-transition exemption comment (`task.rs:12798-12801`), so it says what holds now. A control root's wake reads no agent. An agent-owned root's settle reads its own agent, as any agent-owned task's does.
+- Test: `crates/rakka-agent/tests/agent_terminate.rs`, using `create_continuous_task` / `create_continuous_control_task`, `continuous_goal_mode_with_epoch` and `pump_epoch` from `tests/common/mod.rs`, plus a counting agents store. Reuse Task 1's `FailingLoadStore` pattern if one does not already exist.
 
 **Interfaces:**
-- Consumes: Task 1's step.
-- Produces: `fn task_lifecycle_agents(task: &AgentTask) -> Vec<AgentId>`, which replaces `task_lifecycle_agent`. It holds at most two entries, deduplicated. The step cancels when any of them is terminated, and reads each agent once per pass.
+- Consumes:
+  - Task 1's step and `task_lifecycle_agent`, unchanged. An agent-owned root's own agent is already covered.
+  - Task 2's `decide_assignment` cancellation, through which the epoch cancels itself.
+- Produces:
+  - `async fn observe_cancelled_epoch(&mut self, accepted: &AgentExchangeEnvelope, now) -> AgentTaskResult<()>`, private on `AgentTaskEntityStore`.
+  - A read error is logged and skipped, as in Task 1.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `a_continuous_root_ends_when_its_epoch_agent_is_terminated`: the root ends `Cancelled` / `agent-terminated`, and its wake gate is retired.
-  - `an_agent_owned_root_ends_when_its_own_agent_is_terminated`: a different epoch assignee stays active.
-  - `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end`. `AdmitWake` on a parked root after a terminate:
-    - one epoch is created;
-    - on the same wake, the root and the epoch both end `Cancelled`;
+  - `the_first_wake_after_a_terminate_admits_one_epoch_and_both_end`:
+    - a control root, epoch assignee terminated, then `AdmitWake`;
+    - one epoch is created and ends `Cancelled`;
+    - its result reaches the root, which ends `Cancelled` / `agent-terminated`, with its wake gate retired;
     - nothing dispatched;
     - the next `AdmitWake` admits no epoch.
+  - `an_ordinary_wake_reads_no_agent`: a control root with an active epoch agent, then `AdmitWake` and its settle. The counting agents store records no load for the root. The epoch's own assignment read does not count.
+  - `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on`.
+  - `an_agent_owned_root_ends_when_its_own_agent_is_terminated`: a different epoch assignee stays active, and the settle step ends the root.
 
 - [ ] **Step 2: Run them to verify they fail.**
   Run: `cargo test -p rakka-agent --all-features --test agent_terminate`
-  Expected: FAIL. The root stays open.
+  Expected: the first test FAILS, because the root stays open. The read-count test and the agent-owned test may pass already; they are guards.
 
 - [ ] **Step 3: Implement.**
 
 - [ ] **Step 4: Run.**
-  Run: `cargo test -p rakka-agent --all-features --test agent_terminate --test continuous_goal_lifecycle --test wake_controller`
-  Expected: PASS. Find the real suite names with `ls crates/rakka-agent/tests | grep -i 'continuous\|wake\|epoch'`.
+  Run: `cargo test -p rakka-agent --all-features --test agent_terminate --test epoch_lifecycle --test epoch_admission --test wake_scanner --test cancel_closes_the_wake_gate`
+  Expected: PASS.
 
 - [ ] **Step 5: Falsify.** Break each guard in turn, run Step 4's command, and restore it:
-  - read only the epoch assignee;
-  - read only the root's own agent.
+  - drop the step, which must fail the first test;
+  - read the epoch agent on every settle, which must fail the read-count test.
 
-- [ ] **Step 6: Lint and commit** `End a terminated agent's continuous goals (issue #231)`. Then `cargo clean`.
+- [ ] **Step 6: Lint and commit** `End a terminated agent's continuous goals through their cancelled epochs (issue #231)`. Then `cargo clean`.
 
 ### Task 6: Docs and validation
 
