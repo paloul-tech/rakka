@@ -111,7 +111,7 @@ pub use agent::{
     AgentEntityRegistration, AgentEntityReply, AgentEntityResult, AgentEntityShardingSettings,
     AgentEntitySnapshot, AgentEntityState, AgentEntityStore, AgentEntityTypeKey,
     AgentLifecycleStatus, AgentOperationLog, AGENT_ENTITY_OPERATION_LOG_CAPACITY,
-    DEFAULT_AGENT_ENTITY_TYPE,
+    AGENT_TERMINATED_CODE, DEFAULT_AGENT_ENTITY_TYPE,
 };
 pub use budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,

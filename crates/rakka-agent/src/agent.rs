@@ -91,6 +91,14 @@ pub const DEFAULT_AGENT_ENTITY_TYPE: &str = "RakkaAgent";
 /// transition carries the lifecycle revision it expects to advance.
 pub const AGENT_ENTITY_OPERATION_LOG_CAPACITY: usize = 64;
 
+/// Stable code of a terminated agent.
+///
+/// It is the code the agent entity refuses every command with once the agent
+/// is terminated, and the reason a task of a terminated agent records when it
+/// cancels itself — `CancellationRequested { reason: "agent-terminated" }` —
+/// which the run it winds down records too (issue #231).
+pub const AGENT_TERMINATED_CODE: &str = "agent-terminated";
+
 const DEFAULT_AGENT_ENTITY_PASSIVATION_BUFFER_DURATION: Duration = Duration::from_millis(25);
 
 /// Result type for agent entity operations.
@@ -1477,7 +1485,7 @@ impl AgentEntityError {
             Self::NotRecovered { .. } => "agent-not-recovered",
             Self::NotInstantiated { .. } => "agent-not-instantiated",
             Self::AlreadyInstantiated { .. } => "agent-already-instantiated",
-            Self::Terminated { .. } => "agent-terminated",
+            Self::Terminated { .. } => AGENT_TERMINATED_CODE,
             Self::StaleSettingsRevision { .. } => "stale-settings-revision",
             Self::StaleLifecycleRevision { .. } => "stale-lifecycle-revision",
             Self::StaleAdmissionRevision { .. } => "stale-admission-revision",

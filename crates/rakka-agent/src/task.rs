@@ -103,7 +103,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::admission::AgentAdmissionRefusal;
-use crate::agent::{load_agent_entity_state, AgentEntityState, AgentLifecycleStatus};
+use crate::agent::{
+    load_agent_entity_state, AgentEntityState, AgentLifecycleStatus, AGENT_TERMINATED_CODE,
+};
 use crate::budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,
     AgentBudgetGrant, AgentEscrowChildId, AgentEscrowError, AgentEscrowLedger,
@@ -2673,7 +2675,9 @@ impl Display for AgentAssignmentRefusalReason {
 ///
 /// A refusal is not terminal: the task stays logically available and assignable,
 /// so resuming a suspended agent or widening its envelope lets the next
-/// assignment attempt succeed without re-creating the task.
+/// assignment attempt succeed without re-creating the task. A terminated agent
+/// is the exception: no attempt can succeed, and the task cancels itself on its
+/// settle pass instead (issue #231).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAssignmentRefusal {
     /// The agent that was refused.
@@ -6544,6 +6548,32 @@ fn task_unclaimed_expired(
         return false;
     };
     now.as_millis() >= updated_at.as_millis().saturating_add(horizon)
+}
+
+/// The agent whose lifecycle the settle pass reads for `task`, if it reads
+/// one (issue #231): the current assignment's agent when the task has an
+/// assignment, otherwise its assignee.
+///
+/// It reads none for a task that is terminal, already carries a cancellation
+/// marker, or is not agent-owned. It reads none while a handoff or a board
+/// claim is unsettled either: the transfer has already made its target, or
+/// the claim its claimant, the assignee, and the assignment decision settles
+/// either one — a terminated target or claimant is refused, so the task goes
+/// back to its source or its board entry reopens. The next settle then reads
+/// whichever agent the decision left the task with.
+fn task_lifecycle_agent(task: &AgentTask) -> Option<AgentId> {
+    if task.status.is_terminal()
+        || task.cancellation.is_some()
+        || !task.definition.is_agent_owned()
+        || task_handoff_pending(task)
+        || task_team_claim_pending(task)
+    {
+        return None;
+    }
+    task.assignment
+        .as_ref()
+        .map(|assignment| assignment.agent.clone())
+        .or_else(|| task.assignee.clone())
 }
 
 /// The bounded outcome echo one applied team-claim exchange returns.
@@ -13324,6 +13354,107 @@ where
         Ok(())
     }
 
+    /// Cancels a task whose agent is terminated (issue #231), observed on the
+    /// settle pass the way [`Self::observe_unclaimed_expiry`] observes a
+    /// board horizon: nothing tells the task, so the task reads its agent.
+    ///
+    /// The agent is the one [`task_lifecycle_agent`] names, read from durable
+    /// state with [`load_agent_entity_state`] before the transition. Only a
+    /// `Terminated` agent ends the task; a suspended one, or one that was
+    /// never instantiated, does not. The request rides the cancellation
+    /// machinery whole ([`request_task_cancellation`]): the marker carries
+    /// `CancellationRequested { reason: "agent-terminated" }`, an accepted
+    /// run is owed its run-cancel under that reason, and the task finalizes
+    /// `Cancelled` once its escrow closes.
+    ///
+    /// A failed read skips the step for this pass, with a warning: the settle
+    /// pass read no agent for an assigned task before this step, and an
+    /// outage of the agents store must not start failing it. The next pass
+    /// reads again.
+    ///
+    /// A task whose agent is not terminated costs one read and no write.
+    /// Nothing is read for a task the step does not apply to, one whose
+    /// marker is set included, so a sweep over a cancelling task burns no
+    /// revision. The step runs on the settle pass only — a command's or a
+    /// sweep's — and not on the local progress a delivered exchange makes,
+    /// so a delivery costs no agent read.
+    async fn observe_agent_termination(
+        &mut self,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<()> {
+        let Some(agent) = self.state()?.task().and_then(task_lifecycle_agent) else {
+            return Ok(());
+        };
+        let agent_scope = AgentScope::new(self.scope.tenant().clone(), agent.clone())?;
+        let terminated =
+            match load_agent_entity_state(&self.agents, &agent_scope, &self.policy).await {
+                Ok(state) => {
+                    state.is_some_and(|state| state.status() == AgentLifecycleStatus::Terminated)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        task = self.scope.task().as_str(),
+                        agent = agent.as_str(),
+                        code = error.code(),
+                        "the settle pass could not read the task's agent; it skips the \
+                         terminated-agent check until the next pass"
+                    );
+                    return Ok(());
+                }
+            };
+        if !terminated {
+            return Ok(());
+        }
+        let operation_id = AgentOperationId::new(
+            AgentOperationKind::Command,
+            [
+                self.scope.tenant().as_str(),
+                self.scope.task().as_str(),
+                AGENT_TERMINATED_CODE,
+            ],
+        )?;
+        let goal_before = self.goal_contract_status();
+        let mut rejection = None;
+        let committed = self
+            .host
+            .initiate(now, |state| {
+                let step =
+                    |state: &mut AgentTaskState| -> AgentTaskResult<Vec<AgentExchangeEnvelope>> {
+                        // The agent was read outside the transition, so the
+                        // task it was read for must still name it.
+                        let Some(task) = state.task.as_ref() else {
+                            return Ok(Vec::new());
+                        };
+                        if task_lifecycle_agent(task).as_ref() != Some(&agent) {
+                            return Ok(Vec::new());
+                        }
+                        request_task_cancellation(
+                            state,
+                            &operation_id,
+                            AgentTaskTerminalReason::CancellationRequested {
+                                reason: AGENT_TERMINATED_CODE.to_string(),
+                            },
+                            now,
+                        )
+                    };
+                match step(state) {
+                    Ok(owed) => Ok(owed),
+                    Err(error) => {
+                        let carried = AgentChoreographyError::from(error.clone());
+                        rejection = Some(error);
+                        Err(carried)
+                    }
+                }
+            })
+            .await;
+        if let Some(rejection) = rejection {
+            return Err(rejection);
+        }
+        committed?;
+        self.record_goal_status_transition(goal_before);
+        Ok(())
+    }
+
     /// Advances a requested cancellation from the settle pass
     /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)): the
     /// settle pass is the goal entry point that always commits, so a terminal
@@ -13477,6 +13608,7 @@ where
         self.require_history_headroom(now).await?;
         self.observe_goal_deadline(now).await?;
         self.observe_unclaimed_expiry(now).await?;
+        self.observe_agent_termination(now).await?;
         self.settle_requested_cancellation(now).await?;
         self.settle_handoff_resolution(now).await?;
         self.settle_team_claim_resolution(now).await?;

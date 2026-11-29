@@ -813,6 +813,121 @@ pub fn provenance(at: u64) -> AgentRevisionProvenance {
     }
 }
 
+/// Terminates the agent at `scope` in `agents`, expecting the lifecycle
+/// revision the agent holds now — what an operator's `terminate` does.
+///
+/// A free function rather than only a [`Fixture`] method, so a scripted
+/// executor holding nothing but the store can terminate an agent from inside
+/// a dispatch.
+pub async fn terminate_agent_in(agents: &AgentStore, scope: AgentScope) {
+    let mut agent = AgentEntityStore::new(scope.clone(), agents.clone());
+    agent.recover().await.expect("the agent recovers");
+    let expected_lifecycle_revision = agent
+        .state()
+        .expect("the state reads")
+        .expect("the agent exists")
+        .lifecycle_revision();
+    let operation_id =
+        AgentOperationId::for_agent(AgentOperationKind::LifecycleCommand, &scope, "terminate")
+            .expect("operation id should be derivable");
+    agent
+        .apply(AgentEntityCommand::Terminate {
+            operation_id,
+            expected_lifecycle_revision,
+            provenance: Box::new(provenance(93)),
+        })
+        .await
+        .expect("the terminate applies");
+}
+
+/// A durable store whose every load fails while it is armed, and which
+/// otherwise passes through to the crash-armable store it wraps: an outage of
+/// one entity class's store, seen by one reader.
+pub struct FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    inner: CrashingStateStore<S>,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<S> Clone for FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            failing: self.failing.clone(),
+        }
+    }
+}
+
+impl<S> FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    /// Wraps `inner`, passing every call through until [`Self::fail_loads`]
+    /// arms it.
+    pub fn over(inner: CrashingStateStore<S>) -> Self {
+        Self {
+            inner,
+            failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Makes every later load fail (`true`) or pass through again (`false`).
+    pub fn fail_loads(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+}
+
+impl<S> rakka_persistence::DurableStateStore<S> for FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    fn backend_name(&self) -> &'static str {
+        "failing-load"
+    }
+
+    fn load<'a>(
+        &'a self,
+        persistence_id: &'a rakka_persistence::PersistenceId,
+    ) -> rakka_persistence::StoreFuture<'a, Option<rakka_persistence::StateRecord<S>>> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(rakka_persistence::DurableError::store(
+                    "failing-load",
+                    "load failure injected",
+                ))
+            });
+        }
+        rakka_persistence::DurableStateStore::load(&self.inner, persistence_id)
+    }
+
+    fn compare_and_set<'a>(
+        &'a self,
+        persistence_id: &'a rakka_persistence::PersistenceId,
+        expected_revision: rakka_persistence::Revision,
+        state: S,
+    ) -> rakka_persistence::StoreFuture<'a, rakka_persistence::StateRecord<S>> {
+        rakka_persistence::DurableStateStore::compare_and_set(
+            &self.inner,
+            persistence_id,
+            expected_revision,
+            state,
+        )
+    }
+
+    fn delete<'a>(
+        &'a self,
+        persistence_id: &'a rakka_persistence::PersistenceId,
+        expected_revision: rakka_persistence::Revision,
+    ) -> rakka_persistence::StoreFuture<'a, rakka_persistence::Revision> {
+        rakka_persistence::DurableStateStore::delete(&self.inner, persistence_id, expected_revision)
+    }
+}
+
 /// The task-and-run fixture, generic over the model adapter the dispatcher
 /// answers model calls with and the durable sink the run's effects flush to.
 pub struct Fixture<
@@ -1177,6 +1292,17 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             })
             .await
             .expect("the agent should instantiate");
+    }
+
+    /// Terminates the agent at an explicit scope through its lifecycle
+    /// protocol (issue #231).
+    pub async fn terminate_agent_at(&self, scope: AgentScope) {
+        terminate_agent_in(&self.agents, scope).await;
+    }
+
+    /// Terminates the fixture agent through its lifecycle protocol.
+    pub async fn terminate_agent(&self) {
+        self.terminate_agent_at(agent_scope()).await;
     }
 
     /// Creates the task. Its assignment decision commits with the creation, and
