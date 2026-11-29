@@ -13550,16 +13550,25 @@ where
     /// assignment decision, so that result is how the root learns of it.
     ///
     /// Wakes stay read-free. Neither an admission nor a control root's settle
-    /// pass reads an agent, so the first wake after a terminate still admits
-    /// one epoch. That epoch is created for the terminated agent and cancels
-    /// itself before it dispatches anything, and its result brings the root
-    /// here. The root reads its epoch spec's assignee
-    /// ([`continuous_epoch_agent`]) with [`load_agent_entity_state`]. A
-    /// terminated one requests the root's cancellation under the settle
-    /// step's operation id and reason, and the request retires the wake gate
-    /// ([`close_admission_on_cancellation`]), so no later wake admits an
-    /// epoch. A suspended agent, or one that was never instantiated, does
-    /// not end the goal, and the goal goes on.
+    /// pass reads an agent, so every wake before the root accepts the first
+    /// cancelled result admits an epoch as before. That includes an
+    /// occurrence coalesced behind the active epoch, which the result's own
+    /// release promotes before this step runs. Each such epoch is created for
+    /// the terminated agent and cancels itself before it dispatches anything,
+    /// and its result brings the root here. The root reads its epoch spec's
+    /// assignee ([`continuous_epoch_agent`]) with
+    /// [`load_agent_entity_state`]. A terminated one requests the root's
+    /// cancellation under the settle step's operation id and reason, and the
+    /// request retires the wake gate ([`close_admission_on_cancellation`]),
+    /// so from then on no wake admits an epoch. A suspended agent, or one
+    /// that was never instantiated, does not end the goal, and the goal goes
+    /// on.
+    ///
+    /// A root whose gate admits nothing, because it is suspended or its
+    /// triggers have stopped, receives no cancelled result, so this step
+    /// never runs for it. An agent-owned root whose own agent is the
+    /// terminated one is still ended by its settle pass. Any other such root
+    /// stays open until an epoch is admitted again or a `Cancel` ends it.
     ///
     /// It runs on the delivery's local progress
     /// ([`Self::make_local_progress`]), after the exchange's own transition
@@ -13574,8 +13583,7 @@ where
     /// A replayed delivery reads too, unless the root is already marked: a
     /// crash between the result's commit and the read leaves the result
     /// unanswered, and its epoch delivers it again. Until a delivery reads
-    /// the agent, the next wake still admits an epoch, which ends the same
-    /// way.
+    /// the agent, wakes still admit epochs, each of which ends the same way.
     ///
     /// A failed read skips the step, with a warning, as the settle pass's
     /// [`Self::observe_agent_termination`] does: the result's settlement has

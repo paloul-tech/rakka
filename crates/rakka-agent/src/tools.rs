@@ -2981,9 +2981,9 @@ impl AgentToolAuthority {
     /// suspended or terminated (issue #231): refused, it held a cancelled run
     /// `Cancelling` on a child nothing told to stop, until a resume that also
     /// let the agent start new work, or, for a terminated agent, for as long
-    /// as the child ran. The rest of the
-    /// immediate-safety layer every attempt passes — guardrail policy,
-    /// argument digest, credential class, execution policy — still applies.
+    /// as the child ran. The rest of the immediate-safety layer every attempt
+    /// passes — guardrail policy, argument digest, credential class,
+    /// execution policy — still applies.
     #[allow(clippy::too_many_arguments)]
     fn authorize_workflow_cancel(
         &self,
