@@ -3038,7 +3038,9 @@ impl AgentWakeControllerState {
 
     /// Releases an active occurrence of a goal that has ended, and promotes
     /// nothing into the place it frees: an ended goal admits no further
-    /// epoch, whatever its gate says (issue #181).
+    /// epoch, whatever its gate says (issue #181). A live goal whose epoch
+    /// definition is not agent-owned, which an earlier build could create,
+    /// releases this way too: it admits no further epoch (issue #238).
     ///
     /// The count of released occurrences moves as it does for any release,
     /// so admitted occurrences still equal released and active ones.

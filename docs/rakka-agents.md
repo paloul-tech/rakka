@@ -718,12 +718,16 @@ task and run, and only an agent-owned definition has a run. Creation refuses
 a continuous goal whose epoch definition is not, with
 `task-epoch-not-agent-owned`, whether it is created directly or delegated.
 The root itself may be human-owned. A goal an earlier build created with a
-human-owned epoch definition admits no further epoch. `AdmitWake` is refused
-with the same code and records nothing. An epoch's result, a hand release, a
-resume and an activation still apply, but promote nothing into the place
+human-owned epoch definition admits no further epoch, as a goal that
+declares no epoch admits none. A delivery that would admit an epoch is
+refused with the same code and records nothing, and the wake scanner keeps
+it pending. A delivery the goal would not admit anyway, such as one barred
+by a retired gate, is recorded as before. An epoch's result, a hand release,
+a resume and an activation still apply, but promote nothing into the place
 they free, as an ended goal's release does. An epoch already running runs to
 its end, an occurrence already parked stays parked, and the root stays open
-until a `Cancel` ends it, or its epoch agent's terminate does. A goal with no
+until a `Cancel` ends it, or, once no epoch runs, its epoch agent's terminate
+does. A host stops scheduling such a goal and cancels it. A goal with no
 epoch spec is unchanged: its admission answers `task-epoch-undefined`.
 
 A continuous goal whose epoch agent is terminated ends in one of two ways

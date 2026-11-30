@@ -8169,16 +8169,6 @@ fn apply_goal_evaluation(
     }
 }
 
-/// Owes the creation of one admitted wake's epoch
-/// ([specification 8.2](../../../docs/plans/rakka-agent/spec.md)): derives the
-/// epoch's task and run identities from the wake, debits its escrow from the
-/// root controller's own ledger, attaches the epoch to its active occurrence,
-/// and returns the creation exchange the courier delivers.
-///
-/// Everything here commits in the admitting transition's one compare-and-set:
-/// the controller can never durably hold an admitted occurrence while having
-/// forgotten the epoch it owes, and a replay resolves to the same derived
-/// identities and the same already-debited escrow rather than a second epoch.
 /// The epoch definition of `task`'s continuous goal, when the goal has an
 /// epoch spec and its definition is not agent-owned (issue #238).
 ///
@@ -8198,6 +8188,16 @@ fn human_owned_epoch(task: &AgentTask) -> Option<&AgentTaskDefinition> {
         .filter(|definition| !definition.is_agent_owned())
 }
 
+/// Owes the creation of one admitted wake's epoch
+/// ([specification 8.2](../../../docs/plans/rakka-agent/spec.md)): derives the
+/// epoch's task and run identities from the wake, debits its escrow from the
+/// root controller's own ledger, attaches the epoch to its active occurrence,
+/// and returns the creation exchange the courier delivers.
+///
+/// Everything here commits in the admitting transition's one compare-and-set:
+/// the controller can never durably hold an admitted occurrence while having
+/// forgotten the epoch it owes, and a replay resolves to the same derived
+/// identities and the same already-debited escrow rather than a second epoch.
 fn owe_epoch_creation(
     scope: &AgentTaskScope,
     task: &mut AgentTask,
@@ -8398,13 +8398,15 @@ fn admit_wake(
         });
     }
     // A goal an earlier build created with a human-owned epoch definition
-    // admits no wake (issue #238). The refusal comes before the controller
-    // is touched, so it records nothing.
-    if let Some(definition) = human_owned_epoch(task) {
-        return Err(AgentTaskError::EpochNotAgentOwned {
+    // admits no epoch (issue #238), as a goal that declares none admits none:
+    // nothing parked is promoted, and a delivery that would admit is refused
+    // below, so the whole transition records nothing. A delivery the goal
+    // would not admit anyway (barred, fenced, a duplicate, parked) is
+    // recorded as it always was, and the scanner marks its entry terminal.
+    let not_agent_owned =
+        human_owned_epoch(task).map(|definition| AgentTaskError::EpochNotAgentOwned {
             definition: definition.definition_id.clone(),
         });
-    }
     // A delivery to a cancelling task is barred by its closed gate
     // (issue #198).
     close_admission_on_cancellation(task);
@@ -8433,10 +8435,13 @@ fn admit_wake(
     // asked, so two admissions in one transition never count on the same
     // budget (issue #179).
     let ledger_shortfall = epoch_ledger_gate(task);
-    let promoted = task
-        .wake_controller
-        .get_or_insert_with(AgentWakeControllerState::new)
-        .promote_admittable_within(&policy, now, ledger_shortfall);
+    let promoted = if not_agent_owned.is_none() {
+        task.wake_controller
+            .get_or_insert_with(AgentWakeControllerState::new)
+            .promote_admittable_within(&policy, now, ledger_shortfall)
+    } else {
+        None
+    };
     if let Some(wake) = promoted {
         owed.push(owe_epoch_creation(&scope, task, &wake, now)?);
         admitted_wakes.push(wake);
@@ -8452,6 +8457,9 @@ fn admit_wake(
         disposition
     };
     if disposition.is_admission() {
+        if let Some(refusal) = not_agent_owned {
+            return Err(refusal);
+        }
         owed.push(owe_epoch_creation(
             &scope,
             task,

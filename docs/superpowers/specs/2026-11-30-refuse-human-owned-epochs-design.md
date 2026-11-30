@@ -77,7 +77,7 @@ The predicate is one pure function, for example `epoch_spec_runnable(task) -> bo
 | Claim | Test |
 |---|---|
 | `Create` refuses a continuous goal whose epoch definition is human-owned, and commits nothing | `create_refuses_a_human_owned_epoch_definition` |
-| A delegated continuous child's `Creation` exchange is refused the same way | `a_delegated_continuous_child_with_a_human_owned_epoch_is_refused` |
+| A delegated continuous child's `Create` is refused the same way (§7.6) | `a_delegated_continuous_child_with_a_human_owned_epoch_is_refused` |
 | A human-owned root with an agent-owned epoch is still created | `a_human_owned_root_with_an_agent_owned_epoch_is_created` |
 | An existing such goal refuses `AdmitWake` and records nothing | `an_existing_human_owned_epoch_goal_refuses_a_wake` |
 | Its running epoch's result is accepted and promotes nothing, so a parked occurrence stays parked | `its_running_epochs_result_is_accepted_and_promotes_nothing` |
@@ -117,7 +117,7 @@ Built natively from `docs/superpowers/plans/2026-11-30-refuse-human-owned-epochs
 ### 7.4 Proof
 
 Every row of §6 holds:
-- `crates/rakka-agent/tests/epoch_ownership.rs` has 11 tests;
+- `crates/rakka-agent/tests/epoch_ownership.rs` has 13 tests after the review fixes (§7.6);
 - `resume_goal_applies_and_admits_nothing_for_a_human_owned_epoch` is in `epoch_admission_ledger.rs`;
 - the inline tests are `a_human_owned_epoch_is_named`, `an_agent_owned_epoch_is_not_named`, `a_missing_epoch_spec_is_left_to_epoch_undefined` and `a_finite_task_is_not_named`.
 
@@ -135,3 +135,23 @@ Every row of §6 holds:
 | F4: let `CompleteWakeOccurrence` promote | `complete_wake_occurrence_applies_and_admits_nothing` |
 | F5a/b/c: let each resume or activation promote | its own test |
 | F6: refuse the result with an error instead of releasing it | the result test and the `Parallel` test |
+
+### 7.6 Final review fixes
+
+The whole-branch review (most capable model, range `ef00e6e6..c409d735`) found no critical issue, one important behaviour issue and several smaller ones. They were fixed in one pass, and each test that pins a fix failed first, or is marked below as a pin.
+
+- **`AdmitWake` now refuses only a delivery that would admit,** for parity with `EpochUndefined`. §4.2's door 1 refused every delivery before the controller was touched. So a delivery the goal would not admit anyway was refused too, and the wake scanner kept its entry pending and re-sent it for good, holding back the goal's later entries and spending the scanner's shared batches. That covered a delivery barred by a retired or expired gate, one fenced by an obsolete schedule revision, and a duplicate. A goal with no epoch spec refuses only an admitting delivery.
+  - Ruling: `admit_wake` skips its pre-admission promotion for such a goal, as the other doors do, and refuses with `EpochNotAgentOwned` only when the fresh disposition is an admission. The refused transition still records nothing. The owner chose to "refuse their next epoch, failing closed", and §2 promised parity with a goal that has no epoch spec. Refusing before the controller was touched was my placement.
+  - Cost if wrong: a non-admitting delivery to such a goal is recorded. A coalesce behind its running epoch leaves a parked occurrence that is never promoted.
+  - Tests:
+    - `a_wake_the_goal_would_not_admit_is_recorded_not_refused`: a retired goal's delivery is `Barred` and its entry marked terminal. It was refused before the fix.
+    - `an_admitting_wake_to_such_a_goal_is_rejected_and_stays_pending`: a pin. The scanner re-sends a refused admitting delivery on its next pass, as for `EpochUndefined`.
+  - The compatibility entry, the guide and the CHANGELOG now say that the scanner keeps such a delivery pending. A host stops scheduling such a goal, cancels its timer entries and `Cancel`s it.
+- **Two split doc comments.** `human_owned_epoch` had been inserted between `owe_epoch_creation`'s doc and its function, and `make_epoch_definition_human_owned` between `terminate_agent_in`'s. Each now sits above the doc block it split.
+- **The `Parallel` test now proves its name.** It uses `with_bounded_catch_up(2)` so two occurrences park, asserts `(Active, 2, 0, 2, 2)`, frees both places with two results, and asserts `(Active, 2, 2, 0, 2)`.
+- **"Records nothing" is pinned.** The `AdmitWake` test asserts that the stored record's revision is unchanged across both refusals.
+- **The creation doors were misnamed.** §2, §4.1 and the §6 row named a delegated child's `Creation` exchange. In fact a continuous child can be created only by a `Create` carrying delegation provenance, which is what the test drives. The `Creation` exchange carries finite epochs, and the A2A service builds only finite tasks. Both doors reach `create_task`.
+- **Doc wording.** These are fixed:
+  - a CHANGELOG sentence whose "such a goal" pointed at the no-spec goal;
+  - the guide's missing "once no epoch runs";
+  - `release_ended`'s doc, which said it served only an ended goal.

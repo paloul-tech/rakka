@@ -813,9 +813,6 @@ pub fn provenance(at: u64) -> AgentRevisionProvenance {
     }
 }
 
-/// Terminates the agent at `scope` in `agents`, expecting the lifecycle
-/// revision the agent holds now — what an operator's `terminate` does.
-///
 /// Rewrites the stored root control task's epoch definition to human-owned
 /// (issue #238). This build refuses to create such a goal, so this is how a
 /// test holds the record an earlier build could write. It finds the epoch
@@ -877,6 +874,9 @@ pub async fn make_epoch_definition_human_owned(fx: &Fixture) {
     );
 }
 
+/// Terminates the agent at `scope` in `agents`, expecting the lifecycle
+/// revision the agent holds now — what an operator's `terminate` does.
+///
 /// A free function rather than only a [`Fixture`] method, so a scripted
 /// executor holding nothing but the store can terminate an agent from inside
 /// a dispatch.
