@@ -28,8 +28,8 @@ mod common;
 
 use common::{
     continuous_goal_control_creation_command, continuous_goal_mode, epoch_scopes_for, goal_spec,
-    goal_spec_draft, provenance, scheduled_wake_binding, task_scope, wake_policy, Fixture, TASK,
-    TENANT,
+    goal_spec_draft, make_epoch_definition_human_owned, provenance, scheduled_wake_binding,
+    task_scope, wake_policy, Fixture, TASK, TENANT,
 };
 
 fn proposing_turn() -> AgentModelTurn {
@@ -1017,4 +1017,45 @@ async fn a_second_parallel_epoch_waits_for_the_first_without_parking_the_goal() 
         task_at(&fx, &second.epoch).await,
         Some((AgentTaskStatus::Completed, 0))
     );
+}
+
+/// A goal an earlier build created with a human-owned epoch definition
+/// admits no further epoch (issue #238): a `ResumeGoal` that tops up the
+/// ledger still reactivates the goal, but promotes nothing, and the
+/// occurrence that waited stays parked.
+#[tokio::test]
+async fn resume_goal_applies_and_admits_nothing_for_a_human_owned_epoch() {
+    let fx = fixture(3);
+    goal_with(&fx, 2, AgentGoalExhaustionAction::Park).await;
+    run_an_epoch(&fx, 5).await;
+    run_an_epoch(&fx, 1_000_005).await;
+    let third = deliver(&fx, 2_000_005).await;
+    assert_eq!(
+        controller(&fx).await,
+        (2, 2, 0, 1),
+        "the occurrence is parked"
+    );
+    make_epoch_definition_human_owned(&fx).await;
+    let goal = goal_record(&fx).await;
+    assert_eq!(goal.status(), AgentGoalStatus::Waiting);
+
+    fx.apply_task_command(AgentTaskEntityCommand::ResumeGoal {
+        operation_id: operation("resume"),
+        expected_status_revision: goal.status_revision(),
+        top_up: Some(Box::new(AgentBudgetAllocation {
+            loop_iterations: Some(1),
+            ..AgentBudgetAllocation::unbounded()
+        })),
+        provenance: Box::new(provenance(91)),
+    })
+    .await
+    .expect("the resume applies");
+
+    assert_eq!(goal_record(&fx).await.status(), AgentGoalStatus::Active);
+    assert_eq!(
+        controller(&fx).await,
+        (2, 2, 0, 1),
+        "the goal resumes and nothing is admitted"
+    );
+    assert_eq!(task_at(&fx, &third.epoch).await, None);
 }

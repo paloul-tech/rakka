@@ -1435,6 +1435,39 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 
   **Not covered.** A root nothing settles stays open until something does, as for every task in the issue #231 entry. A suspended agent ends nothing.
 
+- Issue #238 ("a human-owned epoch definition keeps a terminated agent's continuous goal open, then cancels it", found by the final review of PR #237): **a continuous goal's epochs must be agent-owned.** This is behaviour-breaking only for a continuous goal whose epoch definition is human-owned. It adds one `AgentTaskError` variant. **No durable field, status, schema version, terminal-reason variant or decision kind is added, and no record changes shape.**
+
+  **What was wrong.** An epoch is a finite child task and run, and only an agent-owned definition has a run. Nothing refused a human-owned epoch definition. Such an epoch named an agent through `assignee` that was never assigned the work, because a person submits its result. When that agent was terminated:
+  - the open epoch was not cancelled (issue #231's step reads no agent for a task that is not agent-owned), so the goal waited on a person;
+  - once the person finished it, the root's next idle settle cancelled the whole goal `agent-terminated` (issue #236), because of an agent that did none of the work.
+
+  **What changes.**
+  - **Creation refuses** a continuous goal whose epoch spec's definition is not agent-owned, with `AgentTaskError::EpochNotAgentOwned { definition }`, code `task-epoch-not-agent-owned`. The check sits in `create_task` beside `task-continuous-without-goal`, so a direct and a delegated `Create` are both refused, and a refused creation commits nothing. A human-owned root with an agent-owned epoch is still created.
+  - **A goal an earlier build created that way admits no further epoch, by any door:**
+    - **`AdmitWake`** promotes nothing parked, and is refused with the same code when the delivery would admit an epoch, as a goal with no epoch spec refuses it with `task-epoch-undefined`. The refused transition records nothing. Sent again, it is refused again.
+    - **A delivery the goal would not admit anyway** is recorded as it always was, and the wake scanner marks its entry terminal: one barred by a retired or expired gate, one fenced by an obsolete schedule revision, a duplicate, one dropped, or one parked behind a suspended gate or a running epoch.
+    - **An epoch's result** is accepted and settled as before, and its occurrence is released without a promotion, through the release an ended goal takes (issue #181). The result is never refused for this.
+    - **`CompleteWakeOccurrence`** applies and frees the place without a promotion.
+    - **`ResumeContinuousGoal`, `ActivateGoal` and `ResumeGoal`** apply (the gate resumes, the goal activates or resumes) and promote nothing.
+  - **A goal with no epoch spec is unchanged.** It is created, and its admission and promotions answer `task-epoch-undefined` as before. Only an epoch spec that exists and is not agent-owned is refused.
+
+  **What a deployment sees.**
+  - **An existing such goal:**
+    - starts no new epoch;
+    - its running epochs run to their ends, and their results settle;
+    - an occurrence already parked stays parked;
+    - the root stays open until a `Cancel` ends it, or, once no epoch runs, until its named agent's terminate does (the issue #236 entry, above).
+  - **The wake scanner keeps a refused delivery pending.** A scheduled occurrence that would admit an epoch is refused on every pass and stays pending, and it holds back that goal's later entries, as for a goal with no epoch spec. The re-wakes the controller owes for its parked occurrences are refused the same way.
+  - **Neither rakka.host nor Studio is affected.** Host's continuous-goal fixture uses an agent-owned epoch definition, and neither drives continuous goals yet.
+
+  **What a host meets.** Nothing changes for a host that creates agent-owned epochs. A host holding such a goal stops scheduling it, cancels its pending timer entries (`AgentWakeTimerStore::cancel`), and `Cancel`s the goal, so the scanner's batches are not spent on deliveries that will never be admitted. A host that matches on `AgentTaskError` already has a wildcard arm, since the type is `#[non_exhaustive]`, and can answer `task-epoch-not-agent-owned` as a final refusal: a refused creation commits nothing.
+
+  **Mixed builds and rollback.** Nothing durable changes shape.
+  - **A replica of an earlier build** still creates such a goal and admits its wakes. A replica of this build refuses both.
+  - **Rolled back,** an earlier build admits epochs for such a goal again.
+
+  **Not covered.** A human-owned epoch already running is not cancelled. A person still finishes it.
+
 Run the default compatibility matrix:
 
 ```sh
