@@ -12951,7 +12951,8 @@ where
             // durable read. The settle pass that ends the command reads a
             // root's epoch agent only while no epoch runs
             // (`observe_idle_continuous_root`, issue #236), so a wake that
-            // admits, coalesces or pends one reads none there either. An
+            // admits one, or coalesces or pends behind a running one, reads
+            // none there either. An
             // agent-owned root's settle reads its own agent, as any
             // agent-owned task's does (`observe_agent_termination`, issue
             // #231), and a root reads its epoch agent when it accepts a
@@ -13606,8 +13607,10 @@ where
     /// It reads [`idle_continuous_epoch_agent`]'s agent: the epoch spec's
     /// assignee, while no epoch runs and unless it is the root's own agent,
     /// which [`Self::observe_agent_termination`] reads just before. So a
-    /// wake that admits, coalesces or pends an epoch reads nothing, because
-    /// its command's settle finds that epoch active. A terminated agent
+    /// wake that admits an epoch, or coalesces or pends behind a running
+    /// one, reads nothing, because its command's settle finds an epoch
+    /// active. A wake that commits while none runs, one a paused gate holds
+    /// say, reads once there. A terminated agent
     /// requests the root's cancellation under the same operation id and
     /// reason as the other steps, and the request retires the wake gate.
     ///

@@ -1329,7 +1329,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **`Create` refuses a terminated assignee** with `AgentTaskError::AgentTerminated`, code `agent-terminated`, and commits nothing.
     - The refusal comes after the replay probe, so a creation committed before the terminate still answers `Duplicate`. It also comes after the already-created check, so an existing task still answers `task-already-created`.
     - A board `Create` with no assignee reads no agent, and neither does the `Creation` exchange. The task such an exchange creates for a terminated agent is cancelled by its assignment decision.
-    - **`Create` of a continuous root reads no epoch agent.** A control root is not agent-owned, so its `Create` reads no agent at all, and an agent-owned root's reads only its own assignee. So a control root whose epoch spec names a terminated agent is created, and so is an agent-owned one whose own assignee is not terminated. Its first admitted epoch ends it, as below. A root created `Proposed` admits nothing until it is activated, so the epoch agent's terminate does not end it before then (Not covered, below).
+    - **`Create` of a continuous root reads no epoch agent.** A control root is not agent-owned, so its `Create` reads no agent at all, and an agent-owned root's reads only its own assignee. So a control root whose epoch spec names a terminated agent is created, and so is an agent-owned one whose own assignee is not terminated. Its first admitted epoch ends it, as below. Since issue #236 (the next entry), its first settle pass while no epoch runs ends it too, one created `Proposed` included.
   - **A run winds down as a cancel on its own lifecycle refusal.** The default dispatch authority refuses a terminated agent's dispatch through `AgentAuthorityRefusal::agent_terminated`. That refusal is definitive, under the code `agent-terminated`, with the reason `agent-lifecycle` (`AGENT_LIFECYCLE_REFUSAL_REASON`) marked definitive.
     - **The wind-down.** A `Failed` outcome carrying the code and the marker together winds the run down through the run's own cancel, whatever the kind. Once settled, the run ends `Cancelled` / `CancellationRequested { reason: "agent-terminated" }`. The effect's record keeps the code and the marker.
     - **What this supersedes.** For this one refusal it supersedes the kinds a live run survived: the second post-Phase-6 gap slice's failed memory promotion, claim append and goal evaluation, issue #197's failed workflow cancel, a fan-in member's failed send or start, and issue #107's handoff send refused on its first attempt. On a live run, an own-lifecycle refusal of any kind winds the run down. That includes a custom authority's marked refusal of a workflow cancel.
@@ -1343,7 +1343,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
     - **Every other kind** is refused as before. The guardrail policy, argument digest, credential class and execution policy checks still apply to the two that pass.
     - **The issue #195 path** asks the same authority. So a suspended agent's reconcileable workflow cancel whose attempt failed now goes to the reconciler instead of deferring. Only a deployment that overrides the workflow cancel's spec to `Reconcileable` reaches it.
   - **A continuous goal ends through its cancelled epoch.**
-    - **Wakes stay read-free.** `AdmitWake` reads no agent, and neither does a control root's settle pass. So wakes after the epoch agent is terminated are admitted as before, until the root cancels itself (below). Each epoch they admit is created for the terminated agent, and its assignment decision cancels it before anything is dispatched. Its `Cancelled` result reaches the root later, through the epoch's courier.
+    - **Wakes stay read-free.** `AdmitWake` reads no agent, and neither does a control root's settle pass in this entry. Since issue #236 (the next entry) a control root's settle pass reads its epoch agent while no epoch runs, and a wake that admits an epoch, or coalesces or pends behind a running one, still reads none. So wakes after the epoch agent is terminated are admitted as before, until the root cancels itself (below). Each epoch they admit is created for the terminated agent, and its assignment decision cancels it before anything is dispatched. Its `Cancelled` result reaches the root later, through the epoch's courier.
     - **The root reads its epoch agent** (`observe_cancelled_epoch`) on accepting a result that reports `Cancelled`, in the delivery's local progress after `settle_requested_cancellation`. The agent it reads is the epoch spec's assignee. A terminated one requests the root's cancellation under the same reason and operation id, which retires the wake gate. From then on no wake admits an epoch.
     - **What reads nothing.** A completed or a failed epoch's result, and a refused result.
     - **An agent-owned root's own agent** is read on its settle pass, as any task's is.
@@ -1356,18 +1356,18 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   **What a deployment sees.**
   - **At most one agent read per settle pass** of each open agent-owned task. A task that awaits assignment already read its agent there, and still reads it once. An assigned or a blocked task now reads it too. A task whose agent is not terminated costs the read and no write, and a marked task reads nothing.
   - **A failed read** logs a warning that carries the error's code and no tenant, task or agent id, and skips the step. The next pass reads again.
-  - **Wakes admit epochs until the root cancels itself.** The root cancels itself in the first delivery of a cancelled epoch's result whose read of the epoch agent succeeds. That result reaches the root later than the terminate, through the epoch's courier, and every wake before it is admitted as before.
+  - **Wakes admit epochs until the root cancels itself.** The root cancels itself in the first delivery of a cancelled epoch's result whose read of the epoch agent succeeds. Since issue #236 (the next entry), it also cancels itself on its first settle pass while no epoch runs. A cancelled result reaches the root later than the terminate, through the epoch's courier, and every wake before the first of the two is admitted as before.
     - **Under the default overlap policy** (`ForbidAndCoalesce`), a wake admits an epoch when none is active, and the wakes that come while one is active coalesce into one pending occurrence. The cancelled result's own transition releases the wake and promotes that occurrence, when one is pending, owing its epoch's creation (`apply_epoch_result`), before the root reads its agent. So one more epoch is created even though the root then cancels itself.
     - **Under `Parallel`,** each wake within the concurrency bound admits its own epoch.
     - **Each such epoch** is created for the terminated agent and cancels itself before anything is dispatched.
     - **Studio's rule** that no new wake is admitted holds from the root's cancellation on, not from the terminate.
-    - **A crash** between the cancelled result's commit and the read leaves the result unanswered, and its re-delivery reads. Wakes before that re-delivery are admitted as above.
-    - **A failed read** there skips the step, and the result is answered. The next cancelled epoch's result reads again, and wakes until then are admitted as above.
+    - **A crash** between the cancelled result's commit and the read leaves the result unanswered, and its re-delivery reads. The root is idle then, so since issue #236 its next settle pass reads too. Wakes before the first of the two are admitted as above.
+    - **A failed read** there skips the step, and the result is answered. In this entry the next cancelled epoch's result read again. Since issue #236 the root's next settle pass reads, and only a wake before it is admitted as above.
   - **Metrics.** The root's gate retirement on a cancelled epoch's result counts one `retired` on `rakka.agent.goal.lifecycle`. The settle pass's step counts none (the issue #198 entry, above).
   - **A refused `Create` reads the agent twice:** like every refused command, it is answered again once against a freshly recovered record.
 
   **What a host meets.**
-  - **Studio's cancel-then-terminate workaround can go once the host pins this build.** A terminate alone ends each open task whose agent it is, on that task's next settle pass, including one another agent's run delegated to it. The wind-down sends its workflow cancels and compensations, and a suspended agent's workflow cancel no longer stalls a cancelled task. A removal is finished when each task's status reads ended. The exception is a continuous goal whose epoch agent it is and whose gate admits nothing, suspended or with its triggers stopped, unless its root is the agent's own task: a terminate does not end it (Not covered, below), so a host still cancels such a goal itself.
+  - **Studio's cancel-then-terminate workaround can go once the host pins this build.** A terminate alone ends each open task whose agent it is, on that task's next settle pass, including one another agent's run delegated to it. The wind-down sends its workflow cancels and compensations, and a suspended agent's workflow cancel no longer stalls a cancelled task. A removal is finished when each task's status reads ended. In this entry the exception was a continuous goal whose epoch agent it is and whose gate admits nothing, which a host still cancelled itself. Since issue #236 (the next entry) a terminate ends that goal too, and a host cancels no continuous goal first.
   - **One case on Studio's Remove path** (suspend, then terminate): a run on which a person decided `Compensate` while the agent was suspended. Its compensation waits while the agent is suspended and is sent after the terminate. The run was winding down on that decision first, so it ends `Failed` / `effect-compensated`, and its task ends `Cancelled` / `agent-terminated`. A compensation that fails still leaves its task ended. The agent's other runs end as the rest of this entry says, `Cancelled` / `agent-terminated` unless a reason was recorded first.
   - **A custom `AgentDispatchAuthority` inherits neither the marker nor the exemption.** Only `AgentToolAuthority::authorize`, which `AgentEntityAuthority` wraps, has them.
     - It opts in to the wind-down by refusing a terminated agent through `AgentAuthorityRefusal::agent_terminated`. A refusal with the code and no marker still fails the run `effect-failed`, as before.
@@ -1379,11 +1379,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **Nothing tells a task its agent was terminated.** A task notices on its next settle pass, a command's or a sweep's, so a task nothing settles stays open until something does.
   - **A suspended agent** changes nothing beyond its workflow cancel. Its tasks stay assignable, and its runs and compensations wait, as before.
   - **A run already winding down for another reason** keeps that reason, as in the Remove-path case above.
-  - **A continuous goal that admits nothing never learns of the terminate.** A root reads its epoch agent only on accepting a cancelled epoch's result, so a root whose gate admits no epoch gets none.
-    - **Which goals.** A goal whose gate is suspended, by `SuspendContinuousGoal` or by its own policy, a goal created `Proposed` among them. Also a goal whose triggers stop arriving, such as an event- or A2A-triggered goal whose triggers a host stops once it removes the agent.
-    - **How long it stays open.** Until an epoch is admitted again, whose cancelled result ends the root, or until a `Cancel`. A resume, or the activation of a `Proposed` goal, can admit an occurrence the gate held meanwhile, and so can a later wake.
-    - **Not affected.** An agent-owned root whose own agent is the terminated one is ended by its settle pass, as any task is.
-    - **Not built:** a read of the epoch agent for such a root. Whether to add one is an open decision.
+  - **A continuous goal that admits nothing** was not covered by this entry. A root read its epoch agent only on accepting a cancelled epoch's result, so a goal whose gate admits no epoch got none: one suspended by `SuspendContinuousGoal` or by its own policy, one created `Proposed`, or one whose triggers stopped. Issue #236 (the next entry) ends such a goal on its root's next settle pass.
   - **Terminate releases nothing else.** It frees none of the agent's memory or resources, and no run status is added.
   - **A replayed delivery** of a cancelled epoch's result reads the epoch agent again, unless the root is already marked.
 
@@ -1393,6 +1389,48 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **The wind-down's sends.** The dispatcher whose authority answers decides. An earlier build's authority refuses a stopped agent's workflow cancel and compensation, as before.
   - **Continuous goals.** An earlier build's assignment decision refuses an epoch of a terminated agent and leaves it open, holding its gate's slot, until a replica of this build settles it. A cancelled epoch's result that an earlier build accepts reads no agent, so the root goes on, and its next wake admits another epoch. The root ends at the first cancelled result a replica of this build accepts.
   - **Rolled back,** a task already marked finishes its cancellation as any cancel does, and a run winding down goes on winding down. An earlier build then leaves a terminated agent's other tasks open, refuses its workflow cancels and compensations, and lets its continuous roots go on admitting epochs.
+
+- Issue #236 ("a terminated agent's continuous goal whose gate admits no epoch never ends", asked by Studio and Host on PR #235): **an idle continuous root of a terminated agent ends on its settle pass.** This is behaviour-breaking only for a continuous root whose epoch agent is terminated and which runs no epoch. **No durable field, status, schema version, error code, terminal-reason variant or decision kind is added, and no record changes shape.**
+
+  **What changes.**
+  - **The settle step.** A continuous root reads its epoch spec's assignee on its settle pass when four things hold:
+    - it is not ended and carries no cancellation marker;
+    - it has an epoch spec;
+    - its wake controller lists no active occurrence;
+    - the assignee is not the root's own agent.
+
+    A terminated assignee requests the root's cancellation, `CancellationRequested { reason: "agent-terminated" }`, under issue #231's operation id, which retires its wake gate.
+    - **Which roots it ends:**
+      - a goal paused by `SuspendContinuousGoal` or by its own policy;
+      - a goal whose contract is still `Proposed`;
+      - an `Active` goal no trigger wakes;
+      - a root between epochs, whose last epoch completed or failed before the terminate.
+    - **Order.** It runs after the requested-cancellation step and issue #231's terminated-agent step, so a goal decision recorded first keeps its reason.
+    - **The commit asks again.** An epoch admitted between the read and the commit wins, and the commit writes nothing. That epoch ends through its own cancelled result, as in the issue #231 entry.
+  - **Wakes stay read-free while an epoch runs.** Admission puts an occurrence in the controller's active list, and only its release takes it out. So a wake that admits an epoch, or that coalesces or pends behind a running one, finds an epoch active at its own command's settle pass, and reads nothing.
+  - **An agent-owned root** reads its own agent through issue #231's step. When its epochs go to a different agent, this step reads that agent too while no epoch runs. When they go to its own agent, it is read once.
+  - **Unchanged.** Issue #231's read on accepting a cancelled epoch's result stays as it was, so such a result still ends a root at once.
+
+  **What a deployment sees.**
+  - **An idle root of a terminated agent ends on its next settle pass.** A host's sweep runs that pass, and so does every command to the root.
+  - **Stray epochs.** Wakes admit epochs only until the root's first idle settle or its first accepted cancelled result, whichever comes first.
+  - **A failed read on accepting a cancelled result** costs one more epoch only when a wake comes before the root's next settle. Otherwise that settle ends the root.
+  - **The cost.**
+    - One read per settle pass of an idle continuous root, with no write while the agent is active.
+    - Two reads for an idle agent-owned root whose epochs go to a different agent.
+    - One read on a wake that commits while no epoch runs without admitting one, such as a wake a paused gate holds.
+    - None on a wake that admits an epoch, or that coalesces or pends behind a running one.
+    - None on a wake refused outright or answered as a duplicate: it ends with no settle pass.
+  - **A failed read** skips the step for that pass, with a warning. The warning carries the error's code and no tenant, task or agent id, and the next pass reads again.
+  - **Metrics.** The cancel is a request the settle pass makes, so it counts no lifecycle change on `rakka.agent.goal.lifecycle` (the issue #198 entry, above).
+
+  **What a host meets.** A host cancels no continuous goal before a terminate: a terminate alone ends every continuous goal whose epoch agent it is. That is the precondition Host recorded on PR #235 for wiring `continuous_goals`. Nothing changes at compile time.
+
+  **Mixed builds and rollback.** Nothing durable changes shape.
+  - **A replica of an earlier build** settling an idle root reads no agent, so the root stays open until a replica of this build settles it.
+  - **Rolled back,** a root already marked finishes its cancellation as any cancel does. An earlier build then leaves an idle root of a terminated agent open, as the issue #231 entry describes.
+
+  **Not covered.** A root nothing settles stays open until something does, as for every task in the issue #231 entry. A suspended agent ends nothing.
 
 Run the default compatibility matrix:
 

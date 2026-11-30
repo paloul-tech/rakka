@@ -21,14 +21,14 @@ Studio and Host asked for this gap to close before Host wires `continuous_goals`
   - The accept-path read #235 added stays. A cancelled epoch result still ends the root at once, without waiting for the next settle.
   - Conversations and team boards are outside this issue.
 - **Anti-goals.**
-  - **A wake that admits, coalesces or pends an epoch must read no agent.** Wakes stay read-free whenever an epoch is running.
+  - **A wake that admits an epoch, or that coalesces or pends behind a running one, must read no agent.** Wakes stay read-free whenever an epoch is running.
   - **No durable shape change.** That covers fields, statuses, codes, decision kinds and record shapes.
   - **A root with a running epoch must not read on its settle.** That epoch ends through its own cancelled result.
 
 ## 3. Approaches
 
 - **A. Read while the gate admits nothing** (suspended, or a `Proposed` goal), the whole-branch reviewer's extension. It misses an `Active` goal whose triggers stop. Not chosen.
-- **B. Read while the root has no active epoch.** It covers all three cases. Its cost is one agent read per settle of an idle root, plus one on a wake refused while the root is idle. **The owner chose B.**
+- **B. Read while the root has no active epoch.** It covers all three cases. Its cost is one agent read per settle of an idle root, which includes the settle of a wake that commits while no epoch runs. **The owner chose B.**
 - **Read on every control root's settle.** This makes every wake read, since every command ends with a settle pass. That is the cost #231's option B declined. Not considered further.
 
 ## 4. Design
@@ -64,8 +64,9 @@ The step runs on the settle pass only, never in a delivery's local progress.
 - **A failed read on the accept path** costs one more epoch only if a wake arrives before the root's next settle. Otherwise that settle ends the root.
 - **The cost:**
   - one read per settle of an idle continuous root of an active agent, with no write;
-  - one read on a wake refused while the root is idle;
-  - none on a wake that admits, coalesces or pends.
+  - one read on a wake that commits while no epoch runs without admitting one, such as a wake a paused gate holds;
+  - none on a wake that admits an epoch, or that coalesces or pends behind a running one;
+  - none on a wake refused outright or answered as a duplicate, which ends with no settle pass.
 - **Host's interim instruction can go.** #235's compatibility entry tells a host to cancel a goal whose gate admits nothing before it terminates. That line goes.
 
 ## 5. Calls I made
@@ -89,3 +90,49 @@ The step runs on the settle pass only, never in a delivery's local progress.
 | A failed read on the accept path, then a settle with no wake, ends the root | `a_failed_epoch_agent_read_then_an_idle_settle_ends_the_goal` |
 | The step's failed read warns with the code and no ids | `a_failed_idle_root_read_skips_the_step_with_a_warning` |
 | The naming function, posture by posture | inline `lifecycle_agent_tests` |
+
+## 7. As built
+
+Built natively from `docs/superpowers/plans/2026-11-29-idle-continuous-root-ends.md`, on branch `idle-continuous-root-ends`: Task 1 is the code, Task 2 the docs.
+
+### 7.1 What was built
+
+- `idle_continuous_epoch_agent` sits beside `continuous_epoch_agent` in `crates/rakka-agent/src/task.rs`. It calls `continuous_epoch_agent`, which already returns `None` for an ended or marked root and for one with no epoch spec. It then returns `None` again when the controller lists an active occurrence, or when the assignee is the root's assignment's agent, or else its assignee.
+- `AgentTaskEntityStore::observe_idle_continuous_root` runs in `settle_side_effects` directly after `observe_agent_termination`. It reads through #235's `agent_terminated` and commits through #235's `request_agent_terminated_cancellation`, with the naming function as the in-commit check.
+- **Source doc comments corrected.** These had said a control root's settle reads no agent, or that a goal whose gate admits nothing stays open:
+  - the store's struct doc;
+  - `continuous_epoch_agent`, `observe_agent_termination` and `observe_cancelled_epoch`;
+  - the wake comment in `apply_once`;
+  - the module doc and three test docs of `agent_terminate.rs`.
+
+### 7.2 Corrections to this design
+
+- **A refused wake reads nothing.** §3 and §4.3 first said a wake refused while the root is idle costs one read. Issue #236's text said the same. A command refused outright returns before `apply_once`'s settle pass, and so does one answered as a duplicate, so neither reads anything. What costs one read is a wake whose command commits while no epoch runs without admitting one, such as a wake a paused gate holds.
+- **"Coalesces or pends" reads nothing only behind a running epoch.** A wake a paused gate holds pends with no epoch active, so its command's settle reads the epoch agent once. Every doc now says "a wake that admits an epoch, or that coalesces or pends behind a running one".
+
+### 7.3 Rulings
+
+- The inline posture tests mutate the module's `assigned_to_support` fixture (ownership, assignee, goal mode, controller) instead of creating a continuous root through `create_task`. The naming function reads only those fields, and a creation or a transition reaches each posture.
+- Falsification F5 stands for "propagate the read error" by returning an `AgentTaskError` on a failed read.
+- Native execution writes no implementer report. Task 2 read Task 1's facts from the ledger.
+
+### 7.4 Proof
+
+Every row of §6 holds, with the test named there. The inline module `task::lifecycle_agent_tests` now has 13 tests, 5 of them for this issue. `agent_terminate.rs` now has 54, 9 of them for this issue, including `an_idle_roots_retirement_is_not_counted`, which §6 does not list.
+
+- **RED.** Before the change, the inline tests did not compile, because `idle_continuous_epoch_agent` was missing. Eight of the nine integration tests failed: the root stayed open, or a read count was 0 or 1. `an_idle_root_whose_deadline_passed_keeps_its_reason` passed, as a guard.
+- **GREEN.** The whole `rakka-agent` crate passes: 152 binaries, 2,137 tests. So do the stack-margin guard (`rakka-example-coordination-capability-acceptance`), clippy with `-D warnings`, and fmt.
+- **No count changed.** No pre-existing test's agent-read count changed. `a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on` still reads once, because its pump never settles the idle root.
+
+### 7.5 Falsification
+
+Each break was made on the source at the Task 1 commit, run against both test sets, and then restored, which `cmp` confirmed.
+
+| Break | Tests that failed |
+|---|---|
+| F1: drop the call | the 8 idle-root tests other than the deadline guard |
+| F2: ignore the active-occurrence check | `an_ordinary_wake_reads_no_agent`, `an_active_occurrence_names_no_agent`, and 6 of #235's continuous-goal tests, which then read on a settle with an epoch running |
+| F3: drop the same-agent check | `an_agent_owned_root_reads_a_distinct_epoch_agent_when_idle` and `an_agent_owned_root_names_only_a_distinct_epoch_agent` |
+| F4: run before `settle_requested_cancellation` | `an_idle_root_whose_deadline_passed_keeps_its_reason`, which got `agent-terminated` instead of `goal-deadline-expired` |
+| F5: fail on a read error | `a_failed_idle_root_read_skips_the_step_with_a_warning` |
+| F6: count the retirement | `an_idle_roots_retirement_is_not_counted` |
