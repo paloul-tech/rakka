@@ -713,6 +713,19 @@ at the task for an event, callback, command, or A2A-trigger occurrence, and the
 courier re-driving an owed exchange at its receiver — a restart by itself never
 does.
 
+An epoch's definition must be agent-owned (issue #238): an epoch is a child
+task and run, and only an agent-owned definition has a run. Creation refuses
+a continuous goal whose epoch definition is not, with
+`task-epoch-not-agent-owned`, whether it is created directly or delegated.
+The root itself may be human-owned. A goal an earlier build created with a
+human-owned epoch definition admits no further epoch. `AdmitWake` is refused
+with the same code and records nothing. An epoch's result, a hand release, a
+resume and an activation still apply, but promote nothing into the place
+they free, as an ended goal's release does. An epoch already running runs to
+its end, an occurrence already parked stays parked, and the root stays open
+until a `Cancel` ends it, or its epoch agent's terminate does. A goal with no
+epoch spec is unchanged: its admission answers `task-epoch-undefined`.
+
 A continuous goal whose epoch agent is terminated ends in one of two ways
 (issues #231 and #236). Each reads the epoch agent, and a terminated one
 cancels the root, which retires its wake gate. From then on no wake admits

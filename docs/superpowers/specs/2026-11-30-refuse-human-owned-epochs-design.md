@@ -85,3 +85,53 @@ The predicate is one pure function, for example `epoch_spec_runnable(task) -> bo
 | A goal with no epoch spec is unchanged (`EpochUndefined`) | existing tests |
 
 An "existing" goal is one whose stored record is rewritten in the test, the way the suite already builds an older build's record.
+
+## 7. As built
+
+Built natively from `docs/superpowers/plans/2026-11-30-refuse-human-owned-epochs.md`, on branch `refuse-human-owned-epochs`: Task 1 is the code, Task 2 the docs.
+
+### 7.1 What was built
+
+- **The variant.** `AgentTaskError::EpochNotAgentOwned { definition }`, code `task-epoch-not-agent-owned`. Its message names the definition.
+- **Creation.** The check sits in `create_task` directly after `ContinuousWithoutGoal`.
+- **The predicate** is `human_owned_epoch(task) -> Option<&AgentTaskDefinition>`. It names the epoch definition only when the spec exists and is not agent-owned (§7.2).
+- **The doors:**
+  - `admit_wake` refuses before the controller is touched.
+  - `apply_epoch_result` and `complete_wake_occurrence` release with `release_ended` when the predicate names a definition.
+  - `resume_continuous_goal`, `activate_goal` and `resume_goal` skip their promotion.
+- **The grep.** Every admitting call in `task.rs` is one of `admit_within`, `release_within` and `promote_admittable_within`, and each is guarded. In `wake.rs`, only those three public calls reach `admit_binding`.
+- **`AgentEpochSpec`'s doc** (`goal.rs`) states the rule.
+
+### 7.2 Corrections to this design
+
+**A missing epoch spec keeps today's answer at every door.** §4.2 named the predicate `epoch_spec_runnable`, false for a missing spec as well as for a human-owned one. Guarding the promotion doors with it would have changed a missing spec's promotion from an `EpochUndefined` refusal to a silent no-promotion. That contradicts this design's own "the `EpochUndefined` behaviour of `owe_epoch_creation` is unchanged". The existing `task::epoch_result_tests::a_refused_epoch_result_persists_no_partial_mutation` caught it, because it uses a missing spec to inject a mid-sequence failure. The predicate became `human_owned_epoch`, which names only an existing non-agent-owned spec, so a missing spec behaves exactly as before.
+
+### 7.3 Rulings
+
+- **Where the tests live.**
+  - The predicate's unit tests sit in the existing `lifecycle_agent_tests` module, which already builds continuous roots.
+  - The `ResumeGoal` door's test sits in `epoch_admission_ledger.rs`, next to the budget-park setup it needs.
+  - The stored-record rewrite is shared, as `common::make_epoch_definition_human_owned`.
+- **The promotion tests use a control root with an unbounded ledger,** as the #198 suite does. With the default ledger, a goal cannot pay for a second epoch while the first holds its budget. So the hand-release test passed before the fix for the wrong reason, and the `Parallel` test admitted only one epoch.
+
+### 7.4 Proof
+
+Every row of §6 holds:
+- `crates/rakka-agent/tests/epoch_ownership.rs` has 11 tests;
+- `resume_goal_applies_and_admits_nothing_for_a_human_owned_epoch` is in `epoch_admission_ledger.rs`;
+- the inline tests are `a_human_owned_epoch_is_named`, `an_agent_owned_epoch_is_not_named`, `a_missing_epoch_spec_is_left_to_epoch_undefined` and `a_finite_task_is_not_named`.
+
+**RED.** The inline tests did not compile, because the predicate was missing. Eight of the 11 integration tests failed: the goal was created, or an epoch was admitted. Three passed as guards: the agent-owned epoch's root is created, the no-spec goal is unchanged, and the dead goal still ends on a terminate. The `ResumeGoal` door test failed too, with `(3, 2, 1, 0)` against `(2, 2, 0, 1)`.
+
+**GREEN.** The whole `rakka-agent` crate passes: 153 binaries, 2,158 tests. So do the stack-margin guard, clippy with `-D warnings`, and fmt.
+
+### 7.5 Falsification
+
+| Break | Tests that failed |
+|---|---|
+| F1: drop the `create_task` check | `create_refuses_a_human_owned_epoch_definition`, `a_delegated_continuous_child_with_a_human_owned_epoch_is_refused` |
+| F2: drop the `admit_wake` guard | `an_existing_human_owned_epoch_goal_refuses_a_wake` |
+| F3: let the epoch result promote | `its_running_epochs_result_is_accepted_and_promotes_nothing`, `under_parallel_a_release_admits_none_of_the_parked` |
+| F4: let `CompleteWakeOccurrence` promote | `complete_wake_occurrence_applies_and_admits_nothing` |
+| F5a/b/c: let each resume or activation promote | its own test |
+| F6: refuse the result with an error instead of releasing it | the result test and the `Parallel` test |

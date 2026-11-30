@@ -537,7 +537,10 @@ lifetime, but it MUST NOT own a resident loop, sleeping task, in-memory timer,
 held connection, open span, dispatcher reservation, or pod lease.
 
 Each admitted epoch MUST create one finite child `AgentTaskId` and one finite
-`AgentRunId`. The epoch MUST carry the goal/root task, `AgentWakeId`, schedule,
+`AgentRunId`, so an epoch's definition MUST be agent-owned: only an
+agent-owned definition has a run. Creation refuses a continuous goal whose
+epoch definition is not, and a goal created that way earlier admits no
+further epoch. The epoch MUST carry the goal/root task, `AgentWakeId`, schedule,
 definition/setup/settings/policy revisions, input observation scope, budget,
 deadline, and result/evidence contract. Epoch completion returns evidence to
 the controller and MUST NOT by itself terminate the continuous goal. A
