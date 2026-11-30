@@ -390,7 +390,7 @@ Each break was applied to the source, and the task's suites were run with `--no-
 
 ### 9.7 Not covered
 
-- **A continuous goal that admits nothing never learns of the terminate** (the final review's I1). The owner's decision is pending.
+- **A continuous goal that admits nothing never learns of the terminate** (the final review's I1). The owner's decision was pending when #231 shipped.
   - **Closed by issue #236.** The owner chose a wider option than the reviewer's: a continuous root's settle reads its epoch agent while no epoch runs. The record is `docs/superpowers/specs/2026-11-29-idle-continuous-root-ends-design.md`. The bullets below describe this design as #231 shipped it.
   - **Why.** Under option B, a root learns that its epoch agent is terminated only from an admitted epoch's cancelled result. A root whose gate admits nothing gets none.
   - **Which goals.** A goal whose gate is suspended, by `SuspendContinuousGoal` or by its own policy (a goal created `Proposed` among them), and a goal whose triggers stop arriving, such as an event- or A2A-triggered goal whose triggers a host stops. Studio does not drive continuous goals yet (its answer 2 on #231), so which of these it will meet is open.

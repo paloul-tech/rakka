@@ -6591,13 +6591,25 @@ fn task_lifecycle_agent(task: &AgentTask) -> Option<AgentId> {
 /// assigned to.
 ///
 /// It names none for a root that is terminal or already carries a
-/// cancellation marker, and none for a task that is not continuous or whose
-/// goal has no epoch spec. An agent-owned root's own agent is
+/// cancellation marker, none for one whose wake gate is retired or expired
+/// (no epoch can be admitted again, so a goal its criteria decided is left to
+/// its coordinator's completion), and none for a task that is not continuous
+/// or whose goal has no epoch spec. An agent-owned root's own agent is
 /// [`task_lifecycle_agent`]'s, which the settle pass reads instead. A root
 /// with no epoch running is read on its settle pass as well
 /// ([`idle_continuous_epoch_agent`]).
 fn continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
     if task.status.is_terminal() || task.cancellation.is_some() {
+        return None;
+    }
+    // A retired or expired gate admits no epoch again, so the epoch agent no
+    // longer bears on the root: a goal its criteria decided, say, is left to
+    // the coordinator's own completion (issue #236).
+    if task
+        .wake_controller
+        .as_ref()
+        .is_some_and(|controller| controller.lifecycle().status().is_terminal())
+    {
         return None;
     }
     task.goal_mode
@@ -6615,7 +6627,8 @@ fn continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
 /// This names the agent that ends such a root. It names none:
 ///
 /// - for a root that is terminal or already carries a cancellation marker:
-///   there is nothing left to end;
+///   there is nothing left to end. Nor for one whose gate is retired or
+///   expired ([`continuous_epoch_agent`]);
 /// - for a task that is not continuous, or whose goal has no epoch spec:
 ///   there is no epoch agent to read;
 /// - while the root's wake controller lists an active occurrence. Admission
@@ -6623,16 +6636,22 @@ fn continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
 ///   that admits, coalesces or pends behind a running epoch finds one active
 ///   at its own command's settle pass and reads nothing. A running epoch
 ///   ends through its own cancelled result instead. A root with no
-///   controller is idle;
-/// - when the epoch assignee is the root's own agent, its assignment's or
-///   else its assignee: the settle pass's terminated-agent step reads that
-///   one under its own rules ([`task_lifecycle_agent`]), so each agent is
-///   read once a pass. An agent-owned root whose epochs go to a different
-///   agent reads that agent here.
+///   controller is idle. The one exception is an occurrence released by
+///   hand (`CompleteWakeOccurrence`) while its epoch still runs: the list is
+///   empty then, so the root reads, and a terminated agent's live epoch
+///   still ends through its own settle step;
+/// - when the root is agent-owned and the epoch assignee is its own agent,
+///   its assignment's or else its assignee: the settle pass's
+///   terminated-agent step reads that one under its own rules
+///   ([`task_lifecycle_agent`]), so each agent is read once a pass. An
+///   agent-owned root whose epochs go to a different agent reads that agent
+///   here, and so does a human-owned root, whatever its assignee, since that
+///   step reads no agent for it.
 ///
 /// [`AgentTaskEntityStore::observe_idle_continuous_root`] asks this again
-/// inside its commit, so an epoch admitted between the read and the commit
-/// wins, and the commit writes nothing.
+/// inside its commit, against the record the pass holds, so a change an
+/// earlier step of the same pass made (a marker, say) commits nothing. A
+/// concurrent writer is fenced by the compare-and-set instead.
 fn idle_continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
     let epoch_agent = continuous_epoch_agent(task)?;
     if task
@@ -6642,11 +6661,18 @@ fn idle_continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
     {
         return None;
     }
+    // Only an agent-owned root's own agent is read by the terminated-agent
+    // step; a human-owned root may carry an assignee that step never reads.
     let own_agent = task
-        .assignment
-        .as_ref()
-        .map(|assignment| &assignment.agent)
-        .or(task.assignee.as_ref());
+        .definition
+        .is_agent_owned()
+        .then(|| {
+            task.assignment
+                .as_ref()
+                .map(|assignment| &assignment.agent)
+                .or(task.assignee.as_ref())
+        })
+        .flatten();
     if own_agent == Some(&epoch_agent) {
         return None;
     }
@@ -12947,12 +12973,13 @@ where
             }
             // Wake transitions never change assignability, so they read no
             // agent state before the transition: a scanner delivering to a
-            // passivated controller costs one entity transition, not an extra
-            // durable read. The settle pass that ends the command reads a
+            // passivated controller costs one entity transition and no read
+            // before it. The settle pass that ends the command reads a
             // root's epoch agent only while no epoch runs
             // (`observe_idle_continuous_root`, issue #236), so a wake that
             // admits one, or coalesces or pends behind a running one, reads
-            // none there either. An
+            // none there either; one that commits while none runs, a paused
+            // gate's say, reads that agent once. An
             // agent-owned root's settle reads its own agent, as any
             // agent-owned task's does (`observe_agent_termination`, issue
             // #231), and a root reads its epoch agent when it accepts a
@@ -13681,9 +13708,18 @@ where
     ///
     /// A replayed delivery reads too, unless the root is already marked: a
     /// crash between the result's commit and the read leaves the result
-    /// unanswered, and its epoch delivers it again. The root is idle then,
-    /// so its next settle pass reads the agent as well. Until one of them
-    /// does, a wake still admits an epoch, which ends the same way.
+    /// unanswered, and its epoch delivers it again. The root is idle then
+    /// unless the result's own release promoted an occurrence coalesced
+    /// behind its epoch, or another epoch runs under `Parallel`. An idle
+    /// root's next settle pass reads the agent as well
+    /// ([`Self::observe_idle_continuous_root`]); a root that is not idle
+    /// waits for the next cancelled result. Until one of them reads, a wake
+    /// still admits an epoch, which ends the same way.
+    ///
+    /// A root whose gate is retired or expired reads nothing here
+    /// ([`continuous_epoch_agent`]): no epoch can be admitted again, so a
+    /// straggler's cancelled result does not cancel a goal its criteria
+    /// decided.
     ///
     /// A failed read skips the step, with a warning, as the settle pass's
     /// [`Self::observe_agent_termination`] does: the result's settlement has
@@ -17044,6 +17080,34 @@ mod lifecycle_agent_tests {
             None,
             "a continuous root with no epoch spec"
         );
+    }
+
+    #[test]
+    fn a_control_roots_assignee_is_not_an_agent_already_read() {
+        // A human-owned root may carry an assignee, but the settle pass's
+        // terminated-agent step reads none for a task that is not
+        // agent-owned, so its epoch agent is read here even when it is that
+        // assignee.
+        let mut task = idle_control_root();
+        task.assignee = Some(agent("epoch-agent"));
+        assert_eq!(
+            idle_continuous_epoch_agent(&task),
+            Some(agent("epoch-agent"))
+        );
+    }
+
+    #[test]
+    fn a_root_whose_gate_is_closed_names_no_agent() {
+        // A retired or expired gate admits no epoch again, so the epoch
+        // agent no longer bears on the root: it is left to its own
+        // completion path.
+        let mut task = idle_control_root();
+        task.wake_controller
+            .as_mut()
+            .expect("the root has a controller")
+            .retire_by_policy();
+        assert_eq!(idle_continuous_epoch_agent(&task), None);
+        assert_eq!(continuous_epoch_agent(&task), None);
     }
 
     #[test]

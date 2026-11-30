@@ -721,20 +721,30 @@ an epoch.
 - **While no epoch runs,** the root's settle pass reads its epoch agent. That
   is a paused goal, a `Proposed` one, an `Active` one no trigger wakes, and
   one between epochs. A host's sweep runs that pass, and so does every
-  command to the root.
+  command to the root. A human-owned root reads it even when it is the
+  root's own assignee.
 - **While an epoch runs,** the root reads its epoch agent when it accepts a
   result that reports `Cancelled`. An epoch admitted for a terminated agent
   is cancelled by its own assignment decision before anything is
   dispatched, so its result is how a busy root learns of the terminate.
 
-A wake reads no agent, and the settle pass that ends its command reads
-none while an epoch runs. A wake that admits an epoch, or that coalesces or
+A wake reads no agent, and the settle pass that ends its command reads no
+epoch agent while an epoch runs. An agent-owned root's settle still reads its
+own agent, as every agent-owned task's does. A wake that admits an epoch, or that coalesces or
 pends behind a running one, finds an epoch running there, so wakes stay
 read-free while an epoch runs. A wake that commits while none runs, such as
 one a paused gate holds, ends with a settle pass that reads the epoch agent
 once. A wake refused outright, or answered as a duplicate, ends with no
 settle pass and reads nothing. An idle root's settle reads one agent and
-writes nothing while that agent is active.
+writes nothing while that agent is active. An occurrence released by hand
+with `CompleteWakeOccurrence` while its epoch runs empties the running list,
+so the root reads then. A terminated agent's live epoch still ends through
+its own settle step.
+
+**A closed gate is left alone.** Once a goal's gate is retired or expired,
+no epoch can be admitted again, so the epoch agent no longer bears on the
+root, and neither way reads it. A goal its criteria decided retires the gate
+and is left to its coordinator's completion.
 
 So wakes after the terminate are admitted as before until the root cancels
 itself, at its first idle settle or its first accepted cancelled result. A
@@ -750,14 +760,19 @@ first wake:
 - **Under `Parallel`,** each wake within the concurrency bound admits its own
   epoch.
 - **A crash or a failed read.** A crash between the result and the read
-  leaves the root idle, and so does a failed read. The root's next settle
-  pass then ends it. A wake that comes before that settle is admitted the
-  same way.
+  leaves the root open, and so does a failed read. The root is idle then
+  unless the result's own release promoted an occurrence coalesced behind
+  its epoch, or another epoch runs under `Parallel`. An idle root's next
+  settle pass ends it, and a wake that comes before that settle is admitted
+  the same way. A root that is not idle waits for the next cancelled
+  result.
 
-A completed or failed epoch's result reads no agent; the root is idle after
-it, and its next settle reads. An agent-owned root is also ended by its own
-agent's terminate, on its settle pass, as any task is. When its epochs go to
-a different agent, its settle reads that one too while no epoch runs.
+A completed or failed epoch's result reads no agent. When it releases the
+last running epoch, the root is idle after it, and its next settle reads. An
+agent-owned root is also ended by its own agent's terminate, on its settle
+pass, as any task is. When its epochs go to a different agent, its settle
+reads that one too while no epoch runs, and a terminated one cancels the
+root and its own run, while the root's own agent is active.
 `Create` reads no epoch agent, so a root is created even when its epoch
 agent is already terminated, and its first settle pass ends it.
 

@@ -541,9 +541,11 @@ Each admitted epoch MUST create one finite child `AgentTaskId` and one finite
 definition/setup/settings/policy revisions, input observation scope, budget,
 deadline, and result/evidence contract. Epoch completion returns evidence to
 the controller and MUST NOT by itself terminate the continuous goal. A
-controller that accepts a cancelled epoch's result reads its epoch agent, and
-a terminated one ends the goal (Section 6.2): every later epoch would be
-cancelled too.
+controller reads its epoch agent when it accepts a cancelled epoch's result,
+and on its settle pass while no epoch runs. A terminated one ends the goal
+(Section 6.2): every later epoch would be cancelled too. A controller whose
+gate is retired or expired reads neither way, since no epoch can be admitted
+again.
 
 Every continuous goal MUST have a versioned `AgentWakePolicy` defining:
 

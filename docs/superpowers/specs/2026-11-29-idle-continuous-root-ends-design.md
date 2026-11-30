@@ -23,7 +23,7 @@ Studio and Host asked for this gap to close before Host wires `continuous_goals`
 - **Anti-goals.**
   - **A wake that admits an epoch, or that coalesces or pends behind a running one, must read no agent.** Wakes stay read-free whenever an epoch is running.
   - **No durable shape change.** That covers fields, statuses, codes, decision kinds and record shapes.
-  - **A root with a running epoch must not read on its settle.** That epoch ends through its own cancelled result.
+  - **A root with a running epoch must not read on its settle.** That epoch ends through its own cancelled result. The one exception, found in review, is an occurrence released by hand with `CompleteWakeOccurrence` while its epoch still runs (§7.6).
 
 ## 3. Approaches
 
@@ -38,12 +38,13 @@ Studio and Host asked for this gap to close before Host wires `continuous_goals`
 A new pure function, `idle_continuous_epoch_agent(task: &AgentTask) -> Option<AgentId>`, returns the epoch spec's assignee. It returns `None` when any of these holds:
 
 1. **The root is ended or marked.** The task is terminal, or it already carries a cancellation marker.
+   - **Or its gate is closed.** Its wake gate is retired or expired, so no epoch can be admitted again. This was added in review (§7.6), in the shared `continuous_epoch_agent`, so it covers #235's accept-path read too.
 2. **There is nothing to read.** The task has no continuous goal mode, or its goal has no epoch spec.
 3. **An epoch is running.** The root's wake controller lists an active occurrence (`AgentWakeControllerState::active()` is not empty).
    - Admission pushes the occurrence there. Only a release removes it (`release_within`, `release_ended`).
    - So a wake that admits leaves it non-empty at its own command's settle pass. So does a wake that coalesces or pends behind a running epoch.
    - A root with no controller counts as idle.
-4. **The agent is already read this pass.** The epoch assignee equals the root's own agent: its assignment's agent, or else its assignee.
+4. **The agent is already read this pass.** The root is agent-owned, and the epoch assignee equals its own agent: its assignment's agent, or else its assignee. A human-owned root's assignee is not excluded, since #235's step reads no agent for it (§7.6).
    - That agent is #235's settle step's, which reads it under its own rules, not while a handoff or claim is unsettled.
    - An agent-owned root whose epochs go to a different agent reads that agent here.
 
@@ -52,7 +53,7 @@ A new pure function, `idle_continuous_epoch_agent(task: &AgentTask) -> Option<Ag
 A new step, `observe_idle_continuous_root`, runs in `settle_side_effects` right after #235's `observe_agent_termination`. Like that step, it comes after `settle_requested_cancellation`, so a goal decision recorded first keeps its reason. The step does three things:
 
 1. **Read.** It reads the named agent with #235's `AgentTaskEntityStore::agent_terminated`. A failed read logs that helper's warning, carrying the error's code and no ids, with this step's own message, and skips the step for that pass.
-2. **Commit.** For a terminated agent, it commits with #235's `request_agent_terminated_cancellation(&agent, idle_continuous_epoch_agent, now)`. That uses the derived operation id `[tenant, task, "agent-terminated"]` under `Command` and the reason `agent-terminated`. The naming function is asked again inside the commit: an epoch admitted between the read and the commit commits nothing, and that epoch ends through its own cancelled result.
+2. **Commit.** For a terminated agent, it commits with #235's `request_agent_terminated_cancellation(&agent, idle_continuous_epoch_agent, now)`. That uses the derived operation id `[tenant, task, "agent-terminated"]` under `Command` and the reason `agent-terminated`. The naming function is asked again inside the commit, against the record the pass holds, so a change an earlier step of the same pass made commits nothing. A concurrent writer is fenced by the compare-and-set, as for #235's step.
 3. **Leave the counter alone.** The step's gate retirement is not counted on `rakka.agent.goal.lifecycle`, as no request the settle pass makes is counted (the #198 rule in `docs/rakka-compatibility.md`).
 
 The step runs on the settle pass only, never in a delivery's local progress.
@@ -61,7 +62,7 @@ The step runs on the settle pass only, never in a delivery's local progress.
 
 - **After a terminate, an idle root ends on its next settle pass.** A host's sweep runs that pass. Host's task page walks every active task row with no live rostered run, about every 30 s by default. Any command to the root also ends with one.
 - **Stray epochs.** Wakes admit epochs only until the root's first idle settle or its first accepted cancelled result, whichever comes first.
-- **A failed read on the accept path** costs one more epoch only if a wake arrives before the root's next settle. Otherwise that settle ends the root.
+- **A failed read on the accept path.** The root is idle then, unless the result's own release promoted an occurrence coalesced behind its epoch, or another epoch runs under `Parallel`. An idle root's next settle ends it, so the read costs one more epoch only if a wake arrives before that settle. A root that is not idle waits for the next cancelled result, as in #231.
 - **The cost:**
   - one read per settle of an idle continuous root of an active agent, with no write;
   - one read on a wake that commits while no epoch runs without admitting one, such as a wake a paused gate holds;
@@ -90,6 +91,11 @@ The step runs on the settle pass only, never in a delivery's local progress.
 | A failed read on the accept path, then a settle with no wake, ends the root | `a_failed_epoch_agent_read_then_an_idle_settle_ends_the_goal` |
 | The step's failed read warns with the code and no ids | `a_failed_idle_root_read_skips_the_step_with_a_warning` |
 | The naming function, posture by posture | inline `lifecycle_agent_tests` |
+| The cancel is not counted | `an_idle_roots_retirement_is_not_counted` |
+| A deadline decided in the same pass keeps its reason | `an_idle_root_whose_deadline_passed_keeps_its_reason` |
+| A human-owned root whose assignee is its epoch agent ends (§7.6) | `a_control_root_whose_assignee_is_its_epoch_agent_ends` |
+| A goal its criteria decided is left to its coordinator (§7.6) | `a_decided_goal_is_left_to_its_coordinator` |
+| After a promoting release and a failed read, the next settle reads nothing (§7.6) | `a_failed_read_after_a_promoting_release_waits_for_the_next_cancelled_result` |
 
 ## 7. As built
 
@@ -118,7 +124,7 @@ Built natively from `docs/superpowers/plans/2026-11-29-idle-continuous-root-ends
 
 ### 7.4 Proof
 
-Every row of §6 holds, with the test named there. The inline module `task::lifecycle_agent_tests` now has 13 tests, 5 of them for this issue. `agent_terminate.rs` now has 54, 9 of them for this issue, including `an_idle_roots_retirement_is_not_counted`, which §6 does not list.
+Every row of §6 holds, with the test named there. After the final review's fixes, the inline module `task::lifecycle_agent_tests` has 15 tests, 7 of them for this issue. `agent_terminate.rs` has 57, 12 of them for this issue.
 
 - **RED.** Before the change, the inline tests did not compile, because `idle_continuous_epoch_agent` was missing. Eight of the nine integration tests failed: the root stayed open, or a read count was 0 or 1. `an_idle_root_whose_deadline_passed_keeps_its_reason` passed, as a guard.
 - **GREEN.** The whole `rakka-agent` crate passes: 152 binaries, 2,137 tests. So do the stack-margin guard (`rakka-example-coordination-capability-acceptance`), clippy with `-D warnings`, and fmt.
@@ -136,3 +142,28 @@ Each break was made on the source at the Task 1 commit, run against both test se
 | F4: run before `settle_requested_cancellation` | `an_idle_root_whose_deadline_passed_keeps_its_reason`, which got `agent-terminated` instead of `goal-deadline-expired` |
 | F5: fail on a read error | `a_failed_idle_root_read_skips_the_step_with_a_warning` |
 | F6: count the retirement | `an_idle_roots_retirement_is_not_counted` |
+
+### 7.6 Final review fixes
+
+The whole-branch review (most capable model, range `cb426dab..3464d230`) found no critical issue and three important ones. They were fixed in one pass, each test red before its fix.
+
+- **I1, a human-owned root whose assignee is its epoch agent never ended.** The own-agent exclusion took the assignment's agent, or else the assignee, whatever the ownership. But #235's step reads no agent for a task that is not agent-owned. The exclusion now applies only to an agent-owned root.
+  - `a_control_roots_assignee_is_not_an_agent_already_read` returned `None` before the fix.
+  - `a_control_root_whose_assignee_is_its_epoch_agent_ends` left the root `WaitingForInput` before the fix.
+- **I2, "the root is idle then" after an accepted cancelled result was false in places.** It does not hold when that result's own release promoted an occurrence coalesced behind its epoch, or when another epoch runs under `Parallel`. The sentences in the source, the tests, the compatibility entries, the guide, the CHANGELOG and §4.3 are qualified. `a_failed_read_after_a_promoting_release_waits_for_the_next_cancelled_result` pins this: the controller reads `(Active, 2, 1)`, and the next settle reads no agent. It passed when written, because it pins existing behaviour.
+- **I3, a root whose goal its criteria decided was cancelled by its epoch agent's terminate.** A `CriteriaSatisfied` or `CriteriaNotMet` decision retires the gate without marking the root, which leaves it to the coordinator's completion. The epoch agent no longer bears on such a root, so `continuous_epoch_agent` now names no agent while the gate is retired or expired.
+  - Ruling: the guard is keyed on the gate, not on the goal record. It covers a decided goal, since the decision retires the gate, and also a goal-less root whose gate is closed. Being in the shared function, it applies to the accept path as well, so the two paths agree.
+  - Cost if wrong: such a root stays open until its coordinator completes it, which is what it was waiting for.
+  - `a_root_whose_gate_is_closed_names_no_agent` named the agent before the fix, and `a_decided_goal_is_left_to_its_coordinator` marked the root before the fix.
+  - No #235 test changed.
+- **Minor findings fixed as doc truth:**
+  - M1: an occurrence released by hand (`CompleteWakeOccurrence`) under a live epoch empties the active list, so the root reads then. This is documented as the one exception.
+  - M2: "reads nothing" now says it is a control root's.
+  - M3: the `apply_once` wake comment no longer says a wake costs no durable read.
+  - M4: the #198 entry lists this step, spec §8.2 names both reads, #231's §9.7 no longer says the decision is pending, and the §6 table lists every test.
+  - M5: an agent-owned root's own run is cancelled when its distinct epoch agent is terminated, and the docs now say so.
+  - M6: the in-commit check is described as the check against the record the pass holds, and the compare-and-set as the fence against a second writer.
+- **Rulings on the reviewer's declined-to-judge list.**
+  - An agent-owned root's own run cancelled by a terminated distinct epoch agent stands: design §5, owner-approved.
+  - A human-owned epoch definition never cancelling itself predates this branch.
+  - The rest are #231's or the owner's accepted behaviour, except one. A goal-less root with a closed gate is now left alone, by the I3 ruling.
