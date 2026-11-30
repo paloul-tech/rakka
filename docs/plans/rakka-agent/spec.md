@@ -228,11 +228,12 @@ does (Section 8.7). A run whose own dispatch is refused because its own agent
 is terminated winds down the same way. A wind-down MUST still be able to send
 the workflow cancels it owes, for a suspended or a terminated agent, and the
 compensations it owes for a terminated one. A `Create` command for a
-terminated assignee is refused. A continuous goal ends when its controller,
-accepting a cancelled epoch's result, finds the epoch agent terminated
-(Section 8.2). Wakes before that are admitted as before, and each epoch they
-admit cancels itself before it dispatches anything; from the controller's
-cancellation on, no wake admits an epoch. Suspend ends nothing: a suspended
+terminated assignee is refused. A continuous goal ends when its controller
+finds the epoch agent terminated (Section 8.2): on accepting a cancelled
+epoch's result, or on its settle pass while no epoch runs. Wakes before that
+are admitted as before, and each epoch they admit cancels itself before it
+dispatches anything; from the controller's cancellation on, no wake admits an
+epoch. Suspend ends nothing: a suspended
 agent's tasks stay assignable and its runs wait for the resume. The behaviour
 is described in `docs/rakka-agents.md` ("Stopping an agent").
 
@@ -540,9 +541,11 @@ Each admitted epoch MUST create one finite child `AgentTaskId` and one finite
 definition/setup/settings/policy revisions, input observation scope, budget,
 deadline, and result/evidence contract. Epoch completion returns evidence to
 the controller and MUST NOT by itself terminate the continuous goal. A
-controller that accepts a cancelled epoch's result reads its epoch agent, and
-a terminated one ends the goal (Section 6.2): every later epoch would be
-cancelled too.
+controller reads its epoch agent when it accepts a cancelled epoch's result,
+and on its settle pass while no epoch runs. A terminated one ends the goal
+(Section 6.2): every later epoch would be cancelled too. A controller whose
+gate is retired or expired reads neither way, since no epoch can be admitted
+again.
 
 Every continuous goal MUST have a versioned `AgentWakePolicy` defining:
 

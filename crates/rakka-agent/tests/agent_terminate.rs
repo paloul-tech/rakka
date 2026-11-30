@@ -36,15 +36,18 @@
 //! test here checks a model call and a tool call through the production
 //! gate.
 //!
-//! A continuous goal ends through its cancelled epoch, and wakes stay
-//! read-free: neither an admission nor a control root's settle pass reads an
-//! agent. So every wake before the root accepts the first cancelled result
-//! admits an epoch, including an occurrence coalesced behind the active
-//! epoch, which that result's own release promotes. Each epoch's assignment
-//! decision cancels it. The root reads its epoch agent only on accepting a
-//! result that reports `Cancelled`, and a terminated one cancels the root,
-//! which retires its wake gate, so from then on no wake admits an epoch. An
-//! agent-owned root's own agent is read on its settle pass, as any task's.
+//! A continuous goal ends through its cancelled epoch, or, when no epoch
+//! runs, on its root's next settle pass (issue #236). Wakes stay read-free
+//! while an epoch runs: an admission reads no agent, and a control root's
+//! settle pass reads its epoch agent only while its controller lists no
+//! active occurrence. So every wake before the root's first idle settle, or
+//! its acceptance of the first cancelled result, admits an epoch, including
+//! an occurrence coalesced behind the active epoch, which that result's own
+//! release promotes. Each epoch's assignment decision cancels it. A
+//! terminated epoch agent cancels the root, which retires its wake gate, so
+//! from then on no wake admits an epoch. An agent-owned root's own agent is
+//! read on its settle pass, as any task's, and a distinct epoch agent of its
+//! is read while it is idle.
 
 mod common;
 
@@ -3428,7 +3431,8 @@ async fn epoch_run_until_its_model_call_is_out(
 }
 
 /// The first wake after the epoch agent is terminated still admits an
-/// epoch, because a wake reads no agent. The epoch is created for the
+/// epoch when it comes before the root's first idle settle, because a wake
+/// reads no agent. The test sends it before any settle. The epoch is created for the
 /// terminated agent, its assignment decision reads that agent and cancels
 /// it, and its cancelled result reaches the root. The root reads its epoch
 /// agent on accepting that result and cancels itself, which retires its
@@ -3661,9 +3665,10 @@ async fn a_wake_before_the_cancelled_result_reaches_the_root_admits_one_more_epo
 }
 
 /// A wake, and the settle pass that ends its command, read no agent for a
-/// control root: a control root is not agent-owned, and its epoch agent is
-/// read only on accepting a cancelled epoch's result. A completed epoch's
-/// result reads none either.
+/// control root: a control root is not agent-owned, and its settle pass reads
+/// its epoch agent only while no epoch runs, while this wake's epoch is
+/// active then. A completed epoch's result reads none either: a delivery's
+/// local progress reads an epoch agent only for a cancelled result.
 ///
 /// The root alone reads agents through the counting store. The epoch the
 /// wake creates is built by the courier over the fixture's store, so its
@@ -3787,9 +3792,11 @@ async fn a_user_cancelled_epoch_reads_the_agent_once_and_the_goal_goes_on() {
 
 /// A failed read of the epoch agent skips the step, with a warning, and the
 /// delivery still lands: the result's settlement is already committed. The
-/// root stays open, as a crash between that commit and the read leaves it,
-/// so the next wake admits one more epoch, which is cancelled the same way.
-/// Its result's read ends the goal.
+/// root stays open, as a crash between that commit and the read leaves it.
+/// A wake that comes before the root's next settle then admits one more
+/// epoch, which is cancelled the same way, and its result's read ends the
+/// goal. Without such a wake, that settle ends it
+/// (`a_failed_epoch_agent_read_then_an_idle_settle_ends_the_goal`).
 #[tokio::test]
 async fn a_failed_epoch_agent_read_costs_one_more_epoch() {
     let fx = proposing_fixture();
@@ -4121,4 +4128,552 @@ async fn a_refused_cancelled_result_reads_no_agent() {
     assert_eq!(agents.loads(), 0, "a refused result reads no agent");
     let root = task_at(&fx, &task_scope()).await;
     assert!(root.cancellation.is_none(), "{:?}", root.cancellation);
+}
+
+// --- an idle continuous root (issue #236) --------------------------------------
+
+/// The warning the idle root's step logs when its read fails.
+const IDLE_ROOT_SKIP: &str =
+    "the settle pass could not read the idle continuous root's epoch agent";
+
+/// Settles the root `rounds` times through the fixture's own stores.
+async fn settle_root(fx: &Fixture, rounds: usize) {
+    for _round in 0..rounds {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the root settles");
+    }
+}
+
+/// The root's status and terminal reason.
+async fn root_end(fx: &Fixture) -> (AgentTaskStatus, Option<AgentTaskTerminalReason>) {
+    let root = task_at(fx, &task_scope()).await;
+    (root.status, root.terminal_reason)
+}
+
+/// A goal paused by `SuspendContinuousGoal` admits no epoch, so no cancelled
+/// result ever reaches it. Its settle pass reads the epoch agent while no
+/// epoch runs, and a terminated one ends it; the occurrence it parked while
+/// paused admits nothing afterwards.
+#[tokio::test]
+async fn a_paused_goal_of_a_terminated_agent_ends_on_its_next_settle() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    let revision = task_at(&fx, &task_scope())
+        .await
+        .wake_controller
+        .as_ref()
+        .expect("the controller exists")
+        .lifecycle()
+        .lifecycle_revision();
+    let reply = fx
+        .apply_task_command(AgentTaskEntityCommand::SuspendContinuousGoal {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::LifecycleSuspend,
+                [TENANT, TASK, "suspend-1"],
+            )
+            .expect("the operation id derives"),
+            expected_lifecycle_revision: revision,
+            reason: Some("removing the agent".to_string()),
+            provenance: Box::new(common::provenance(10)),
+        })
+        .await
+        .expect("the suspend applies");
+    assert!(matches!(reply, AgentTaskEntityReply::Applied { .. }));
+    let paused = wake(5);
+    let reply = fx
+        .apply_task_command(admission(&paused))
+        .await
+        .expect("the wake applies");
+    assert!(!admitted(&reply), "a paused goal admits nothing: {reply:?}");
+
+    fx.terminate_agent().await;
+    settle_root(&fx, 3).await;
+
+    assert_eq!(
+        root_end(&fx).await,
+        (AgentTaskStatus::Cancelled, Some(terminated()))
+    );
+    assert_eq!(
+        root_controller(&fx).await,
+        (AgentGoalLifecycleStatus::Retired, 0, 0),
+        "the gate is retired and admitted nothing"
+    );
+    let (epoch, _) = epoch_scopes_for(paused.wake_id());
+    assert!(
+        stored_task(&fx, &epoch).await.is_none(),
+        "the parked occurrence's epoch was never created"
+    );
+}
+
+/// A goal whose contract is still `Proposed` admits no epoch either. Its
+/// root ends the same way, and the goal record is decided
+/// `root-task-cancelled`.
+#[tokio::test]
+async fn a_proposed_goal_of_a_terminated_agent_ends_on_its_next_settle() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(wake_policy()),
+        goal_spec_draft(goal_spec(), false),
+    ))
+    .await
+    .expect("the proposed goal creates");
+    let goal_status = |task: &AgentTask| {
+        task.goal_state
+            .as_deref()
+            .map(|goal| goal.status())
+            .expect("the goal record exists")
+    };
+    assert_eq!(
+        goal_status(&task_at(&fx, &task_scope()).await),
+        rakka_agent::AgentGoalStatus::Proposed
+    );
+
+    fx.terminate_agent().await;
+    settle_root(&fx, 3).await;
+
+    assert_eq!(
+        root_end(&fx).await,
+        (AgentTaskStatus::Cancelled, Some(terminated()))
+    );
+    let root = task_at(&fx, &task_scope()).await;
+    assert_eq!(goal_status(&root), rakka_agent::AgentGoalStatus::Cancelled);
+    assert_eq!(
+        root.goal_state
+            .as_deref()
+            .and_then(|goal| goal.terminal())
+            .map(|decision| decision.reason.code()),
+        Some("root-task-cancelled")
+    );
+}
+
+/// An `Active` goal that no trigger wakes, such as one whose triggers were
+/// unregistered with the agent, ends on its next settle without a wake, and a
+/// later wake admits nothing.
+#[tokio::test]
+async fn an_idle_goal_of_a_terminated_agent_ends_without_a_wake() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+    settle_root(&fx, 3).await;
+
+    assert_eq!(
+        root_end(&fx).await,
+        (AgentTaskStatus::Cancelled, Some(terminated()))
+    );
+    assert_eq!(
+        root_controller(&fx).await,
+        (AgentGoalLifecycleStatus::Retired, 0, 0)
+    );
+
+    let late = wake(5);
+    let reply = fx.apply_task_command(admission(&late)).await;
+    assert!(
+        !matches!(&reply, Ok(reply) if admitted(reply)),
+        "an ended goal admits nothing: {reply:?}"
+    );
+    let (epoch, _) = epoch_scopes_for(late.wake_id());
+    assert!(stored_task(&fx, &epoch).await.is_none());
+}
+
+/// What an idle root costs while its agent is active: one read of the epoch
+/// agent per settle pass, and no write.
+#[tokio::test]
+async fn an_idle_goal_of_an_active_agent_reads_once_and_writes_nothing() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.agents.reset_loads();
+    fx.tasks.reset_writes();
+
+    settle_root(&fx, 1).await;
+
+    assert_eq!(fx.agents.loads(), 1, "the idle root read its epoch agent");
+    assert_eq!(fx.tasks.writes(), 0, "an active agent costs no write");
+    let root = task_at(&fx, &task_scope()).await;
+    assert!(root.cancellation.is_none(), "{:?}", root.cancellation);
+}
+
+/// An agent-owned root reads its own agent through #235's step. When its
+/// epochs go to a different agent, the idle root reads that one too, and a
+/// terminated epoch agent ends the root while its own agent stays active.
+/// When its epochs go to its own agent, it reads that agent once.
+#[tokio::test]
+async fn an_agent_owned_root_reads_a_distinct_epoch_agent_when_idle() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    let worker = specialist_scope(SPECIALIST);
+    fx.instantiate_agent_at(worker.clone()).await;
+    fx.create_continuous_task_with_mode(continuous_goal_mode_with_epoch(
+        wake_policy(),
+        Some(AgentEpochSpec {
+            definition: task_definition(),
+            assignee: worker.agent().clone(),
+            observation_scope: None,
+        }),
+    ))
+    .await;
+    fx.agents.reset_loads();
+    settle_root(&fx, 1).await;
+    assert_eq!(
+        fx.agents.loads(),
+        2,
+        "the root's own agent and its distinct epoch agent"
+    );
+
+    fx.terminate_agent_at(worker).await;
+    settle_root(&fx, 1).await;
+    let root = task_at(&fx, &task_scope()).await;
+    assert_eq!(
+        root.cancellation
+            .as_ref()
+            .map(|marker| marker.reason.clone()),
+        Some(terminated()),
+        "the terminated epoch agent ends the root"
+    );
+
+    let same = proposing_fixture();
+    same.instantiate_agent().await;
+    same.create_continuous_task_with_mode(continuous_goal_mode(wake_policy()))
+        .await;
+    same.agents.reset_loads();
+    settle_root(&same, 1).await;
+    assert_eq!(
+        same.agents.loads(),
+        1,
+        "an epoch agent that is the root's own is read once"
+    );
+}
+
+/// A failed read on the accept path leaves the root open, as a crash between
+/// the result's commit and the read does. With nothing coalesced behind the
+/// epoch, the root is idle then, so its next settle, with no wake, reads the
+/// epoch agent and ends it: no second epoch. When the release promoted an
+/// occurrence, the root is not idle
+/// (`a_failed_read_after_a_promoting_release_waits_for_the_next_cancelled_result`).
+#[tokio::test]
+async fn a_failed_epoch_agent_read_then_an_idle_settle_ends_the_goal() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+
+    let first = wake(5);
+    fx.apply_task_command(admission(&first))
+        .await
+        .expect("the first wake applies");
+    let (epoch, _) = epoch_scopes_for(first.wake_id());
+    assert_eq!(
+        task_at(&fx, &epoch).await.status,
+        AgentTaskStatus::Cancelled
+    );
+
+    let agents = FailingLoadStore::over(fx.agents.clone());
+    agents.fail_loads(true);
+    let mut entity = AgentTaskEntityStore::new(
+        epoch.clone(),
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+    );
+    entity.recover(fx.now()).await.expect("the epoch recovers");
+    entity
+        .settle_side_effects(&router_over(&fx, agents), fx.now())
+        .await
+        .expect("the epoch settles");
+    assert!(
+        task_at(&fx, &task_scope()).await.cancellation.is_none(),
+        "the failed read left the root open"
+    );
+    assert_eq!(
+        root_controller(&fx).await,
+        (AgentGoalLifecycleStatus::Active, 1, 1)
+    );
+
+    settle_root(&fx, 3).await;
+
+    assert_eq!(
+        root_end(&fx).await,
+        (AgentTaskStatus::Cancelled, Some(terminated()))
+    );
+    assert_eq!(
+        root_controller(&fx).await,
+        (AgentGoalLifecycleStatus::Retired, 1, 1),
+        "no second epoch"
+    );
+}
+
+/// A failed read of the idle root's epoch agent skips the step for that
+/// pass, with a warning that carries the code and no ids, and the pass
+/// completes. The next pass reads again.
+#[tokio::test]
+async fn a_failed_idle_root_read_skips_the_step_with_a_warning() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+
+    let logs = CapturingSubscriber::install_global();
+    let agents = FailingLoadStore::over(fx.agents.clone());
+    agents.fail_loads(true);
+    let mut root = task_entity_over(&fx, &task_scope(), agents);
+    root.recover(fx.now()).await.expect("the root recovers");
+    root.settle_side_effects(&fx.router, fx.now())
+        .await
+        .expect("a failed read does not fail the settle pass");
+    assert_skip_warnings_carry_no_ids(&logs, IDLE_ROOT_SKIP);
+    let stored = task_at(&fx, &task_scope()).await;
+    assert!(
+        stored.cancellation.is_none(),
+        "an unread agent cancels nothing"
+    );
+
+    settle_root(&fx, 1).await;
+    let stored = task_at(&fx, &task_scope()).await;
+    assert_eq!(
+        stored
+            .cancellation
+            .as_ref()
+            .map(|marker| marker.reason.clone()),
+        Some(terminated())
+    );
+}
+
+/// The idle root's cancel is a request the settle pass makes, and no such
+/// request is counted on `rakka.agent.goal.lifecycle` (the issue #198 rule).
+#[tokio::test]
+async fn an_idle_roots_retirement_is_not_counted() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let mut root = AgentTaskEntityStore::new(
+        task_scope(),
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+    )
+    .with_wake_timers(fx.rewake_parker.clone())
+    .with_metrics(metrics.clone());
+    root.recover(fx.now()).await.expect("the root recovers");
+    root.settle_side_effects(&fx.router, fx.now())
+        .await
+        .expect("the root settles");
+
+    let stored = task_at(&fx, &task_scope()).await;
+    assert_eq!(
+        stored
+            .cancellation
+            .as_ref()
+            .map(|marker| marker.reason.clone()),
+        Some(terminated()),
+        "the step cancelled the root"
+    );
+    assert_eq!(
+        root_controller(&fx).await.0,
+        AgentGoalLifecycleStatus::Retired
+    );
+    assert_eq!(
+        lifecycle_transitions(&metrics),
+        Vec::<String>::new(),
+        "a settle-pass request counts no lifecycle change"
+    );
+}
+
+/// A goal deadline that passes in the same pass as the terminate is decided
+/// first: the idle root's step comes after the requested-cancellation step,
+/// so the root ends under the deadline's reason.
+#[tokio::test]
+async fn an_idle_root_whose_deadline_passed_keeps_its_reason() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    let mut spec = goal_spec();
+    spec.deadline = Some(rakka_agent_workflow::AgentTimestampMillis::new(5_000));
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(wake_policy()),
+        goal_spec_draft(spec, true),
+    ))
+    .await
+    .expect("the goal creates");
+
+    fx.clock.store(6_000, Ordering::SeqCst);
+    fx.terminate_agent().await;
+    settle_root(&fx, 1).await;
+
+    let root = task_at(&fx, &task_scope()).await;
+    assert_eq!(
+        root.cancellation
+            .as_ref()
+            .map(|marker| marker.reason.clone()),
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "goal-deadline-expired".to_string(),
+        }),
+        "the deadline's decision is marked before the epoch agent is read"
+    );
+}
+
+/// A human-owned control root may carry an assignee. The settle pass's
+/// terminated-agent step reads no agent for a task that is not agent-owned,
+/// so the idle root's step reads its epoch agent even when that agent is the
+/// assignee, and a terminated one ends the root.
+#[tokio::test]
+async fn a_control_root_whose_assignee_is_its_epoch_agent_ends() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    let mut command =
+        common::continuous_control_creation_command(continuous_goal_mode(wake_policy()));
+    if let AgentTaskEntityCommand::Create { creation, .. } = &mut command {
+        creation.assignee = Some(common::agent_id());
+    }
+    let reply = fx
+        .apply_task_command(command)
+        .await
+        .expect("the control root creates");
+    assert!(matches!(reply, AgentTaskEntityReply::Applied { .. }));
+    assert_eq!(
+        task_at(&fx, &task_scope()).await.assignee,
+        Some(common::agent_id()),
+        "the root carries its epoch agent as its assignee"
+    );
+
+    fx.terminate_agent().await;
+    settle_root(&fx, 3).await;
+
+    assert_eq!(
+        root_end(&fx).await,
+        (AgentTaskStatus::Cancelled, Some(terminated()))
+    );
+}
+
+/// A goal decided by its criteria retires the gate and leaves the root to
+/// its coordinator's own completion. No epoch can be admitted again, so the
+/// epoch agent's terminate does not cancel it.
+#[tokio::test]
+async fn a_decided_goal_is_left_to_its_coordinator() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(wake_policy()),
+        goal_spec_draft(goal_spec(), true),
+    ))
+    .await
+    .expect("the goal creates");
+    let reply = fx
+        .apply_task_command(AgentTaskEntityCommand::RecordGoalDecision {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Command,
+                [TENANT, TASK, "satisfy"],
+            )
+            .expect("the operation id derives"),
+            decision: Box::new(rakka_agent::AgentGoalDecision {
+                reason: rakka_agent::AgentGoalTerminalReason::CriteriaSatisfied,
+                evaluation: Some(Box::new(common::goal_evaluation())),
+                provenance: Some(Box::new(common::provenance(30))),
+                expected_status_revision: rakka_agent::AgentRevisionNumber::INITIAL,
+            }),
+        })
+        .await
+        .expect("the decision applies");
+    assert!(
+        matches!(reply, AgentTaskEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
+    assert_eq!(
+        root_controller(&fx).await.0,
+        AgentGoalLifecycleStatus::Retired,
+        "the decision retired the gate"
+    );
+
+    fx.terminate_agent().await;
+    fx.agents.reset_loads();
+    settle_root(&fx, 3).await;
+
+    let root = task_at(&fx, &task_scope()).await;
+    assert!(root.cancellation.is_none(), "{:?}", root.cancellation);
+    assert!(!root.status.is_terminal(), "{:?}", root.status);
+    assert_eq!(
+        root.goal_state.as_deref().map(|goal| goal.status()),
+        Some(rakka_agent::AgentGoalStatus::Satisfied)
+    );
+    assert_eq!(fx.agents.loads(), 0, "a closed gate reads no epoch agent");
+}
+
+/// A failed read on accepting a cancelled result leaves the root open. When
+/// that result's own release promoted an occurrence coalesced behind its
+/// epoch, the root is not idle: the promoted epoch runs, so the next settle
+/// reads nothing, and that epoch's cancelled result is what ends the root.
+#[tokio::test]
+async fn a_failed_read_after_a_promoting_release_waits_for_the_next_cancelled_result() {
+    let fx = proposing_fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+    fx.terminate_agent().await;
+
+    let first = wake(5);
+    let reply = fx
+        .apply_task_command(admission(&first))
+        .await
+        .expect("the first wake applies");
+    assert!(admitted(&reply), "{reply:?}");
+    let second = wake(65_000);
+    let reply = fx
+        .apply_task_command(admission(&second))
+        .await
+        .expect("the second wake applies");
+    assert!(!admitted(&reply), "the second wake coalesces: {reply:?}");
+
+    // The first epoch's cancelled result reaches the root through a store
+    // that fails, after its release promoted the coalesced occurrence.
+    let (epoch, _) = epoch_scopes_for(first.wake_id());
+    let agents = FailingLoadStore::over(fx.agents.clone());
+    agents.fail_loads(true);
+    let mut entity = AgentTaskEntityStore::new(
+        epoch.clone(),
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+    );
+    entity.recover(fx.now()).await.expect("the epoch recovers");
+    entity
+        .settle_side_effects(&router_over(&fx, agents), fx.now())
+        .await
+        .expect("the epoch settles");
+    assert!(task_at(&fx, &task_scope()).await.cancellation.is_none());
+    assert_eq!(
+        root_controller(&fx).await,
+        (AgentGoalLifecycleStatus::Active, 2, 1),
+        "the release promoted the coalesced occurrence"
+    );
+
+    fx.agents.reset_loads();
+    let mut root = AgentTaskEntityStore::new(
+        task_scope(),
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+    )
+    .with_wake_timers(fx.rewake_parker.clone());
+    root.recover(fx.now()).await.expect("the root recovers");
+    let reads_before = fx.agents.loads();
+    root.settle_side_effects(&AgentExchangeRouter::new(), fx.now())
+        .await
+        .expect("the root settles");
+    assert_eq!(
+        fx.agents.loads() - reads_before,
+        0,
+        "with the promoted epoch running, the root's settle reads nothing"
+    );
+    assert!(task_at(&fx, &task_scope()).await.cancellation.is_none());
 }
