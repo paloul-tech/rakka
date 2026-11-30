@@ -70,7 +70,7 @@ use rakka_agent_workflow::{AgentEffectId, AgentTimestampMillis};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agent::{AgentEntityState, AgentLifecycleStatus};
+use crate::agent::{AgentEntityState, AgentLifecycleStatus, AGENT_TERMINATED_CODE};
 use crate::checkpoints::{AgentCheckpointGrant, AgentCheckpointKind};
 use crate::definition::{
     AgentAuthorityEnvelope, AgentCapabilityId, AgentCredentialBindingRef, AgentDefinitionRevision,
@@ -1115,13 +1115,77 @@ pub struct AgentGrantedDispatch {
     pub checkpoint: Option<Box<crate::checkpoints::AgentCheckpointGrant>>,
 }
 
+/// The lifecycle preamble's refusal of one request, or `None` when the agent's
+/// lifecycle status lets it through (issue #231).
+///
+/// An active agent's requests all pass. A stopped agent's are refused, except
+/// the two kinds a wind-down sends:
+///
+/// - **A workflow cancel** passes for a suspended agent and for a terminated
+///   one, whether a wind-down or a fan-in's straggler chase committed it. It
+///   asks work the agent was earlier authorized to start to stop, and
+///   exercises no new capability against the world. Refused, it held a
+///   cancelled run `Cancelling` on a child nothing told to stop: until a
+///   resume, which also let the agent start new work, or, for a terminated
+///   agent, for as long as the child ran.
+/// - **A compensation** passes for a terminated agent, which has no later
+///   chance to run it: the undo is part of clearing the work the agent
+///   leaves. A suspended agent's is refused as transient, as everything else
+///   is, so the dispatcher defers it until the agent resumes or is
+///   terminated. A compensation acts on the world, and a person who stopped
+///   the agent was promised nothing would until it resumes.
+///
+/// Every other request is refused: a terminated agent's definitively, with
+/// the lifecycle marker ([`AgentAuthorityRefusal::agent_terminated`]), and a
+/// suspended one's as transient (`agent-dispatch-suspended`), which the
+/// dispatcher defers without spending an attempt.
+///
+/// The match on the status names every status, so a new one decides its own
+/// exemptions where it is added.
+fn lifecycle_refusal(
+    status: AgentLifecycleStatus,
+    request: &AgentRunEffectRequest,
+) -> Option<AgentAuthorityRefusal> {
+    let cancel = matches!(request, AgentRunEffectRequest::WorkflowCancel { .. });
+    let compensation = matches!(request, AgentRunEffectRequest::Compensation { .. });
+    match status {
+        AgentLifecycleStatus::Active => None,
+        AgentLifecycleStatus::Suspended => (!cancel).then(|| {
+            AgentAuthorityRefusal::transient(
+                "agent-dispatch-suspended",
+                "the agent is suspended; nothing but a workflow cancel may be dispatched until \
+                 it resumes",
+            )
+        }),
+        AgentLifecycleStatus::Terminated => (!(cancel || compensation)).then(|| {
+            AgentAuthorityRefusal::agent_terminated(
+                "the agent is terminated; it dispatches nothing but workflow cancels and \
+                 compensations",
+            )
+        }),
+    }
+}
+
+/// The reason code that marks a dispatch refusal as the dispatch authority's
+/// own lifecycle decision: the run's own agent is terminated
+/// ([`AgentAuthorityRefusal::agent_terminated`], issue #231).
+///
+/// It rides the refusal's [`crate::failure::AgentFailureReason`], marked
+/// definitive, beside the code [`AGENT_TERMINATED_CODE`]. The run keys on
+/// the two together: the code alone also reaches a run from a delegation
+/// whose child's agent is terminated.
+pub const AGENT_LIFECYCLE_REFUSAL_REASON: &str = "agent-lifecycle";
+
 /// A dispatch the authority refused, with a stable reason code.
 ///
 /// `retryable` distinguishes a condition that may clear (a suspension) from a
 /// decision that will not (an undeclared tool, a revocation, a digest
-/// mismatch): the dispatch layer burns an attempt for the former and settles
-/// the effect as failed for the latter. Either way the call stays
-/// undispatchable now, which is what
+/// mismatch). The dispatch layer defers the former without spending an
+/// attempt: only the ticket's fleet entry is rescheduled, so the ticket is
+/// claimed again once the condition may have cleared. It settles the effect
+/// as failed for the latter, or parks it `Indeterminate` when an earlier
+/// attempt of the generation may have reached the target. Either way the
+/// call stays undispatchable now, which is what
 /// [specification 18](../../../docs/plans/rakka-agent/spec.md) scenario 54
 /// requires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1134,8 +1198,9 @@ pub struct AgentAuthorityRefusal {
     /// setup, or reconfiguration.
     pub retryable: bool,
     /// Which decision refused, when one party decided: a guardrail's stage
-    /// and reason code. It reaches the failed effect's outcome and the run's
-    /// records beside `code`; the message does not.
+    /// and reason code, or the authority's own lifecycle marker
+    /// ([`AGENT_LIFECYCLE_REFUSAL_REASON`]). It reaches the failed effect's
+    /// outcome and the run's records beside `code`; the message does not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<crate::failure::AgentFailureReason>,
 }
@@ -1160,6 +1225,33 @@ impl AgentAuthorityRefusal {
             message: message.into(),
             retryable: true,
             reason: None,
+        }
+    }
+
+    /// The refusal of a dispatch because the run's own agent is terminated:
+    /// definitive, under [`AGENT_TERMINATED_CODE`], and marked as the dispatch
+    /// authority's own lifecycle decision by its reason,
+    /// [`AGENT_LIFECYCLE_REFUSAL_REASON`] (issue #231).
+    ///
+    /// The run reads the marker together with the code: a run whose dispatch
+    /// is refused with both winds down as a cancel, under the reason
+    /// `agent-terminated`, instead of failing on the effect. The code alone
+    /// does not say whose agent: a delegation whose child's creation was
+    /// refused because the child's agent is terminated reaches the parent
+    /// under the same code, with no marker, and stays a failed delegation. A
+    /// custom [`crate::dispatch::AgentDispatchAuthority`] refuses a terminated
+    /// agent through this constructor too, which carries both, so its runs
+    /// wind down the same way; a refusal with the code and no marker fails
+    /// the run as before.
+    #[must_use]
+    pub fn agent_terminated(message: impl Into<String>) -> Self {
+        Self {
+            code: AGENT_TERMINATED_CODE.to_string(),
+            message: message.into(),
+            retryable: false,
+            reason: Some(crate::failure::AgentFailureReason::definitive(
+                AGENT_LIFECYCLE_REFUSAL_REASON,
+            )),
         }
     }
 
@@ -1863,6 +1955,15 @@ impl AgentToolAuthority {
     /// ([specification 7.2](../../../docs/plans/rakka-agent/spec.md)), and the
     /// setup/settings envelope of slice 1.2 is enforced where it finally
     /// matters ([specification 7.3](../../../docs/plans/rakka-agent/spec.md)).
+    ///
+    /// A stopped agent's lifecycle refuses every request but the two a
+    /// wind-down sends (issue #231). A workflow cancel passes for a suspended
+    /// or a terminated agent, and a compensation for a terminated one; a
+    /// suspended agent's compensation is refused as transient, so it waits
+    /// for a resume or a terminate. A terminated agent's refusal is
+    /// [`AgentAuthorityRefusal::agent_terminated`]. Every check after the
+    /// lifecycle one applies to the two that pass, as to any request.
+    ///
     /// `attempt` is the 1-based attempt number the dispatch pipeline is about
     /// to make: a checkpoint grant's allowed use count is enforced against it,
     /// so a spent grant does not cover a retry
@@ -1878,19 +1979,13 @@ impl AgentToolAuthority {
         attempt: u32,
         now: AgentTimestampMillis,
     ) -> Result<AgentGrantedDispatch, AgentAuthorityRefusal> {
-        // Immediate safety first: a terminated agent never dispatches again,
-        // and a suspended one dispatches nothing until resumed.
-        if context.status.is_terminal() {
-            return Err(AgentAuthorityRefusal::of(
-                "agent-terminated",
-                "the agent is terminated and dispatches nothing",
-            ));
-        }
-        if !context.status.permits_dispatch() {
-            return Err(AgentAuthorityRefusal::transient(
-                "agent-dispatch-suspended",
-                "the agent is suspended; no further effect may be dispatched until it resumes",
-            ));
+        // Immediate safety first: a stopped agent dispatches nothing but the
+        // workflow cancels and, once terminated, the compensations a
+        // wind-down sends (`lifecycle_refusal`, issue #231). The terminated
+        // agent's refusal carries the lifecycle marker its run winds down
+        // on. Every check below still applies to the two that pass.
+        if let Some(refusal) = lifecycle_refusal(context.status, &intent.request) {
+            return Err(refusal);
         }
 
         // The third immediate-safety settings field: a guardrail-policy
@@ -2587,6 +2682,15 @@ impl AgentToolAuthority {
     /// credential binding and execution-policy routing are still checked
     /// against the current envelopes and settings, so an immediate revocation
     /// fences it exactly like any other dispatch.
+    ///
+    /// The lifecycle check lets a terminated agent's compensation through
+    /// (issue #231): the undo is part of clearing the work a terminated agent
+    /// leaves, and it has no later chance to run. A suspended agent's is
+    /// refused there as transient, as any dispatch is, so the dispatcher
+    /// defers it, spending nothing, until the agent resumes or is terminated:
+    /// terminating a suspended agent releases the compensations its
+    /// suspension held. The guardrail-policy selection and the argument
+    /// digest are checked before this arm, as for any dispatch.
     fn authorize_compensation(
         &self,
         context: &AgentAuthorityContext<'_>,
@@ -2872,9 +2976,14 @@ impl AgentToolAuthority {
     /// new capability against the world — it asks earlier-authorized work to
     /// stop — so the envelope door is deliberately absent, and dropping the
     /// workflow tool from the definition or setup mid-flight cannot strand a
-    /// winding-down parent on a request it may no longer send. The
-    /// immediate-safety layer every attempt passes — lifecycle, guardrail
-    /// policy, credential class, execution policy — still applies.
+    /// winding-down parent on a request it may no longer send. For the same
+    /// reason the lifecycle check lets it through for a stopped agent,
+    /// suspended or terminated (issue #231): refused, it held a cancelled run
+    /// `Cancelling` on a child nothing told to stop, until a resume that also
+    /// let the agent start new work, or, for a terminated agent, for as long
+    /// as the child ran. The rest of the immediate-safety layer every attempt
+    /// passes — guardrail policy, argument digest, credential class,
+    /// execution policy — still applies.
     #[allow(clippy::too_many_arguments)]
     fn authorize_workflow_cancel(
         &self,
@@ -4778,6 +4887,143 @@ mod tests {
             .expect_err("a terminated agent dispatches nothing");
         assert_eq!(refusal.code, "agent-terminated");
         assert!(!refusal.retryable);
+    }
+
+    /// The preamble's refusal of a terminated agent carries the lifecycle
+    /// marker the run winds down on, and a suspension's does not (issue
+    /// #231): the run keys on the marker, never on the code alone.
+    #[test]
+    fn the_lifecycle_refusal_carries_its_marker() {
+        let registry = AgentToolRegistry::new();
+        let definition = definition_with(BTreeMap::new());
+        let settings = settings_for(&definition);
+        let authority = AgentToolAuthority::new(registry);
+        let intent = tool_intent("charge-card", &AgentEffectSpec::non_idempotent());
+        let refusal_for = |status| {
+            let context = AgentAuthorityContext {
+                status,
+                definition: &definition,
+                settings: &settings,
+                setup: None,
+                checkpoint_grant: None,
+                delegation: None,
+            };
+            authority
+                .authorize(
+                    &context,
+                    &scope(),
+                    None,
+                    None,
+                    &intent,
+                    1,
+                    AgentTimestampMillis::new(2),
+                )
+                .expect_err("a stopped agent dispatches nothing")
+        };
+
+        let terminated = refusal_for(AgentLifecycleStatus::Terminated);
+        assert_eq!(terminated.code, AGENT_TERMINATED_CODE);
+        assert!(!terminated.retryable);
+        let marker = terminated
+            .reason
+            .as_ref()
+            .expect("the refusal names the deciding party");
+        assert_eq!(marker.code(), AGENT_LIFECYCLE_REFUSAL_REASON);
+        assert!(marker.is_definitive());
+        assert_eq!(
+            terminated,
+            AgentAuthorityRefusal::agent_terminated(terminated.message.clone()),
+            "the preamble refuses through the public constructor"
+        );
+
+        let suspended = refusal_for(AgentLifecycleStatus::Suspended);
+        assert_eq!(suspended.reason, None, "a suspension carries no marker");
+    }
+
+    /// The lifecycle check over every request kind and every status (issue
+    /// #231). An active agent's requests all pass. A suspended agent's pass
+    /// only for a workflow cancel, and the rest are refused as transient,
+    /// `agent-dispatch-suspended`. A terminated agent's pass only for a
+    /// workflow cancel and a compensation, and the rest are refused
+    /// `agent-terminated` with the lifecycle marker. A widened or narrowed
+    /// exemption fails here, whichever kind it moves.
+    #[test]
+    fn the_lifecycle_check_passes_only_a_wind_downs_sends() {
+        // Written out per kind, not derived from the check, and naming every
+        // variant, so a new kind decides here what a stopped agent may send.
+        // The two flags are: passes while suspended, passes once terminated.
+        let expected = |request: &AgentRunEffectRequest| match request {
+            AgentRunEffectRequest::Model { .. } => ("model", false, false),
+            AgentRunEffectRequest::Tool { .. } => ("tool", false, false),
+            AgentRunEffectRequest::Compensation { .. } => ("compensation", false, true),
+            AgentRunEffectRequest::MemoryPromotion { .. } => ("memory-promotion", false, false),
+            AgentRunEffectRequest::Evaluation { .. } => ("evaluation", false, false),
+            AgentRunEffectRequest::A2aSend { .. } => ("a2a-send", false, false),
+            AgentRunEffectRequest::A2aHandoff { .. } => ("a2a-handoff", false, false),
+            AgentRunEffectRequest::WorkflowStart { .. } => ("workflow-start", false, false),
+            AgentRunEffectRequest::WorkflowCancel { .. } => ("workflow-cancel", true, true),
+            AgentRunEffectRequest::ClaimAppend { .. } => ("claim-append", false, false),
+        };
+        let requests: Vec<AgentRunEffectRequest> = crate::effect::tests::guard_fixtures()
+            .into_iter()
+            .map(|(effect, _)| effect.request)
+            .collect();
+        let covered: BTreeSet<&str> = requests.iter().map(|request| expected(request).0).collect();
+        assert_eq!(covered.len(), 10, "one request of every kind: {covered:?}");
+
+        // The match on the status names every status too, so a new one must
+        // say here what it lets through.
+        let statuses = [
+            AgentLifecycleStatus::Active,
+            AgentLifecycleStatus::Suspended,
+            AgentLifecycleStatus::Terminated,
+        ];
+        for request in &requests {
+            let (kind, passes_suspended, passes_terminated) = expected(request);
+            for status in statuses {
+                let refusal = lifecycle_refusal(status, request);
+                match status {
+                    AgentLifecycleStatus::Active => {
+                        assert_eq!(refusal, None, "an active agent's {kind} passes");
+                    }
+                    AgentLifecycleStatus::Suspended if passes_suspended => {
+                        assert_eq!(refusal, None, "a suspended agent's {kind} passes");
+                    }
+                    AgentLifecycleStatus::Suspended => {
+                        let refusal = refusal
+                            .unwrap_or_else(|| panic!("a suspended agent's {kind} is refused"));
+                        assert_eq!(
+                            refusal,
+                            AgentAuthorityRefusal::transient(
+                                "agent-dispatch-suspended",
+                                refusal.message.clone()
+                            ),
+                            "a suspended agent's {kind} is refused as transient, with no marker"
+                        );
+                    }
+                    AgentLifecycleStatus::Terminated if passes_terminated => {
+                        assert_eq!(refusal, None, "a terminated agent's {kind} passes");
+                    }
+                    AgentLifecycleStatus::Terminated => {
+                        let refusal = refusal
+                            .unwrap_or_else(|| panic!("a terminated agent's {kind} is refused"));
+                        assert_eq!(
+                            refusal,
+                            AgentAuthorityRefusal::agent_terminated(refusal.message.clone()),
+                            "a terminated agent's {kind} is refused definitively"
+                        );
+                        assert_eq!(
+                            refusal
+                                .reason
+                                .as_ref()
+                                .map(crate::failure::AgentFailureReason::code),
+                            Some(AGENT_LIFECYCLE_REFUSAL_REASON),
+                            "a terminated agent's {kind} refusal carries the lifecycle marker"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

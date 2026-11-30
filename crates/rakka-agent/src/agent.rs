@@ -37,7 +37,13 @@
 //! *immediate safety* control in the sense of
 //! [specification 7.2](../../../docs/plans/rakka-agent/spec.md): slice 1.8
 //! rechecks [`AgentEntityState::is_dispatch_permitted`] before every dispatch,
-//! alongside the immediate-safety settings of the current revision.
+//! alongside the immediate-safety settings of the current revision. What a
+//! stopped agent may still send is the dispatch authority's rule, not the
+//! status's: the default authority
+//! ([`crate::tools::AgentToolAuthority::authorize`]) passes a workflow cancel
+//! for a suspended or a terminated agent and a compensation for a terminated
+//! one (issue #231), and a custom [`crate::dispatch::AgentDispatchAuthority`]
+//! decides for itself.
 //!
 //! Because suspension is a safety control, lifecycle transitions are fenced on
 //! a monotonic lifecycle revision, exactly as settings updates are fenced on
@@ -91,6 +97,17 @@ pub const DEFAULT_AGENT_ENTITY_TYPE: &str = "RakkaAgent";
 /// transition carries the lifecycle revision it expects to advance.
 pub const AGENT_ENTITY_OPERATION_LOG_CAPACITY: usize = 64;
 
+/// Stable code of a terminated agent.
+///
+/// It is the code the agent entity refuses every command with once the agent
+/// is terminated, and the reason a task of a terminated agent records when it
+/// cancels itself — `CancellationRequested { reason: "agent-terminated" }` —
+/// which the run it winds down records too, unless the run recorded a reason
+/// first (issue #231). A run already winding down keeps its own: one a
+/// person decided to compensate ends `effect-compensated`, and one a user's
+/// cancel reached first keeps the user's reason.
+pub const AGENT_TERMINATED_CODE: &str = "agent-terminated";
+
 const DEFAULT_AGENT_ENTITY_PASSIVATION_BUFFER_DURATION: Duration = Duration::from_millis(25);
 
 /// Result type for agent entity operations.
@@ -108,10 +125,17 @@ pub type AgentEntityResult<T> = Result<T, AgentEntityError>;
 pub enum AgentLifecycleStatus {
     /// The agent may accept work and dispatch effects.
     Active,
-    /// The agent stays addressable and recoverable, but no further effect may be
-    /// dispatched until it is resumed.
+    /// The agent stays addressable and recoverable, and
+    /// [`Self::permits_dispatch`] answers `false` until it is resumed. The
+    /// default dispatch authority then refuses its dispatches as transient,
+    /// except a workflow cancel, which asks work the agent already started to
+    /// stop (issue #231). A custom authority decides for itself.
     Suspended,
-    /// The agent is permanently retired. No further transition is accepted.
+    /// The agent is permanently retired. No further transition is accepted,
+    /// and [`Self::permits_dispatch`] answers `false`. The default dispatch
+    /// authority refuses its dispatches definitively, except a workflow
+    /// cancel and a compensation, the two kinds a wind-down sends (issue
+    /// #231). A custom authority decides for itself.
     Terminated,
 }
 
@@ -126,7 +150,14 @@ impl AgentLifecycleStatus {
         }
     }
 
-    /// Whether the status permits dispatching further effects.
+    /// Whether the status permits dispatching further effects of every kind.
+    ///
+    /// When it does not, the default dispatch authority
+    /// ([`crate::tools::AgentToolAuthority::authorize`]) still passes the two
+    /// kinds a wind-down sends: a workflow cancel for a suspended or a
+    /// terminated agent, and a compensation for a terminated one (issue
+    /// #231). A custom [`crate::dispatch::AgentDispatchAuthority`] decides for
+    /// itself what a stopped agent may send.
     #[must_use]
     pub const fn permits_dispatch(self) -> bool {
         matches!(self, Self::Active)
@@ -369,12 +400,15 @@ impl AgentEntityState {
         &self.applied_operations
     }
 
-    /// Whether the agent's durable state currently permits dispatching effects.
+    /// Whether the agent's durable state currently permits dispatching effects
+    /// of every kind.
     ///
     /// This is the entity's half of the immediate-safety recheck slice 1.8 runs
     /// before every dispatch. It is deliberately a pure function of durable
     /// state, so a dispatcher can evaluate it from a store read without waking
-    /// the entity.
+    /// the entity. When it answers `false`, the default dispatch authority
+    /// still passes the two kinds a wind-down sends, and a custom authority
+    /// decides for itself ([`AgentLifecycleStatus::permits_dispatch`]).
     #[must_use]
     pub const fn is_dispatch_permitted(&self) -> bool {
         self.status.permits_dispatch()
@@ -513,7 +547,10 @@ pub enum AgentEntityCommand {
         /// Who retracted it, when, and under which audit reference.
         provenance: Box<AgentRevisionProvenance>,
     },
-    /// Suspend the agent. No further effect may be dispatched until it resumes.
+    /// Suspend the agent. Until it resumes,
+    /// [`AgentLifecycleStatus::permits_dispatch`] answers `false`, and the
+    /// default dispatch authority refuses its dispatches as transient, except
+    /// a workflow cancel (issue #231). A custom authority decides for itself.
     Suspend {
         /// Stable operation id this command deduplicates on.
         operation_id: AgentOperationId,
@@ -1477,7 +1514,7 @@ impl AgentEntityError {
             Self::NotRecovered { .. } => "agent-not-recovered",
             Self::NotInstantiated { .. } => "agent-not-instantiated",
             Self::AlreadyInstantiated { .. } => "agent-already-instantiated",
-            Self::Terminated { .. } => "agent-terminated",
+            Self::Terminated { .. } => AGENT_TERMINATED_CODE,
             Self::StaleSettingsRevision { .. } => "stale-settings-revision",
             Self::StaleLifecycleRevision { .. } => "stale-lifecycle-revision",
             Self::StaleAdmissionRevision { .. } => "stale-admission-revision",

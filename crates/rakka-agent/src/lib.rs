@@ -111,7 +111,7 @@ pub use agent::{
     AgentEntityRegistration, AgentEntityReply, AgentEntityResult, AgentEntityShardingSettings,
     AgentEntitySnapshot, AgentEntityState, AgentEntityStore, AgentEntityTypeKey,
     AgentLifecycleStatus, AgentOperationLog, AGENT_ENTITY_OPERATION_LOG_CAPACITY,
-    DEFAULT_AGENT_ENTITY_TYPE,
+    AGENT_TERMINATED_CODE, DEFAULT_AGENT_ENTITY_TYPE,
 };
 pub use budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,
@@ -592,9 +592,9 @@ pub use tools::{
     AgentToolDescriptor, AgentToolError, AgentToolKind, AgentToolRegistry, AgentToolResponseReview,
     AgentToolResultBehavior, AGENT_A2A_ATTESTED_GUARDRAIL_BOUNDARIES,
     AGENT_AUTHORITY_EVALUATED_GUARDRAIL_BOUNDARIES, AGENT_DISPATCH_GRANT_DEFAULT_TTL_MS,
-    AGENT_EVALUATED_GUARDRAIL_BOUNDARIES, AGENT_MEMORY_ATTESTED_GUARDRAIL_BOUNDARIES,
-    AGENT_TOOL_DESCRIPTION_MAX_LENGTH, AGENT_TOOL_PARAMETERS_MAX_BYTES,
-    AGENT_TOOL_REGISTRY_MAX_TOOLS,
+    AGENT_EVALUATED_GUARDRAIL_BOUNDARIES, AGENT_LIFECYCLE_REFUSAL_REASON,
+    AGENT_MEMORY_ATTESTED_GUARDRAIL_BOUNDARIES, AGENT_TOOL_DESCRIPTION_MAX_LENGTH,
+    AGENT_TOOL_PARAMETERS_MAX_BYTES, AGENT_TOOL_REGISTRY_MAX_TOOLS,
 };
 pub use workflow_tool::{
     child_workflow_run_id, workflow_cancel_command, workflow_cancel_command_id,

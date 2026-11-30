@@ -1388,3 +1388,182 @@ async fn a_repost_after_eviction_cannot_replay_a_prior_incarnations_refusal() {
         entry.last_code
     );
 }
+
+const UPSTREAM: &str = "upstream-1";
+
+fn upstream_scope() -> rakka_agent::AgentTaskScope {
+    rakka_agent::AgentTaskScope::new(
+        tenant(),
+        rakka_agent::AgentTaskId::new(UPSTREAM).expect("the task id is valid"),
+    )
+    .expect("the scope is valid")
+}
+
+/// A claim whose generation is not yet decided — the board task is blocked
+/// on a dependency — and whose claimant is terminated meanwhile (issue
+/// #231): the settle pass reads no agent while the claim is unsettled, and
+/// the decision, once the dependency resolves, refuses the claimant and the
+/// board entry reopens. The task is not cancelled: its board may yet assign
+/// it to a live member.
+#[tokio::test]
+async fn a_pending_claim_by_a_terminated_claimant_is_refused_and_the_entry_reopens() {
+    let fx = fixture();
+    fx.instantiate_team_member_at(
+        AgentScope::new(tenant(), member(MEMBER_A)).expect("the member scope is valid"),
+    )
+    .await;
+    create_team(&fx).await;
+    // A human-owned upstream, and the board task depending on it.
+    fx.apply_task_command_at(
+        &upstream_scope(),
+        AgentTaskEntityCommand::Create {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::TaskCreation,
+                [TENANT, UPSTREAM, "1"],
+            )
+            .expect("the operation id derives"),
+            creation: Box::new(AgentTaskCreation {
+                definition: common::task_definition()
+                    .with_ownership(rakka_agent::AgentTaskOwnership::Human),
+                input: AgentTaskContent::inline(serde_json::json!({ "ticket": 0 }))
+                    .expect("the input is inline-bounded"),
+                assignee: None,
+                team: None,
+                goal: None,
+                goal_mode: Default::default(),
+                goal_spec: None,
+                parent: None,
+                dependencies: Vec::new(),
+                escrow: None,
+                wake: None,
+                delegation: None,
+                telemetry: Default::default(),
+            }),
+        },
+    )
+    .await
+    .expect("the upstream creates");
+    fx.apply_task_command_at(
+        &task_scope(),
+        AgentTaskEntityCommand::Create {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::TaskCreation,
+                [TENANT, task_scope().task().as_str(), "1"],
+            )
+            .expect("the operation id derives"),
+            creation: Box::new(AgentTaskCreation {
+                definition: common::task_definition(),
+                input: AgentTaskContent::inline(serde_json::json!({ "ticket": 1 }))
+                    .expect("the input is inline-bounded"),
+                assignee: None,
+                team: Some(AgentTeamId::new(TEAM).expect("the team id is valid")),
+                goal: None,
+                goal_mode: Default::default(),
+                goal_spec: None,
+                parent: None,
+                dependencies: vec![rakka_agent::AgentTaskDependencyDeclaration::new(
+                    upstream_scope().task().clone(),
+                )
+                .with_policy(rakka_agent::AgentDependencyFailurePolicy::ContinueWithEvidence)],
+                escrow: None,
+                wake: None,
+                delegation: None,
+                telemetry: Default::default(),
+            }),
+        },
+    )
+    .await
+    .expect("the board task creates");
+    post_board_task(&fx).await;
+    for _round in 0..3 {
+        fx.settle_task_at(&upstream_scope())
+            .await
+            .expect("the upstream settles");
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("task settles");
+    }
+
+    fx.apply_team_command_at(
+        &team_scope(),
+        AgentTeamEntityCommand::Claim {
+            operation_id: op("claim-a"),
+            task: task_scope().task().clone(),
+            member: member(MEMBER_A),
+            expected_epoch: 0,
+        },
+    )
+    .await
+    .expect("the claim applies at the board");
+    settle_claim_round_trip(&fx).await;
+    let task = fx.task_snapshot().await;
+    let claim = task.team_claim.as_deref().expect("the claim is recorded");
+    assert_eq!(claim.status, AgentTaskTeamClaimStatus::Initiated);
+    assert_eq!(claim.target_generation, None, "no generation is decided");
+    assert!(task.assignment.is_none());
+    assert_eq!(task.status, rakka_agent::AgentTaskStatus::Blocked);
+
+    fx.terminate_agent_at(
+        AgentScope::new(tenant(), member(MEMBER_A)).expect("the member scope is valid"),
+    )
+    .await;
+    for _round in 0..2 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("task settles");
+    }
+    let task = fx.task_snapshot().await;
+    assert!(
+        task.cancellation.is_none(),
+        "the settle pass reads no agent while the claim is unsettled: {:?}",
+        task.cancellation
+    );
+    assert_eq!(
+        task.team_claim.as_deref().map(|claim| claim.status.clone()),
+        Some(AgentTaskTeamClaimStatus::Initiated)
+    );
+
+    // The upstream ends; the decision refuses the terminated claimant, and
+    // the board entry reopens.
+    fx.apply_task_command_at(
+        &upstream_scope(),
+        AgentTaskEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Cancellation,
+                [TENANT, UPSTREAM, "operator"],
+            )
+            .expect("the operation id derives"),
+            reason: "abandoned".to_string(),
+        },
+    )
+    .await
+    .expect("the upstream cancels");
+    for _round in 0..3 {
+        fx.settle_task_at(&upstream_scope())
+            .await
+            .expect("the upstream settles");
+        settle_claim_round_trip(&fx).await;
+    }
+
+    let task = fx.task_snapshot().await;
+    assert!(task.cancellation.is_none(), "{:?}", task.cancellation);
+    assert!(!task.status.is_terminal());
+    assert!(task.assignment.is_none(), "no generation was minted");
+    let claim = task
+        .team_claim
+        .as_deref()
+        .expect("the claim provenance stands");
+    assert!(
+        matches!(&claim.status, AgentTaskTeamClaimStatus::Refused { code } if code == "agent-not-active"),
+        "the claim resolved refused: {:?}",
+        claim.status
+    );
+    assert!(claim.result_settled, "the claim result settled at the team");
+    let team = fx
+        .team_snapshot_at(&team_scope())
+        .await
+        .expect("the team snapshots");
+    let entry = board_entry(&team);
+    assert_eq!(entry.status, AgentTeamBoardEntryStatus::Open);
+    assert_eq!(entry.last_code.as_deref(), Some("agent-not-active"));
+}

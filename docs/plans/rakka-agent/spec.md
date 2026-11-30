@@ -220,6 +220,22 @@ The logical `AgentEntity` is sharded by `(TenantId, AgentId)` and owns:
 - the namespace for agent-private memory; and
 - administrative commands over its runs (suspend, resume, terminate).
 
+Terminate is final and ends the agent's open work (issue #231). The agent
+entity holds no list of its tasks or runs, so each task reads its agent's
+lifecycle on its own settle pass. A task whose agent is terminated MUST cancel
+itself with the reason `agent-terminated`, and its run winds down as a cancel
+does (Section 8.7). A run whose own dispatch is refused because its own agent
+is terminated winds down the same way. A wind-down MUST still be able to send
+the workflow cancels it owes, for a suspended or a terminated agent, and the
+compensations it owes for a terminated one. A `Create` command for a
+terminated assignee is refused. A continuous goal ends when its controller,
+accepting a cancelled epoch's result, finds the epoch agent terminated
+(Section 8.2). Wakes before that are admitted as before, and each epoch they
+admit cancels itself before it dispatches anything; from the controller's
+cancellation on, no wake admits an epoch. Suspend ends nothing: a suspended
+agent's tasks stay assignable and its runs wait for the resume. The behaviour
+is described in `docs/rakka-agents.md` ("Stopping an agent").
+
 Routine run creation flows through task assignment (Section 9.8) against the
 agent's durable definition/admission state; it MUST NOT require a synchronous
 command round trip through `AgentEntity`, so a popular agent does not become a
@@ -402,7 +418,11 @@ Settings MUST be divided by application timing:
 An in-flight model/tool effect uses the revision recorded in its intent.
 Ordinary settings changes MUST NOT silently mutate an already dispatched
 effect. Immediate safety changes MUST be rechecked before dispatch and MAY
-invalidate an existing approval or authorization.
+invalidate an existing approval or authorization. The default dispatch
+authority still lets a workflow cancel through for a suspended or a
+terminated agent, whether a wind-down or a fan-in's straggler chase committed
+it, and a compensation through for a terminated agent (Section 6.2). A custom
+authority decides for itself.
 
 External settings changes MUST enter through an authenticated application
 command exposed by `rakka-a2a` or an explicitly defined A2A extension/skill.
@@ -519,7 +539,10 @@ Each admitted epoch MUST create one finite child `AgentTaskId` and one finite
 `AgentRunId`. The epoch MUST carry the goal/root task, `AgentWakeId`, schedule,
 definition/setup/settings/policy revisions, input observation scope, budget,
 deadline, and result/evidence contract. Epoch completion returns evidence to
-the controller and MUST NOT by itself terminate the continuous goal.
+the controller and MUST NOT by itself terminate the continuous goal. A
+controller that accepts a cancelled epoch's result reads its epoch agent, and
+a terminated one ends the goal (Section 6.2): every later epoch would be
+cancelled too.
 
 Every continuous goal MUST have a versioned `AgentWakePolicy` defining:
 

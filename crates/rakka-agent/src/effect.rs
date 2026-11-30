@@ -3274,7 +3274,7 @@ impl From<AgentTaskError> for AgentEffectError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The attribute names the graph effect bridge reads off a node target are
     /// the dispatch-ticket vocabulary this crate defines; the kernel cannot
     /// import them (the dependency runs the other way), so the strings are
@@ -3893,7 +3893,10 @@ mod tests {
     }
 
     /// One effect per request kind, each paired with its own success outcome.
-    fn guard_fixtures() -> Vec<(AgentRunEffect, AgentRunEffectOutcome)> {
+    ///
+    /// Shared with the dispatch authority's tests, which hold its lifecycle
+    /// check against every request kind.
+    pub(crate) fn guard_fixtures() -> Vec<(AgentRunEffect, AgentRunEffectOutcome)> {
         let scope = guard_scope();
         let context = AgentContextSnapshotRef::for_turn(&scope, 1).expect("the reference derives");
         let mut fixtures = Vec::new();

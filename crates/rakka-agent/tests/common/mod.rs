@@ -813,6 +813,135 @@ pub fn provenance(at: u64) -> AgentRevisionProvenance {
     }
 }
 
+/// Terminates the agent at `scope` in `agents`, expecting the lifecycle
+/// revision the agent holds now — what an operator's `terminate` does.
+///
+/// A free function rather than only a [`Fixture`] method, so a scripted
+/// executor holding nothing but the store can terminate an agent from inside
+/// a dispatch.
+pub async fn terminate_agent_in(agents: &AgentStore, scope: AgentScope) {
+    let mut agent = AgentEntityStore::new(scope.clone(), agents.clone());
+    agent.recover().await.expect("the agent recovers");
+    let expected_lifecycle_revision = agent
+        .state()
+        .expect("the state reads")
+        .expect("the agent exists")
+        .lifecycle_revision();
+    let operation_id =
+        AgentOperationId::for_agent(AgentOperationKind::LifecycleCommand, &scope, "terminate")
+            .expect("operation id should be derivable");
+    agent
+        .apply(AgentEntityCommand::Terminate {
+            operation_id,
+            expected_lifecycle_revision,
+            provenance: Box::new(provenance(93)),
+        })
+        .await
+        .expect("the terminate applies");
+}
+
+/// A durable store whose every load fails while it is armed, and which
+/// otherwise passes through to the crash-armable store it wraps: an outage of
+/// one entity class's store, seen by one reader.
+///
+/// It also counts the loads asked of it, failed or not. The store it wraps
+/// counts every reader's loads together, so a test that hands this store to
+/// one entity alone can tell that entity's reads from every other's.
+pub struct FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    inner: CrashingStateStore<S>,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+    loads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<S> Clone for FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            failing: self.failing.clone(),
+            loads: self.loads.clone(),
+        }
+    }
+}
+
+impl<S> FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    /// Wraps `inner`, passing every call through until [`Self::fail_loads`]
+    /// arms it.
+    pub fn over(inner: CrashingStateStore<S>) -> Self {
+        Self {
+            inner,
+            failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            loads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    /// Makes every later load fail (`true`) or pass through again (`false`).
+    pub fn fail_loads(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// How many loads were asked of this store, failed ones included. A load
+    /// that passes through is counted by the wrapped store too.
+    pub fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+}
+
+impl<S> rakka_persistence::DurableStateStore<S> for FailingLoadStore<S>
+where
+    S: rakka_persistence::DurableState,
+{
+    fn backend_name(&self) -> &'static str {
+        "failing-load"
+    }
+
+    fn load<'a>(
+        &'a self,
+        persistence_id: &'a rakka_persistence::PersistenceId,
+    ) -> rakka_persistence::StoreFuture<'a, Option<rakka_persistence::StateRecord<S>>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        if self.failing.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(rakka_persistence::DurableError::store(
+                    "failing-load",
+                    "load failure injected",
+                ))
+            });
+        }
+        rakka_persistence::DurableStateStore::load(&self.inner, persistence_id)
+    }
+
+    fn compare_and_set<'a>(
+        &'a self,
+        persistence_id: &'a rakka_persistence::PersistenceId,
+        expected_revision: rakka_persistence::Revision,
+        state: S,
+    ) -> rakka_persistence::StoreFuture<'a, rakka_persistence::StateRecord<S>> {
+        rakka_persistence::DurableStateStore::compare_and_set(
+            &self.inner,
+            persistence_id,
+            expected_revision,
+            state,
+        )
+    }
+
+    fn delete<'a>(
+        &'a self,
+        persistence_id: &'a rakka_persistence::PersistenceId,
+        expected_revision: rakka_persistence::Revision,
+    ) -> rakka_persistence::StoreFuture<'a, rakka_persistence::Revision> {
+        rakka_persistence::DurableStateStore::delete(&self.inner, persistence_id, expected_revision)
+    }
+}
+
 /// The task-and-run fixture, generic over the model adapter the dispatcher
 /// answers model calls with and the durable sink the run's effects flush to.
 pub struct Fixture<
@@ -1177,6 +1306,17 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             })
             .await
             .expect("the agent should instantiate");
+    }
+
+    /// Terminates the agent at an explicit scope through its lifecycle
+    /// protocol (issue #231).
+    pub async fn terminate_agent_at(&self, scope: AgentScope) {
+        terminate_agent_in(&self.agents, scope).await;
+    }
+
+    /// Terminates the fixture agent through its lifecycle protocol.
+    pub async fn terminate_agent(&self) {
+        self.terminate_agent_at(agent_scope()).await;
     }
 
     /// Creates the task. Its assignment decision commits with the creation, and
@@ -2805,6 +2945,12 @@ pub struct AuthorityFixture {
     /// The executor the pipeline hands scheduled compensations to, when a
     /// test wires one — see [`AuthorityFixture::with_compensation_executor`].
     pub compensation_executor: Option<Arc<dyn rakka_agent::AgentCompensationExecutor>>,
+    /// The executor the pipeline hands workflow starts to, when a test wires
+    /// one — see [`AuthorityFixture::with_workflow_start_executor`].
+    pub workflow_start_executor: Option<Arc<dyn rakka_agent::AgentWorkflowStartExecutor>>,
+    /// The executor the pipeline hands workflow cancels to, when a test wires
+    /// one — see [`AuthorityFixture::with_workflow_cancel_executor`].
+    pub workflow_cancel_executor: Option<Arc<dyn rakka_agent::AgentWorkflowCancelExecutor>>,
 }
 
 impl AuthorityFixture {
@@ -2859,6 +3005,8 @@ impl AuthorityFixture {
             dispatch_segments: None,
             reconciler: None,
             compensation_executor: None,
+            workflow_start_executor: None,
+            workflow_cancel_executor: None,
         }
     }
 
@@ -3040,6 +3188,24 @@ impl AuthorityFixture {
         self
     }
 
+    /// Hands the pipeline's workflow starts to `executor`.
+    pub fn with_workflow_start_executor(
+        mut self,
+        executor: Arc<dyn rakka_agent::AgentWorkflowStartExecutor>,
+    ) -> Self {
+        self.workflow_start_executor = Some(executor);
+        self
+    }
+
+    /// Hands the pipeline's workflow cancels to `executor`.
+    pub fn with_workflow_cancel_executor(
+        mut self,
+        executor: Arc<dyn rakka_agent::AgentWorkflowCancelExecutor>,
+    ) -> Self {
+        self.workflow_cancel_executor = Some(executor);
+        self
+    }
+
     pub fn with_dispatch_segments(mut self, sink: Arc<dyn rakka_agent::AgentSegmentSink>) -> Self {
         self.dispatch_segments = Some(sink);
         self
@@ -3193,6 +3359,12 @@ impl AuthorityFixture {
         }
         if let Some(executor) = &self.compensation_executor {
             pipeline = pipeline.with_compensation_executor(executor.clone());
+        }
+        if let Some(executor) = &self.workflow_start_executor {
+            pipeline = pipeline.with_workflow_start_executor(executor.clone());
+        }
+        if let Some(executor) = &self.workflow_cancel_executor {
+            pipeline = pipeline.with_workflow_cancel_executor(executor.clone());
         }
         pipeline
     }
@@ -3691,13 +3863,24 @@ impl rakka_agent_workflow::AgentArtifactStore for SharedArtifactStore {
 }
 
 /// A compensation executor that records every reference it is handed and
-/// answers each with a small inline receipt.
+/// answers each with a small inline receipt, or, built with
+/// [`RecordingCompensations::failing`], fails each one definitively.
 #[derive(Clone, Default)]
 pub struct RecordingCompensations {
     seen: Arc<std::sync::Mutex<Vec<String>>>,
+    failure: Option<&'static str>,
 }
 
 impl RecordingCompensations {
+    /// An executor that records every reference it is handed, then fails it
+    /// definitively under `code`, as a target that refuses the undo does.
+    pub fn failing(code: &'static str) -> Self {
+        Self {
+            failure: Some(code),
+            ..Self::default()
+        }
+    }
+
     /// Every compensation reference executed, in order.
     pub fn seen(&self) -> Vec<String> {
         self.seen
@@ -3719,7 +3902,14 @@ impl rakka_agent::AgentCompensationExecutor for RecordingCompensations {
             .lock()
             .expect("the compensation log should not be poisoned")
             .push(compensation.as_str().to_string());
-        Box::pin(async {
+        let failure = self.failure;
+        Box::pin(async move {
+            if let Some(code) = failure {
+                return Err(rakka_agent::AgentDispatchError::definitive(
+                    code,
+                    "the compensation's target refused the undo",
+                ));
+            }
             Ok(
                 AgentTaskContent::inline(serde_json::json!({ "compensated": true }))
                     .expect("the receipt is inline-bounded"),
