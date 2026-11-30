@@ -5325,6 +5325,20 @@ fn create_task(
         // to fence, budget, or retire against.
         return Err(AgentTaskError::ContinuousWithoutGoal);
     }
+    // An epoch is a finite child task and run, which only an agent-owned
+    // definition has: a human-owned one would name an agent never assigned
+    // the work (issue #238). A goal with no epoch spec is still created; its
+    // admission answers `EpochUndefined`.
+    if let Some(epoch) = creation
+        .goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+        .filter(|epoch| !epoch.definition.is_agent_owned())
+    {
+        return Err(AgentTaskError::EpochNotAgentOwned {
+            definition: epoch.definition.definition_id.clone(),
+        });
+    }
 
     let agent_owned = creation.definition.is_agent_owned();
     // A board-governed creation may defer its assignee: the task waits
@@ -7907,6 +7921,9 @@ fn apply_epoch_result(
         // what it can pay for now decides whether a parked occurrence takes
         // the place this result frees (issue #179).
         let ledger_shortfall = epoch_ledger_gate(task);
+        // A goal whose epoch spec cannot run (issue #238) releases without
+        // promoting, as an ended goal does (issue #181).
+        let promotes = human_owned_epoch(task).is_none();
         let controller = task
             .wake_controller
             .get_or_insert_with(AgentWakeControllerState::new);
@@ -7957,8 +7974,12 @@ fn apply_epoch_result(
         // Release the wake. A wake that is no longer active was released by
         // an explicit CompleteWakeOccurrence; the settlement above still
         // counted.
-        let release = match controller.release_within(&policy, &result.wake, now, ledger_shortfall)
-        {
+        let released = if promotes {
+            controller.release_within(&policy, &result.wake, now, ledger_shortfall)
+        } else {
+            controller.release_ended(&result.wake)
+        };
+        let release = match released {
             Ok(release) => Some(release),
             Err(AgentWakeError::NotActive { .. }) => None,
             Err(error) => return Err(error.into()),
@@ -7968,7 +7989,10 @@ fn apply_epoch_result(
         // budget is retried here: nothing else is promised to retry it.
         let admitted_next = match &release {
             Some(release) => release.admitted_next.clone(),
-            None => controller.promote_admittable_within(&policy, now, ledger_shortfall),
+            None if promotes => {
+                controller.promote_admittable_within(&policy, now, ledger_shortfall)
+            }
+            None => None,
         };
         controller.ensure_rewakes(&policy, now);
 
@@ -8155,6 +8179,25 @@ fn apply_goal_evaluation(
 /// the controller can never durably hold an admitted occurrence while having
 /// forgotten the epoch it owes, and a replay resolves to the same derived
 /// identities and the same already-debited escrow rather than a second epoch.
+/// The epoch definition of `task`'s continuous goal, when the goal has an
+/// epoch spec and its definition is not agent-owned (issue #238).
+///
+/// Creation refuses such a goal, so only a record an earlier build created
+/// has one. Every door that can admit an occurrence asks this:
+/// `AdmitWake` refuses with [`AgentTaskError::EpochNotAgentOwned`], and
+/// every promotion (an epoch result's release, a hand release, a resume, an
+/// activation) admits nothing into the place it frees, as an ended goal's
+/// release does (issue #181). A goal with no epoch spec is not named here:
+/// its admission and promotions answer [`AgentTaskError::EpochUndefined`]
+/// as they always have.
+fn human_owned_epoch(task: &AgentTask) -> Option<&AgentTaskDefinition> {
+    task.goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+        .map(|epoch| &epoch.definition)
+        .filter(|definition| !definition.is_agent_owned())
+}
+
 fn owe_epoch_creation(
     scope: &AgentTaskScope,
     task: &mut AgentTask,
@@ -8354,6 +8397,14 @@ fn admit_wake(
             offered: binding.goal().clone(),
         });
     }
+    // A goal an earlier build created with a human-owned epoch definition
+    // admits no wake (issue #238). The refusal comes before the controller
+    // is touched, so it records nothing.
+    if let Some(definition) = human_owned_epoch(task) {
+        return Err(AgentTaskError::EpochNotAgentOwned {
+            definition: definition.definition_id.clone(),
+        });
+    }
     // A delivery to a cancelling task is barred by its closed gate
     // (issue #198).
     close_admission_on_cancellation(task);
@@ -8465,6 +8516,9 @@ fn complete_wake_occurrence(
     // the goal's ledger decides whether the parked occurrence can follow it
     // now or waits for that epoch's result (issue #179).
     let ledger_shortfall = epoch_ledger_gate(task);
+    // A goal whose epoch spec cannot run (issue #238) frees the place and
+    // admits nothing into it, as an ended goal does (issue #181).
+    let promotes = human_owned_epoch(task).is_none();
     let (release, lifecycle_flip) = {
         let controller = task
             .wake_controller
@@ -8473,7 +8527,11 @@ fn complete_wake_occurrence(
         controller.observe_lifecycle(&policy, now);
         let lifecycle_flip =
             observed_lifecycle_history(lifecycle_before, controller.lifecycle().status());
-        let release = controller.release_within(&policy, wake, now, ledger_shortfall)?;
+        let release = if promotes {
+            controller.release_within(&policy, wake, now, ledger_shortfall)?
+        } else {
+            controller.release_ended(wake)?
+        };
         controller.ensure_rewakes(&policy, now);
         (release, lifecycle_flip)
     };
@@ -8647,13 +8705,20 @@ fn resume_continuous_goal(
         .policy()
         .clone();
     let ledger_shortfall = epoch_ledger_gate(task);
+    // A goal whose epoch spec cannot run (issue #238) resumes and admits
+    // nothing.
+    let promotes = human_owned_epoch(task).is_none();
     let (promoted, status, lifecycle_revision) = {
         let controller = task
             .wake_controller
             .get_or_insert_with(AgentWakeControllerState::new);
         controller.observe_lifecycle(&policy, now);
         let lifecycle_revision = controller.resume(expected, provenance.clone())?;
-        let promoted = controller.promote_admittable_within(&policy, now, ledger_shortfall);
+        let promoted = if promotes {
+            controller.promote_admittable_within(&policy, now, ledger_shortfall)
+        } else {
+            None
+        };
         controller.ensure_rewakes(&policy, now);
         (
             promoted,
@@ -9284,6 +9349,9 @@ fn activate_goal(
             .policy()
             .clone();
         let ledger_shortfall = epoch_ledger_gate(task);
+        // A goal whose epoch spec cannot run (issue #238) activates and
+        // admits nothing.
+        let promotes = human_owned_epoch(task).is_none();
         let controller = task
             .wake_controller
             .get_or_insert_with(AgentWakeControllerState::new);
@@ -9294,7 +9362,9 @@ fn activate_goal(
         {
             let revision = controller.lifecycle().lifecycle_revision();
             controller.resume(revision, provenance)?;
-            promoted = controller.promote_admittable_within(&policy, now, ledger_shortfall);
+            if promotes {
+                promoted = controller.promote_admittable_within(&policy, now, ledger_shortfall);
+            }
             controller.ensure_rewakes(&policy, now);
             if let Some(wake) = &promoted {
                 owed.push(owe_epoch_creation(&scope, task, wake, now)?);
@@ -9510,6 +9580,9 @@ fn resume_goal(
         // Read after the widening above, so a top-up that covers the epoch
         // admits the occurrence that waited for it.
         let ledger_shortfall = epoch_ledger_gate(task);
+        // A goal whose epoch spec cannot run (issue #238) resumes and admits
+        // nothing.
+        let promotes = human_owned_epoch(task).is_none();
         let controller = task
             .wake_controller
             .get_or_insert_with(AgentWakeControllerState::new);
@@ -9520,7 +9593,9 @@ fn resume_goal(
         if goal_driven {
             let revision = controller.lifecycle().lifecycle_revision();
             controller.resume(revision, provenance)?;
-            promoted = controller.promote_admittable_within(&policy, now, ledger_shortfall);
+            if promotes {
+                promoted = controller.promote_admittable_within(&policy, now, ledger_shortfall);
+            }
             controller.ensure_rewakes(&policy, now);
             if let Some(wake) = &promoted {
                 owed.push(owe_epoch_creation(&scope, task, wake, now)?);
@@ -15486,6 +15561,14 @@ pub enum AgentTaskError {
     /// An admission on a continuous goal that never declared its epoch
     /// contract.
     EpochUndefined,
+    /// A continuous goal whose epoch definition is not agent-owned (issue
+    /// #238). An epoch is a finite child task and run, and only an
+    /// agent-owned definition has a run: creation refuses such a goal, and
+    /// a goal an earlier build created that way admits no wake.
+    EpochNotAgentOwned {
+        /// The epoch definition that is not agent-owned.
+        definition: AgentTaskDefinitionId,
+    },
     /// The goal contract itself refused the transition.
     Goal(AgentGoalError),
     /// A goal command was delivered to a task that does not coordinate a goal.
@@ -15670,6 +15753,7 @@ impl AgentTaskError {
             Self::ContinuousWithoutGoal => "task-continuous-without-goal",
             Self::EpochWithoutParent => "task-epoch-without-parent",
             Self::EpochUndefined => "task-epoch-undefined",
+            Self::EpochNotAgentOwned { .. } => "task-epoch-not-agent-owned",
             Self::Goal(error) => error.code(),
             Self::GoalNotCoordinated => "task-goal-not-coordinated",
             Self::GoalResumeUnrelieved { .. } => "task-goal-resume-unrelieved",
@@ -15755,6 +15839,11 @@ impl Display for AgentTaskError {
             Self::EpochUndefined => write!(
                 f,
                 "the continuous goal declares no epoch contract, so no epoch can be admitted"
+            ),
+            Self::EpochNotAgentOwned { definition } => write!(
+                f,
+                "epoch definition {definition} is not agent-owned: an epoch is a child task \
+                 and run, which only an agent-owned definition has"
             ),
             Self::Goal(error) => Display::fmt(error, f),
             Self::GoalNotCoordinated => write!(
@@ -17108,6 +17197,45 @@ mod lifecycle_agent_tests {
             .retire_by_policy();
         assert_eq!(idle_continuous_epoch_agent(&task), None);
         assert_eq!(continuous_epoch_agent(&task), None);
+    }
+
+    // --- an epoch definition must be agent-owned (issue #238) --------------
+
+    /// `task` with its epoch spec's definition owned by `ownership`.
+    fn with_epoch_ownership(mut task: AgentTask, ownership: AgentTaskOwnership) -> AgentTask {
+        if let AgentGoalMode::Continuous(spec) = &mut task.goal_mode {
+            let epoch = spec.epoch.as_mut().expect("the root has an epoch spec");
+            epoch.definition = epoch.definition.clone().with_ownership(ownership);
+        }
+        task
+    }
+
+    #[test]
+    fn a_human_owned_epoch_is_named() {
+        let task = with_epoch_ownership(idle_control_root(), AgentTaskOwnership::Human);
+        assert_eq!(
+            human_owned_epoch(&task).map(|definition| definition.definition_id.clone()),
+            Some(task.definition.definition_id.clone())
+        );
+    }
+
+    #[test]
+    fn an_agent_owned_epoch_is_not_named() {
+        let task = with_epoch_ownership(idle_control_root(), AgentTaskOwnership::Agent);
+        assert!(human_owned_epoch(&task).is_none());
+    }
+
+    #[test]
+    fn a_missing_epoch_spec_is_left_to_epoch_undefined() {
+        let mut task = idle_control_root();
+        task.goal_mode = continuous_mode(None);
+        assert!(human_owned_epoch(&task).is_none());
+    }
+
+    #[test]
+    fn a_finite_task_is_not_named() {
+        let (_, task) = assigned_to_support();
+        assert!(human_owned_epoch(&task).is_none());
     }
 
     #[test]

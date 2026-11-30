@@ -816,6 +816,67 @@ pub fn provenance(at: u64) -> AgentRevisionProvenance {
 /// Terminates the agent at `scope` in `agents`, expecting the lifecycle
 /// revision the agent holds now — what an operator's `terminate` does.
 ///
+/// Rewrites the stored root control task's epoch definition to human-owned
+/// (issue #238). This build refuses to create such a goal, so this is how a
+/// test holds the record an earlier build could write. It finds the epoch
+/// spec in the serialized record whatever shape the goal mode takes there.
+pub async fn make_epoch_definition_human_owned(fx: &Fixture) {
+    use rakka_persistence::DurableStateStore as _;
+
+    fn human_owned_epoch(value: &mut serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(definition) = map
+                    .get_mut("epoch")
+                    .and_then(|epoch| epoch.get_mut("definition"))
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    definition.insert(
+                        "ownership".to_string(),
+                        serde_json::to_value(rakka_agent::AgentTaskOwnership::Human)
+                            .expect("the ownership serializes"),
+                    );
+                    return true;
+                }
+                map.values_mut().any(human_owned_epoch)
+            }
+            serde_json::Value::Array(items) => items.iter_mut().any(human_owned_epoch),
+            _ => false,
+        }
+    }
+    let id = task_scope().persistence_id();
+    let record = fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the task record loads")
+        .expect("the task record exists");
+    let mut value = serde_json::to_value(&record.state).expect("the task state serializes");
+    assert!(
+        human_owned_epoch(&mut value["task"]["goal_mode"]),
+        "the root has an epoch spec to rewrite"
+    );
+    let rewritten = serde_json::from_value(value).expect("the rewritten record deserializes");
+    fx.tasks
+        .compare_and_set(&id, record.revision, rewritten)
+        .await
+        .expect("the rewritten record persists");
+    let stored = rakka_agent::load_agent_task_state(&fx.tasks, &task_scope(), &Default::default())
+        .await
+        .expect("the task state loads")
+        .and_then(|state| state.task().cloned())
+        .expect("the task exists");
+    let epoch = stored
+        .goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+        .expect("the epoch spec survives");
+    assert!(
+        !epoch.definition.is_agent_owned(),
+        "the stored epoch definition is human-owned"
+    );
+}
+
 /// A free function rather than only a [`Fixture`] method, so a scripted
 /// executor holding nothing but the store can terminate an agent from inside
 /// a dispatch.

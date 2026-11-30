@@ -177,7 +177,11 @@ pub struct AgentContinuousGoalSpec {
 /// can never carry resolved credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEpochSpec {
-    /// The typed task definition every epoch runs under.
+    /// The typed task definition every epoch runs under. It must be
+    /// agent-owned: an epoch is a child task and run, which only an
+    /// agent-owned definition has. Creation refuses a continuous goal whose
+    /// epoch definition is not, `task-epoch-not-agent-owned`, and a goal an
+    /// earlier build created that way admits no further epoch (issue #238).
     pub definition: AgentTaskDefinition,
     /// The agent every epoch is assigned to.
     pub assignee: AgentId,
