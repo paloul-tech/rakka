@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
 use rakka_persistence::DurableStateStore;
-use rakka_workflow::{SystemWorkflowClock, WorkflowClock, WorkflowState};
+use rakka_workflow::{OutboxEntry, SystemWorkflowClock, WorkflowClock, WorkflowState};
 
 use crate::runtime::{
     AgentGraphRuntime, AgentGraphRuntimeEffectOutcome, AgentGraphRuntimeTransition,
@@ -40,7 +40,8 @@ use crate::{
     AgentOutboxAcceptance, AgentOutboxResult, AgentRunId, AgentRunInbox, AgentRunState,
     AgentRunStatus, AgentRunTransition, AgentRunWaitReason, AgentSettledOutboxEntry,
     AgentStepRunner, AgentStepSuccess, AgentTimestampMillis, AgentWorkflow,
-    AgentWorkflowSnapshotRegistry, ArtifactRef, RUN_CANCELLED_REASON,
+    AgentWorkflowSnapshotRegistry, ArtifactRef, ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL,
+    RUN_CANCELLED_REASON,
 };
 
 /// What a run's cancel did ([`AgentRunCore::cancel`], issue #71 item 4).
@@ -832,15 +833,20 @@ where
     ///    started is cancelled with that attempt counted;
     /// 3. every other entry of the run's outbox that can still be cancelled
     ///    is settled the same way, under [`RUN_CANCELLED_REASON`] (issue
-    ///    #228): an effect the owner scheduled through
-    ///    [`Self::schedule_effect`], which no node lists;
+    ///    #228): one no node lists, such as an effect the owner scheduled
+    ///    through [`Self::schedule_effect`], and one a node that had already
+    ///    ended still lists. An entry whose effect is marked
+    ///    [`ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL`] stays due;
     /// 4. the cancelled graph and the run's `Cancelled` status are written in
     ///    one transition recorded as `Cancel`.
     ///
     /// Every other cancelling run, a run with no graph among them, settles its
-    /// whole outbox under [`RUN_CANCELLED_REASON`], then takes the runner's own
-    /// cancel, and its result lists no cancelled node. A run that is not
-    /// cancelling settles nothing: the runner refuses its cancel.
+    /// whole outbox under [`RUN_CANCELLED_REASON`], except the marked entries,
+    /// then takes the runner's own cancel, and its result lists no cancelled
+    /// node. A run that is not cancelling settles nothing: the runner refuses
+    /// its cancel. A cancel the runner refuses only at its write (a workflow
+    /// field or graph schema it does not accept) leaves what it settled
+    /// settled, and the run cancelling.
     ///
     /// The entries are settled before the write, so a crash between them
     /// leaves the run cancelling with nothing due, and a repeat finishes the
@@ -946,7 +952,7 @@ where
                 error: AgentInboxError::Workflow { error },
             })?
             .outbox_entries()
-            .filter(|entry| entry.is_cancellable())
+            .filter(|entry| entry.is_cancellable() && !outlives_run_cancel(entry))
             .map(|entry| AgentEffectId::new(entry.message_id().as_str()))
             .collect();
         if effect_ids.is_empty() {
@@ -1069,4 +1075,19 @@ where
             self.record_current_snapshot(phase);
         }
     }
+}
+
+/// Whether an outbox entry's effect opts out of its run's cancel, through
+/// [`ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL`] set to exactly `true` on its
+/// target. An entry whose payload is not a decodable effect does not.
+fn outlives_run_cancel(entry: &OutboxEntry) -> bool {
+    serde_json::from_slice::<AgentEffect>(entry.payload())
+        .ok()
+        .is_some_and(|effect| {
+            effect
+                .target
+                .attributes
+                .get(ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL)
+                .is_some_and(|value| value == "true")
+        })
 }

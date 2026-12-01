@@ -19,7 +19,7 @@ use rakka_agent_workflow::{
     AgentRunEngineError, AgentRunId, AgentRunRuntimeError, AgentRunState, AgentRunStatus,
     AgentSettledOutboxEntry, AgentStatePayload, AgentStep, AgentStepId, AgentStepKind,
     AgentTenantId, AgentTimestampMillis, AgentWorkflow, AgentWorkflowId, StateSchemaVersion,
-    WorkflowDefinitionVersion,
+    WorkflowDefinitionVersion, ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL,
 };
 use rakka_persistence::{
     DurableError, DurableState, DurableStateStore, InMemoryDurableStateStore, PersistenceId,
@@ -254,6 +254,42 @@ async fn a_cancelling_run_still_accepts_an_effect() {
     );
 }
 
+/// An effect whose target carries `ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL` =
+/// `true` is delivery that is not the run's work, such as an A2A push
+/// notification: the cancel leaves it due. Any other value is no opt-out.
+#[tokio::test]
+async fn an_effect_marked_to_outlive_the_cancel_stays_due() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-step-cancel-marked");
+    let mut core = running_step_run(&fixture, &run_id).await;
+    let marked = schedule_with_mark(&mut core, "effect-a-marked", "true").await;
+    let unmarked = schedule(&mut core, "effect-b-unmarked").await;
+    let other_value = schedule_with_mark(&mut core, "effect-c-other-value", "yes").await;
+    request_cancellation(&mut core).await;
+
+    let cancellation = core.cancel(ts(500)).await.expect("the run cancels");
+
+    assert_eq!(
+        settled_pairs(&cancellation.settled_entries),
+        vec![
+            (unmarked, AgentOutboxSettlement::Cancelled),
+            (other_value, AgentOutboxSettlement::Cancelled),
+        ]
+    );
+    assert_eq!(
+        outbox_entry(&mut core, &marked)
+            .expect("the entry exists")
+            .status(),
+        OutboxStatus::Pending,
+        "a marked entry stays due"
+    );
+    assert_eq!(
+        dispatch_pass(&mut core).await,
+        1,
+        "only the marked entry is sent"
+    );
+}
+
 // --- Fixtures ---
 
 /// A store whose `n`th compare-and-set from arming fails once, as a store
@@ -371,6 +407,22 @@ async fn running_step_run(fixture: &CoreFixture, run_id: &AgentRunId) -> TestCor
         .expect("the run starts");
     core.begin_step(ts(200)).await.expect("the step begins");
     core
+}
+
+/// Schedules `effect_id` with its target's
+/// `ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL` set to `value`.
+async fn schedule_with_mark(core: &mut TestCore, effect_id: &str, value: &str) -> AgentEffectId {
+    let mut effect = effect(effect_id);
+    effect.target.attributes.insert(
+        ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL.to_string(),
+        value.to_string(),
+    );
+    let acceptance = core
+        .schedule_effect(effect)
+        .await
+        .expect("the effect schedules");
+    assert!(acceptance.is_scheduled(), "{effect_id} is scheduled");
+    AgentEffectId::new(effect_id)
 }
 
 /// Schedules `effect_id` through the core, as a step run schedules its work.

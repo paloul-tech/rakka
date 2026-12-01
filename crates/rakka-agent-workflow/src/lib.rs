@@ -167,7 +167,8 @@ pub use effect_bridge::{
     AgentGraphEffectScheduleRequest, AgentGraphHumanCheckpointScheduleOutcome,
     AgentGraphHumanCheckpointScheduleRequest, AgentGraphTimerScheduleOutcome,
     AgentGraphTimerScheduleRequest, AgentOutboxSettlement, AgentSettledOutboxEntry,
-    ATTR_AGENT_EFFECT_SAFETY_CLASS, GRAPH_NODE_CANCELLED_REASON, RUN_CANCELLED_REASON,
+    ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL, ATTR_AGENT_EFFECT_SAFETY_CLASS,
+    GRAPH_NODE_CANCELLED_REASON, RUN_CANCELLED_REASON,
 };
 pub use facade::{
     validate_command, validate_command_metadata, validate_effect_metadata,

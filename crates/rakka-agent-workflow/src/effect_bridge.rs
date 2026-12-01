@@ -849,10 +849,23 @@ pub struct AgentSettledOutboxEntry {
 /// under.
 pub const GRAPH_NODE_CANCELLED_REASON: &str = "graph-node-cancelled";
 
-/// The reason a run's cancel settles an outbox entry under when no cancelled
-/// graph node lists it: every entry of a run with no graph, and a graph
-/// run's entries that no node lists (issue #228).
+/// The reason a run's cancel settles an outbox entry under when it is not a
+/// cancelled graph node's own: every entry of a run with no graph, and a
+/// graph run's other entries that can still be cancelled (issue #228).
 pub const RUN_CANCELLED_REASON: &str = "run-cancelled";
+
+/// Effect-target attribute that, set to `true`, keeps the effect's outbox
+/// entry due through its run's cancel (issue #228).
+///
+/// A run's cancel settles every entry of its outbox that can still be
+/// cancelled, because those are the run's work. Some delivery shares a run's
+/// outbox without being its work: an A2A push notification, which tells a
+/// client about a task's events and must still reach it after the task is
+/// cancelled. Its producer sets this attribute. Only the exact value `true`
+/// opts out; any other value, and an entry whose effect cannot be decoded,
+/// is settled. A cancelled graph node's own entries are settled whatever
+/// they carry.
+pub const ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL: &str = "agent_effect_outlives_run_cancel";
 
 /// Settles the outbox entries of `effect_ids` as cancelled, under the
 /// dispatcher fleet's rule, and returns the entries it wrote, in order.

@@ -78,3 +78,23 @@ A cancelled run must send nothing more.
 - The accessor's name and return type.
 - Whether the no-graph and graph branches share one settle helper (one rule, not two).
 - Test layout and the fault-injection mechanics (the store fault kit the workflow tests already use).
+
+## 8. As built
+
+- **The A2A non-goal in §2 was false, and the owner chose an opt-out (2026-12-01).** "The A2A handler's runs schedule no outbox effects" is wrong. Both A2A paths queue push notifications into the task's run outbox (`rakka-a2a/src/push.rs`, `schedule_effect_batch`). The clustered host (`A2ARunEntity`) cancels through the run core's `Cancel`. As first built, its `CancelTask` settled every push not yet delivered, and the push scheduler, already past those events, never offered them again. The whole-branch review found this, and the owner chose option 1 of three:
+  - **1, chosen:** an opt-out mark on the effect. `ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL` set to exactly `true` on the effect's target keeps its entry due through the run's cancel. `push_effect` sets it. Only the run's own settle (`settle_run_outbox`) reads it. A cancelled graph node's own entries are settled whatever they carry. An entry whose payload does not decode as an `AgentEffect` is settled.
+  - **2, not chosen:** skip every `Notification` effect.
+  - **3, not chosen:** keep settling them, and document it as breaking for `rakka-a2a`.
+- **What the opt-out costs.** A push queued by a build before this change carries no mark. If it is still undelivered when this build cancels its task, it is settled, once, during the upgrade. On an A2A run, the cancel now writes nothing to the outbox, so the race the review named with the push dispatcher's writes is gone there.
+- **§6 named the product doc #227 wrote, and the plan dropped it.** It is `docs/plans/compiled_execution_with_graph_schdlr/compiled-graph-operational-runbooks.md`, now updated.
+- **Doc corrections from the review:**
+  - rakka.host's `cancel_graph` settles nothing; its `NODE_RUN_TERMINAL` dispatcher guard fences the entries it leaves.
+  - "A refused `Cancel` settles nothing" holds only for a run that is not `Cancelling`. The runner can still refuse at its write after the settle.
+  - The rest-settle covers every entry that is not a cancelled node's own, not only the entries no node lists.
+- **Falsification counts:**
+  - With the no-graph settle removed, the two step-run tests fail (whole outbox, crash).
+  - With the `Cancelling` guard removed, only `a_refused_cancel_settles_nothing` fails.
+  - With the graph branch's rest-settle removed, only `a_graph_runs_cancel_settles_an_entry_no_node_lists` fails.
+  - With the `schedule_effect` refusal removed, only `a_cancelled_run_refuses_a_new_effect` fails.
+  - With the opt-out filter removed, `an_effect_marked_to_outlive_the_cancel_stays_due` and `rakka-a2a`'s `cancel_leaves_the_tasks_undelivered_push_notifications_due` fail.
+  - With the push mark removed, only the A2A test fails.

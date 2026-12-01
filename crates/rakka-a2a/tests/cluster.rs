@@ -22,8 +22,8 @@ use rakka_a2a::router::A2ARunRouter;
 use rakka_a2a::stores::{A2ARunStateStore, A2AWorkflowStateStore};
 use rakka_a2a::testing::{fixture_agent_card, fixture_workflow};
 use rakka_a2a::{RakkaA2AService, RakkaA2AServiceBuilder};
-use rakka_agent_workflow::substrate::WorkflowState;
-use rakka_agent_workflow::AgentRunState;
+use rakka_agent_workflow::substrate::{OutboxStatus, WorkflowState};
+use rakka_agent_workflow::{AgentRunId, AgentRunInbox, AgentRunState};
 use rakka_cluster::{ClusterNode, DiscoverySnapshot, MembershipConfig, NodeAddress, NodeId};
 use rakka_core::ActorSystem;
 use rakka_persistence::InMemoryDurableStateStore;
@@ -305,6 +305,88 @@ async fn task_accepted_on_one_node_reads_and_cancels_from_another() {
 
     node_a.terminate().await;
     node_b.terminate().await;
+}
+
+/// A task's push notifications share its run's outbox, but they are the
+/// adapter's delivery channel, not the run's work: cancelling the task must
+/// leave the ones not yet delivered due, or the client never receives them
+/// (issue #228).
+#[tokio::test]
+async fn cancel_leaves_the_tasks_undelivered_push_notifications_due() {
+    let stores = SharedStores::new();
+    let Some(mut node) = build_node("push-cancel", stores.clone()).await else {
+        return;
+    };
+    let members = member_nodes(&[&mut node]);
+    apply_membership(&mut [&mut node], members, 1);
+
+    let request: SendMessageRequest = serde_json::from_value(serde_json::json!({
+        "message": {
+            "messageId": "push-cancel-message",
+            "role": "ROLE_USER",
+            "parts": [{"text": "hello owner"}]
+        },
+        "configuration": {
+            "returnImmediately": true,
+            "taskPushNotificationConfig": {
+                "id": "cfg-1",
+                "url": "https://example.com/a2a-push"
+            }
+        },
+        "tenant": "tenant-a"
+    }))
+    .expect("send request");
+    let task = send(&node, request).await;
+    let before = push_entries(&stores, &task.id).await;
+    assert!(
+        !before.is_empty(),
+        "the send scheduled at least one push notification"
+    );
+    assert!(
+        before
+            .iter()
+            .all(|(_, status)| *status == OutboxStatus::Pending),
+        "{before:?}"
+    );
+
+    let canceled = node
+        .service
+        .handler()
+        .cancel_task(
+            &params("tenant-a"),
+            CancelTaskRequest {
+                id: task.id.clone(),
+                metadata: None,
+                tenant: Some("tenant-a".to_string()),
+            },
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(canceled.status.state, a2a::TaskState::Canceled);
+
+    let after = push_entries(&stores, &task.id).await;
+    for (id, status) in &before {
+        assert!(
+            after.contains(&(id.clone(), *status)),
+            "the push notification {id} queued before the cancel is still {status:?}: {after:?}"
+        );
+    }
+
+    node.terminate().await;
+}
+
+/// The push-notification entries in a task's run outbox, with their status.
+async fn push_entries(stores: &SharedStores, task_id: &str) -> Vec<(String, OutboxStatus)> {
+    let mut inbox = AgentRunInbox::new(AgentRunId::new(task_id), stores.workflow.clone());
+    inbox.recover().await.expect("the run's inbox recovers");
+    inbox
+        .inner()
+        .state()
+        .expect("the inbox is recovered")
+        .outbox_entries()
+        .filter(|entry| entry.message_id().as_str().starts_with("a2a-push:"))
+        .map(|entry| (entry.message_id().as_str().to_string(), entry.status()))
+        .collect()
 }
 
 #[tokio::test]
