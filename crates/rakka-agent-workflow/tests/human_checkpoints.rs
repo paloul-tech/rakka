@@ -6,18 +6,21 @@ use std::sync::Arc;
 use rakka_agent_workflow::{
     AgentCausationId, AgentCommandId, AgentCommandMetadata, AgentCorrelationId,
     AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffectId, AgentEffectKind,
-    AgentEffectTarget, AgentHumanApprovalRequest, AgentHumanCheckpointRuntime,
-    AgentHumanDecisionSubmission, AgentIdempotencyKey, AgentInboxDuplicateReason,
-    AgentRunActorSnapshot, AgentRunId, AgentRunInbox, AgentRunState, AgentRunStatus,
-    AgentRunTransitionKind, AgentStatePayload, AgentStep, AgentStepId, AgentStepKind,
-    AgentStepRunner, AgentTenantId, AgentTimestampMillis, AgentWorkflow, AgentWorkflowId,
-    AgentWorkflowSnapshotRegistry, HumanCheckpoint, HumanCheckpointId, HumanCheckpointStatus,
-    HumanDecisionOption, PrincipalRef, StateSchemaVersion, WorkflowDefinitionVersion,
-    METRIC_AGENT_HUMAN_WAIT_LATENCY_MS,
+    AgentEffectTarget, AgentHumanApprovalRequest, AgentHumanCheckpointError,
+    AgentHumanCheckpointRuntime, AgentHumanDecisionSubmission, AgentIdempotencyKey,
+    AgentInboxDuplicateReason, AgentRunActorSnapshot, AgentRunId, AgentRunInbox, AgentRunState,
+    AgentRunStatus, AgentRunTransitionKind, AgentStatePayload, AgentStep, AgentStepId,
+    AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis, AgentWorkflow,
+    AgentWorkflowId, AgentWorkflowSnapshotRegistry, ArtifactKind, ArtifactRef, HumanCheckpoint,
+    HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, PrincipalRef, RedactionStatus,
+    StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_HUMAN_WAIT_LATENCY_MS,
 };
 use rakka_core::InMemoryMetricsRecorder;
-use rakka_persistence::InMemoryDurableStateStore;
-use rakka_workflow::{ManualWorkflowClock, OutboxStatus, WorkflowState, WorkflowTimestamp};
+use rakka_persistence::{DurableStateStore, InMemoryDurableStateStore};
+use rakka_workflow::{
+    InboxEntry, ManualWorkflowClock, OutboxStatus, WorkflowMessageId, WorkflowState,
+    WorkflowTimestamp,
+};
 
 type RunStore = InMemoryDurableStateStore<AgentRunState>;
 type WorkflowStore = InMemoryDurableStateStore<WorkflowState>;
@@ -252,6 +255,290 @@ async fn human_checkpoint_snapshot_reports_waiting_runs() {
         snapshot.sampled_runs()[0].pending_checkpoint_id(),
         Some("checkpoint-snapshot")
     );
+}
+
+#[tokio::test]
+async fn decision_not_offered_records_nothing_and_corrected_resend_applies() {
+    let mut f = opened(
+        RunStore::new(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    let error = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "maybe",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect_err("maybe is not offered");
+    assert_eq!(error.code(), "invalid-human-decision");
+    assert!(f.inbox_entry("decision-1").await.is_none());
+
+    let applied = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("corrected resend applies");
+    assert!(applied.inbox_acceptance.is_accepted());
+    assert!(applied.transition.is_some());
+}
+
+#[tokio::test]
+async fn missing_required_comment_records_nothing_and_resend_with_comment_applies() {
+    let mut commented = checkpoint("checkpoint-comment", 500);
+    commented.available_decisions[1].requires_comment = true;
+    let mut f = opened(RunStore::new(), WorkflowStore::new(), commented).await;
+    let error = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-comment",
+            "reject",
+            HumanCheckpointStatus::Rejected,
+        ))
+        .await
+        .expect_err("reject requires a comment");
+    assert_eq!(error.code(), "invalid-human-decision");
+    assert!(f.inbox_entry("decision-1").await.is_none());
+
+    let applied = f
+        .runtime
+        .submit_decision(
+            f.submission(
+                "decision-1",
+                "checkpoint-comment",
+                "reject",
+                HumanCheckpointStatus::Rejected,
+            )
+            .payload_ref(comment_artifact()),
+        )
+        .await
+        .expect("resend with a comment applies");
+    assert!(applied.inbox_acceptance.is_accepted());
+    assert!(applied.transition.is_some());
+}
+
+#[tokio::test]
+async fn decision_for_resolved_checkpoint_records_nothing() {
+    let mut f = opened(
+        RunStore::new(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("first decision applies");
+    let error = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-2",
+            "checkpoint-approval",
+            "reject",
+            HumanCheckpointStatus::Rejected,
+        ))
+        .await
+        .expect_err("the checkpoint is already resolved");
+    assert_eq!(error.code(), "invalid-human-decision");
+    assert!(f.inbox_entry("decision-2").await.is_none());
+}
+
+#[tokio::test]
+async fn decision_for_run_not_waiting_records_nothing() {
+    let mut f = opened(
+        RunStore::new(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    let mut runner =
+        AgentStepRunner::new(f.workflow.clone(), f.run_id.clone(), f.run_store.clone());
+    runner.recover().await.expect("runner should recover");
+    runner
+        .request_cancellation("operator-cancel", None, ts(600))
+        .await
+        .expect("run should move to cancelling");
+
+    let error = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect_err("the run no longer waits for a human");
+    assert!(matches!(error, AgentHumanCheckpointError::RunEngine { .. }));
+    assert!(f.inbox_entry("decision-1").await.is_none());
+}
+
+#[tokio::test]
+async fn decision_for_run_without_state_records_nothing() {
+    let f_workflow = workflow();
+    let run_id = AgentRunId::new("run-without-state");
+    let workflow_store = WorkflowStore::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(700));
+    let mut runtime = runtime(
+        f_workflow.clone(),
+        run_id.clone(),
+        RunStore::new(),
+        workflow_store.clone(),
+        clock.clone(),
+        Arc::new(InMemoryMetricsRecorder::new()),
+    );
+    let error = runtime
+        .submit_decision(decision_submission(
+            &f_workflow,
+            &run_id,
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+            700,
+        ))
+        .await
+        .expect_err("the run has no state");
+    assert_eq!(error.code(), "missing-run-state");
+    assert!(inbox_entry(&workflow_store, &clock, &run_id, "decision-1")
+        .await
+        .is_none());
+}
+
+/// A run with one open checkpoint, over the given stores.
+struct Fixture<R, W>
+where
+    R: DurableStateStore<AgentRunState>,
+    W: DurableStateStore<WorkflowState>,
+{
+    workflow: AgentWorkflow,
+    run_id: AgentRunId,
+    run_store: R,
+    workflow_store: W,
+    clock: ManualWorkflowClock,
+    runtime: AgentHumanCheckpointRuntime<R, W, ManualWorkflowClock>,
+}
+
+impl<R, W> Fixture<R, W>
+where
+    R: DurableStateStore<AgentRunState>,
+    W: DurableStateStore<WorkflowState>,
+{
+    fn submission(
+        &self,
+        command_id: &str,
+        checkpoint_id: &str,
+        decision: &str,
+        resolved_status: HumanCheckpointStatus,
+    ) -> AgentHumanDecisionSubmission {
+        decision_submission(
+            &self.workflow,
+            &self.run_id,
+            command_id,
+            checkpoint_id,
+            decision,
+            resolved_status,
+            700,
+        )
+    }
+
+    async fn inbox_entry(&self, command_id: &str) -> Option<InboxEntry> {
+        inbox_entry(&self.workflow_store, &self.clock, &self.run_id, command_id).await
+    }
+}
+
+/// Starts a run, opens `checkpoint` on it at 100, and moves the clock to 700.
+async fn opened<R, W>(run_store: R, workflow_store: W, checkpoint: HumanCheckpoint) -> Fixture<R, W>
+where
+    R: DurableStateStore<AgentRunState>,
+    W: DurableStateStore<WorkflowState>,
+{
+    let workflow = workflow();
+    let run_id = AgentRunId::new("run-human-fixture");
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(100));
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let mut runner = AgentStepRunner::new(workflow.clone(), run_id.clone(), run_store.clone());
+    runner.recover().await.expect("runner should recover");
+    runner
+        .start(accepted_run_state(&workflow, &run_id))
+        .await
+        .expect("run should start");
+    runner
+        .begin_step(ts(110))
+        .await
+        .expect("run should begin running");
+    let mut runtime = AgentHumanCheckpointRuntime::with_clock_and_metrics(
+        workflow.clone(),
+        run_id.clone(),
+        run_store.clone(),
+        workflow_store.clone(),
+        clock.clone(),
+        metrics.clone(),
+    );
+    let effect_id = format!("effect-{}", checkpoint.checkpoint_id.as_str());
+    runtime
+        .open_checkpoint(approval_request(&checkpoint, &effect_id))
+        .await
+        .expect("checkpoint should open");
+    clock.set(WorkflowTimestamp::from_millis(700));
+    Fixture {
+        workflow,
+        run_id,
+        run_store,
+        workflow_store,
+        clock,
+        runtime,
+    }
+}
+
+async fn inbox_entry<W>(
+    workflow_store: &W,
+    clock: &ManualWorkflowClock,
+    run_id: &AgentRunId,
+    command_id: &str,
+) -> Option<InboxEntry>
+where
+    W: DurableStateStore<WorkflowState>,
+{
+    let mut inbox =
+        AgentRunInbox::with_clock(run_id.clone(), workflow_store.clone(), clock.clone());
+    inbox
+        .recover()
+        .await
+        .expect("inbox should recover")
+        .inbox_entry(&WorkflowMessageId::new(command_id))
+        .cloned()
+}
+
+fn comment_artifact() -> ArtifactRef {
+    ArtifactRef {
+        artifact_id: "comment-1".to_string(),
+        kind: ArtifactKind::Other,
+        uri: "memory://human-checkpoints/comment-1".to_string(),
+        checksum: None,
+        content_type: Some("text/plain".to_string()),
+        byte_len: Some(9),
+        retention_class: None,
+        encryption: None,
+        redaction: RedactionStatus::Unredacted,
+        created_at: ts(650),
+        metadata: BTreeMap::new(),
+    }
 }
 
 async fn start_running_run(workflow: &AgentWorkflow, store: &RunStore, run_id: &AgentRunId) {

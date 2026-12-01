@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
 use rakka_persistence::DurableStateStore;
-use rakka_workflow::{SystemWorkflowClock, WorkflowClock, WorkflowState};
+use rakka_workflow::{
+    DeduplicationKey, InboxEntry, SystemWorkflowClock, WorkflowClock, WorkflowMessageId,
+    WorkflowState,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -527,13 +530,51 @@ where
 
     /// Accepts a human decision through the durable inbox and resumes the run
     /// when the decision is newly accepted.
+    ///
+    /// A decision whose command id and deduplication key the run's inbox has
+    /// not seen is checked before it is accepted: the run exists, the
+    /// checkpoint is in it, the checkpoint is open or escalated, the decision
+    /// is one it offers, a comment is present when that option requires one,
+    /// and the runner would resolve it (the run waits for a human on this
+    /// checkpoint, and the write passes the runner's workflow and graph-schema
+    /// checks). A refused decision therefore records nothing, and a corrected
+    /// resend under the same command id is accepted as new.
     pub async fn submit_decision(
         &mut self,
         submission: AgentHumanDecisionSubmission,
     ) -> AgentHumanCheckpointResult<AgentHumanDecisionResult> {
         let command = human_decision_command(&submission)?;
+        let now = current_agent_timestamp(&self.clock);
+        let mut runner = self.runner();
+        runner.recover().await?;
         let mut inbox = self.inbox();
         inbox.recover().await?;
+
+        if existing_decision_entry(&inbox, &command)?.is_none() {
+            let state = runner.state()?.cloned().ok_or_else(|| {
+                AgentHumanCheckpointError::MissingRunState {
+                    run_id: self.run_id.clone(),
+                }
+            })?;
+            let checkpoint = state
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.checkpoint_id == submission.checkpoint_id)
+                .cloned()
+                .ok_or_else(|| AgentHumanCheckpointError::CheckpointNotFound {
+                    checkpoint_id: submission.checkpoint_id.clone(),
+                })?;
+            validate_decision_for_checkpoint(&submission, &checkpoint)?;
+            runner.check_human_checkpoint_resolution(
+                &submission.checkpoint_id,
+                submission.resolved_status,
+                submission.metadata.principal.clone(),
+                now,
+            )?;
+        }
+
+        // An entry found above, or one a concurrent submission accepted since,
+        // answers as a duplicate here without a write.
         let inbox_acceptance = inbox.accept_command(command).await?;
         if inbox_acceptance.is_duplicate() {
             self.record_metric("decision", "duplicate", "inbox");
@@ -543,23 +584,6 @@ where
                 checkpoint: None,
             });
         }
-
-        let now = current_agent_timestamp(&self.clock);
-        let mut runner = self.runner();
-        let state = runner.recover().await?.cloned().ok_or_else(|| {
-            AgentHumanCheckpointError::MissingRunState {
-                run_id: self.run_id.clone(),
-            }
-        })?;
-        let checkpoint = state
-            .checkpoints
-            .iter()
-            .find(|checkpoint| checkpoint.checkpoint_id == submission.checkpoint_id)
-            .cloned()
-            .ok_or_else(|| AgentHumanCheckpointError::CheckpointNotFound {
-                checkpoint_id: submission.checkpoint_id.clone(),
-            })?;
-        validate_decision_for_checkpoint(&submission, &checkpoint)?;
 
         let transition = runner
             .resolve_human_checkpoint(
@@ -723,6 +747,29 @@ where
                 .map_err(|error| rakka_http::HttpError::service(error.to_string()))
         }
     })
+}
+
+/// The inbox entry that already holds this command id, or else this
+/// deduplication key, in the order the inbox itself checks them. A read only.
+fn existing_decision_entry<Store, Clock>(
+    inbox: &AgentRunInbox<Store, Clock>,
+    command: &AgentCommand,
+) -> AgentHumanCheckpointResult<Option<InboxEntry>>
+where
+    Store: DurableStateStore<WorkflowState>,
+    Clock: WorkflowClock,
+{
+    let state = inbox.inner().state().map_err(AgentInboxError::from)?;
+    if let Some(entry) = state.inbox_entry(&WorkflowMessageId::new(
+        command.metadata.command_id.as_str(),
+    )) {
+        return Ok(Some(entry.clone()));
+    }
+    Ok(state
+        .inbox_entry_by_deduplication_key(&DeduplicationKey::new(
+            command.metadata.deduplication_key.as_str(),
+        ))
+        .cloned())
 }
 
 fn current_agent_timestamp(clock: &impl WorkflowClock) -> AgentTimestampMillis {
