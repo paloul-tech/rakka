@@ -1515,6 +1515,30 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - A graph run an owner ends through its own `update_graph_state` write, as rakka.host's `cancel_graph` does. That write settles only what the owner settles, and rakka.host's settles nothing; the run core cannot step into it (the issue #71 item 4 entry's contract).
   - A cancel's reason (`run-cancelled`, `graph-node-cancelled`) reaches only the telemetry event the settle drops; no entry records it.
 
+- Issue #71, item 5 ("a transition that writes `AgentGraphNodeState.input_ref`"): **a node's inputs are recorded through a scheduler transition.** This is additive, except for one new error variant on an enum that is not `#[non_exhaustive]`. **No durable field, status, schema version or decision kind is added, and no record changes shape.**
+
+  **What was wrong.** `AgentGraphNodeState.input_refs`, a node's input artifact refs keyed by input port, had no writer but the node state's own builder, `input_ref`, and nothing upstream read it. rakka.host filled it itself. When it opened a human checkpoint, its `record_input_ref` put the request's `payload_ref` on the node's `in` port through that builder, in the same write. Its events and run views read the field back.
+
+  **What changes.**
+  - **`AgentGraphScheduler::record_node_inputs(plan, state, node, {port → ref}, now)`** records refs on the node's declared input ports. It checks every port before it writes anything.
+    - **It refuses,** under the new `AgentGraphSchedulerError::InvalidNodeInputs`, code `invalid-graph-node-inputs`:
+      - a port the plan node does not declare as an input, an output port among them;
+      - a node that has already ended (`Completed`, `Skipped`, `Failed`, `Cancelled` or `Terminal`).
+    - **It answers as before** for a terminal graph (`terminal-graph`), an unknown node (`unknown-graph-node`) and a node missing from the state (`missing-graph-node-state`).
+    - **It allows** any other status, `Pending` included, and any node kind.
+  - **What it writes.** A given port's ref is recorded. A port already holding a different ref is replaced, and ports not given are kept. The node's `updated_at` and the graph's `scheduler_revision` move, and the node is listed as changed. It changes no status, attempt, effect generation, readiness or wait reason. Recording the refs a node already holds, or an empty map, changes nothing and lists no node, so a replayed write is the same.
+  - **Persisting it.** `AgentGraphRuntime::record_node_inputs` persists it through the runner, as `start_node` does. `AgentRunCore::record_graph_node_inputs` wraps that under the operation phase `record-graph-node-inputs`. The actor gains no command.
+
+  **Source-breaking.** `AgentGraphSchedulerError` is not `#[non_exhaustive]`, so a `match` that names every variant needs an arm for `InvalidNodeInputs`.
+
+  **What a host meets.** rakka.host's `record_input_ref` becomes one call to `record_node_inputs` on the same in-memory state, before `open_node_human_checkpoint`, still in one persist. The checks it now meets hold for the host's writes:
+  - its compiler gives every step node an `in` input port (`rakka-host-catalog`'s `plan.rs`, `INPUT_PORT`), so the port it writes is declared;
+  - it opens a checkpoint on a node that has not ended.
+
+  The host matches on no scheduler error variant, so the new variant breaks nothing for it.
+
+  **Mixed builds and rollback.** `input_refs` has been part of the graph state since it was introduced (v0.2.0 carries it), so every build reads it and keeps it through its writes. A rollback loses no recorded ref. An earlier build simply has no transition to write one.
+
 Run the default compatibility matrix:
 
 ```sh
