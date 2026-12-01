@@ -24,10 +24,11 @@ use std::fmt::{self, Display, Formatter};
 use crate::{
     validate_compiled_execution_plan, AgentCompiledEdgeId, AgentCompiledEdgeMergeBehavior,
     AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentCompiledNodeKind, AgentCompiledPlanEdge,
-    AgentCompiledPlanNode, AgentCompiledPortId, AgentGraphLoopInstanceState, AgentGraphNodeState,
-    AgentGraphNodeStatus, AgentGraphRunState, AgentGraphStateSchemaVersion,
-    AgentGraphTerminalStatus, AgentGraphWaitReason, AgentTimestampMillis, ArtifactRef,
-    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION, INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    AgentCompiledPlanNode, AgentCompiledPortDirection, AgentCompiledPortId,
+    AgentGraphLoopInstanceState, AgentGraphNodeState, AgentGraphNodeStatus, AgentGraphRunState,
+    AgentGraphStateSchemaVersion, AgentGraphTerminalStatus, AgentGraphWaitReason,
+    AgentTimestampMillis, ArtifactRef, CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 
 /// Result type for graph scheduler operations.
@@ -93,6 +94,14 @@ pub enum AgentGraphSchedulerError {
         /// Node id.
         node_id: AgentCompiledNodeId,
     },
+    /// A graph node's inputs were refused: a port it does not declare as an
+    /// input, or a node that has already ended (issue #71 item 5).
+    InvalidNodeInputs {
+        /// Node id.
+        node_id: AgentCompiledNodeId,
+        /// Bounded diagnostic reason.
+        reason: String,
+    },
     /// Durable graph state was written by a newer schema than this binary supports.
     UnsupportedSchemaVersion {
         /// Schema version found on the durable graph state.
@@ -116,6 +125,7 @@ impl AgentGraphSchedulerError {
             Self::InvalidIteratorTransition { .. } => "invalid-iterator-transition",
             Self::TerminalGraph { .. } => "terminal-graph",
             Self::EmptyCauseCode { .. } => "empty-reconciliation-cause",
+            Self::InvalidNodeInputs { .. } => "invalid-graph-node-inputs",
             Self::UnsupportedSchemaVersion { .. } => "graph-state-schema-unsupported",
         }
     }
@@ -167,6 +177,9 @@ impl Display for AgentGraphSchedulerError {
             }
             Self::EmptyCauseCode { node_id } => {
                 write!(f, "node `{node_id}` cannot be parked without a cause code")
+            }
+            Self::InvalidNodeInputs { node_id, reason } => {
+                write!(f, "node `{node_id}` cannot record these inputs: {reason}")
             }
             Self::UnsupportedSchemaVersion { found, supported } => write!(
                 f,
@@ -316,6 +329,83 @@ impl AgentGraphScheduler {
                 node_state.error_code = None;
             },
         )?;
+        Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]))
+    }
+
+    /// Records artifact refs on a node's declared input ports
+    /// (`AgentGraphNodeState::input_refs`, issue #71 item 5).
+    ///
+    /// Each given port's ref is recorded; a port already holding a different
+    /// ref is replaced, and ports not given are kept. It changes nothing about
+    /// what the graph schedules next: no status, attempt, effect generation,
+    /// readiness or wait reason. Recording the refs a node already holds, or
+    /// an empty map, changes nothing and lists no changed node, so a replayed
+    /// write is the same.
+    ///
+    /// # Errors
+    ///
+    /// A terminal graph (`terminal-graph`), a state that does not match the
+    /// plan, a node the plan does not hold (`unknown-graph-node`) or the state
+    /// does not hold (`missing-graph-node-state`), and, under
+    /// [`AgentGraphSchedulerError::InvalidNodeInputs`]
+    /// (`invalid-graph-node-inputs`), a node that has already ended
+    /// (`Completed`, `Skipped`, `Failed`, `Cancelled` or `Terminal`) or a port
+    /// the plan node does not declare as an input. Every port is checked
+    /// before anything is written.
+    pub fn record_node_inputs(
+        &self,
+        plan: &AgentCompiledExecutionPlan,
+        mut state: AgentGraphRunState,
+        node_id: impl Into<AgentCompiledNodeId>,
+        input_refs: BTreeMap<AgentCompiledPortId, ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentGraphSchedulerResult<AgentGraphSchedulerTransition> {
+        ensure_not_terminal(&state)?;
+        let node_id = node_id.into();
+        validate_plan_state(plan, &state)?;
+        let node = ensure_known_node(plan, &node_id)?;
+        let node_state = state.node_states.get(&node_id).ok_or_else(|| {
+            AgentGraphSchedulerError::MissingNodeState {
+                node_id: node_id.clone(),
+            }
+        })?;
+        if matches!(
+            node_state.status,
+            AgentGraphNodeStatus::Completed
+                | AgentGraphNodeStatus::Skipped
+                | AgentGraphNodeStatus::Failed
+                | AgentGraphNodeStatus::Cancelled
+                | AgentGraphNodeStatus::Terminal
+        ) {
+            return Err(AgentGraphSchedulerError::InvalidNodeInputs {
+                node_id,
+                reason: "the node has already ended".to_string(),
+            });
+        }
+        for port_id in input_refs.keys() {
+            let declared = node.input_ports.iter().any(|port| {
+                port.port_id == *port_id && port.direction == AgentCompiledPortDirection::Input
+            });
+            if !declared {
+                return Err(AgentGraphSchedulerError::InvalidNodeInputs {
+                    node_id,
+                    reason: format!(
+                        "port `{port_id}` is not one of the node's declared input ports"
+                    ),
+                });
+            }
+        }
+        let unchanged = input_refs.iter().all(|(port_id, artifact_ref)| {
+            node_state.input_refs.get(port_id) == Some(artifact_ref)
+        });
+        if unchanged {
+            return Ok(AgentGraphSchedulerTransition::new(state, Vec::new()));
+        }
+        if let Some(node_state) = state.node_states.get_mut(&node_id) {
+            node_state.input_refs.extend(input_refs);
+            node_state.updated_at = now;
+        }
+        state.scheduler_revision += 1;
         Ok(AgentGraphSchedulerTransition::new(state, vec![node_id]))
     }
 

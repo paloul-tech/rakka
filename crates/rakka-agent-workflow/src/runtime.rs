@@ -273,6 +273,34 @@ impl AgentGraphRuntime {
         persist_graph_transition(runner, transition, now).await
     }
 
+    /// Records a node's input refs and persists the run state (issue #71
+    /// item 5), through
+    /// [`AgentGraphScheduler::record_node_inputs`]. It persists even when the
+    /// transition changed nothing, as the other node operations do.
+    ///
+    /// # Errors
+    ///
+    /// The plan not matching the runner's workflow, a run with no graph
+    /// state, the scheduler refusing the inputs, or the run write failing.
+    pub async fn record_node_inputs<RunStore>(
+        &self,
+        runner: &mut AgentStepRunner<RunStore>,
+        plan: &AgentCompiledExecutionPlan,
+        node_id: impl Into<AgentCompiledNodeId>,
+        input_refs: BTreeMap<AgentCompiledPortId, ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunRuntimeResult<AgentGraphRuntimeTransition>
+    where
+        RunStore: DurableStateStore<AgentRunState>,
+    {
+        validate_graph_plan_matches_runner(runner, plan)?;
+        let graph = current_graph_state(runner)?;
+        let transition = self
+            .scheduler
+            .record_node_inputs(plan, graph, node_id, input_refs, now)?;
+        persist_graph_transition(runner, transition, now).await
+    }
+
     /// Completes one running graph node and persists the run state.
     ///
     /// Completing a terminal node ends the graph `Completed` and cancels its
