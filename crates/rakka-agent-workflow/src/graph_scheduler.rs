@@ -95,7 +95,8 @@ pub enum AgentGraphSchedulerError {
         node_id: AgentCompiledNodeId,
     },
     /// A graph node's inputs were refused: a port it does not declare as an
-    /// input, or a node that has already ended (issue #71 item 5).
+    /// input, a node that has already ended, or a different or new ref on a
+    /// waiting node, whose inputs are locked (issue #71 item 5).
     InvalidNodeInputs {
         /// Node id.
         node_id: AgentCompiledNodeId,
@@ -336,9 +337,12 @@ impl AgentGraphScheduler {
     /// (`AgentGraphNodeState::input_refs`, issue #71 item 5).
     ///
     /// Each given port's ref is recorded; a port already holding a different
-    /// ref is replaced, and ports not given are kept. It changes nothing about
-    /// what the graph schedules next: no status, attempt, effect generation,
-    /// readiness or wait reason. Recording the refs a node already holds, or
+    /// ref is replaced, and ports not given are kept, until the node waits. A
+    /// `Waiting` node's inputs are locked, because what it waits on (a
+    /// person's decision, an effect, a timer) was given them: a different or
+    /// a new ref is refused. It changes nothing about what the graph schedules
+    /// next: no status, attempt, effect generation, readiness or wait reason.
+    /// On a node that has not ended, recording the refs it already holds, or
     /// an empty map, changes nothing and lists no changed node, so a replayed
     /// write is the same.
     ///
@@ -349,9 +353,9 @@ impl AgentGraphScheduler {
     /// does not hold (`missing-graph-node-state`), and, under
     /// [`AgentGraphSchedulerError::InvalidNodeInputs`]
     /// (`invalid-graph-node-inputs`), a node that has already ended
-    /// (`Completed`, `Skipped`, `Failed`, `Cancelled` or `Terminal`) or a port
-    /// the plan node does not declare as an input. Every port is checked
-    /// before anything is written.
+    /// (`Completed`, `Skipped`, `Failed`, `Cancelled` or `Terminal`), a port
+    /// the plan node does not declare as an input, or a different or new ref
+    /// on a `Waiting` node. Every port is checked before anything is written.
     pub fn record_node_inputs(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -400,6 +404,12 @@ impl AgentGraphScheduler {
         });
         if unchanged {
             return Ok(AgentGraphSchedulerTransition::new(state, Vec::new()));
+        }
+        if node_state.status == AgentGraphNodeStatus::Waiting {
+            return Err(AgentGraphSchedulerError::InvalidNodeInputs {
+                node_id,
+                reason: "the node is waiting, so its inputs are locked".to_string(),
+            });
         }
         if let Some(node_state) = state.node_states.get_mut(&node_id) {
             node_state.input_refs.extend(input_refs);

@@ -12,8 +12,8 @@ use rakka_agent_workflow::{
     AgentCompiledPlanFingerprint, AgentCompiledPlanId, AgentCompiledPlanNode,
     AgentCompiledPlanPort, AgentCompiledPortDirection, AgentCompiledPortId, AgentGraphNodeState,
     AgentGraphNodeStatus, AgentGraphRunState, AgentGraphScheduler, AgentGraphSchedulerError,
-    AgentTimestampMillis, AgentWorkflowId, ArtifactKind, ArtifactRef, RedactionStatus,
-    WorkflowDefinitionVersion, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
+    AgentGraphWaitReason, AgentTimestampMillis, AgentWorkflowId, ArtifactKind, ArtifactRef,
+    RedactionStatus, WorkflowDefinitionVersion, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
 };
 
 #[test]
@@ -165,6 +165,63 @@ fn an_ended_node_is_refused() {
         ),
         "{error:?}"
     );
+}
+
+/// A waiting node's inputs are locked: what it is waiting on (a person's
+/// decision, an effect, a timer) was given those inputs, so a different or
+/// a new ref is refused. The identical replay still records nothing and is
+/// accepted.
+#[test]
+fn a_waiting_node_keeps_its_inputs() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = inputs_plan();
+    let state = running_transform(&scheduler, &plan);
+    let state = scheduler
+        .record_node_inputs(
+            &plan,
+            state,
+            "transform",
+            inputs(&[("payload", "a")]),
+            ts(200),
+        )
+        .expect("the inputs record while running")
+        .state;
+    let waiting = scheduler
+        .wait_node(
+            &plan,
+            state,
+            "transform",
+            AgentGraphWaitReason::Human,
+            ts(210),
+        )
+        .expect("transform waits on a person")
+        .state;
+
+    for refused in [inputs(&[("payload", "b")]), inputs(&[("context", "c")])] {
+        let error = scheduler
+            .record_node_inputs(&plan, waiting.clone(), "transform", refused, ts(220))
+            .expect_err("a waiting node's inputs are locked");
+        assert!(
+            matches!(
+                &error,
+                AgentGraphSchedulerError::InvalidNodeInputs { reason, .. }
+                    if reason == "the node is waiting, so its inputs are locked"
+            ),
+            "{error:?}"
+        );
+    }
+
+    let replay = scheduler
+        .record_node_inputs(
+            &plan,
+            waiting.clone(),
+            "transform",
+            inputs(&[("payload", "a")]),
+            ts(230),
+        )
+        .expect("the identical replay is accepted");
+    assert!(replay.changed_node_ids.is_empty());
+    assert_eq!(replay.state, waiting);
 }
 
 #[test]

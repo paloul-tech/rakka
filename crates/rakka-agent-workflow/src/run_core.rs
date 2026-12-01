@@ -527,8 +527,9 @@ where
     /// # Errors
     ///
     /// The refresh's recovery failing, or the graph runtime refusing the
-    /// transition: a port the node does not declare as an input, or a node
-    /// that has already ended (`invalid-graph-node-inputs`).
+    /// transition: a port the node does not declare as an input, a node that
+    /// has already ended, or a different or new ref on a waiting node
+    /// (`invalid-graph-node-inputs`).
     pub async fn record_graph_node_inputs(
         &mut self,
         plan: &AgentCompiledExecutionPlan,

@@ -85,3 +85,17 @@ That value is the host's own projection of the predecessor's output, which it wr
 - The exact `reason` strings.
 - How the transition moves `scheduler_revision`, matching the scheduler's other node writes.
 - Test layout.
+
+## 8. As built
+
+- **Inputs lock once a node is `Waiting` (owner, 2026-12-01).** The whole-branch review pointed out that "latest wins" let a different ref replace a node's input after a human checkpoint opened on it. rakka.host's decision path reads that port as the gated input (`entity/checkpoint.rs`, `gated_input`), so the swap would change what a person approves. The owner chose option B of three: (A) keep latest wins, (B) lock once `Waiting`, (C) lock only while waiting on a person.
+  - A `Waiting` node refuses a different or new ref under `invalid-graph-node-inputs`, with the reason "the node is waiting, so its inputs are locked".
+  - The identical replay, and an empty map, are still accepted as no-ops.
+  - **My reading, recorded as a ruling.** The lock follows the status, so a node resumed from a park to `Running` accepts refs again. Remembering that a node has waited would need a new durable field.
+  - rakka.host records its input while the node is `Running`, just before opening the checkpoint, so the lock never refuses it.
+- **§4's idempotence holds only on a node that has not ended.** A replay of the same refs on an ended node, or on a terminal graph, is refused like any write there. The docs now say so.
+- **Falsification counts.** With each check removed, only its own tests fail:
+  - the ended-node check: `an_ended_node_is_refused`;
+  - the port check: `an_undeclared_or_output_port_is_refused` and the core test's refusal;
+  - the idempotence early return: `recording_the_same_inputs_again_changes_nothing`;
+  - the waiting lock: `a_waiting_node_keeps_its_inputs`.
