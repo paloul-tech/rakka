@@ -649,7 +649,8 @@ pub enum AgentRunActorCommand {
         reply_to: ReplyTo<AgentRunRuntimeResult<AgentRunTransition>>,
     },
     /// Mark a cancelling run cancelled: a run with a graph is cancelled
-    /// whole, its nodes and their outbox entries with it
+    /// whole, its nodes with it, and the run's outbox entries are settled,
+    /// except those marked to outlive the cancel
     /// ([`AgentRunCore::cancel`](crate::AgentRunCore::cancel)).
     Cancel {
         /// Transition timestamp.
@@ -665,7 +666,9 @@ pub enum AgentRunActorCommand {
         /// Reply channel for the persisted transition.
         reply_to: ReplyTo<AgentRunRuntimeResult<AgentRunTransition>>,
     },
-    /// Schedule a first-class effect through the durable outbox facade.
+    /// Schedule a first-class effect through the durable outbox facade. A
+    /// cancelled run refuses
+    /// ([`AgentRunCore::schedule_effect`](crate::AgentRunCore::schedule_effect)).
     ScheduleEffect {
         /// Effect envelope to durably schedule.
         effect: AgentEffect,

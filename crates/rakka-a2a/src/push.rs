@@ -27,6 +27,7 @@ use rakka_agent_workflow::{
     AgentDurabilityMetadata, AgentEffect, AgentEffectId, AgentEffectKind, AgentEffectMetadata,
     AgentEffectSchedule, AgentEffectTarget, AgentFacadeError, AgentIdempotencyKey, AgentInboxError,
     AgentOutboxError, AgentRunId, AgentRunInbox, AgentTelemetryContext, AgentTimestampMillis,
+    ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL,
 };
 use rakka_persistence::{DurableError, DurableStateStore, PersistenceId, Revision};
 use serde::{Deserialize, Serialize};
@@ -820,6 +821,13 @@ pub(crate) fn push_effect(
     attributes.insert(
         PUSH_ATTR_REDACTION.to_string(),
         event.redaction.as_label().to_string(),
+    );
+    // A push notification shares the task's run outbox but is this adapter's
+    // delivery channel, not the run's work: the run's cancel leaves it due,
+    // so a client still receives the events before the cancel (issue #228).
+    attributes.insert(
+        ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL.to_string(),
+        "true".to_string(),
     );
 
     let target = AgentEffectTarget {

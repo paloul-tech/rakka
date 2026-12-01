@@ -259,6 +259,53 @@ async fn revision_conflict_marks_inbox_stale_until_recover() {
     ));
 }
 
+/// `outbox_entries` lists every entry in message-id order, finished or not,
+/// which is what a caller needs to find every entry of a workflow it may
+/// still cancel (issue #228).
+#[tokio::test]
+async fn outbox_entries_lists_every_entry_in_message_id_order() {
+    let store = InMemoryDurableStateStore::<WorkflowState>::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(500));
+    let mut workflow =
+        DurableInbox::with_clock(WorkflowId::new("workflow-outbox-entries"), store, clock);
+    workflow.recover().await.unwrap();
+    for message_id in ["m-b", "m-a"] {
+        workflow
+            .schedule_outbox(OutboxCommand::new(
+                message_id,
+                OutboxTarget::application("email"),
+                "rakka.test.SendEmail",
+                b"send".to_vec(),
+            ))
+            .await
+            .expect("outbox command should be scheduled");
+    }
+    let finished = OutboxMessageId::new("m-a");
+    workflow
+        .mark_outbox_dispatching(&finished)
+        .await
+        .expect("the attempt starts");
+    workflow
+        .record_outbox_success(&finished)
+        .await
+        .expect("the attempt succeeds");
+
+    let listed: Vec<(OutboxMessageId, OutboxStatus)> = workflow
+        .state()
+        .expect("the workflow is recovered")
+        .outbox_entries()
+        .map(|entry| (entry.message_id().clone(), entry.status()))
+        .collect();
+
+    assert_eq!(
+        listed,
+        vec![
+            (OutboxMessageId::new("m-a"), OutboxStatus::Dispatched),
+            (OutboxMessageId::new("m-b"), OutboxStatus::Pending),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn durable_outbox_recovers_due_entry_and_dispatches_success() {
     let store = InMemoryDurableStateStore::<WorkflowState>::new();

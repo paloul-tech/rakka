@@ -205,7 +205,15 @@ What settles them (issue #71 item 4). The run core and the effect bridge
 settle a graph's leftover nodes' outbox entries before the transition that
 cancels them is persisted, on these paths:
 
-- `AgentRunCore::cancel`, or the actor's `Cancel`, on a cancelling graph run;
+- `AgentRunCore::cancel`, or the actor's `Cancel`, on a cancelling graph run.
+  Since issue #228 it then settles every other entry of the run's outbox that
+  can still be cancelled, under `RUN_CANCELLED_REASON`, and a cancelling run
+  with no graph settles its whole outbox the same way. The one exception is
+  an entry whose effect is marked `ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL` =
+  `true`, which stays due: an A2A push notification, which still reaches the
+  client after its task is cancelled. A `Cancelled` run refuses
+  `schedule_effect` with `invalid-run-state`, so nothing scheduled after the
+  cancel is sent;
 - the core's `complete_graph_node`, when a terminal node ends the graph;
 - the core's `start_graph_iteration`, when an iterator reaches its bound and
   fails the graph (issue #229);
@@ -243,8 +251,16 @@ Actions:
   only where nothing else dispatches the run's entries, or after leaving
   out any entry under a live attempt: a `Dispatching` entry it cancels is
   rewritten by an outcome recorded later.
-- One case is not settled by Rakka: a cancelled run with no graph (its
-  `schedule_effect` entries).
+- A run with no graph that a build before issue #228 cancelled kept its
+  `schedule_effect` entries due, and so did a graph run whose entries no node
+  listed. Settle them the same way, with the ids of the run's outbox entries
+  that are still cancellable (`WorkflowState::outbox_entries`), leaving out
+  any whose effect is marked `ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL`.
+- A due entry on a run cancelled by this build is either marked to outlive
+  the cancel, so it is meant to be sent, or was written by a write the owner
+  composed outside the core: through `parts_mut`, or the graph run's own
+  `update_graph_state` cancel, as rakka.host's `cancel_graph` is. Settle it
+  as above.
 
 ## Runbook: Failed Graph Effects
 

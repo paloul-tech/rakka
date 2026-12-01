@@ -18,11 +18,12 @@ use rakka_agent_workflow::{
     AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentCompiledNodeKind,
     AgentCompiledNodeTarget, AgentCompiledPlanEdge, AgentCompiledPlanFingerprint,
     AgentCompiledPlanId, AgentCompiledPlanNode, AgentCompiledPlanPort, AgentCompiledPortDirection,
-    AgentCorrelationId, AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffectId,
-    AgentEffectTarget, AgentGraphEffectBridge, AgentGraphEffectFailureDisposition,
-    AgentGraphEffectScheduleRequest, AgentGraphHumanCheckpointScheduleRequest,
-    AgentGraphNodeStatus, AgentGraphReconciliationDecision, AgentGraphRunState,
-    AgentGraphScheduler, AgentGraphSchedulerTransition, AgentGraphTerminalStatus,
+    AgentCorrelationId, AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffect, AgentEffectId,
+    AgentEffectKind, AgentEffectMetadata, AgentEffectSchedule, AgentEffectTarget,
+    AgentGraphEffectBridge, AgentGraphEffectFailureDisposition, AgentGraphEffectScheduleRequest,
+    AgentGraphHumanCheckpointScheduleRequest, AgentGraphNodeStatus,
+    AgentGraphReconciliationDecision, AgentGraphRunState, AgentGraphScheduler,
+    AgentGraphSchedulerTransition, AgentGraphTerminalStatus, AgentIdempotencyKey,
     AgentOutboxSettlement, AgentRunActor, AgentRunActorCommand, AgentRunCore, AgentRunEngineError,
     AgentRunId, AgentRunInbox, AgentRunRuntimeError, AgentRunState, AgentRunStatus,
     AgentRunTransitionKind, AgentSettledOutboxEntry, AgentStatePayload, AgentStep, AgentStepId,
@@ -526,6 +527,40 @@ async fn cancel_settles_a_checkpoints_approval_request() {
     assert_eq!(entry(inbox, &approval_id).status(), OutboxStatus::Cancelled);
 }
 
+/// An entry in the run's outbox that no node lists, here one the owner
+/// scheduled through the core directly, is settled by the cancel too, after
+/// the cancelled nodes' entries (issue #228).
+#[tokio::test]
+async fn a_graph_runs_cancel_settles_an_entry_no_node_lists() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-core-cancel-unlisted");
+    let (mut core, effect_id) = core_with_effect_scheduled(&fixture, &run_id).await;
+    let acceptance = core
+        .schedule_effect(unlisted_effect("effect-unlisted"))
+        .await
+        .expect("the owner's own effect schedules");
+    assert!(acceptance.is_scheduled());
+    let unlisted = AgentEffectId::new("effect-unlisted");
+    request_cancellation(&mut core).await;
+
+    let cancellation = core.cancel(ts(500)).await.expect("the run cancels");
+
+    assert_eq!(
+        cancellation.cancelled_node_ids,
+        vec![node("effect"), node("terminal")]
+    );
+    assert_eq!(
+        settled_pairs(&cancellation.settled_entries),
+        vec![
+            (effect_id.clone(), AgentOutboxSettlement::Cancelled),
+            (unlisted.clone(), AgentOutboxSettlement::Cancelled),
+        ]
+    );
+    let inbox = core.parts_mut().inbox;
+    assert_eq!(entry(inbox, &effect_id).status(), OutboxStatus::Cancelled);
+    assert_eq!(entry(inbox, &unlisted).status(), OutboxStatus::Cancelled);
+}
+
 /// The entries are settled before the run's write: a crash between them
 /// leaves the entries settled and the run still cancelling, and a repeat
 /// finishes the run and settles nothing more.
@@ -995,6 +1030,35 @@ async fn schedule(
         .await
         .expect("the effect schedules");
     (scheduled.effect.effect_id, scheduled.transition.state)
+}
+
+/// A tool call the owner schedules itself, outside any graph node.
+fn unlisted_effect(effect_id: &str) -> AgentEffect {
+    let durability = AgentDurabilityMetadata::new(
+        AgentDeduplicationKey::new(format!("dedupe-{effect_id}")),
+        AgentCausationId::new(format!("cause-{effect_id}")),
+        AgentCorrelationId::new(format!("correlation-{effect_id}")),
+    );
+    let metadata = AgentEffectMetadata::new(
+        AgentEffectId::new(effect_id),
+        durability,
+        AgentIdempotencyKey::new(format!("idempotency-{effect_id}")),
+        ts(165),
+    )
+    .expect("effect metadata is valid");
+    AgentEffectSchedule::new(
+        AgentEffectKind::ToolCall,
+        AgentEffectTarget {
+            target_type: "tool".to_string(),
+            name: "owner-tool".to_string(),
+            address: None,
+            attributes: BTreeMap::new(),
+        },
+        metadata,
+    )
+    .expect("the schedule is valid")
+    .into_effect()
+    .expect("the effect is valid")
 }
 
 fn message_id(effect_id: &AgentEffectId) -> OutboxMessageId {

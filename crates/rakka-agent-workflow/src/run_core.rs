@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
 use rakka_persistence::DurableStateStore;
-use rakka_workflow::{SystemWorkflowClock, WorkflowClock, WorkflowState};
+use rakka_workflow::{OutboxEntry, SystemWorkflowClock, WorkflowClock, WorkflowState};
 
 use crate::runtime::{
     AgentGraphRuntime, AgentGraphRuntimeEffectOutcome, AgentGraphRuntimeTransition,
@@ -40,7 +40,8 @@ use crate::{
     AgentOutboxAcceptance, AgentOutboxResult, AgentRunId, AgentRunInbox, AgentRunState,
     AgentRunStatus, AgentRunTransition, AgentRunWaitReason, AgentSettledOutboxEntry,
     AgentStepRunner, AgentStepSuccess, AgentTimestampMillis, AgentWorkflow,
-    AgentWorkflowSnapshotRegistry, ArtifactRef,
+    AgentWorkflowSnapshotRegistry, ArtifactRef, ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL,
+    RUN_CANCELLED_REASON,
 };
 
 /// What a run's cancel did ([`AgentRunCore::cancel`], issue #71 item 4).
@@ -53,8 +54,9 @@ pub struct AgentRunCancellation {
     /// The graph nodes this cancel cancelled, sorted by node id. Empty for a
     /// run with no graph, or one whose graph had already ended.
     pub cancelled_node_ids: Vec<AgentCompiledNodeId>,
-    /// The outbox entries of those nodes this call settled, in node order.
-    /// A repeat after a crash lists only what it wrote itself.
+    /// Every outbox entry this call settled: the cancelled nodes' entries
+    /// first, in node order, then the run's other entries, in outbox order
+    /// (issue #228). A repeat after a crash lists only what it wrote itself.
     pub settled_entries: Vec<AgentSettledOutboxEntry>,
 }
 
@@ -829,13 +831,28 @@ where
     ///    ([`AgentGraphEffectBridge::settle_cancelled_nodes`](crate::AgentGraphEffectBridge::settle_cancelled_nodes)):
     ///    a pending or retrying entry is cancelled, and one whose attempt
     ///    started is cancelled with that attempt counted;
-    /// 3. the cancelled graph and the run's `Cancelled` status are written in
+    /// 3. every other entry of the run's outbox that can still be cancelled
+    ///    is settled the same way, under [`RUN_CANCELLED_REASON`] (issue
+    ///    #228): one no node lists, such as an effect the owner scheduled
+    ///    through [`Self::schedule_effect`], and one a node that had already
+    ///    ended still lists. An entry whose effect is marked
+    ///    [`ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL`] stays due;
+    /// 4. the cancelled graph and the run's `Cancelled` status are written in
     ///    one transition recorded as `Cancel`.
+    ///
+    /// Every other cancelling run, a run with no graph among them, settles its
+    /// whole outbox under [`RUN_CANCELLED_REASON`], except the marked entries,
+    /// then takes the runner's own cancel, and its result lists no cancelled
+    /// node. A run that is not cancelling settles nothing: the runner refuses
+    /// its cancel. A cancel the runner refuses only at its write (a workflow
+    /// field or graph schema it does not accept) leaves what it settled
+    /// settled, and the run cancelling.
     ///
     /// The entries are settled before the write, so a crash between them
     /// leaves the run cancelling with nothing due, and a repeat finishes the
-    /// run and settles nothing more. Every other run takes the runner's own
-    /// cancel, and its result lists nothing cancelled or settled.
+    /// run and settles nothing more. So a cancelled run sends nothing: an
+    /// owner that needs a clean-up effect sent dispatches it before the
+    /// cancel.
     ///
     /// An entry mid-dispatch is cancelled whatever holds it, which is safe
     /// under the core's single-writer contract: the owner is the run's only
@@ -873,22 +890,32 @@ where
             .and_then(|state| state.graph_state.clone())
             .filter(|graph| graph.terminal_status.is_none());
         let Some(graph) = unended_graph else {
+            let cancelling = self
+                .runner
+                .state()?
+                .is_some_and(|state| state.status == AgentRunStatus::Cancelling);
+            let settled_entries = if cancelling {
+                self.settle_run_outbox().await?
+            } else {
+                Vec::new()
+            };
             let transition = self.runner.cancel(now).await?;
             return Ok(AgentRunCancellation {
                 transition,
                 cancelled_node_ids: Vec::new(),
-                settled_entries: Vec::new(),
+                settled_entries,
             });
         };
         let cancelled = self
             .graph_runtime
             .scheduler()
             .cancel_graph_state(graph, now)?;
-        let settled_entries = self
+        let mut settled_entries = self
             .graph_runtime
             .effect_bridge()
             .settle_cancelled_nodes(&mut self.inbox, &cancelled)
             .await?;
+        settled_entries.extend(self.settle_run_outbox().await?);
         let cancelled_node_ids = cancelled
             .changed_node_ids
             .iter()
@@ -910,6 +937,30 @@ where
             cancelled_node_ids,
             settled_entries,
         })
+    }
+
+    /// Settles every entry of the run's outbox that can still be cancelled,
+    /// under [`RUN_CANCELLED_REASON`] and
+    /// [`settle_cancelled_outbox_entries`](crate::settle_cancelled_outbox_entries)'s
+    /// rule, in outbox order, and answers what it wrote (issue #228).
+    async fn settle_run_outbox(&mut self) -> AgentRunRuntimeResult<Vec<AgentSettledOutboxEntry>> {
+        let effect_ids: Vec<AgentEffectId> = self
+            .inbox
+            .inner()
+            .state()
+            .map_err(|error| AgentRunRuntimeError::Inbox {
+                error: AgentInboxError::Workflow { error },
+            })?
+            .outbox_entries()
+            .filter(|entry| entry.is_cancellable() && !outlives_run_cancel(entry))
+            .map(|entry| AgentEffectId::new(entry.message_id().as_str()))
+            .collect();
+        if effect_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::settle_cancelled_outbox_entries(&mut self.inbox, &effect_ids, RUN_CANCELLED_REASON)
+            .await
+            .map_err(|error| AgentRunRuntimeError::Inbox { error })
     }
 
     /// Moves a failed run into compensation. Recorded under
@@ -938,20 +989,39 @@ where
     /// Schedules a first-class effect through the durable outbox. Recorded
     /// under `schedule-effect`.
     ///
+    /// A `Cancelled` run refuses, before writing, so nothing scheduled after
+    /// its cancel is sent (issue #228). A `Cancelling` run still accepts, and
+    /// its cancel then settles the entry, so an owner dispatches a clean-up
+    /// effect before the cancel.
+    ///
     /// # Errors
     ///
-    /// The refresh's recovery failing, or the outbox refusing the effect.
+    /// The refresh's recovery failing, a `Cancelled` run
+    /// ([`AgentRunEngineError::InvalidRunState`](crate::AgentRunEngineError::InvalidRunState),
+    /// `invalid-run-state`), or the outbox refusing the effect.
     pub async fn schedule_effect(
         &mut self,
         effect: AgentEffect,
     ) -> AgentRunRuntimeResult<AgentOutboxAcceptance> {
         Box::pin(async move {
             self.refresh_if_stale().await?;
-            let result = self
-                .inbox
-                .schedule_effect(effect)
-                .await
-                .map_err(AgentRunRuntimeError::from);
+            let cancelled = self
+                .runner
+                .state()?
+                .is_some_and(|state| state.status == AgentRunStatus::Cancelled);
+            let result = if cancelled {
+                Err(AgentRunRuntimeError::RunEngine {
+                    error: crate::AgentRunEngineError::InvalidRunState {
+                        run_id: self.runner.run_id().clone(),
+                        reason: "a cancelled run schedules no effects",
+                    },
+                })
+            } else {
+                self.inbox
+                    .schedule_effect(effect)
+                    .await
+                    .map_err(AgentRunRuntimeError::from)
+            };
             self.record_operation_result("schedule-effect", &result);
             result
         })
@@ -1005,4 +1075,19 @@ where
             self.record_current_snapshot(phase);
         }
     }
+}
+
+/// Whether an outbox entry's effect opts out of its run's cancel, through
+/// [`ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL`] set to exactly `true` on its
+/// target. An entry whose payload is not a decodable effect does not.
+fn outlives_run_cancel(entry: &OutboxEntry) -> bool {
+    serde_json::from_slice::<AgentEffect>(entry.payload())
+        .ok()
+        .is_some_and(|effect| {
+            effect
+                .target
+                .attributes
+                .get(ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL)
+                .is_some_and(|value| value == "true")
+        })
 }
