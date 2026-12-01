@@ -53,3 +53,16 @@ The fix matters for the *next* graph-state bump: a deployment that rolls back to
 ## 7. Left to the builder
 
 Test layout (one new test file or additions to `step_runner.rs`), the seeding helper, and the doc wording.
+
+## 8. As built
+
+- **§4 "Callers" was wrong on two of them.** They act on a refusal as on any runner error, and both re-attempt rather than loop:
+  - `AgentTimerScanner::scan_due` stops its pass at the first timer that fails to fire (`fire_timer(..).await?`). A run-level timer wait on a run stamped newer fails every pass and holds back the due timers after it in the batch.
+  - `AgentHumanCheckpointRuntime::submit_decision` accepts the decision into the inbox before it resolves the checkpoint. A refused decision stays accepted, and the same decision sent again is answered as a duplicate. A revision conflict between the two writes leaves it the same way today.
+
+  Neither caller is changed. Both are older behaviours that #233 gives one more refusal to reach. Both are recorded in the compatibility entry, and are left as follow-up candidates for the owner.
+- **§5's overwrite proof is two tests,** `update_graph_state_never_overwrites_a_newer_stored_graph` and `cancel_with_graph_state_never_overwrites_a_newer_stored_graph`. A single test stopped at its first half, so the second half was never seen failing.
+- **Falsification counts.**
+  - Without the `persist_transition` checks, 15 of the 19 tests then present failed: the 13 non-graph `*_is_gated` tests, the overwrite test and the stale-runner test.
+  - Without the `start` check, only `start_refuses_a_newer_graph_state` failed.
+  - Without only the stored-state check (after the split), exactly the two overwrite tests failed, 2 of 20.
