@@ -881,6 +881,122 @@ async fn resend_after_another_decision_won_is_a_plain_duplicate() {
     );
 }
 
+#[tokio::test]
+async fn caller_decision_status_attribute_cannot_change_a_redriven_decision() {
+    let run_store = FailingCasStore::<AgentRunState>::new();
+    let mut f = opened(
+        run_store.clone(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    let approve = f
+        .submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        )
+        .attribute("decision_status", "rejected");
+    run_store.arm(0, 1);
+    f.runtime
+        .submit_decision(approve.clone())
+        .await
+        .expect_err("the resolve loses its write");
+
+    let resent = f
+        .runtime
+        .submit_decision(approve)
+        .await
+        .expect("the resend re-drives");
+    assert_eq!(
+        resent.checkpoint.expect("resolved checkpoint").status,
+        HumanCheckpointStatus::Approved
+    );
+}
+
+#[tokio::test]
+async fn overtaken_stranded_decision_is_not_redriven_onto_a_reopened_checkpoint() {
+    let run_store = FailingCasStore::<AgentRunState>::new();
+    let mut f = opened(
+        run_store.clone(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-c", 500),
+    )
+    .await;
+    let approve = f.submission(
+        "decision-1",
+        "checkpoint-c",
+        "approve",
+        HumanCheckpointStatus::Approved,
+    );
+    run_store.arm(0, 1);
+    f.runtime
+        .submit_decision(approve.clone())
+        .await
+        .expect_err("the resolve loses its write");
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-2",
+            "checkpoint-c",
+            "reject",
+            HumanCheckpointStatus::Rejected,
+        ))
+        .await
+        .expect("another decision applies");
+
+    compact_and_reopen(&mut f, "checkpoint-c").await;
+    let resent = f
+        .runtime
+        .submit_decision(approve)
+        .await
+        .expect("a plain duplicate");
+    assert!(resent.inbox_acceptance.is_duplicate());
+    assert!(resent.transition.is_none());
+    assert_eq!(
+        resent.checkpoint.expect("the reopened checkpoint").status,
+        HumanCheckpointStatus::Open
+    );
+    assert_eq!(f.run().await.status, AgentRunStatus::WaitingForHuman);
+    assert_eq!(
+        f.inbox_entry("decision-1")
+            .await
+            .expect("entry should exist")
+            .status(),
+        InboxStatus::Completed
+    );
+}
+
+/// Compacts every finished checkpoint out of the stored run, then opens
+/// `checkpoint_id` again.
+async fn compact_and_reopen<R, W>(f: &mut Fixture<R, W>, checkpoint_id: &str)
+where
+    R: DurableStateStore<AgentRunState>,
+    W: DurableStateStore<WorkflowState>,
+{
+    let persistence_id = agent_run_persistence_id(&f.run_id);
+    let record = f
+        .run_store
+        .load(&persistence_id)
+        .await
+        .expect("run should load")
+        .expect("run should exist");
+    let compacted = compact_agent_run_state(
+        record.state,
+        AgentRetentionPolicy::new().max_terminal_checkpoints(0),
+        ts(800),
+    );
+    assert!(compacted.run_state.checkpoints.is_empty());
+    f.run_store
+        .compare_and_set(&persistence_id, record.revision, compacted.run_state)
+        .await
+        .expect("compacted run should persist");
+    f.runtime
+        .open_checkpoint(reopen_request(&checkpoint(checkpoint_id, 900)))
+        .await
+        .expect("the compacted checkpoint id opens again");
+}
+
 /// Store for tests: delegates to an in-memory store, and can fail upcoming
 /// compare-and-sets without touching it.
 #[derive(Clone)]

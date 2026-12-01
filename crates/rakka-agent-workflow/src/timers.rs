@@ -812,7 +812,9 @@ where
     /// duplicate and only marks the timer. After a reload, a listed timer the
     /// fresh record no longer holds pending is skipped. Several scanners may
     /// therefore share one store with no coordination: a timer two of them
-    /// fire is absorbed by the inbox's deduplication and the run-status check.
+    /// fire is absorbed by the inbox's deduplication and the run-status check,
+    /// and a resume that loses to a write that already moved the run out of
+    /// its timer wait counts as delivered with no transition, not a failure.
     ///
     /// # Errors
     ///
@@ -974,7 +976,27 @@ where
         inbox.recover().await?;
         let inbox_acceptance = inbox.accept_command(command).await?;
         let transition = if waiting {
-            Some(runner.resume(now).await?)
+            match runner.resume(now).await {
+                Ok(transition) => Some(transition),
+                Err(error) => {
+                    // The run was read before the inbox write. If another
+                    // writer (another scanner) has moved it on since, the
+                    // resume lost to that write, and the timer is delivered
+                    // with nothing to resume.
+                    runner.recover().await?;
+                    match runner.state()? {
+                        Some(state) if state.status == AgentRunStatus::WaitingForTimer => {
+                            return Err(error.into());
+                        }
+                        Some(_) => None,
+                        None => {
+                            return Err(AgentTimerError::MissingRunState {
+                                run_id: entry.run_id.clone(),
+                            })
+                        }
+                    }
+                }
+            }
         } else {
             None
         };

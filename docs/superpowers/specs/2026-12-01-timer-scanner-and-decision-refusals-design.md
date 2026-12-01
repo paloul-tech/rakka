@@ -1,6 +1,6 @@
 # One failing timer, one refused decision (issue #241)
 
-**Status:** the owner chose scanner option A, "report it and keep going", on 2026-12-01. My other proposals were made in the same exchange, with no objection: reload the store each pass, skip other workflows' timers, and both decision fixes. They are marked as my calls below. After the builder check, the owner also chose "mark applied decisions done" for a checkpoint id reused after compaction (§9). This design awaits approval. **Branch:** `timer-and-decision-refusals`, off `main` at `84b9f45c`.
+**Status:** the owner chose scanner option A, "report it and keep going", on 2026-12-01. My other proposals were made in the same exchange, with no objection: reload the store each pass, skip other workflows' timers, and both decision fixes. They are marked as my calls below. After the builder check, the owner also chose "mark applied decisions done" for a checkpoint id reused after compaction (§9). The owner approved this design on 2026-12-01, and it was built the same day (§10). **Branch:** `timer-and-decision-refusals`, off `main` at `84b9f45c`.
 
 ## 1. Intent
 
@@ -101,7 +101,7 @@ Two runtime callers of `AgentStepRunner` in `rakka-agent-workflow` turn one refu
      - one another decision beat;
      - a run that has moved on;
      - a stored decision with no resolvable status attribute.
-5. **Mark it done.** After a resolve succeeds, whether a new decision or a re-drive, the decision's inbox entry is moved to `InboxStatus::Completed` (`DurableInbox::transition_inbox`). That status already exists, so nothing changes shape.
+5. **Mark it done.** After a resolve succeeds, whether a new decision or a re-drive, every decision entry for that checkpoint still `Pending` is moved to `InboxStatus::Completed` (`DurableInbox::transition_inbox`): the applied one, and any accepted earlier but overtaken by another decision (a final-review fix, §10). That status already exists, so nothing changes shape.
    - **A lost compare-and-set** on that write is retried once on a freshly recovered inbox. Another command accepted into the same run's inbox in between is the usual cause.
    - **If the write still fails,** the call reports the applied decision anyway: the run has resumed, and an error would tell the caller otherwise. The entry then stays `Pending`, which is the residual in §9.
    - **An entry an older build accepted** may hold a decision the checkpoint does not offer. Its re-drive is refused with `invalid-human-decision` on every resend, so the caller sees the refusal instead of a silent duplicate. A fresh command id still works.
@@ -167,9 +167,10 @@ Raised by the builder check.
 - **Not chosen:**
   - **B. Compare the entry's `accepted_at` against the checkpoint's `created_at`.** The checkpoint's time comes from the caller's clock and the acceptance time from the runtime's, so skew could block a real re-drive or allow a stale one.
   - **C. Declare the reuse unsupported** and document it, with no code.
-- **Residual.** Two kinds of entry stay `Pending` though their decision was applied:
-  - entries applied by an older build, which never marks one;
-  - an entry whose mark failed after its resolve, through a crash or two lost compare-and-sets.
+- **Residual.** Three kinds of entry stay `Pending` though their checkpoint was resolved:
+  - entries accepted by an older build, which never marks one;
+  - an entry whose settle failed after its resolve, through a crash or two lost compare-and-sets;
+  - an entry whose checkpoint was resolved without going through `submit_decision`, for example by `AgentStepRunner::resolve_human_checkpoint` directly.
 
   For these, a wrong re-drive still needs both a checkpoint id reused after compaction and a resend under the old key. The compatibility entry says so.
 - **A visible side effect.** `AgentRunActorSnapshot::recoverable_command_count` counts `Pending`, `Processing` and `Failed` inbox entries, so it stops counting decisions once they are applied. Its intent is work still to do, so the count becomes more accurate.
@@ -194,3 +195,14 @@ Two decision tests passed before the re-drive existed. They guard conditions the
 **Tests.**
 - `tests/timers.rs`: 12, up from 3.
 - `tests/human_checkpoints.rs`: 18, up from 3.
+
+**Final review (fresh reviewer on the whole branch).** It found two Important issues; two of its Minors were re-graded Important. All four were fixed in one pass, each with a test that failed first and a falsification:
+- **I1. An overtaken stranded decision stayed `Pending`.** Reviewer A's decision was accepted, then its resolve lost a write; reviewer B's decision then applied. A's entry was never touched again. After compaction reopened the checkpoint id, a late resend of A's key re-drove A's old decision onto the new checkpoint. Now every pending decision entry for a checkpoint is settled when a decision resolves it. Test: `overtaken_stranded_decision_is_not_redriven_onto_a_reopened_checkpoint`. Falsified by settling only the newest entry.
+- **I2. A caller attribute named `decision_status` overrode the status a re-drive applies.** `human_decision_command` now writes the reserved attribute after the caller's. Test: `caller_decision_status_attribute_cannot_change_a_redriven_decision`. Falsified by restoring the order.
+- **M4, re-graded Important: a lost resume was reported as a failure.** `deliver` resumes against the run it read before the inbox write. A second scanner firing the same timer made the loser's resume lose its compare-and-set, and that loss was reported `failed`. This contradicted §4's "a failure only for a real one". On a resume error the run is now read again: one no longer waiting for a timer counts as delivered with no transition. Test: `timer_whose_run_another_writer_resumed_is_not_a_failure`. Falsified by restoring the `?`.
+- **M1, re-graded Important: a false compatibility claim.** The compatibility entry said an earlier build "ignores" `Completed`. In fact `WorkflowState::compact` removes `Completed` inbox entries when retention is configured, so decision entries become compactable. A resend after removal is now refused instead of answered as a duplicate. The entry now says so.
+- **Tests now:**
+  - `tests/timers.rs`: 13;
+  - `tests/human_checkpoints.rs`: 20.
+- **The reviewer's other minors are deferred,** listed in the PR.
+

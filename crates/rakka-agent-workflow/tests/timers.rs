@@ -619,6 +619,109 @@ async fn timer_marked_by_another_writer_is_not_a_failure() {
     assert_eq!(timer_store.revision().await, before.next());
 }
 
+#[tokio::test]
+async fn timer_whose_run_another_writer_resumed_is_not_a_failure() {
+    let workflow = workflow();
+    let run_store = ResumingRunStore::new();
+    let workflow_store = WorkflowStore::new();
+    let timer_store = TimerStoreBackend::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(900));
+    let run_id = AgentRunId::new("run-a");
+    put_run_in_timer_wait(&workflow, &run_store, &run_id).await;
+    schedule(
+        &timer_store,
+        timer(&workflow, &run_id, &AgentTimerId::new("timer-a"), 400),
+    )
+    .await;
+    let mut scanner = AgentTimerScanner::with_clock(
+        workflow.clone(),
+        AgentTimerStore::new(timer_store.clone()),
+        workflow_store,
+        run_store.clone(),
+        clock,
+        AgentTimerScannerSettings::new(8),
+    );
+
+    // Another scanner resumes the run between this scanner's read and its resume.
+    run_store.resume_before_next_cas(workflow.clone(), run_id.clone());
+    let scan = scanner.scan_due().await.expect("pass should complete");
+    assert!(scan.failed.is_empty());
+    assert_eq!(scan.fired.len(), 1);
+    assert!(scan.fired[0].transition.is_none());
+    assert_eq!(
+        timer_status(&timer_store, "timer-a").await,
+        AgentTimerStatus::Fired
+    );
+    assert_eq!(
+        recover_run(&workflow, &run_store, &run_id).await.status,
+        AgentRunStatus::Running
+    );
+}
+
+/// Run store for tests: delegates to an in-memory store, and can let another
+/// runner resume a run just before the next compare-and-set.
+#[derive(Clone)]
+struct ResumingRunStore {
+    inner: RunStore,
+    resume: Arc<Mutex<Option<(AgentWorkflow, AgentRunId)>>>,
+}
+
+impl ResumingRunStore {
+    fn new() -> Self {
+        Self {
+            inner: RunStore::new(),
+            resume: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn resume_before_next_cas(&self, workflow: AgentWorkflow, run_id: AgentRunId) {
+        *self.resume.lock().expect("lock") = Some((workflow, run_id));
+    }
+}
+
+impl DurableStateStore<AgentRunState> for ResumingRunStore {
+    fn backend_name(&self) -> &'static str {
+        "resuming-run-store"
+    }
+
+    fn load<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+    ) -> StoreFuture<'a, Option<StateRecord<AgentRunState>>> {
+        self.inner.load(persistence_id)
+    }
+
+    fn compare_and_set<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+        expected_revision: Revision,
+        state: AgentRunState,
+    ) -> StoreFuture<'a, StateRecord<AgentRunState>> {
+        Box::pin(async move {
+            let resume = self.resume.lock().expect("lock").take();
+            if let Some((workflow, run_id)) = resume {
+                let mut other = AgentStepRunner::new(workflow, run_id, self.inner.clone());
+                other.recover().await.expect("other runner should recover");
+                other
+                    .resume(ts(800))
+                    .await
+                    .expect("other runner should resume");
+            }
+            self.inner
+                .compare_and_set(persistence_id, expected_revision, state)
+                .await
+        })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+        expected_revision: Revision,
+    ) -> StoreFuture<'a, Revision> {
+        self.inner.delete(persistence_id, expected_revision)
+    }
+}
+
 async fn put_two_waiting_timers(
     workflow: &AgentWorkflow,
     run_store: &RunStore,
@@ -824,7 +927,10 @@ where
         .status
 }
 
-async fn put_run_in_timer_wait(workflow: &AgentWorkflow, store: &RunStore, run_id: &AgentRunId) {
+async fn put_run_in_timer_wait<S>(workflow: &AgentWorkflow, store: &S, run_id: &AgentRunId)
+where
+    S: DurableStateStore<AgentRunState>,
+{
     let mut runner = AgentStepRunner::new(workflow.clone(), run_id.clone(), store.clone());
     runner.recover().await.expect("runner should recover");
     runner
@@ -845,11 +951,10 @@ async fn put_run_in_timer_wait(workflow: &AgentWorkflow, store: &RunStore, run_i
         .expect("run should wait for timer");
 }
 
-async fn recover_run(
-    workflow: &AgentWorkflow,
-    store: &RunStore,
-    run_id: &AgentRunId,
-) -> AgentRunState {
+async fn recover_run<S>(workflow: &AgentWorkflow, store: &S, run_id: &AgentRunId) -> AgentRunState
+where
+    S: DurableStateStore<AgentRunState>,
+{
     let mut runner = AgentStepRunner::new(workflow.clone(), run_id.clone(), store.clone());
     runner.recover().await.expect("runner should recover");
     runner

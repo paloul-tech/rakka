@@ -361,14 +361,16 @@ pub fn human_decision_command(
             decision: submission.decision.clone(),
         },
         submission.metadata.clone(),
-    )?
-    .attribute(
-        DECISION_STATUS_ATTRIBUTE,
-        submission.resolved_status.as_label(),
     )?;
     for (key, value) in &submission.attributes {
         command = command.attribute(key.clone(), value.clone())?;
     }
+    // Written after the caller's attributes, so a caller attribute of the
+    // same name cannot change the status a re-drive applies.
+    command = command.attribute(
+        DECISION_STATUS_ATTRIBUTE,
+        submission.resolved_status.as_label(),
+    )?;
     if let Some(payload_ref) = &submission.payload_ref {
         command = command.payload_ref(payload_ref.clone());
     }
@@ -535,8 +537,9 @@ where
         })
     }
 
-    /// Accepts a human decision through the durable inbox and resumes the run
-    /// when the decision is newly accepted.
+    /// Accepts a human decision through the durable inbox and resumes the run,
+    /// for a new decision or by re-driving one the inbox accepted earlier but
+    /// never applied.
     ///
     /// A decision whose command id and deduplication key the run's inbox has
     /// not seen is checked before it is accepted: the run exists, the
@@ -560,9 +563,10 @@ where
     ///   checks as a new decision, and returns the duplicate acceptance with
     ///   the transition. The resent submission's own decision is not used. A
     ///   checkpoint id is never reused while the run holds it, so a run still
-    ///   waiting on it proves no decision has resolved it; and an applied
-    ///   decision's entry is marked `Completed`, so a checkpoint id reopened
-    ///   after compaction never receives an old decision.
+    ///   waiting on it proves no decision has resolved it; and when a
+    ///   decision resolves a checkpoint, every decision entry for it still
+    ///   `Pending` is marked `Completed`, so a checkpoint id reopened after
+    ///   compaction never receives an old decision.
     /// - Otherwise the duplicate applies nothing, and carries the checkpoint
     ///   as the run now holds it.
     pub async fn submit_decision(
@@ -616,7 +620,7 @@ where
                 now,
             )
             .await?;
-        self.mark_decision_applied(&mut inbox, inbox_acceptance.entry().message_id())
+        self.settle_decisions(&mut inbox, &submission.checkpoint_id)
             .await;
         let resolved_checkpoint = transition
             .state
@@ -729,7 +733,7 @@ where
         let transition = runner
             .resolve_human_checkpoint(&stored.checkpoint_id, status, stored.principal(), now)
             .await?;
-        self.mark_decision_applied(inbox, entry.message_id()).await;
+        self.settle_decisions(inbox, &stored.checkpoint_id).await;
         let resolved_checkpoint = transition
             .state
             .checkpoints
@@ -747,30 +751,52 @@ where
         })
     }
 
-    /// Marks an applied decision's inbox entry `Completed`, so a resend is
-    /// never re-driven onto a later checkpoint that reuses its id. A failed
-    /// write is retried once on a freshly recovered inbox. Returns whether the
-    /// entry was marked; it never fails the call, because the decision is
-    /// already applied. An entry left unmarked stays `Pending`.
-    async fn mark_decision_applied(
+    /// Settles a resolved checkpoint's decisions: every decision entry for
+    /// `checkpoint_id` still `Pending` in the run's inbox, the applied one and
+    /// any that were accepted but overtaken, is marked `Completed`, so none is
+    /// ever re-driven onto a later checkpoint that reuses the id. A failed
+    /// write is retried once on a freshly recovered inbox. Returns whether
+    /// every entry was marked; it never fails the call, because the decision
+    /// is already applied. An entry left unmarked stays `Pending`.
+    async fn settle_decisions(
         &self,
         inbox: &mut AgentRunInbox<WorkflowStore, Clock>,
-        message_id: &WorkflowMessageId,
+        checkpoint_id: &HumanCheckpointId,
     ) -> bool {
-        if inbox
-            .inner_mut()
-            .transition_inbox(message_id, InboxStatus::Completed)
-            .await
-            .is_ok()
-        {
-            return true;
+        for attempt in 0..2 {
+            if attempt > 0 && inbox.recover().await.is_err() {
+                return false;
+            }
+            let Ok(state) = inbox.inner().state() else {
+                return false;
+            };
+            let pending: Vec<WorkflowMessageId> = state
+                .recoverable_inbox()
+                .into_iter()
+                .filter(|entry| entry.status() == InboxStatus::Pending)
+                .filter(|entry| {
+                    StoredDecision::decode(entry)
+                        .is_some_and(|stored| &stored.checkpoint_id == checkpoint_id)
+                })
+                .map(|entry| entry.message_id().clone())
+                .collect();
+            let mut settled = true;
+            for message_id in &pending {
+                if inbox
+                    .inner_mut()
+                    .transition_inbox(message_id, InboxStatus::Completed)
+                    .await
+                    .is_err()
+                {
+                    settled = false;
+                    break;
+                }
+            }
+            if settled {
+                return true;
+            }
         }
-        inbox.recover().await.is_ok()
-            && inbox
-                .inner_mut()
-                .transition_inbox(message_id, InboxStatus::Completed)
-                .await
-                .is_ok()
+        false
     }
 
     fn runner(&self) -> AgentStepRunner<RunStore> {
