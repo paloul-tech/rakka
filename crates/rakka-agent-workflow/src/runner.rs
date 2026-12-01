@@ -308,6 +308,14 @@ impl Error for AgentRunEngineError {
 }
 
 /// Durable step state machine for one agent run.
+///
+/// Every write refuses a run whose graph state, stored or being written, is
+/// stamped newer than [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`], with
+/// [`AgentRunEngineError::WorkflowMismatch`] on the field
+/// `graph_schema_version`, and writes nothing (issue #233). A build would
+/// otherwise re-encode that state, dropping the fields it does not know while
+/// the newer stamp stays. [`Self::recover`] and [`Self::state`] still return
+/// such a record.
 pub struct AgentStepRunner<Store>
 where
     Store: DurableStateStore<AgentRunState>,
@@ -872,8 +880,8 @@ where
     ///
     /// # Errors
     ///
-    /// A graph state from a newer schema, one that is not `Cancelled`, or a
-    /// run that is not `Cancelling`.
+    /// A graph state, given or stored, from a newer schema, one that is not
+    /// `Cancelled`, or a run that is not `Cancelling`.
     pub async fn cancel_with_graph_state(
         &mut self,
         graph_state: AgentGraphRunState,
@@ -1017,6 +1025,9 @@ where
 
     fn validate_start_state(&self, state: &AgentRunState) -> AgentRunEngineResult<()> {
         self.validate_workflow_fields(state)?;
+        if let Some(graph_state) = &state.graph_state {
+            self.check_graph_schema(graph_state)?;
+        }
         if state.status != AgentRunStatus::Accepted {
             return Err(AgentRunEngineError::InvalidRunState {
                 run_id: self.run_id.clone(),
@@ -1126,6 +1137,11 @@ where
     }
 
     /// Refuses a graph state from a schema newer than this build reads.
+    ///
+    /// Every write runs it: [`Self::start`] on the initial state, and every
+    /// other transition on the stored and the next graph state through
+    /// [`Self::persist_transition`]. [`Self::update_graph_state`] and
+    /// [`Self::cancel_with_graph_state`] also run it on their argument first.
     fn check_graph_schema(&self, graph_state: &AgentGraphRunState) -> AgentRunEngineResult<()> {
         if graph_state.graph_schema_version > CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION {
             return Err(AgentRunEngineError::WorkflowMismatch {
@@ -1138,6 +1154,12 @@ where
         Ok(())
     }
 
+    /// Writes a transition's next state over the record it was computed from.
+    ///
+    /// Before writing, it refuses the transition when the stored or the next
+    /// graph state is stamped newer than this build reads (issue #233), so no
+    /// transition re-encodes a graph state whose fields it would drop, and none
+    /// writes an older graph state over a newer one.
     async fn persist_transition(
         &mut self,
         kind: AgentRunTransitionKind,
@@ -1146,6 +1168,16 @@ where
         next_state: AgentRunState,
     ) -> AgentRunEngineResult<AgentRunTransition> {
         self.validate_workflow_fields(&next_state)?;
+        if let Some(stored) = self
+            .record
+            .as_ref()
+            .and_then(|record| record.state.graph_state.as_ref())
+        {
+            self.check_graph_schema(stored)?;
+        }
+        if let Some(next) = &next_state.graph_state {
+            self.check_graph_schema(next)?;
+        }
         let persisted = self
             .store
             .compare_and_set(&self.persistence_id, expected_revision, next_state)
