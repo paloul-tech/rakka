@@ -1,6 +1,7 @@
 //! Durable human checkpoint facade tests.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rakka_agent_workflow::{
@@ -16,9 +17,12 @@ use rakka_agent_workflow::{
     StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_HUMAN_WAIT_LATENCY_MS,
 };
 use rakka_core::InMemoryMetricsRecorder;
-use rakka_persistence::{DurableStateStore, InMemoryDurableStateStore};
+use rakka_persistence::{
+    DurableError, DurableState, DurableStateStore, InMemoryDurableStateStore, PersistenceId,
+    Revision, StateRecord, StoreFuture,
+};
 use rakka_workflow::{
-    InboxEntry, ManualWorkflowClock, OutboxStatus, WorkflowMessageId, WorkflowState,
+    InboxEntry, InboxStatus, ManualWorkflowClock, OutboxStatus, WorkflowMessageId, WorkflowState,
     WorkflowTimestamp,
 };
 
@@ -126,6 +130,14 @@ async fn checkpoint_opens_schedules_approval_and_decision_resumes_run() {
         Some(AgentInboxDuplicateReason::MessageId)
     );
     assert!(duplicate.transition.is_none());
+    assert_eq!(
+        duplicate
+            .checkpoint
+            .as_ref()
+            .expect("a duplicate carries the checkpoint as the run holds it")
+            .status,
+        HumanCheckpointStatus::Approved
+    );
 
     let resumed = recover_run(&workflow, &run_store, &run_id).await;
     assert_eq!(resumed.status, AgentRunStatus::Running);
@@ -420,6 +432,166 @@ async fn decision_for_run_without_state_records_nothing() {
         .is_none());
 }
 
+#[tokio::test]
+async fn applied_decision_entry_is_marked_completed() {
+    let mut f = opened(
+        RunStore::new(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("decision applies");
+    assert_eq!(
+        f.inbox_entry("decision-1")
+            .await
+            .expect("entry should exist")
+            .status(),
+        InboxStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn failed_completion_mark_still_reports_applied_decision() {
+    let workflow_store = FailingCasStore::<WorkflowState>::new();
+    let mut f = opened(
+        RunStore::new(),
+        workflow_store.clone(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    // The accept passes; the mark and its retry fail.
+    workflow_store.arm(1, 2);
+    let applied = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("the decision applies even when its mark fails");
+    assert!(applied.transition.is_some());
+    assert_eq!(f.run().await.status, AgentRunStatus::Running);
+    assert_eq!(
+        f.inbox_entry("decision-1")
+            .await
+            .expect("entry should exist")
+            .status(),
+        InboxStatus::Pending
+    );
+
+    let workflow_store = FailingCasStore::<WorkflowState>::new();
+    let mut f = opened(
+        RunStore::new(),
+        workflow_store.clone(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    // The accept passes; the mark fails once and its retry marks it.
+    workflow_store.arm(1, 1);
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("decision applies");
+    assert_eq!(
+        f.inbox_entry("decision-1")
+            .await
+            .expect("entry should exist")
+            .status(),
+        InboxStatus::Completed
+    );
+}
+
+/// Store for tests: delegates to an in-memory store, and can fail upcoming
+/// compare-and-sets without touching it.
+#[derive(Clone)]
+struct FailingCasStore<S>
+where
+    S: DurableState,
+{
+    inner: InMemoryDurableStateStore<S>,
+    skip: Arc<AtomicUsize>,
+    fail: Arc<AtomicUsize>,
+}
+
+impl<S> FailingCasStore<S>
+where
+    S: DurableState,
+{
+    fn new() -> Self {
+        Self {
+            inner: InMemoryDurableStateStore::new(),
+            skip: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Lets the next `skip` compare-and-sets through, then fails the next `fail`.
+    fn arm(&self, skip: usize, fail: usize) {
+        self.skip.store(skip, Ordering::SeqCst);
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+}
+
+impl<S> DurableStateStore<S> for FailingCasStore<S>
+where
+    S: DurableState,
+{
+    fn backend_name(&self) -> &'static str {
+        "failing-cas"
+    }
+
+    fn load<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+    ) -> StoreFuture<'a, Option<StateRecord<S>>> {
+        self.inner.load(persistence_id)
+    }
+
+    fn compare_and_set<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+        expected_revision: Revision,
+        state: S,
+    ) -> StoreFuture<'a, StateRecord<S>> {
+        if self.skip.load(Ordering::SeqCst) > 0 {
+            self.skip.fetch_sub(1, Ordering::SeqCst);
+        } else if self.fail.load(Ordering::SeqCst) > 0 {
+            self.fail.fetch_sub(1, Ordering::SeqCst);
+            return Box::pin(async {
+                Err(DurableError::store(
+                    "failing-cas",
+                    "injected compare-and-set failure",
+                ))
+            });
+        }
+        self.inner
+            .compare_and_set(persistence_id, expected_revision, state)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+        expected_revision: Revision,
+    ) -> StoreFuture<'a, Revision> {
+        self.inner.delete(persistence_id, expected_revision)
+    }
+}
+
 /// A run with one open checkpoint, over the given stores.
 struct Fixture<R, W>
 where
@@ -459,6 +631,20 @@ where
 
     async fn inbox_entry(&self, command_id: &str) -> Option<InboxEntry> {
         inbox_entry(&self.workflow_store, &self.clock, &self.run_id, command_id).await
+    }
+
+    async fn run(&self) -> AgentRunState {
+        let mut runner = AgentStepRunner::new(
+            self.workflow.clone(),
+            self.run_id.clone(),
+            self.run_store.clone(),
+        );
+        runner
+            .recover()
+            .await
+            .expect("runner should recover")
+            .cloned()
+            .expect("run state should exist")
     }
 }
 

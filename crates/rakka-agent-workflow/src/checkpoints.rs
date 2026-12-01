@@ -12,8 +12,8 @@ use std::sync::Arc;
 use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
 use rakka_persistence::DurableStateStore;
 use rakka_workflow::{
-    DeduplicationKey, InboxEntry, SystemWorkflowClock, WorkflowClock, WorkflowMessageId,
-    WorkflowState,
+    DeduplicationKey, InboxEntry, InboxStatus, SystemWorkflowClock, WorkflowClock,
+    WorkflowMessageId, WorkflowState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -391,9 +391,11 @@ pub struct AgentHumanCheckpointOpening {
 pub struct AgentHumanDecisionResult {
     /// Durable inbox acceptance result.
     pub inbox_acceptance: AgentInboxAcceptance,
-    /// Resume transition when this was a newly accepted decision.
+    /// Resume transition when this call resolved the checkpoint.
     pub transition: Option<AgentRunTransition>,
-    /// Resolved checkpoint when a transition was applied.
+    /// The checkpoint this call resolved, or, on a duplicate that applied
+    /// nothing, the checkpoint as the run now holds it. `None` when the run
+    /// or the checkpoint is gone.
     pub checkpoint: Option<HumanCheckpoint>,
 }
 
@@ -578,10 +580,17 @@ where
         let inbox_acceptance = inbox.accept_command(command).await?;
         if inbox_acceptance.is_duplicate() {
             self.record_metric("decision", "duplicate", "inbox");
+            let checkpoint = runner.state()?.and_then(|state| {
+                state
+                    .checkpoints
+                    .iter()
+                    .find(|checkpoint| checkpoint.checkpoint_id == submission.checkpoint_id)
+                    .cloned()
+            });
             return Ok(AgentHumanDecisionResult {
                 inbox_acceptance,
                 transition: None,
-                checkpoint: None,
+                checkpoint,
             });
         }
 
@@ -593,6 +602,8 @@ where
                 now,
             )
             .await?;
+        self.mark_decision_applied(&mut inbox, inbox_acceptance.entry().message_id())
+            .await;
         let resolved_checkpoint = transition
             .state
             .checkpoints
@@ -649,6 +660,32 @@ where
         Ok(transition)
     }
 
+    /// Marks an applied decision's inbox entry `Completed`, so a resend is
+    /// never re-driven onto a later checkpoint that reuses its id. A failed
+    /// write is retried once on a freshly recovered inbox. Returns whether the
+    /// entry was marked; it never fails the call, because the decision is
+    /// already applied. An entry left unmarked stays `Pending`.
+    async fn mark_decision_applied(
+        &self,
+        inbox: &mut AgentRunInbox<WorkflowStore, Clock>,
+        message_id: &WorkflowMessageId,
+    ) -> bool {
+        if inbox
+            .inner_mut()
+            .transition_inbox(message_id, InboxStatus::Completed)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        inbox.recover().await.is_ok()
+            && inbox
+                .inner_mut()
+                .transition_inbox(message_id, InboxStatus::Completed)
+                .await
+                .is_ok()
+    }
+
     fn runner(&self) -> AgentStepRunner<RunStore> {
         AgentStepRunner::new(
             self.workflow.clone(),
@@ -702,7 +739,8 @@ pub struct AgentHumanDecisionHttpResponse {
     pub duplicate: bool,
     /// True when the run was resumed by this request.
     pub resumed: bool,
-    /// Resolved checkpoint status, when available.
+    /// The checkpoint's status: the one this request resolved, or, on a
+    /// duplicate, the status the run now holds.
     pub checkpoint_status: Option<String>,
 }
 
