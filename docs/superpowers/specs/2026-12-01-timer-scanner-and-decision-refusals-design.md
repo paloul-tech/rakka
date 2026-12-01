@@ -173,3 +173,24 @@ Raised by the builder check.
 
   For these, a wrong re-drive still needs both a checkpoint id reused after compaction and a resend under the old key. The compatibility entry says so.
 - **A visible side effect.** `AgentRunActorSnapshot::recoverable_command_count` counts `Pending`, `Processing` and `Failed` inbox entries, so it stops counting decisions once they are applied. Its intent is work still to do, so the count becomes more accurate.
+
+## 10. As built
+
+Built natively from the plan (`docs/superpowers/plans/2026-12-01-timer-scanner-and-decision-refusals.md`) on 2026-12-01. §4 and §5 hold as written. Departures and calls made while building:
+
+- **The lost-mark test uses a real conflict.** The plan's version injected a store error, which leaves the stored revision unchanged, so a retry on the stale record still matched and "drop the reload" did not fail it. The test now has another handle schedule a timer just before the scanner's mark, as the graph bridge would.
+- **The second reload after a twice-lost mark has no falsifying test.** Without it, the next timer's first mark loses and retries, and its pending check reads a stale record. It was kept as the plan says.
+- **One duplicate path.** For an entry the read finds, the duplicate answer still comes from `accept_command`, which returns `Duplicate` with no write on the same recovered record. So the found case and the raced case share one path, with today's duplicate reason and metric.
+- **`mark_decision_applied` takes the call's inbox.** Its first attempt uses the record after the accept; the retry comes after `recover`. This saves a load per decision.
+- **The re-drive calls `resolve_human_checkpoint` directly**, after `validate_decision_for_checkpoint`. Nothing is written before the resolve on that path, and the resolve runs the pre-check's checks itself.
+- **The key-reuse refusal** covers a stored payload that does not decode or is another command kind, as §5 step 4 says. Only the other-checkpoint case is tested.
+
+**Falsification.** Every new test was seen to fail before its code and under each named mutation:
+- scanner: 5 and 3 mutations;
+- decisions: 4, 3 and 6 mutations.
+
+Two decision tests passed before the re-drive existed. They guard conditions the re-drive must keep: `reused_checkpoint_id_after_compaction_does_not_redrive_old_decision` and `resend_after_another_decision_won_is_a_plain_duplicate`. Each fails when its condition is dropped.
+
+**Tests.**
+- `tests/timers.rs`: 12, up from 3.
+- `tests/human_checkpoints.rs`: 18, up from 3.
