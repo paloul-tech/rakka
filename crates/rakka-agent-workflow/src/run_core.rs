@@ -515,6 +515,40 @@ where
         .await
     }
 
+    /// Records a graph node's input refs on its declared input ports and
+    /// persists them (issue #71 item 5). Recorded under
+    /// `record-graph-node-inputs`.
+    ///
+    /// The inputs change nothing about what the graph schedules next. An
+    /// owner composing its own write calls
+    /// [`AgentGraphScheduler::record_node_inputs`](crate::AgentGraphScheduler::record_node_inputs)
+    /// on its in-memory state instead.
+    ///
+    /// # Errors
+    ///
+    /// The refresh's recovery failing, or the graph runtime refusing the
+    /// transition: a port the node does not declare as an input, a node that
+    /// has already ended, or a different or new ref on a waiting node
+    /// (`invalid-graph-node-inputs`).
+    pub async fn record_graph_node_inputs(
+        &mut self,
+        plan: &AgentCompiledExecutionPlan,
+        node_id: AgentCompiledNodeId,
+        input_refs: BTreeMap<AgentCompiledPortId, ArtifactRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunRuntimeResult<AgentGraphRuntimeTransition> {
+        Box::pin(async move {
+            self.refresh_if_stale().await?;
+            let result = self
+                .graph_runtime
+                .record_node_inputs(&mut self.runner, plan, node_id, input_refs, now)
+                .await;
+            self.record_operation_result("record-graph-node-inputs", &result);
+            result
+        })
+        .await
+    }
+
     /// Completes one running graph node. Recorded under
     /// `complete-graph-node`.
     ///

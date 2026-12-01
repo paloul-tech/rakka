@@ -17,8 +17,8 @@ use rakka_agent_workflow::{
     AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentCompiledNodeKind,
     AgentCompiledNodeTarget, AgentCompiledPlanEdge, AgentCompiledPlanFingerprint,
     AgentCompiledPlanId, AgentCompiledPlanNode, AgentCompiledPlanPort, AgentCompiledPortDirection,
-    AgentCorrelationId, AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffectId,
-    AgentGraphEffectBridge, AgentGraphEffectScheduleRequest, AgentGraphNodeStatus,
+    AgentCompiledPortId, AgentCorrelationId, AgentDeduplicationKey, AgentDurabilityMetadata,
+    AgentEffectId, AgentGraphEffectBridge, AgentGraphEffectScheduleRequest, AgentGraphNodeStatus,
     AgentGraphRunProjection, AgentGraphRunState, AgentGraphWaitReason, AgentPayloadDescriptor,
     AgentRunActor, AgentRunActorCommand, AgentRunActorSnapshot, AgentRunCore, AgentRunEngineError,
     AgentRunId, AgentRunInbox, AgentRunRuntimeError, AgentRunState, AgentRunStatus,
@@ -392,6 +392,89 @@ async fn a_core_recreated_over_the_same_stores_recovers_the_run() {
     assert_eq!(after.run_state, before.run_state);
     assert_eq!(after.graph, before.graph);
     assert_eq!(after.due_effect_count, 1);
+}
+
+/// The core records a node's inputs and persists them (issue #71 item 5). A
+/// call naming a port the node does not declare is refused under the
+/// operation's phase and writes nothing, not even its valid ports.
+#[tokio::test]
+async fn record_graph_node_inputs_persists_and_a_refusal_writes_nothing() {
+    let fixture = RuntimeFixture::new(workflow());
+    let run_id = AgentRunId::new("run-core-node-inputs");
+    let plan = effect_graph_plan(&fixture.workflow);
+    let registry = AgentWorkflowSnapshotRegistry::new();
+    let mut first = core(&fixture, run_id.clone()).with_snapshot_registry(registry.clone());
+    first.recover().await.expect("recover");
+    first
+        .start_graph(
+            graph_accepted_run_state(&fixture.workflow, &run_id),
+            &plan,
+            at(100),
+        )
+        .await
+        .expect("start graph");
+    first.mark_graph_ready(&plan, at(110)).await.expect("ready");
+    first
+        .start_graph_node(&plan, node_id("input"), at(120))
+        .await
+        .expect("start input");
+    first
+        .complete_graph_node(&plan, node_id("input"), at(130))
+        .await
+        .expect("complete input");
+    first.mark_graph_ready(&plan, at(140)).await.expect("ready");
+    first
+        .start_graph_node(&plan, node_id("effect"), at(150))
+        .await
+        .expect("start effect");
+
+    let recorded = first
+        .record_graph_node_inputs(
+            &plan,
+            node_id("effect"),
+            BTreeMap::from([(AgentCompiledPortId::new("payload"), artifact("a"))]),
+            at(160),
+        )
+        .await
+        .expect("the input records");
+    assert_eq!(
+        recorded.graph_transition.changed_node_ids,
+        vec![node_id("effect")]
+    );
+
+    let refused = first
+        .record_graph_node_inputs(
+            &plan,
+            node_id("effect"),
+            BTreeMap::from([
+                (AgentCompiledPortId::new("payload"), artifact("b")),
+                (AgentCompiledPortId::new("nope"), artifact("x")),
+            ]),
+            at(170),
+        )
+        .await
+        .expect_err("an undeclared port is refused");
+    assert_eq!(refused.code(), "invalid-graph-node-inputs", "{refused:?}");
+    assert_eq!(last_error_phase(&registry), "record-graph-node-inputs");
+    drop(first);
+
+    let mut second = core(&fixture, run_id);
+    second.recover().await.expect("the second core recovers");
+    let snapshot = second.snapshot().await.expect("snapshot");
+    let graph = snapshot
+        .run_state
+        .as_ref()
+        .and_then(|state| state.graph_state.as_ref())
+        .expect("the run has its graph");
+    assert_eq!(
+        graph
+            .node_states
+            .get(&node_id("effect"))
+            .expect("the node state")
+            .input_refs,
+        BTreeMap::from([(AgentCompiledPortId::new("payload"), artifact("a"))]),
+        "the refused call wrote nothing"
+    );
 }
 
 /// An operation on a core never recovered is refused with the runner's
@@ -1334,6 +1417,11 @@ async fn every_operation_records_its_errors_under_the_actors_phase_names() {
         &registry,
         "complete-graph-iterator",
         empty.complete_graph_iterator(&plan, node_id("input"), BTreeMap::new(), at(200))
+    );
+    fails_under!(
+        &registry,
+        "record-graph-node-inputs",
+        empty.record_graph_node_inputs(&plan, node_id("effect"), BTreeMap::new(), at(200))
     );
     fails_under!(
         &registry,
