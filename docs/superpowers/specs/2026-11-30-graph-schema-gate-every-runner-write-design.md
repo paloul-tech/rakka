@@ -57,7 +57,7 @@ Test layout (one new test file or additions to `step_runner.rs`), the seeding he
 ## 8. As built
 
 - **§4 "Callers" was wrong on two of them.** They act on a refusal as on any runner error, and both re-attempt rather than loop:
-  - `AgentTimerScanner::scan_due` stops its pass at the first timer that fails to fire (`fire_timer(..).await?`). A run-level timer wait on a run stamped newer fails every pass and holds back the due timers after it in the batch.
+  - `AgentTimerScanner::scan_due` stops its pass at the first timer that fails to fire (`fire_timer(..).await?`). Due timers fire in due-time order and the refused one stays pending (it is never `mark_fired`), so every later pass stops at it too. A run-level timer wait on a run stamped newer therefore stops that scanner from firing any timer due after it, for every run, until a build that reads the version fires it or the timer is cancelled. (The final review caught that the first wording said "in the batch".)
   - `AgentHumanCheckpointRuntime::submit_decision` accepts the decision into the inbox before it resolves the checkpoint. A refused decision stays accepted, and the same decision sent again is answered as a duplicate. A revision conflict between the two writes leaves it the same way today.
 
   Neither caller is changed. Both are older behaviours that #233 gives one more refusal to reach. Both are recorded in the compatibility entry, and are left as follow-up candidates for the owner.
