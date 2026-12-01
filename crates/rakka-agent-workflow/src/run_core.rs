@@ -40,7 +40,7 @@ use crate::{
     AgentOutboxAcceptance, AgentOutboxResult, AgentRunId, AgentRunInbox, AgentRunState,
     AgentRunStatus, AgentRunTransition, AgentRunWaitReason, AgentSettledOutboxEntry,
     AgentStepRunner, AgentStepSuccess, AgentTimestampMillis, AgentWorkflow,
-    AgentWorkflowSnapshotRegistry, ArtifactRef,
+    AgentWorkflowSnapshotRegistry, ArtifactRef, RUN_CANCELLED_REASON,
 };
 
 /// What a run's cancel did ([`AgentRunCore::cancel`], issue #71 item 4).
@@ -53,8 +53,9 @@ pub struct AgentRunCancellation {
     /// The graph nodes this cancel cancelled, sorted by node id. Empty for a
     /// run with no graph, or one whose graph had already ended.
     pub cancelled_node_ids: Vec<AgentCompiledNodeId>,
-    /// The outbox entries of those nodes this call settled, in node order.
-    /// A repeat after a crash lists only what it wrote itself.
+    /// Every outbox entry this call settled: the cancelled nodes' entries
+    /// first, in node order, then the run's other entries, in outbox order
+    /// (issue #228). A repeat after a crash lists only what it wrote itself.
     pub settled_entries: Vec<AgentSettledOutboxEntry>,
 }
 
@@ -829,13 +830,23 @@ where
     ///    ([`AgentGraphEffectBridge::settle_cancelled_nodes`](crate::AgentGraphEffectBridge::settle_cancelled_nodes)):
     ///    a pending or retrying entry is cancelled, and one whose attempt
     ///    started is cancelled with that attempt counted;
-    /// 3. the cancelled graph and the run's `Cancelled` status are written in
+    /// 3. every other entry of the run's outbox that can still be cancelled
+    ///    is settled the same way, under [`RUN_CANCELLED_REASON`] (issue
+    ///    #228): an effect the owner scheduled through
+    ///    [`Self::schedule_effect`], which no node lists;
+    /// 4. the cancelled graph and the run's `Cancelled` status are written in
     ///    one transition recorded as `Cancel`.
+    ///
+    /// Every other cancelling run, a run with no graph among them, settles its
+    /// whole outbox under [`RUN_CANCELLED_REASON`], then takes the runner's own
+    /// cancel, and its result lists no cancelled node. A run that is not
+    /// cancelling settles nothing: the runner refuses its cancel.
     ///
     /// The entries are settled before the write, so a crash between them
     /// leaves the run cancelling with nothing due, and a repeat finishes the
-    /// run and settles nothing more. Every other run takes the runner's own
-    /// cancel, and its result lists nothing cancelled or settled.
+    /// run and settles nothing more. So a cancelled run sends nothing: an
+    /// owner that needs a clean-up effect sent dispatches it before the
+    /// cancel.
     ///
     /// An entry mid-dispatch is cancelled whatever holds it, which is safe
     /// under the core's single-writer contract: the owner is the run's only
@@ -873,22 +884,32 @@ where
             .and_then(|state| state.graph_state.clone())
             .filter(|graph| graph.terminal_status.is_none());
         let Some(graph) = unended_graph else {
+            let cancelling = self
+                .runner
+                .state()?
+                .is_some_and(|state| state.status == AgentRunStatus::Cancelling);
+            let settled_entries = if cancelling {
+                self.settle_run_outbox().await?
+            } else {
+                Vec::new()
+            };
             let transition = self.runner.cancel(now).await?;
             return Ok(AgentRunCancellation {
                 transition,
                 cancelled_node_ids: Vec::new(),
-                settled_entries: Vec::new(),
+                settled_entries,
             });
         };
         let cancelled = self
             .graph_runtime
             .scheduler()
             .cancel_graph_state(graph, now)?;
-        let settled_entries = self
+        let mut settled_entries = self
             .graph_runtime
             .effect_bridge()
             .settle_cancelled_nodes(&mut self.inbox, &cancelled)
             .await?;
+        settled_entries.extend(self.settle_run_outbox().await?);
         let cancelled_node_ids = cancelled
             .changed_node_ids
             .iter()
@@ -910,6 +931,30 @@ where
             cancelled_node_ids,
             settled_entries,
         })
+    }
+
+    /// Settles every entry of the run's outbox that can still be cancelled,
+    /// under [`RUN_CANCELLED_REASON`] and
+    /// [`settle_cancelled_outbox_entries`](crate::settle_cancelled_outbox_entries)'s
+    /// rule, in outbox order, and answers what it wrote (issue #228).
+    async fn settle_run_outbox(&mut self) -> AgentRunRuntimeResult<Vec<AgentSettledOutboxEntry>> {
+        let effect_ids: Vec<AgentEffectId> = self
+            .inbox
+            .inner()
+            .state()
+            .map_err(|error| AgentRunRuntimeError::Inbox {
+                error: AgentInboxError::Workflow { error },
+            })?
+            .outbox_entries()
+            .filter(|entry| entry.is_cancellable())
+            .map(|entry| AgentEffectId::new(entry.message_id().as_str()))
+            .collect();
+        if effect_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::settle_cancelled_outbox_entries(&mut self.inbox, &effect_ids, RUN_CANCELLED_REASON)
+            .await
+            .map_err(|error| AgentRunRuntimeError::Inbox { error })
     }
 
     /// Moves a failed run into compensation. Recorded under

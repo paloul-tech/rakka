@@ -849,6 +849,11 @@ pub struct AgentSettledOutboxEntry {
 /// under.
 pub const GRAPH_NODE_CANCELLED_REASON: &str = "graph-node-cancelled";
 
+/// The reason a run's cancel settles an outbox entry under when no cancelled
+/// graph node lists it: every entry of a run with no graph, and a graph
+/// run's entries that no node lists (issue #228).
+pub const RUN_CANCELLED_REASON: &str = "run-cancelled";
+
 /// Settles the outbox entries of `effect_ids` as cancelled, under the
 /// dispatcher fleet's rule, and returns the entries it wrote, in order.
 ///

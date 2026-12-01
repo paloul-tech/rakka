@@ -972,6 +972,11 @@ impl WorkflowState {
             .collect()
     }
 
+    /// Every outbox entry, in message-id order, whatever its status.
+    pub fn outbox_entries(&self) -> impl Iterator<Item = &OutboxEntry> + '_ {
+        self.outbox.values()
+    }
+
     /// Outbox entries due for dispatch or retry at `now`.
     #[must_use]
     pub fn due_outbox(&self, now: WorkflowTimestamp) -> Vec<OutboxEntry> {
