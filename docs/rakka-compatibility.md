@@ -1230,7 +1230,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **A write the owner composes settles only if the owner settles.** Upstream cannot reach a scheduler call (`cancel_graph_run`, `fail_node`, `fail_waiting_node`, `complete_node`) that the owner persists through `update_graph_state`, nor `AgentGraphRuntime::complete_node`, which has only the runner. The owner calls `settle_cancelled_nodes` on the transition before persisting it. Until it does, those runs keep the gap, and a dispatcher guard of the owner's own still covers them.
   - **A host that cancels its graph itself first,** persisting `cancel_graph_run` through `update_graph_state` and then sending `Cancel`, finds `Cancel` refused as before, because its own write already ended the run. Its entries stay due unless it settles them.
 
-  **Not covered.** A cancelled run with no graph keeps its `schedule_effect` entries due. An iterator that exceeded its bound failed the graph without cancelling its siblings, so their entries stayed due, until issue #229's fix (the issue #71 item 2 entry below): the bound now cancels them, and the run core's `start_graph_iteration` settles them.
+  **Not covered.** A cancelled run with no graph kept its `schedule_effect` entries due, and a graph run kept the entries no node listed, until issue #228's fix (the issue #228 entry below): a run's cancel now settles its whole outbox. An iterator that exceeded its bound failed the graph without cancelling its siblings, so their entries stayed due, until issue #229's fix (the issue #71 item 2 entry below): the bound now cancels them, and the run core's `start_graph_iteration` settles them.
 
   **Mixed builds and rollback.** Nothing durable changes shape. A cancelled entry is a status every build reads, and the run record a graph run's `Cancel` writes is the record a cancelled graph persisted through `update_graph_state` always wrote. An older build's `Cancel` changes only the run's status again.
 
@@ -1487,6 +1487,30 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   **Not covered.**
   - Builds already deployed keep the two-write gate.
   - The retention compactor (`compact_agent_run_state`) is not a runner write. It returns a compacted run state for its caller to persist, and checks no graph state version.
+
+- Issue #228 ("rakka-agent-workflow: a cancelled run with no graph keeps its scheduled effects due", found while building issue #71 item 4): **a run's cancel settles its whole outbox, and a cancelled run refuses new effects.** This is behaviour-breaking for a run with no graph's `Cancel`, for a graph run's entries that no node lists, and for `schedule_effect` on a cancelled run. It adds one public constant and one read accessor. **No durable field, status, schema version, error code or error variant is added, and no record changes shape.**
+
+  **What was wrong.** Issue #71 item 4 made a graph run's `Cancel` settle the outbox entries of the nodes it cancels. Two kinds of entry stayed due after a cancel: every entry of a run with no graph, which schedules its effects through `AgentRunCore::schedule_effect`, and an entry of a graph run that no node lists, such as an effect its owner scheduled through the core directly. `DurableInbox::dispatch_due_outbox` sends any due entry, whatever the run's state, so those effects still reached their targets after the cancel. `schedule_effect` also checked no run status, so a cancelled run accepted new effects, and they were sent too.
+
+  **What changes.**
+  - **`AgentRunCore::cancel`, and the actor's `Cancel`, settle every entry of the run's outbox that can still be cancelled,** before the run's write, under `settle_cancelled_outbox_entries`' rule: a pending or retrying entry is cancelled, one mid-dispatch is cancelled with its attempt counted, and a finished entry is left alone.
+    - **A graph run** settles its cancelled nodes' entries first, under `GRAPH_NODE_CANCELLED_REASON`, as before, then every other cancellable entry under the new `RUN_CANCELLED_REASON` (`run-cancelled`), then writes the cancelled graph and the `Cancelled` run.
+    - **A run with no graph** settles its whole outbox under `RUN_CANCELLED_REASON`, then takes the runner's own cancel. It settles only while it is `Cancelling`: a `Cancel` the runner refuses settles nothing, and answers what it answered before.
+    - **The result.** `AgentRunCancellation::settled_entries` lists every entry the call settled: the nodes' entries first, in node order, then the run's other entries, in outbox order. A run with no graph now lists what it settled, where its list was always empty.
+    - **Settle, then persist,** as the graph path does. A crash between the two leaves the run `Cancelling` with nothing due, and a repeated `Cancel` settles nothing more and ends it.
+  - **`AgentRunCore::schedule_effect` refuses on a `Cancelled` run,** before writing, with `AgentRunRuntimeError::RunEngine` wrapping `AgentRunEngineError::InvalidRunState`, code `invalid-run-state`. The actor's `ScheduleEffect` goes through the core, so it refuses too. A `Cancelling` run still accepts, and its cancel then settles the entry.
+  - **`rakka-workflow`:** `WorkflowState::outbox_entries` lists every outbox entry, in message-id order.
+
+  **What a host meets.** Nothing for rakka.host. It ends a graph run through its own substrate's `cancel_graph`, a write it composes and settles itself, and sends the actor's `Cancel` only to a run with no graph, on which it schedules no effect. It calls `schedule_effect` nowhere. So the new settle finds nothing in its runs, and nothing it sends is refused. An owner that needs a clean-up effect sent for a cancelled run dispatches it before `Cancel`, because the cancel settles everything still queued. As in the issue #71 item 4 entry, an entry mid-dispatch is cancelled whatever holds it, which is safe under the core's single-writer contract, where the owner is the run's only dispatcher.
+
+  **Mixed builds and rollback.** Nothing durable changes shape. A cancelled entry is a status every build reads. Rolled back, an earlier build's `Cancel` leaves these entries due again, and its `schedule_effect` accepts on a cancelled run.
+
+  **Not covered.**
+  - Runs an earlier build already cancelled keep their entries due.
+  - The outbox of a `Completed` or `Failed` run is not settled. A failed run may still schedule compensation.
+  - The A2A handler's own cancel, which calls `AgentStepRunner::cancel` directly. Its runs schedule no outbox effects.
+  - A graph run an owner ends through its own `update_graph_state` write, as rakka.host's `cancel_graph` does. That write settles only what the owner settles; the run core cannot step into it (the issue #71 item 4 entry's contract).
+  - A cancel's reason (`run-cancelled`, `graph-node-cancelled`) reaches only the telemetry event the settle drops; no entry records it.
 
 Run the default compatibility matrix:
 
