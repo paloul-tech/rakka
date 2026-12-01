@@ -3,6 +3,17 @@
 //! Timers are persisted independently from a live actor. When a timer becomes
 //! due, the scanner injects a `TimerFired` command through the durable inbox and
 //! resumes the run if it is still waiting for a timer.
+//!
+//! A scanner serves its own workflow's timers. Every pass reloads the timer
+//! store, so it sees timers other handles schedule, and fires its workflow's
+//! due timers in due order. A timer that fails to fire is reported in
+//! [`AgentTimerScan::failed`] and on [`METRIC_AGENT_TIMERS`], stays pending,
+//! and is retried on the next pass; it does not stop the pass or take a batch
+//! slot. A lost write when marking a timer fired is contention with the
+//! store's other writers, not a failure, so several scanners may share one
+//! store. An operator cancels a timer that can never fire through
+//! [`AgentTimerStore::cancel_timer`], reached by
+//! [`AgentTimerScanner::timers_mut`].
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -774,41 +785,188 @@ where
         &mut self.timers
     }
 
-    /// Scans and fires due timers, bounded by the configured max batch size.
+    /// Scans and fires this workflow's due timers, bounded by the configured
+    /// max batch size.
+    ///
+    /// The pass reloads the timer store, so it sees timers other handles
+    /// scheduled since the last pass. It then walks the pending timers of this
+    /// scanner's workflow that are due, in `due_at`, `timer_id` order, until
+    /// `max_batch_size` have fired. Another workflow's timers are left for that
+    /// workflow's scanner. For each timer it reads the run first (a run with no
+    /// state fails with `missing-run-state` and nothing is written), accepts
+    /// `TimerFired` into the run's durable inbox, resumes the run if it waits
+    /// for a timer, and marks the timer fired.
+    ///
+    /// A timer whose firing fails is reported in [`AgentTimerScan::failed`] and
+    /// on [`METRIC_AGENT_TIMERS`] (`outcome="failed"`, `detail` its error code),
+    /// stays pending, and is retried on the next pass. It takes no batch slot,
+    /// so the timers due after it still fire.
+    ///
+    /// The timer store is one record that other writers share (the graph
+    /// bridge scheduling timers, or another scanner), so a lost write on a
+    /// mark is contention, not a failure. The scanner reloads the store and
+    /// looks at the timer again: one still pending is marked once more, and
+    /// one another writer already marked fired or cancelled is reported fired
+    /// with nothing written. Only a second lost mark is a failure; the run may
+    /// already have resumed, and the next pass then finds its `TimerFired` a
+    /// duplicate and only marks the timer. After a reload, a listed timer the
+    /// fresh record no longer holds pending is skipped. Several scanners may
+    /// therefore share one store with no coordination: a timer two of them
+    /// fire is absorbed by the inbox's deduplication and the run-status check,
+    /// and a resume that loses to a write that already moved the run out of
+    /// its timer wait counts as delivered with no transition, not a failure.
+    ///
+    /// # Errors
+    ///
+    /// Reading the timer store fails, at the start of the pass or when it is
+    /// reloaded after a lost write.
     pub async fn scan_due(&mut self) -> AgentTimerResult<AgentTimerScan> {
         let now = agent_timestamp_from_workflow_timestamp(self.clock.now());
-        let due_count = self.timers.due_timer_count(now).await?;
-        let due = self
-            .timers
-            .due_timers(now, self.settings.max_batch_size)
-            .await?;
-        let mut fired = Vec::with_capacity(due.len());
+        self.timers.recover(now).await?;
+        let due = self.own_due_timers(now)?;
+        let due_timer_count = due.len();
+        let max_batch_size = self.settings.max_batch_size;
+        let mut fired = Vec::with_capacity(due_timer_count.min(max_batch_size));
+        let mut failed = Vec::new();
+        let mut backpressure_limited = false;
         for entry in due {
-            fired.push(self.fire_timer(entry, now).await?);
+            if fired.len() >= max_batch_size {
+                backpressure_limited = true;
+                break;
+            }
+            if !self.still_pending(&entry.timer_id)? {
+                continue;
+            }
+            match self.deliver(&entry, now).await {
+                Ok((inbox_acceptance, transition)) => {
+                    match self.mark_after_firing(&entry, now).await? {
+                        Ok(marked) => {
+                            self.record_timer_metric("fired", "none", &marked, now);
+                            fired.push(AgentTimerFiring {
+                                timer: marked,
+                                inbox_acceptance,
+                                transition,
+                                late_by_ms: entry.late_by_ms(now),
+                            });
+                        }
+                        Err(error) => {
+                            self.record_timer_metric("failed", error.code(), &entry, now);
+                            failed.push(AgentTimerFailure {
+                                timer: entry,
+                                error,
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.record_timer_metric("failed", error.code(), &entry, now);
+                    failed.push(AgentTimerFailure {
+                        timer: entry,
+                        error,
+                    });
+                }
+            }
         }
         Ok(AgentTimerScan {
             scanned_at: now,
-            due_timer_count: due_count,
-            max_batch_size: self.settings.max_batch_size,
-            backpressure_limited: due_count > fired.len(),
+            due_timer_count,
+            max_batch_size,
+            backpressure_limited,
             fired,
+            failed,
         })
     }
 
-    async fn fire_timer(
+    /// This workflow's pending timers due at `now`, in due order, untruncated.
+    fn own_due_timers(&self, now: AgentTimestampMillis) -> AgentTimerResult<Vec<AgentTimerEntry>> {
+        let mut due: Vec<_> = self
+            .timers
+            .state()?
+            .timers()
+            .values()
+            .filter(|entry| entry.is_due(now) && entry.workflow_id == self.workflow.workflow_id)
+            .cloned()
+            .collect();
+        due.sort_by(|left, right| {
+            left.due_at
+                .cmp(&right.due_at)
+                .then_with(|| left.timer_id.cmp(&right.timer_id))
+        });
+        Ok(due)
+    }
+
+    /// Whether the store as the scanner last read it still holds the timer
+    /// pending.
+    fn still_pending(&self, timer_id: &AgentTimerId) -> AgentTimerResult<bool> {
+        Ok(self
+            .timers
+            .state()?
+            .timer(timer_id)
+            .is_some_and(|entry| entry.status == AgentTimerStatus::Pending))
+    }
+
+    /// Marks a delivered timer fired, treating a lost write as contention.
+    ///
+    /// The outer error is a failed reload, which ends the pass. The inner one
+    /// is this timer's failure: it was not found after a reload, or its second
+    /// mark was lost too, in which case the store is reloaded once more so
+    /// the rest of the pass reads a fresh record.
+    async fn mark_after_firing(
         &mut self,
-        entry: AgentTimerEntry,
+        entry: &AgentTimerEntry,
         now: AgentTimestampMillis,
-    ) -> AgentTimerResult<AgentTimerFiring> {
+    ) -> AgentTimerResult<Result<AgentTimerEntry, AgentTimerError>> {
+        if let Ok(marked) = self.timers.mark_fired(&entry.timer_id, now).await {
+            return Ok(Ok(marked));
+        }
+        self.timers.recover(now).await?;
+        match self.timers.state()?.timer(&entry.timer_id).cloned() {
+            None => Ok(Err(AgentTimerError::TimerNotFound {
+                timer_id: entry.timer_id.clone(),
+            })),
+            Some(stored) if stored.status != AgentTimerStatus::Pending => Ok(Ok(stored)),
+            Some(_) => match self.timers.mark_fired(&entry.timer_id, now).await {
+                Ok(marked) => Ok(Ok(marked)),
+                Err(error) => {
+                    self.timers.recover(now).await?;
+                    Ok(Err(error))
+                }
+            },
+        }
+    }
+
+    /// Fires one timer short of marking it: reads the run, accepts
+    /// `TimerFired` into its inbox, and resumes it if it waits for a timer.
+    /// It writes nothing to the timer store.
+    async fn deliver(
+        &self,
+        entry: &AgentTimerEntry,
+        now: AgentTimestampMillis,
+    ) -> AgentTimerResult<(AgentInboxAcceptance, Option<AgentRunTransition>)> {
         if entry.workflow_id != self.workflow.workflow_id {
             return Err(AgentTimerError::WorkflowMismatch {
-                timer_id: entry.timer_id,
+                timer_id: entry.timer_id.clone(),
                 expected: self.workflow.workflow_id.clone(),
-                actual: entry.workflow_id,
+                actual: entry.workflow_id.clone(),
             });
         }
 
-        let command = timer_fired_command(&entry, now)?;
+        let mut runner = AgentStepRunner::new(
+            self.workflow.clone(),
+            entry.run_id.clone(),
+            self.run_store.clone(),
+        );
+        runner.recover().await?;
+        let waiting = match runner.state()? {
+            Some(state) => state.status == AgentRunStatus::WaitingForTimer,
+            None => {
+                return Err(AgentTimerError::MissingRunState {
+                    run_id: entry.run_id.clone(),
+                })
+            }
+        };
+
+        let command = timer_fired_command(entry, now)?;
         let mut inbox = AgentRunInbox::with_clock_and_metrics(
             entry.run_id.clone(),
             self.workflow_store.clone(),
@@ -817,37 +975,32 @@ where
         );
         inbox.recover().await?;
         let inbox_acceptance = inbox.accept_command(command).await?;
-        let transition = self.resume_waiting_run(&entry, now).await?;
-        let marked = self.timers.mark_fired(&entry.timer_id, now).await?;
-        self.record_timer_metric("fired", "none", &marked, now);
-        Ok(AgentTimerFiring {
-            timer: marked,
-            inbox_acceptance,
-            transition,
-            late_by_ms: entry.late_by_ms(now),
-        })
-    }
-
-    async fn resume_waiting_run(
-        &self,
-        entry: &AgentTimerEntry,
-        now: AgentTimestampMillis,
-    ) -> AgentTimerResult<Option<AgentRunTransition>> {
-        let mut runner = AgentStepRunner::new(
-            self.workflow.clone(),
-            entry.run_id.clone(),
-            self.run_store.clone(),
-        );
-        runner.recover().await?;
-        match runner.state()? {
-            Some(state) if state.status == AgentRunStatus::WaitingForTimer => {
-                Ok(Some(runner.resume(now).await?))
+        let transition = if waiting {
+            match runner.resume(now).await {
+                Ok(transition) => Some(transition),
+                Err(error) => {
+                    // The run was read before the inbox write. If another
+                    // writer (another scanner) has moved it on since, the
+                    // resume lost to that write, and the timer is delivered
+                    // with nothing to resume.
+                    runner.recover().await?;
+                    match runner.state()? {
+                        Some(state) if state.status == AgentRunStatus::WaitingForTimer => {
+                            return Err(error.into());
+                        }
+                        Some(_) => None,
+                        None => {
+                            return Err(AgentTimerError::MissingRunState {
+                                run_id: entry.run_id.clone(),
+                            })
+                        }
+                    }
+                }
             }
-            Some(_) => Ok(None),
-            None => Err(AgentTimerError::MissingRunState {
-                run_id: entry.run_id.clone(),
-            }),
-        }
+        } else {
+            None
+        };
+        Ok((inbox_acceptance, transition))
     }
 
     fn record_timer_metric(
@@ -879,14 +1032,26 @@ where
 pub struct AgentTimerScan {
     /// Scan timestamp.
     pub scanned_at: AgentTimestampMillis,
-    /// Number of timers due at scan time before applying the batch limit.
+    /// Number of this workflow's pending timers due at scan time, before
+    /// applying the batch limit.
     pub due_timer_count: usize,
-    /// Max timers allowed in this scan.
+    /// Max timers allowed to fire in this scan. Failed timers do not count.
     pub max_batch_size: usize,
-    /// True when more timers were due than the scan was allowed to fire.
+    /// True when the batch filled while due timers were left unattempted.
     pub backpressure_limited: bool,
     /// Timers fired by this scan.
     pub fired: Vec<AgentTimerFiring>,
+    /// Timers that failed to fire in this scan, in due order.
+    pub failed: Vec<AgentTimerFailure>,
+}
+
+/// One timer that failed to fire in a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTimerFailure {
+    /// The pending timer as the scan read it.
+    pub timer: AgentTimerEntry,
+    /// Why it did not fire.
+    pub error: AgentTimerError,
 }
 
 /// Result of firing one timer.

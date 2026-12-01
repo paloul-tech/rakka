@@ -324,9 +324,10 @@ pub use snapshots::{
 };
 pub use timers::{
     agent_timer_store_persistence_id, timer_fired_command, AgentTimerEntry, AgentTimerError,
-    AgentTimerFiring, AgentTimerPolicy, AgentTimerResult, AgentTimerScan, AgentTimerScanner,
-    AgentTimerScannerSettings, AgentTimerStatus, AgentTimerStore, AgentTimerStoreState,
-    AGENT_TIMER_PERSISTENCE_PREFIX, DEFAULT_AGENT_TIMER_STORE_ID, METRIC_AGENT_TIMERS,
+    AgentTimerFailure, AgentTimerFiring, AgentTimerPolicy, AgentTimerResult, AgentTimerScan,
+    AgentTimerScanner, AgentTimerScannerSettings, AgentTimerStatus, AgentTimerStore,
+    AgentTimerStoreState, AGENT_TIMER_PERSISTENCE_PREFIX, DEFAULT_AGENT_TIMER_STORE_ID,
+    METRIC_AGENT_TIMERS,
 };
 pub use trace_context::{
     agent_child_telemetry_context, agent_derived_span_id, agent_durable_resume_telemetry_context,
@@ -439,12 +440,12 @@ pub mod prelude {
         AgentRuntimeEventSink, AgentRuntimeEventSinkFuture, AgentRuntimeEventWriteStatus,
         AgentStatePayload, AgentStep, AgentStepId, AgentStepKind, AgentStepRunner,
         AgentStepSuccess, AgentTelemetryContext, AgentTenantId, AgentTimerEntry, AgentTimerError,
-        AgentTimerFiring, AgentTimerId, AgentTimerIndexEntry, AgentTimerPolicy, AgentTimerQuery,
-        AgentTimerResult, AgentTimerScan, AgentTimerScanner, AgentTimerScannerSettings,
-        AgentTimerStatus, AgentTimerStore, AgentTimerStoreState, AgentToolAdapter,
-        AgentToolEffectDispatcher, AgentToolRequest, AgentTraceContext, AgentTraceError,
-        AgentTraceResult, AgentTriggerCommandBuilder, AgentTriggerSource, AgentTriggerSourceError,
-        AgentTriggerSourceKind, AgentTriggerSourceResult, AgentWorkflow,
+        AgentTimerFailure, AgentTimerFiring, AgentTimerId, AgentTimerIndexEntry, AgentTimerPolicy,
+        AgentTimerQuery, AgentTimerResult, AgentTimerScan, AgentTimerScanner,
+        AgentTimerScannerSettings, AgentTimerStatus, AgentTimerStore, AgentTimerStoreState,
+        AgentToolAdapter, AgentToolEffectDispatcher, AgentToolRequest, AgentTraceContext,
+        AgentTraceError, AgentTraceResult, AgentTriggerCommandBuilder, AgentTriggerSource,
+        AgentTriggerSourceError, AgentTriggerSourceKind, AgentTriggerSourceResult, AgentWorkflow,
         AgentWorkflowBackfillAction, AgentWorkflowBackfillItem, AgentWorkflowBackfillPlan,
         AgentWorkflowBackfillSource, AgentWorkflowHumanCheckpointSnapshot, AgentWorkflowId,
         AgentWorkflowIndexSchemaVersion, AgentWorkflowMigrationPolicy, AgentWorkflowOutboxSnapshot,

@@ -599,6 +599,45 @@ where
         resolved_by: Option<PrincipalRef>,
         now: AgentTimestampMillis,
     ) -> AgentRunEngineResult<AgentRunTransition> {
+        let (previous_status, expected_revision, next) =
+            self.human_decision_next_state(checkpoint_id, resolved_status, resolved_by, now)?;
+        self.persist_transition(
+            AgentRunTransitionKind::Resume,
+            Some(previous_status),
+            expected_revision,
+            next,
+        )
+        .await
+    }
+
+    /// Runs every check [`AgentStepRunner::resolve_human_checkpoint`] runs,
+    /// short of its compare-and-set, and writes nothing.
+    ///
+    /// The human-decision facade calls this before it accepts a decision
+    /// into the run's inbox, so a decision the resolve would refuse is never
+    /// recorded. It shares the resolve's own checks, so the two cannot drift.
+    pub(crate) fn check_human_checkpoint_resolution(
+        &self,
+        checkpoint_id: &HumanCheckpointId,
+        resolved_status: HumanCheckpointStatus,
+        resolved_by: Option<PrincipalRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunEngineResult<()> {
+        let (_, _, next) =
+            self.human_decision_next_state(checkpoint_id, resolved_status, resolved_by, now)?;
+        self.check_transition_write(&next)
+    }
+
+    /// The state a human decision would write, after every check the resolve
+    /// makes on the current record. Returns the previous status, the expected
+    /// revision and the next state.
+    fn human_decision_next_state(
+        &self,
+        checkpoint_id: &HumanCheckpointId,
+        resolved_status: HumanCheckpointStatus,
+        resolved_by: Option<PrincipalRef>,
+        now: AgentTimestampMillis,
+    ) -> AgentRunEngineResult<(AgentRunStatus, Revision, AgentRunState)> {
         if matches!(
             resolved_status,
             HumanCheckpointStatus::Open
@@ -651,13 +690,7 @@ where
         next.pending_human_checkpoint = None;
         next.updated_at = now;
 
-        self.persist_transition(
-            AgentRunTransitionKind::Resume,
-            Some(previous_status),
-            record.revision,
-            next,
-        )
-        .await
+        Ok((previous_status, record.revision, next))
     }
 
     /// Marks the pending checkpoint escalated while the run remains waiting.
@@ -1167,7 +1200,21 @@ where
         expected_revision: Revision,
         next_state: AgentRunState,
     ) -> AgentRunEngineResult<AgentRunTransition> {
-        self.validate_workflow_fields(&next_state)?;
+        self.check_transition_write(&next_state)?;
+        let persisted = self
+            .store
+            .compare_and_set(&self.persistence_id, expected_revision, next_state)
+            .await
+            .map_err(|error| self.persistence_error(error))?;
+        self.record = Some(persisted.clone());
+        Ok(self.transition(kind, previous_status, persisted))
+    }
+
+    /// The checks every transition makes before its compare-and-set: the
+    /// workflow fields of the state it writes, and the graph schema version of
+    /// the stored graph state and of the one it writes.
+    fn check_transition_write(&self, next_state: &AgentRunState) -> AgentRunEngineResult<()> {
+        self.validate_workflow_fields(next_state)?;
         if let Some(stored) = self
             .record
             .as_ref()
@@ -1178,13 +1225,7 @@ where
         if let Some(next) = &next_state.graph_state {
             self.check_graph_schema(next)?;
         }
-        let persisted = self
-            .store
-            .compare_and_set(&self.persistence_id, expected_revision, next_state)
-            .await
-            .map_err(|error| self.persistence_error(error))?;
-        self.record = Some(persisted.clone());
-        Ok(self.transition(kind, previous_status, persisted))
+        Ok(())
     }
 
     fn transition(
