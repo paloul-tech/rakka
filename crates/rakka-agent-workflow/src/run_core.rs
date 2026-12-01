@@ -983,20 +983,39 @@ where
     /// Schedules a first-class effect through the durable outbox. Recorded
     /// under `schedule-effect`.
     ///
+    /// A `Cancelled` run refuses, before writing, so nothing scheduled after
+    /// its cancel is sent (issue #228). A `Cancelling` run still accepts, and
+    /// its cancel then settles the entry, so an owner dispatches a clean-up
+    /// effect before the cancel.
+    ///
     /// # Errors
     ///
-    /// The refresh's recovery failing, or the outbox refusing the effect.
+    /// The refresh's recovery failing, a `Cancelled` run
+    /// ([`AgentRunEngineError::InvalidRunState`](crate::AgentRunEngineError::InvalidRunState),
+    /// `invalid-run-state`), or the outbox refusing the effect.
     pub async fn schedule_effect(
         &mut self,
         effect: AgentEffect,
     ) -> AgentRunRuntimeResult<AgentOutboxAcceptance> {
         Box::pin(async move {
             self.refresh_if_stale().await?;
-            let result = self
-                .inbox
-                .schedule_effect(effect)
-                .await
-                .map_err(AgentRunRuntimeError::from);
+            let cancelled = self
+                .runner
+                .state()?
+                .is_some_and(|state| state.status == AgentRunStatus::Cancelled);
+            let result = if cancelled {
+                Err(AgentRunRuntimeError::RunEngine {
+                    error: crate::AgentRunEngineError::InvalidRunState {
+                        run_id: self.runner.run_id().clone(),
+                        reason: "a cancelled run schedules no effects",
+                    },
+                })
+            } else {
+                self.inbox
+                    .schedule_effect(effect)
+                    .await
+                    .map_err(AgentRunRuntimeError::from)
+            };
             self.record_operation_result("schedule-effect", &result);
             result
         })

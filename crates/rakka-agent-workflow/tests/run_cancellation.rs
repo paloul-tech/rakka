@@ -202,6 +202,58 @@ async fn a_crash_between_the_settle_and_the_step_runs_write_converges() {
     );
 }
 
+/// A cancelled run refuses a new effect and writes no entry for it, so
+/// nothing scheduled after the cancel can be sent.
+#[tokio::test]
+async fn a_cancelled_run_refuses_a_new_effect() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-step-cancel-late-effect");
+    let mut core = running_step_run(&fixture, &run_id).await;
+    request_cancellation(&mut core).await;
+    core.cancel(ts(500)).await.expect("the run cancels");
+
+    let refused = core
+        .schedule_effect(effect("effect-late"))
+        .await
+        .expect_err("a cancelled run schedules no effects");
+
+    assert!(
+        matches!(
+            &refused,
+            AgentRunRuntimeError::RunEngine {
+                error: AgentRunEngineError::InvalidRunState { .. }
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.code(), "invalid-run-state");
+    assert_eq!(
+        outbox_entry(&mut core, &AgentEffectId::new("effect-late")),
+        None,
+        "a refused effect writes no entry"
+    );
+    assert_eq!(dispatch_pass(&mut core).await, 0);
+}
+
+/// A cancelling run still accepts an effect, such as a clean-up send, and
+/// the cancel then settles it: an owner dispatches such an effect before the
+/// cancel.
+#[tokio::test]
+async fn a_cancelling_run_still_accepts_an_effect() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-step-cancel-clean-up");
+    let mut core = running_step_run(&fixture, &run_id).await;
+    request_cancellation(&mut core).await;
+    let clean_up = schedule(&mut core, "effect-clean-up").await;
+
+    let cancellation = core.cancel(ts(500)).await.expect("the run cancels");
+
+    assert_eq!(
+        settled_pairs(&cancellation.settled_entries),
+        vec![(clean_up, AgentOutboxSettlement::Cancelled)]
+    );
+}
+
 // --- Fixtures ---
 
 /// A store whose `n`th compare-and-set from arming fails once, as a store
