@@ -1,19 +1,23 @@
 //! Durable timer model tests.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rakka_agent_workflow::{
-    timer_fired_command, AgentCausationId, AgentCorrelationId, AgentDeduplicationKey,
-    AgentDurabilityMetadata, AgentInboxDuplicateReason, AgentRunId, AgentRunInbox, AgentRunState,
-    AgentRunStatus, AgentRunTransitionKind, AgentRunWaitReason, AgentStatePayload, AgentStep,
-    AgentStepId, AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimerEntry, AgentTimerId,
-    AgentTimerPolicy, AgentTimerScanner, AgentTimerScannerSettings, AgentTimerStatus,
-    AgentTimerStore, AgentTimerStoreState, AgentTimestampMillis, AgentWorkflow, AgentWorkflowId,
-    StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_TIMERS,
+    agent_timer_store_persistence_id, timer_fired_command, AgentCausationId, AgentCorrelationId,
+    AgentDeduplicationKey, AgentDurabilityMetadata, AgentInboxDuplicateReason, AgentRunId,
+    AgentRunInbox, AgentRunState, AgentRunStatus, AgentRunTransitionKind, AgentRunWaitReason,
+    AgentStatePayload, AgentStep, AgentStepId, AgentStepKind, AgentStepRunner, AgentTenantId,
+    AgentTimerEntry, AgentTimerId, AgentTimerPolicy, AgentTimerScanner, AgentTimerScannerSettings,
+    AgentTimerStatus, AgentTimerStore, AgentTimerStoreState, AgentTimestampMillis, AgentWorkflow,
+    AgentWorkflowId, StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_TIMERS,
 };
 use rakka_core::InMemoryMetricsRecorder;
-use rakka_persistence::{DurableStateStore, InMemoryDurableStateStore};
+use rakka_persistence::{
+    DurableError, DurableStateStore, InMemoryDurableStateStore, PersistenceId, Revision,
+    StateRecord, StoreFuture,
+};
 use rakka_workflow::{ManualWorkflowClock, WorkflowMessageId, WorkflowState, WorkflowTimestamp};
 
 type RunStore = InMemoryDurableStateStore<AgentRunState>;
@@ -514,6 +518,263 @@ async fn run_on_another_definition_version_fails_every_pass() {
     let mut inbox = AgentRunInbox::with_clock(run_id, workflow_store, clock);
     let state = inbox.recover().await.expect("inbox should recover");
     assert_eq!(state.recoverable_inbox().len(), 1);
+}
+
+#[tokio::test]
+async fn lost_mark_is_retried_on_a_fresh_record() {
+    let workflow = workflow();
+    let run_store = RunStore::new();
+    let workflow_store = WorkflowStore::new();
+    let timer_store = FailingCasStore::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(900));
+    put_two_waiting_timers(&workflow, &run_store, &timer_store).await;
+    let mut scanner = scanner_over(&workflow, &timer_store, &workflow_store, &run_store, &clock);
+
+    // The graph bridge schedules a timer just before the scanner's first
+    // mark, so that mark loses its compare-and-set for real.
+    timer_store.schedule_before_next_cas(timer(
+        &workflow,
+        &AgentRunId::new("run-later"),
+        &AgentTimerId::new("timer-later"),
+        10_000,
+    ));
+    let scan = scanner.scan_due().await.expect("pass should complete");
+    assert!(scan.failed.is_empty());
+    assert_eq!(scan.fired.len(), 2);
+    assert_eq!(
+        timer_status(&timer_store, "timer-later").await,
+        AgentTimerStatus::Pending
+    );
+    assert_eq!(
+        timer_status(&timer_store, "timer-a").await,
+        AgentTimerStatus::Fired
+    );
+    assert_eq!(
+        timer_status(&timer_store, "timer-b").await,
+        AgentTimerStatus::Fired
+    );
+}
+
+#[tokio::test]
+async fn twice_lost_mark_is_a_failure_and_the_pass_goes_on() {
+    let workflow = workflow();
+    let run_store = RunStore::new();
+    let workflow_store = WorkflowStore::new();
+    let timer_store = FailingCasStore::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(900));
+    put_two_waiting_timers(&workflow, &run_store, &timer_store).await;
+    let mut scanner = scanner_over(&workflow, &timer_store, &workflow_store, &run_store, &clock);
+
+    timer_store.arm(0, 2);
+    let scan = scanner.scan_due().await.expect("pass should complete");
+    assert_eq!(scan.failed.len(), 1);
+    assert_eq!(scan.failed[0].timer.timer_id, AgentTimerId::new("timer-a"));
+    assert_eq!(scan.fired.len(), 1);
+    assert_eq!(scan.fired[0].timer.timer_id, AgentTimerId::new("timer-b"));
+    assert_eq!(
+        recover_run(&workflow, &run_store, &AgentRunId::new("run-a"))
+            .await
+            .status,
+        AgentRunStatus::Running
+    );
+    assert_eq!(
+        timer_status(&timer_store, "timer-a").await,
+        AgentTimerStatus::Pending
+    );
+
+    let next = scanner.scan_due().await.expect("next pass should complete");
+    assert!(next.failed.is_empty());
+    assert_eq!(next.fired.len(), 1);
+    assert_eq!(next.fired[0].timer.timer_id, AgentTimerId::new("timer-a"));
+    assert!(next.fired[0].transition.is_none());
+    assert!(next.fired[0].inbox_acceptance.is_duplicate());
+    assert_eq!(
+        timer_status(&timer_store, "timer-a").await,
+        AgentTimerStatus::Fired
+    );
+}
+
+#[tokio::test]
+async fn timer_marked_by_another_writer_is_not_a_failure() {
+    let workflow = workflow();
+    let run_store = RunStore::new();
+    let workflow_store = WorkflowStore::new();
+    let timer_store = FailingCasStore::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(900));
+    let run_id = AgentRunId::new("run-a");
+    put_run_in_timer_wait(&workflow, &run_store, &run_id).await;
+    schedule(
+        &timer_store,
+        timer(&workflow, &run_id, &AgentTimerId::new("timer-a"), 400),
+    )
+    .await;
+    let mut scanner = scanner_over(&workflow, &timer_store, &workflow_store, &run_store, &clock);
+
+    let before = timer_store.revision().await;
+    timer_store.mark_fired_before_next_cas(AgentTimerId::new("timer-a"));
+    let scan = scanner.scan_due().await.expect("pass should complete");
+    assert!(scan.failed.is_empty());
+    assert_eq!(scan.fired.len(), 1);
+    assert_eq!(scan.fired[0].timer.status, AgentTimerStatus::Fired);
+    assert_eq!(timer_store.revision().await, before.next());
+}
+
+async fn put_two_waiting_timers(
+    workflow: &AgentWorkflow,
+    run_store: &RunStore,
+    timer_store: &FailingCasStore,
+) {
+    for (name, due_at) in [("a", 400), ("b", 500)] {
+        let run_id = AgentRunId::new(format!("run-{name}"));
+        put_run_in_timer_wait(workflow, run_store, &run_id).await;
+        schedule(
+            timer_store,
+            timer(
+                workflow,
+                &run_id,
+                &AgentTimerId::new(format!("timer-{name}")),
+                due_at,
+            ),
+        )
+        .await;
+    }
+}
+
+fn scanner_over(
+    workflow: &AgentWorkflow,
+    timer_store: &FailingCasStore,
+    workflow_store: &WorkflowStore,
+    run_store: &RunStore,
+    clock: &ManualWorkflowClock,
+) -> AgentTimerScanner<FailingCasStore, WorkflowStore, RunStore, ManualWorkflowClock> {
+    AgentTimerScanner::with_clock(
+        workflow.clone(),
+        AgentTimerStore::new(timer_store.clone()),
+        workflow_store.clone(),
+        run_store.clone(),
+        clock.clone(),
+        AgentTimerScannerSettings::new(8),
+    )
+}
+
+/// Timer store for tests: delegates to an in-memory store, and can fail
+/// upcoming compare-and-sets or let another writer write just before the
+/// next one.
+#[derive(Clone)]
+struct FailingCasStore {
+    inner: TimerStoreBackend,
+    skip: Arc<AtomicUsize>,
+    fail: Arc<AtomicUsize>,
+    foreign_write: Arc<Mutex<Option<ForeignWrite>>>,
+}
+
+/// A write another handle makes just before the next compare-and-set.
+enum ForeignWrite {
+    MarkFired(AgentTimerId),
+    Schedule(Box<AgentTimerEntry>),
+}
+
+impl FailingCasStore {
+    fn new() -> Self {
+        Self {
+            inner: TimerStoreBackend::new(),
+            skip: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicUsize::new(0)),
+            foreign_write: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Lets the next `skip` compare-and-sets through, then fails the next `fail`.
+    fn arm(&self, skip: usize, fail: usize) {
+        self.skip.store(skip, Ordering::SeqCst);
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// On the next compare-and-set, another handle marks `timer_id` fired
+    /// first, so the delegated write loses its compare-and-set.
+    fn mark_fired_before_next_cas(&self, timer_id: AgentTimerId) {
+        *self.foreign_write.lock().expect("lock") = Some(ForeignWrite::MarkFired(timer_id));
+    }
+
+    /// On the next compare-and-set, another handle schedules `entry` first,
+    /// so the delegated write loses its compare-and-set.
+    fn schedule_before_next_cas(&self, entry: AgentTimerEntry) {
+        *self.foreign_write.lock().expect("lock") = Some(ForeignWrite::Schedule(Box::new(entry)));
+    }
+
+    async fn revision(&self) -> Revision {
+        self.inner
+            .load(&agent_timer_store_persistence_id())
+            .await
+            .expect("timer store should load")
+            .expect("timer store should exist")
+            .revision
+    }
+}
+
+impl DurableStateStore<AgentTimerStoreState> for FailingCasStore {
+    fn backend_name(&self) -> &'static str {
+        "failing-cas"
+    }
+
+    fn load<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+    ) -> StoreFuture<'a, Option<StateRecord<AgentTimerStoreState>>> {
+        self.inner.load(persistence_id)
+    }
+
+    fn compare_and_set<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+        expected_revision: Revision,
+        state: AgentTimerStoreState,
+    ) -> StoreFuture<'a, StateRecord<AgentTimerStoreState>> {
+        Box::pin(async move {
+            let foreign = self.foreign_write.lock().expect("lock").take();
+            if let Some(write) = foreign {
+                let mut other = AgentTimerStore::new(self.inner.clone());
+                other
+                    .recover(ts(0))
+                    .await
+                    .expect("other handle should recover");
+                match write {
+                    ForeignWrite::MarkFired(timer_id) => {
+                        other
+                            .mark_fired(&timer_id, ts(1))
+                            .await
+                            .expect("other handle should mark");
+                    }
+                    ForeignWrite::Schedule(entry) => {
+                        other
+                            .schedule_timer(*entry)
+                            .await
+                            .expect("other handle should schedule");
+                    }
+                }
+            }
+            if self.skip.load(Ordering::SeqCst) > 0 {
+                self.skip.fetch_sub(1, Ordering::SeqCst);
+            } else if self.fail.load(Ordering::SeqCst) > 0 {
+                self.fail.fetch_sub(1, Ordering::SeqCst);
+                return Err(DurableError::store(
+                    "failing-cas",
+                    "injected compare-and-set failure",
+                ));
+            }
+            self.inner
+                .compare_and_set(persistence_id, expected_revision, state)
+                .await
+        })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        persistence_id: &'a PersistenceId,
+        expected_revision: Revision,
+    ) -> StoreFuture<'a, Revision> {
+        self.inner.delete(persistence_id, expected_revision)
+    }
 }
 
 fn scanner(

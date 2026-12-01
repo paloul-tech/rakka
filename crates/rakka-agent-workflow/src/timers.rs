@@ -9,7 +9,9 @@
 //! due timers in due order. A timer that fails to fire is reported in
 //! [`AgentTimerScan::failed`] and on [`METRIC_AGENT_TIMERS`], stays pending,
 //! and is retried on the next pass; it does not stop the pass or take a batch
-//! slot. An operator cancels a timer that can never fire through
+//! slot. A lost write when marking a timer fired is contention with the
+//! store's other writers, not a failure, so several scanners may share one
+//! store. An operator cancels a timer that can never fire through
 //! [`AgentTimerStore::cancel_timer`], reached by
 //! [`AgentTimerScanner::timers_mut`].
 
@@ -800,9 +802,22 @@ where
     /// stays pending, and is retried on the next pass. It takes no batch slot,
     /// so the timers due after it still fire.
     ///
+    /// The timer store is one record that other writers share (the graph
+    /// bridge scheduling timers, or another scanner), so a lost write on a
+    /// mark is contention, not a failure. The scanner reloads the store and
+    /// looks at the timer again: one still pending is marked once more, and
+    /// one another writer already marked fired or cancelled is reported fired
+    /// with nothing written. Only a second lost mark is a failure; the run may
+    /// already have resumed, and the next pass then finds its `TimerFired` a
+    /// duplicate and only marks the timer. After a reload, a listed timer the
+    /// fresh record no longer holds pending is skipped. Several scanners may
+    /// therefore share one store with no coordination: a timer two of them
+    /// fire is absorbed by the inbox's deduplication and the run-status check.
+    ///
     /// # Errors
     ///
-    /// Reading the timer store fails, or marking a fired timer fails.
+    /// Reading the timer store fails, at the start of the pass or when it is
+    /// reloaded after a lost write.
     pub async fn scan_due(&mut self) -> AgentTimerResult<AgentTimerScan> {
         let now = agent_timestamp_from_workflow_timestamp(self.clock.now());
         self.timers.recover(now).await?;
@@ -822,14 +837,24 @@ where
             }
             match self.deliver(&entry, now).await {
                 Ok((inbox_acceptance, transition)) => {
-                    let marked = self.timers.mark_fired(&entry.timer_id, now).await?;
-                    self.record_timer_metric("fired", "none", &marked, now);
-                    fired.push(AgentTimerFiring {
-                        timer: marked,
-                        inbox_acceptance,
-                        transition,
-                        late_by_ms: entry.late_by_ms(now),
-                    });
+                    match self.mark_after_firing(&entry, now).await? {
+                        Ok(marked) => {
+                            self.record_timer_metric("fired", "none", &marked, now);
+                            fired.push(AgentTimerFiring {
+                                timer: marked,
+                                inbox_acceptance,
+                                transition,
+                                late_by_ms: entry.late_by_ms(now),
+                            });
+                        }
+                        Err(error) => {
+                            self.record_timer_metric("failed", error.code(), &entry, now);
+                            failed.push(AgentTimerFailure {
+                                timer: entry,
+                                error,
+                            });
+                        }
+                    }
                 }
                 Err(error) => {
                     self.record_timer_metric("failed", error.code(), &entry, now);
@@ -876,6 +901,36 @@ where
             .state()?
             .timer(timer_id)
             .is_some_and(|entry| entry.status == AgentTimerStatus::Pending))
+    }
+
+    /// Marks a delivered timer fired, treating a lost write as contention.
+    ///
+    /// The outer error is a failed reload, which ends the pass. The inner one
+    /// is this timer's failure: it was not found after a reload, or its second
+    /// mark was lost too, in which case the store is reloaded once more so
+    /// the rest of the pass reads a fresh record.
+    async fn mark_after_firing(
+        &mut self,
+        entry: &AgentTimerEntry,
+        now: AgentTimestampMillis,
+    ) -> AgentTimerResult<Result<AgentTimerEntry, AgentTimerError>> {
+        if let Ok(marked) = self.timers.mark_fired(&entry.timer_id, now).await {
+            return Ok(Ok(marked));
+        }
+        self.timers.recover(now).await?;
+        match self.timers.state()?.timer(&entry.timer_id).cloned() {
+            None => Ok(Err(AgentTimerError::TimerNotFound {
+                timer_id: entry.timer_id.clone(),
+            })),
+            Some(stored) if stored.status != AgentTimerStatus::Pending => Ok(Ok(stored)),
+            Some(_) => match self.timers.mark_fired(&entry.timer_id, now).await {
+                Ok(marked) => Ok(Ok(marked)),
+                Err(error) => {
+                    self.timers.recover(now).await?;
+                    Ok(Err(error))
+                }
+            },
+        }
     }
 
     /// Fires one timer short of marking it: reads the run, accepts
