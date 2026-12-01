@@ -22,9 +22,9 @@ use crate::{
     AgentDurabilityMetadata, AgentEffect, AgentEffectId, AgentEffectKind, AgentEffectMetadata,
     AgentEffectSchedule, AgentEffectTarget, AgentFacadeError, AgentIdempotencyKey,
     AgentInboxAcceptance, AgentInboxError, AgentOutboxAcceptance, AgentOutboxError,
-    AgentRunEngineError, AgentRunId, AgentRunInbox, AgentRunState, AgentRunTransition,
-    AgentStepRunner, AgentTimestampMillis, AgentWorkflow, ArtifactRef, HumanCheckpoint,
-    HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, PrincipalRef,
+    AgentRunEngineError, AgentRunId, AgentRunInbox, AgentRunState, AgentRunStatus,
+    AgentRunTransition, AgentStepRunner, AgentTimestampMillis, AgentWorkflow, ArtifactRef,
+    HumanCheckpoint, HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, PrincipalRef,
 };
 
 /// Counter for human checkpoint open, decision, escalation, and timeout events.
@@ -362,7 +362,10 @@ pub fn human_decision_command(
         },
         submission.metadata.clone(),
     )?
-    .attribute("decision_status", submission.resolved_status.as_label())?;
+    .attribute(
+        DECISION_STATUS_ATTRIBUTE,
+        submission.resolved_status.as_label(),
+    )?;
     for (key, value) in &submission.attributes {
         command = command.attribute(key.clone(), value.clone())?;
     }
@@ -391,7 +394,9 @@ pub struct AgentHumanCheckpointOpening {
 pub struct AgentHumanDecisionResult {
     /// Durable inbox acceptance result.
     pub inbox_acceptance: AgentInboxAcceptance,
-    /// Resume transition when this call resolved the checkpoint.
+    /// Resume transition when this call resolved the checkpoint, with a new
+    /// decision or by re-driving a stored one, so a duplicate acceptance can
+    /// carry a transition.
     pub transition: Option<AgentRunTransition>,
     /// The checkpoint this call resolved, or, on a duplicate that applied
     /// nothing, the checkpoint as the run now holds it. `None` when the run
@@ -541,6 +546,25 @@ where
     /// checkpoint, and the write passes the runner's workflow and graph-schema
     /// checks). A refused decision therefore records nothing, and a corrected
     /// resend under the same command id is accepted as new.
+    ///
+    /// A submission whose command id or deduplication key the inbox already
+    /// holds is a duplicate:
+    /// - If the stored command is not a decision for the checkpoint this
+    ///   submission names, the key was used for something else: the call is
+    ///   refused with `invalid-human-decision` (field `checkpoint_id`) and
+    ///   writes nothing.
+    /// - If the stored decision was accepted but never applied (its entry is
+    ///   still `Pending`, and the run still waits on that checkpoint, open or
+    ///   escalated), it is re-driven: the call resolves the checkpoint with
+    ///   the *stored* decision, status, comment and principal, after the same
+    ///   checks as a new decision, and returns the duplicate acceptance with
+    ///   the transition. The resent submission's own decision is not used. A
+    ///   checkpoint id is never reused while the run holds it, so a run still
+    ///   waiting on it proves no decision has resolved it; and an applied
+    ///   decision's entry is marked `Completed`, so a checkpoint id reopened
+    ///   after compaction never receives an old decision.
+    /// - Otherwise the duplicate applies nothing, and carries the checkpoint
+    ///   as the run now holds it.
     pub async fn submit_decision(
         &mut self,
         submission: AgentHumanDecisionSubmission,
@@ -579,19 +603,9 @@ where
         // answers as a duplicate here without a write.
         let inbox_acceptance = inbox.accept_command(command).await?;
         if inbox_acceptance.is_duplicate() {
-            self.record_metric("decision", "duplicate", "inbox");
-            let checkpoint = runner.state()?.and_then(|state| {
-                state
-                    .checkpoints
-                    .iter()
-                    .find(|checkpoint| checkpoint.checkpoint_id == submission.checkpoint_id)
-                    .cloned()
-            });
-            return Ok(AgentHumanDecisionResult {
-                inbox_acceptance,
-                transition: None,
-                checkpoint,
-            });
+            return self
+                .answer_duplicate(&submission, &mut runner, &mut inbox, inbox_acceptance, now)
+                .await;
         }
 
         let transition = runner
@@ -658,6 +672,79 @@ where
         let transition = runner.escalate_human_checkpoint(checkpoint_id, now).await?;
         self.record_metric("escalate", "escalated", "none");
         Ok(transition)
+    }
+
+    /// Answers a submission whose command id or deduplication key the inbox
+    /// already holds: refuse a key used for something else, re-drive a stored
+    /// decision that was never applied, or answer a plain duplicate.
+    async fn answer_duplicate(
+        &self,
+        submission: &AgentHumanDecisionSubmission,
+        runner: &mut AgentStepRunner<RunStore>,
+        inbox: &mut AgentRunInbox<WorkflowStore, Clock>,
+        inbox_acceptance: AgentInboxAcceptance,
+        now: AgentTimestampMillis,
+    ) -> AgentHumanCheckpointResult<AgentHumanDecisionResult> {
+        let entry = inbox_acceptance.entry().clone();
+        let Some(stored) = StoredDecision::decode(&entry)
+            .filter(|stored| stored.checkpoint_id == submission.checkpoint_id)
+        else {
+            return Err(AgentHumanCheckpointError::InvalidDecision {
+                checkpoint_id: submission.checkpoint_id.clone(),
+                field: "checkpoint_id",
+                reason: "command id or deduplication key was already used for another command",
+            });
+        };
+
+        let state = runner.state()?.cloned();
+        let current = state.as_ref().and_then(|state| {
+            state
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.checkpoint_id == stored.checkpoint_id)
+                .cloned()
+        });
+        let redrive = entry.status() == InboxStatus::Pending
+            && state.as_ref().is_some_and(|state| {
+                state.status == AgentRunStatus::WaitingForHuman
+                    && state.pending_human_checkpoint.as_ref() == Some(&stored.checkpoint_id)
+            })
+            && current.as_ref().is_some_and(|checkpoint| {
+                matches!(
+                    checkpoint.status,
+                    HumanCheckpointStatus::Open | HumanCheckpointStatus::Escalated
+                )
+            });
+        let (Some(status), Some(checkpoint), true) = (stored.status, current.as_ref(), redrive)
+        else {
+            self.record_metric("decision", "duplicate", "inbox");
+            return Ok(AgentHumanDecisionResult {
+                inbox_acceptance,
+                transition: None,
+                checkpoint: current,
+            });
+        };
+
+        validate_decision_for_checkpoint(&stored.submission(status), checkpoint)?;
+        let transition = runner
+            .resolve_human_checkpoint(&stored.checkpoint_id, status, stored.principal(), now)
+            .await?;
+        self.mark_decision_applied(inbox, entry.message_id()).await;
+        let resolved_checkpoint = transition
+            .state
+            .checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.checkpoint_id == stored.checkpoint_id)
+            .cloned();
+        if let Some(checkpoint) = &resolved_checkpoint {
+            self.record_wait_latency(checkpoint);
+        }
+        self.record_metric("decision", status.as_label(), "redriven");
+        Ok(AgentHumanDecisionResult {
+            inbox_acceptance,
+            transition: Some(transition),
+            checkpoint: resolved_checkpoint,
+        })
     }
 
     /// Marks an applied decision's inbox entry `Completed`, so a resend is
@@ -737,7 +824,9 @@ pub struct AgentHumanDecisionHttpResponse {
     pub accepted: bool,
     /// True when the durable inbox detected a duplicate submission.
     pub duplicate: bool,
-    /// True when the run was resumed by this request.
+    /// True when the run was resumed by this request. A duplicate can resume
+    /// the run too, when it re-drives a decision the inbox accepted earlier
+    /// but never applied.
     pub resumed: bool,
     /// The checkpoint's status: the one this request resolved, or, on a
     /// duplicate, the status the run now holds.
@@ -785,6 +874,75 @@ where
                 .map_err(|error| rakka_http::HttpError::service(error.to_string()))
         }
     })
+}
+
+/// A human decision as the inbox stored it.
+struct StoredDecision {
+    command: AgentCommand,
+    checkpoint_id: HumanCheckpointId,
+    decision: String,
+    status: Option<HumanCheckpointStatus>,
+}
+
+impl StoredDecision {
+    /// Decodes an inbox entry's payload. `None` unless it is a
+    /// `HumanDecisionSubmitted` command. `status` is `None` when its
+    /// `decision_status` attribute names no resolvable status.
+    fn decode(entry: &InboxEntry) -> Option<Self> {
+        let command = serde_json::from_slice::<AgentCommand>(entry.payload()).ok()?;
+        let AgentCommandKind::HumanDecisionSubmitted {
+            checkpoint_id,
+            decision,
+        } = &command.kind
+        else {
+            return None;
+        };
+        let (checkpoint_id, decision) = (checkpoint_id.clone(), decision.clone());
+        let status = command
+            .attributes
+            .get(DECISION_STATUS_ATTRIBUTE)
+            .and_then(|label| resolvable_status_from_label(label));
+        Some(Self {
+            command,
+            checkpoint_id,
+            decision,
+            status,
+        })
+    }
+
+    /// The submission the stored command was built from, for the same checks
+    /// a new decision gets.
+    fn submission(&self, status: HumanCheckpointStatus) -> AgentHumanDecisionSubmission {
+        let mut submission = AgentHumanDecisionSubmission::new(
+            self.command.metadata.clone(),
+            self.checkpoint_id.clone(),
+            self.decision.clone(),
+            status,
+        );
+        submission.payload_ref = self.command.payload_ref.clone();
+        submission
+    }
+
+    fn principal(&self) -> Option<PrincipalRef> {
+        self.command.metadata.principal.clone()
+    }
+}
+
+/// The command attribute `human_decision_command` records the resolved
+/// status under.
+const DECISION_STATUS_ATTRIBUTE: &str = "decision_status";
+
+/// The status a stored `decision_status` label names, when it is one a
+/// decision may resolve to.
+fn resolvable_status_from_label(label: &str) -> Option<HumanCheckpointStatus> {
+    [
+        HumanCheckpointStatus::Approved,
+        HumanCheckpointStatus::Rejected,
+        HumanCheckpointStatus::Edited,
+        HumanCheckpointStatus::Cancelled,
+    ]
+    .into_iter()
+    .find(|status| status.as_label() == label)
 }
 
 /// The inbox entry that already holds this command id, or else this

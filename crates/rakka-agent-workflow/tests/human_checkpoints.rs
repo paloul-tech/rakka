@@ -5,16 +5,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rakka_agent_workflow::{
-    AgentCausationId, AgentCommandId, AgentCommandMetadata, AgentCorrelationId,
-    AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffectId, AgentEffectKind,
-    AgentEffectTarget, AgentHumanApprovalRequest, AgentHumanCheckpointError,
-    AgentHumanCheckpointRuntime, AgentHumanDecisionSubmission, AgentIdempotencyKey,
-    AgentInboxDuplicateReason, AgentRunActorSnapshot, AgentRunId, AgentRunInbox, AgentRunState,
+    agent_run_persistence_id, compact_agent_run_state, human_decision_command, AgentCausationId,
+    AgentCommandId, AgentCommandMetadata, AgentCorrelationId, AgentDeduplicationKey,
+    AgentDurabilityMetadata, AgentEffectId, AgentEffectKind, AgentEffectTarget,
+    AgentHumanApprovalRequest, AgentHumanCheckpointError, AgentHumanCheckpointRuntime,
+    AgentHumanDecisionSubmission, AgentIdempotencyKey, AgentInboxDuplicateReason,
+    AgentRetentionPolicy, AgentRunActorSnapshot, AgentRunId, AgentRunInbox, AgentRunState,
     AgentRunStatus, AgentRunTransitionKind, AgentStatePayload, AgentStep, AgentStepId,
     AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis, AgentWorkflow,
     AgentWorkflowId, AgentWorkflowSnapshotRegistry, ArtifactKind, ArtifactRef, HumanCheckpoint,
     HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, PrincipalRef, RedactionStatus,
-    StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_HUMAN_WAIT_LATENCY_MS,
+    StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_HUMAN_CHECKPOINTS,
+    METRIC_AGENT_HUMAN_WAIT_LATENCY_MS,
 };
 use rakka_core::InMemoryMetricsRecorder;
 use rakka_persistence::{
@@ -516,6 +518,369 @@ async fn failed_completion_mark_still_reports_applied_decision() {
     );
 }
 
+#[tokio::test]
+async fn resend_after_revision_conflict_applies_the_stranded_decision() {
+    let run_store = FailingCasStore::<AgentRunState>::new();
+    let mut f = opened(
+        run_store.clone(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    let approve = f.submission(
+        "decision-1",
+        "checkpoint-approval",
+        "approve",
+        HumanCheckpointStatus::Approved,
+    );
+    run_store.arm(0, 1);
+    f.runtime
+        .submit_decision(approve.clone())
+        .await
+        .expect_err("the resolve loses its write");
+    assert_eq!(
+        f.inbox_entry("decision-1")
+            .await
+            .expect("the decision was accepted")
+            .status(),
+        InboxStatus::Pending
+    );
+    assert_eq!(f.run().await.status, AgentRunStatus::WaitingForHuman);
+
+    let resent = f
+        .runtime
+        .submit_decision(approve)
+        .await
+        .expect("the resend re-drives the stranded decision");
+    assert!(resent.inbox_acceptance.is_duplicate());
+    assert!(resent.transition.is_some());
+    assert_eq!(
+        resent.checkpoint.expect("resolved checkpoint").status,
+        HumanCheckpointStatus::Approved
+    );
+    assert_eq!(f.run().await.status, AgentRunStatus::Running);
+    assert_eq!(
+        f.inbox_entry("decision-1")
+            .await
+            .expect("entry should exist")
+            .status(),
+        InboxStatus::Completed
+    );
+    assert!(f
+        .metrics
+        .snapshot()
+        .observations_named(METRIC_AGENT_HUMAN_CHECKPOINTS)
+        .iter()
+        .any(
+            |observation| observation.attribute("detail") == Some("redriven")
+                && observation.attribute("outcome") == Some("approved")
+        ));
+}
+
+#[tokio::test]
+async fn redrive_applies_the_stored_decision_not_the_resent_one() {
+    let run_store = FailingCasStore::<AgentRunState>::new();
+    let mut f = opened(
+        run_store.clone(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    run_store.arm(0, 1);
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect_err("the resolve loses its write");
+
+    let resent = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "reject",
+            HumanCheckpointStatus::Rejected,
+        ))
+        .await
+        .expect("the resend re-drives");
+    assert!(resent.transition.is_some());
+    assert_eq!(
+        resent.checkpoint.expect("resolved checkpoint").status,
+        HumanCheckpointStatus::Approved
+    );
+    assert_eq!(
+        f.run().await.checkpoints[0].status,
+        HumanCheckpointStatus::Approved
+    );
+}
+
+#[tokio::test]
+async fn resend_under_same_deduplication_key_redrives() {
+    let run_store = FailingCasStore::<AgentRunState>::new();
+    let mut f = opened(
+        run_store.clone(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    run_store.arm(0, 1);
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect_err("the resolve loses its write");
+
+    let mut resend = f.submission(
+        "decision-2",
+        "checkpoint-approval",
+        "approve",
+        HumanCheckpointStatus::Approved,
+    );
+    resend.metadata.deduplication_key = AgentDeduplicationKey::new("dedupe-decision-1");
+    let resent = f
+        .runtime
+        .submit_decision(resend)
+        .await
+        .expect("the resend re-drives");
+    assert_eq!(
+        resent.inbox_acceptance.duplicate_reason(),
+        Some(AgentInboxDuplicateReason::DeduplicationKey)
+    );
+    assert!(resent.transition.is_some());
+    assert!(f.inbox_entry("decision-2").await.is_none());
+}
+
+#[tokio::test]
+async fn key_reused_for_another_checkpoint_is_refused() {
+    let mut f = opened(
+        RunStore::new(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-a", 500),
+    )
+    .await;
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-a",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("first decision applies");
+    f.runtime
+        .open_checkpoint(approval_request(
+            &checkpoint("checkpoint-b", 900),
+            "effect-checkpoint-b",
+        ))
+        .await
+        .expect("second checkpoint opens");
+
+    let error = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-b",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect_err("the command id was used for another checkpoint");
+    assert_eq!(error.code(), "invalid-human-decision");
+    let run = f.run().await;
+    assert_eq!(run.status, AgentRunStatus::WaitingForHuman);
+    assert_eq!(run.checkpoints[1].status, HumanCheckpointStatus::Open);
+}
+
+#[tokio::test]
+async fn reused_checkpoint_id_after_compaction_does_not_redrive_old_decision() {
+    let mut f = opened(
+        RunStore::new(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-c", 500),
+    )
+    .await;
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-c",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("first decision applies");
+
+    let persistence_id = agent_run_persistence_id(&f.run_id);
+    let record = f
+        .run_store
+        .load(&persistence_id)
+        .await
+        .expect("run should load")
+        .expect("run should exist");
+    let compacted = compact_agent_run_state(
+        record.state,
+        AgentRetentionPolicy::new().max_terminal_checkpoints(0),
+        ts(800),
+    );
+    assert!(compacted.run_state.checkpoints.is_empty());
+    f.run_store
+        .compare_and_set(&persistence_id, record.revision, compacted.run_state)
+        .await
+        .expect("compacted run should persist");
+    f.runtime
+        .open_checkpoint(reopen_request(&checkpoint("checkpoint-c", 900)))
+        .await
+        .expect("the compacted checkpoint id opens again");
+
+    let resent = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-1",
+            "checkpoint-c",
+            "reject",
+            HumanCheckpointStatus::Rejected,
+        ))
+        .await
+        .expect("a plain duplicate");
+    assert!(resent.inbox_acceptance.is_duplicate());
+    assert!(resent.transition.is_none());
+    assert_eq!(
+        resent.checkpoint.expect("the reopened checkpoint").status,
+        HumanCheckpointStatus::Open
+    );
+    assert_eq!(f.run().await.status, AgentRunStatus::WaitingForHuman);
+}
+
+#[tokio::test]
+async fn older_build_entry_with_disallowed_decision_is_refused_on_resend() {
+    let mut f = opened(
+        RunStore::new(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    let maybe = f.submission(
+        "decision-1",
+        "checkpoint-approval",
+        "maybe",
+        HumanCheckpointStatus::Approved,
+    );
+    let mut inbox =
+        AgentRunInbox::with_clock(f.run_id.clone(), f.workflow_store.clone(), f.clock.clone());
+    inbox.recover().await.expect("inbox should recover");
+    assert!(inbox
+        .accept_command(human_decision_command(&maybe).expect("shape is valid"))
+        .await
+        .expect("an older build accepted it")
+        .is_accepted());
+
+    let error = f
+        .runtime
+        .submit_decision(maybe)
+        .await
+        .expect_err("the stored decision is not offered");
+    assert_eq!(error.code(), "invalid-human-decision");
+
+    let applied = f
+        .runtime
+        .submit_decision(f.submission(
+            "decision-2",
+            "checkpoint-approval",
+            "approve",
+            HumanCheckpointStatus::Approved,
+        ))
+        .await
+        .expect("a fresh command id applies");
+    assert!(applied.transition.is_some());
+}
+
+#[tokio::test]
+async fn stranded_decision_on_escalated_checkpoint_is_redriven() {
+    let run_store = FailingCasStore::<AgentRunState>::new();
+    let mut f = opened(
+        run_store.clone(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    f.runtime
+        .escalate_checkpoint(&HumanCheckpointId::new("checkpoint-approval"))
+        .await
+        .expect("checkpoint escalates");
+    let approve = f.submission(
+        "decision-1",
+        "checkpoint-approval",
+        "approve",
+        HumanCheckpointStatus::Approved,
+    );
+    run_store.arm(0, 1);
+    f.runtime
+        .submit_decision(approve.clone())
+        .await
+        .expect_err("the resolve loses its write");
+
+    let resent = f
+        .runtime
+        .submit_decision(approve)
+        .await
+        .expect("the resend re-drives");
+    assert!(resent.transition.is_some());
+    assert_eq!(
+        resent.checkpoint.expect("resolved checkpoint").status,
+        HumanCheckpointStatus::Approved
+    );
+}
+
+#[tokio::test]
+async fn resend_after_another_decision_won_is_a_plain_duplicate() {
+    let run_store = FailingCasStore::<AgentRunState>::new();
+    let mut f = opened(
+        run_store.clone(),
+        WorkflowStore::new(),
+        checkpoint("checkpoint-approval", 500),
+    )
+    .await;
+    let approve = f.submission(
+        "decision-1",
+        "checkpoint-approval",
+        "approve",
+        HumanCheckpointStatus::Approved,
+    );
+    run_store.arm(0, 1);
+    f.runtime
+        .submit_decision(approve.clone())
+        .await
+        .expect_err("the resolve loses its write");
+    f.runtime
+        .submit_decision(f.submission(
+            "decision-2",
+            "checkpoint-approval",
+            "reject",
+            HumanCheckpointStatus::Rejected,
+        ))
+        .await
+        .expect("another decision applies");
+
+    let resent = f
+        .runtime
+        .submit_decision(approve)
+        .await
+        .expect("a plain duplicate, not an error");
+    assert!(resent.inbox_acceptance.is_duplicate());
+    assert!(resent.transition.is_none());
+    assert_eq!(
+        resent.checkpoint.expect("the checkpoint").status,
+        HumanCheckpointStatus::Rejected
+    );
+}
+
 /// Store for tests: delegates to an in-memory store, and can fail upcoming
 /// compare-and-sets without touching it.
 #[derive(Clone)]
@@ -603,6 +968,7 @@ where
     run_store: R,
     workflow_store: W,
     clock: ManualWorkflowClock,
+    metrics: Arc<InMemoryMetricsRecorder>,
     runtime: AgentHumanCheckpointRuntime<R, W, ManualWorkflowClock>,
 }
 
@@ -688,6 +1054,7 @@ where
         run_store,
         workflow_store,
         clock,
+        metrics,
         runtime,
     }
 }
@@ -782,6 +1149,29 @@ fn approval_request(checkpoint: &HumanCheckpoint, effect_id: &str) -> AgentHuman
             AgentCorrelationId::new(format!("corr:{}", checkpoint.checkpoint_id.as_str())),
         ),
         AgentIdempotencyKey::new(format!("human:{}", checkpoint.checkpoint_id.as_str())),
+        AgentEffectTarget {
+            target_type: "human".to_string(),
+            name: "approval-ui".to_string(),
+            address: Some("https://approvals.local/queue".to_string()),
+            attributes: BTreeMap::new(),
+        },
+    )
+    .expect("approval request should validate")
+}
+
+/// An approval request for reopening a checkpoint id, with an effect id and
+/// outbox keys that differ from `approval_request`'s.
+fn reopen_request(checkpoint: &HumanCheckpoint) -> AgentHumanApprovalRequest {
+    let id = checkpoint.checkpoint_id.as_str();
+    AgentHumanApprovalRequest::new(
+        checkpoint.clone(),
+        AgentEffectId::new(format!("effect-{id}-reopened")),
+        AgentDurabilityMetadata::new(
+            AgentDeduplicationKey::new(format!("approval:{id}:reopened")),
+            AgentCausationId::new(format!("cause:{id}:reopened")),
+            AgentCorrelationId::new(format!("corr:{id}:reopened")),
+        ),
+        AgentIdempotencyKey::new(format!("human:{id}:reopened")),
         AgentEffectTarget {
             target_type: "human".to_string(),
             name: "approval-ui".to_string(),
