@@ -1626,6 +1626,28 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **An older root and an older target, then the upgrade.** The same re-drive can happen before this build ships: the older root settles the refusal and changes nothing while the epoch runs. If the upgrade lands while that epoch still runs, the newer root settles the refusal, with the same three consequences. The settle pass cannot tell this from a task squatting on the scope, and leaving `task-already-created` out would stop squatter-stuck goals from recovering. It is documented, not guarded.
   - **Rollback.** A goal behaves as before the fix. Records carry nothing new, and the `refused` label stops being emitted.
 
+- Issue #71, item 6 ("expected revision and provenance on `PublishDefinition` and `Admit`"): **a publication and an admission can name the revision they expect, and an admission can carry provenance.** Both fences are opt-in: a command that names no revision applies exactly as before, and encodes to the same bytes. No schema version changes.
+
+  **What was wrong.** `UpdateSettings` and the lifecycle commands name the revision they expect, and a late one is refused. `PublishDefinition` and `Admit` named none. A publication delivered after a newer one replaced it. `Admit` was refused only when its decision named a stale definition or settings revision, and `Retract` moves neither, so an admission decided before a retraction and delivered after it re-admitted the agent. `Admit` also recorded no provenance of the command that accepted it, where `Retract` records its principal, time, causation id and audit reference.
+
+  **What changes** (`rakka-agent`):
+  - **`AgentEntityCommand::PublishDefinition` gains `expected_revision: Option<AgentRevisionNumber>`,** the definition revision the caller read. A mismatch is refused under the new `AgentEntityError::StaleDefinitionRevision`, code `stale-definition-revision`.
+  - **The agent gains an admission revision,** which every accepted `Admit` and `Retract` advances. `AgentEntityState::admission_revision()` reads it, and `AgentEntityOutcome` (so every `Applied` and `Duplicate` reply) and `AgentEntitySnapshot` (so `Describe`) gain `admission_revision`.
+  - **`AgentEntityCommand::Admit` gains `expected_admission_revision: Option<AgentRevisionNumber>`.** A mismatch is refused under the new `AgentEntityError::StaleAdmissionStateRevision`, which shares the code `stale-admission-revision` with the decision's own stale-revision refusal: both mean "re-read the agent and decide again", and only the message tells them apart. The expectation is checked before the decision's revisions.
+  - **`Admit` gains `provenance: Option<Box<AgentRevisionProvenance>>`,** recorded with the admission and read with `AgentEntityState::admission_provenance()`. An `Admit` without it records none, and `Retract` clears it. When it is present, the agent's `updated_at` is its `accepted_at`; without it, the decision's `created_at`, as before.
+  - **Every check keeps the entity's order.** The operation log answers first, so a re-drive of an applied command is a `Duplicate` even when its expectation has gone stale since. A refused command writes nothing, so a corrected retry under the same operation id is accepted.
+
+  **On the wire and in the store.** The three command fields are omitted when `None`, so a command that names none encodes to the bytes an earlier build wrote (`publish_admit_fences.rs` pins both commands' bytes from `bb15ecaf`). A command without them decodes to `None`. `AgentEntityState` gains `admission_revision` and `admission_provenance`, and `AgentEntityOutcome` and `AgentEntitySnapshot` gain `admission_revision`. All are serde-defaulted: a record, operation-log outcome, snapshot or reply written before reads as `AgentRevisionNumber::INITIAL` and no provenance. The agent entity state stays at schema version 1.
+
+  **Source-breaking.** The two command variants, `AgentEntityOutcome`, `AgentEntitySnapshot` and `AgentEntityError` are not `#[non_exhaustive]`, so a struct literal or a pattern that names every field needs the new fields, and a `match` that names every error variant needs the two new arms.
+
+  **What a host meets.** A host that adds neither field sees no change. rakka.host maps any agent-entity code outside its conflict and indeterminate lists to a terminal rejection, so until it adds `stale-definition-revision` to its conflict codes, a fenced publication that loses is a rejection there rather than a conflict. `stale-admission-revision` is already a conflict for it.
+
+  **Mixed builds and rollback.**
+  - **An older owner ignores the new command fields,** because `AgentEntityCommand` denies no unknown field. It applies the command unchecked and records no provenance, so during a rolling upgrade a fence holds only on an owner running this build.
+  - **An older build that rewrites an agent's record drops the admission revision and provenance.** This build then reads the revision as `INITIAL`, and the counter restarts from there. So a value a caller held before the rollback can recur: right after the reset if it held `INITIAL`, or once enough further admissions and retractions are accepted. Across a rollback the admission fence can therefore pass a stale `Admit`, including one sent before a `Retract`.
+  - **The publication fence is unaffected,** because every build's record carries the definition revision.
+
 Run the default compatibility matrix:
 
 ```sh

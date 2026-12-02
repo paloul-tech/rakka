@@ -68,6 +68,20 @@ materialized on its shard owner from the store alone:
   it does no unattended work. Terminating an agent ends its open work, and
   suspending one stops it until a resume ([Stopping an
   agent](#stopping-an-agent)).
+
+  Each command that changes the agent can name the revision it read, and is
+  refused when that revision has moved, so a late command cannot replace a
+  change its sender never saw. `UpdateSettings` always names the settings
+  revision, and `Suspend`, `Resume` and `Terminate` the lifecycle revision.
+  `PublishDefinition` may name the definition revision (refused as
+  `stale-definition-revision`). `Admit` may name the admission revision, which
+  every accepted `Admit` and `Retract` advances and which `Describe` and every
+  reply report (refused as `stale-admission-revision`), so an admission decided
+  before a retraction cannot re-admit after it. Both of those fences are
+  opt-in: a command that names no revision applies unchecked. `Retract` names
+  none; a late one only returns the agent to the fail-closed default. An
+  `Admit` may also carry provenance, which the agent records with the
+  admission it accepts.
 - **Task** — a typed unit of work with a versioned task definition and result
   rules, dependency edges, an assignment with a generation, and the goal
   contract when it is a root. A task is either agent-owned or human-owned; it

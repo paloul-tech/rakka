@@ -91,10 +91,17 @@ pub const DEFAULT_AGENT_ENTITY_TYPE: &str = "RakkaAgent";
 /// The log makes a replayed administrative command return its original outcome
 /// instead of transitioning twice
 /// ([specification 6.10](../../../docs/plans/rakka-agent/spec.md)). It is bounded
-/// because durable state must stay bounded; a replay older than the window is
-/// still safe, because every transition is additionally fenced — a settings
-/// update carries the settings revision it expects to succeed, and a lifecycle
-/// transition carries the lifecycle revision it expects to advance.
+/// because durable state must stay bounded. A replay older than the window is
+/// still safe where its command is fenced:
+///
+/// - a settings update carries the settings revision it expects to succeed,
+///   and a lifecycle transition the lifecycle revision it expects to advance;
+/// - a definition publication and an admission are fenced only when the
+///   caller names the definition or admission revision it expects
+///   (issue #71 item 6); without one, a late replay applies again;
+/// - an instantiation is refused once the agent exists;
+/// - a retraction is not fenced, but a late one only returns the agent to the
+///   fail-closed default.
 pub const AGENT_ENTITY_OPERATION_LOG_CAPACITY: usize = 64;
 
 /// Stable code of a terminated agent.

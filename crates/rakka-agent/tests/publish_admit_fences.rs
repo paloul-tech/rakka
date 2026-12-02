@@ -586,12 +586,9 @@ async fn an_admit_records_its_provenance_and_a_retract_clears_it() {
         "an admission that carries provenance is accepted at its time"
     );
 
-    agent
-        .apply(retract_command("retract", "rotation", 8))
-        .await
-        .expect("the retraction applies");
-    assert!(load(&store).await.admission_provenance().is_none());
-
+    // Straight over the first admission, with no retraction between: the
+    // earlier admission's provenance describes a different decision, so it
+    // must not carry over.
     agent
         .apply(admit_command(
             "admit-b",
@@ -604,13 +601,33 @@ async fn an_admit_records_its_provenance_and_a_retract_clears_it() {
     let state = load(&store).await;
     assert!(
         state.admission_provenance().is_none(),
-        "an admission without provenance records none"
+        "an admission without provenance records none, not the previous one's"
     );
     assert_eq!(
         state.updated_at(),
         AgentTimestampMillis::new(9),
         "without provenance the decision's own time stands"
     );
+
+    agent
+        .apply(admit_command(
+            "admit-c",
+            interactive_decision(1, 1, 10),
+            None,
+            Some(provenance(11)),
+        ))
+        .await
+        .expect("the admission applies");
+    assert_eq!(
+        load(&store).await.admission_provenance(),
+        Some(&provenance(11))
+    );
+
+    agent
+        .apply(retract_command("retract", "rotation", 12))
+        .await
+        .expect("the retraction applies");
+    assert!(load(&store).await.admission_provenance().is_none());
 }
 
 #[tokio::test]
