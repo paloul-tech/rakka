@@ -250,6 +250,7 @@ async fn a_speaker_without_the_moderation_capability_is_refused_at_the_turn_door
             .expect("the operation id derives"),
             definition: Box::new(definition),
             provenance: Box::new(common::provenance(2)),
+            expected_revision: None,
         })
         .await
         .expect("the narrowing definition publishes");

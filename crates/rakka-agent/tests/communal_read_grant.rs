@@ -210,6 +210,7 @@ async fn a_definition_narrowed_below_its_setup_still_binds() {
             .expect("the operation id derives"),
             definition: Box::new(narrowed),
             provenance: Box::new(provenance(3)),
+            expected_revision: None,
         })
         .await
         .expect("the narrower definition publishes");

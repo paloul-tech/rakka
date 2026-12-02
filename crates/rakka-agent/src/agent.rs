@@ -91,10 +91,17 @@ pub const DEFAULT_AGENT_ENTITY_TYPE: &str = "RakkaAgent";
 /// The log makes a replayed administrative command return its original outcome
 /// instead of transitioning twice
 /// ([specification 6.10](../../../docs/plans/rakka-agent/spec.md)). It is bounded
-/// because durable state must stay bounded; a replay older than the window is
-/// still safe, because every transition is additionally fenced — a settings
-/// update carries the settings revision it expects to succeed, and a lifecycle
-/// transition carries the lifecycle revision it expects to advance.
+/// because durable state must stay bounded. A replay older than the window is
+/// still safe where its command is fenced:
+///
+/// - a settings update carries the settings revision it expects to succeed,
+///   and a lifecycle transition the lifecycle revision it expects to advance;
+/// - a definition publication and an admission are fenced only when the
+///   caller names the definition or admission revision it expects
+///   (issue #71 item 6); without one, a late replay applies again;
+/// - an instantiation is refused once the agent exists;
+/// - a retraction is not fenced, but a late one only returns the agent to the
+///   fail-closed default.
 pub const AGENT_ENTITY_OPERATION_LOG_CAPACITY: usize = 64;
 
 /// Stable code of a terminated agent.
@@ -237,6 +244,18 @@ pub struct AgentEntityOutcome {
     pub definition_revision: AgentRevisionNumber,
     /// Settings revision after the transition.
     pub settings_revision: AgentRevisionNumber,
+    /// Admission revision after the transition (issue #71 item 6). An
+    /// outcome recorded before the field existed reads as
+    /// [`AgentRevisionNumber::INITIAL`], the revision its agent's state reads
+    /// as too.
+    #[serde(default = "initial_revision")]
+    pub admission_revision: AgentRevisionNumber,
+}
+
+/// The first revision, as the serde default of a revision field a record
+/// written before the field existed lacks.
+const fn initial_revision() -> AgentRevisionNumber {
+    AgentRevisionNumber::INITIAL
 }
 
 /// The durable record of the retraction that returned an agent to the
@@ -272,6 +291,10 @@ pub struct AgentEntityState {
     admission: Option<AutonomyAdmissionDecision>,
     #[serde(default)]
     admission_retraction: Option<Box<AgentAdmissionRetraction>>,
+    #[serde(default = "initial_revision")]
+    admission_revision: AgentRevisionNumber,
+    #[serde(default)]
+    admission_provenance: Option<Box<AgentRevisionProvenance>>,
     applied_operations: AgentOperationLog,
     updated_at: AgentTimestampMillis,
 }
@@ -300,6 +323,8 @@ impl AgentEntityState {
             // authorizes it to run unattended.
             admission: None,
             admission_retraction: None,
+            admission_revision: AgentRevisionNumber::INITIAL,
+            admission_provenance: None,
             applied_operations: AgentOperationLog::default(),
             updated_at,
         }
@@ -373,6 +398,28 @@ impl AgentEntityState {
         self.admission_retraction.as_deref()
     }
 
+    /// Monotonic revision of the admission record (issue #71 item 6).
+    ///
+    /// It advances on every accepted `Admit` and `Retract`, and an `Admit`
+    /// that names the admission revision it expects is refused when this has
+    /// moved: an admission decided before a retraction, and delivered after
+    /// it, must not re-admit the agent. A state written before the field
+    /// existed reads as [`AgentRevisionNumber::INITIAL`].
+    #[must_use]
+    pub const fn admission_revision(&self) -> AgentRevisionNumber {
+        self.admission_revision
+    }
+
+    /// Who accepted the admission in force, when the `Admit` carried it
+    /// (issue #71 item 6).
+    ///
+    /// `None` when the agent is unadmitted, or when its admission's `Admit`
+    /// carried no provenance.
+    #[must_use]
+    pub fn admission_provenance(&self) -> Option<&AgentRevisionProvenance> {
+        self.admission_provenance.as_deref()
+    }
+
     /// Application-owned policy references this agent runs under.
     #[must_use]
     pub const fn policies(&self) -> &AgentPolicyRefs {
@@ -422,6 +469,7 @@ impl AgentEntityState {
             lifecycle_revision: self.lifecycle_revision,
             definition_revision: self.definition.revision(),
             settings_revision: self.settings.revision(),
+            admission_revision: self.admission_revision,
         }
     }
 
@@ -437,6 +485,7 @@ impl AgentEntityState {
             description: definition.description.clone(),
             definition_revision: self.definition.revision(),
             settings_revision: self.settings.revision(),
+            admission_revision: self.admission_revision,
             memory_namespace: self.memory_namespace(),
             policies: definition.policies.clone(),
             updated_at: self.updated_at,
@@ -470,6 +519,11 @@ pub struct AgentEntitySnapshot {
     pub definition_revision: AgentRevisionNumber,
     /// Current settings revision.
     pub settings_revision: AgentRevisionNumber,
+    /// Current admission revision, which the next fenced `Admit` must expect
+    /// (issue #71 item 6). A snapshot from a build before the field existed
+    /// reads as [`AgentRevisionNumber::INITIAL`].
+    #[serde(default = "initial_revision")]
+    pub admission_revision: AgentRevisionNumber,
     /// Namespace of the agent's private long-term memory.
     pub memory_namespace: AgentMemoryNamespace,
     /// Application-owned policy references.
@@ -508,6 +562,11 @@ pub enum AgentEntityCommand {
         definition: Box<AgentDefinition>,
         /// Who published the revision, when, and under which audit reference.
         provenance: Box<AgentRevisionProvenance>,
+        /// Definition revision the caller believes is current. A mismatch is
+        /// rejected rather than published over a revision the caller never
+        /// saw. `None` publishes unchecked, as before issue #71 item 6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<AgentRevisionNumber>,
     },
     /// Accept a settings update against an expected current revision.
     UpdateSettings {
@@ -535,6 +594,16 @@ pub enum AgentEntityCommand {
         operation_id: AgentOperationId,
         /// The decision the evaluator made.
         decision: Box<AutonomyAdmissionDecision>,
+        /// Admission revision the caller believes is current. A mismatch is
+        /// rejected rather than admitted over a retraction or admission the
+        /// caller never saw. `None` admits unchecked, as before issue #71
+        /// item 6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_admission_revision: Option<AgentRevisionNumber>,
+        /// Who accepted the admission, when, and under which audit reference;
+        /// recorded with it. `None` records none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<Box<AgentRevisionProvenance>>,
     },
     /// Retire the autonomy admission decision on record, returning the agent to
     /// the fail-closed default.
@@ -840,8 +909,9 @@ where
                 operation_id,
                 definition,
                 provenance,
+                expected_revision,
             } => {
-                self.publish_definition(operation_id, *definition, *provenance)
+                self.publish_definition(operation_id, *definition, *provenance, expected_revision)
                     .await
             }
             AgentEntityCommand::UpdateSettings {
@@ -856,7 +926,17 @@ where
             AgentEntityCommand::Admit {
                 operation_id,
                 decision,
-            } => self.admit(operation_id, *decision).await,
+                expected_admission_revision,
+                provenance,
+            } => {
+                self.admit(
+                    operation_id,
+                    *decision,
+                    expected_admission_revision,
+                    provenance,
+                )
+                .await
+            }
             AgentEntityCommand::Retract {
                 operation_id,
                 reason,
@@ -940,6 +1020,7 @@ where
         operation_id: AgentOperationId,
         definition: AgentDefinition,
         provenance: AgentRevisionProvenance,
+        expected_revision: Option<AgentRevisionNumber>,
     ) -> AgentEntityResult<AgentEntityReply> {
         // The definition's fields are public, so its bounded invariants cannot
         // be assumed from construction; the entity re-checks them before
@@ -948,6 +1029,14 @@ where
 
         let accepted_at = provenance.accepted_at;
         self.mutate(operation_id, accepted_at, |state| {
+            // A caller that names the revision it read is fenced on it: a
+            // publish delivered after a newer one must not replace it.
+            let current = state.definition.revision();
+            if let Some(expected) = expected_revision {
+                if expected != current {
+                    return Err(AgentEntityError::StaleDefinitionRevision { expected, current });
+                }
+            }
             let definition = state.definition.succeed(definition, provenance);
             // A published definition may narrow its envelope, so the settings
             // already in force must still be legal under the new one. If they
@@ -964,9 +1053,29 @@ where
         &mut self,
         operation_id: AgentOperationId,
         decision: AutonomyAdmissionDecision,
+        expected_admission_revision: Option<AgentRevisionNumber>,
+        provenance: Option<Box<AgentRevisionProvenance>>,
     ) -> AgentEntityResult<AgentEntityReply> {
-        let accepted_at = decision.created_at();
+        // An admission that carries provenance is accepted at its time, as
+        // every command with provenance is; without it the decision's own
+        // time stands, as before issue #71 item 6.
+        let accepted_at = provenance
+            .as_ref()
+            .map_or(decision.created_at(), |provenance| provenance.accepted_at);
         self.mutate(operation_id, accepted_at, |state| {
+            // A caller that names the admission revision it read is fenced on
+            // it, before anything else: if the admission record moved, the
+            // caller's whole view is stale. This is what stops an admission
+            // decided before a retraction from re-admitting after it.
+            let current = state.admission_revision;
+            if let Some(expected) = expected_admission_revision {
+                if expected != current {
+                    return Err(AgentEntityError::StaleAdmissionStateRevision {
+                        expected,
+                        current,
+                    });
+                }
+            }
             // The decision names the revisions it evaluated. If the agent has
             // moved on, this decision evaluated something else — accepting it
             // would admit a definition or settings nobody assessed — so it is
@@ -991,9 +1100,13 @@ where
             // everything the definition itself answers is not.
             decision.verify(state.definition.definition())?;
             state.admission = Some(decision);
+            // The provenance describes this admission only, so an earlier
+            // admission's never carries over.
+            state.admission_provenance = provenance;
             // A new admission replaces the fail-closed default the retraction
             // record explained, so the record retires with it.
             state.admission_retraction = None;
+            state.admission_revision = current.next();
             Ok(())
         })
         .await
@@ -1019,8 +1132,10 @@ where
         let accepted_at = provenance.accepted_at;
         self.mutate(operation_id, accepted_at, |state| {
             state.admission = None;
+            state.admission_provenance = None;
             state.admission_retraction =
                 Some(Box::new(AgentAdmissionRetraction { reason, provenance }));
+            state.admission_revision = state.admission_revision.next();
             Ok(())
         })
         .await
@@ -1473,6 +1588,15 @@ pub enum AgentEntityError {
         /// Scope of the entity.
         scope: AgentScope,
     },
+    /// The definition publication expected a definition revision that is no
+    /// longer current, so publishing it would replace a revision the caller
+    /// never saw.
+    StaleDefinitionRevision {
+        /// Definition revision the caller expected to be current.
+        expected: AgentRevisionNumber,
+        /// Definition revision that is actually current.
+        current: AgentRevisionNumber,
+    },
     /// The settings update expected a revision that is no longer current.
     StaleSettingsRevision {
         /// Revision the caller expected to be current.
@@ -1487,6 +1611,17 @@ pub enum AgentEntityError {
         /// Lifecycle revision the caller expected to be current.
         expected: AgentRevisionNumber,
         /// Lifecycle revision that is actually current.
+        current: AgentRevisionNumber,
+    },
+    /// The admission expected an admission revision that is no longer
+    /// current: an admission or retraction the caller never saw came first.
+    /// It shares the code `stale-admission-revision` with
+    /// [`Self::StaleAdmissionRevision`], since both mean the caller re-reads
+    /// the agent and decides again; the message tells them apart.
+    StaleAdmissionStateRevision {
+        /// Admission revision the caller expected to be current.
+        expected: AgentRevisionNumber,
+        /// Admission revision that is actually current.
         current: AgentRevisionNumber,
     },
     /// The admission decision evaluated a revision the agent is no longer on,
@@ -1515,9 +1650,12 @@ impl AgentEntityError {
             Self::NotInstantiated { .. } => "agent-not-instantiated",
             Self::AlreadyInstantiated { .. } => "agent-already-instantiated",
             Self::Terminated { .. } => AGENT_TERMINATED_CODE,
+            Self::StaleDefinitionRevision { .. } => "stale-definition-revision",
             Self::StaleSettingsRevision { .. } => "stale-settings-revision",
             Self::StaleLifecycleRevision { .. } => "stale-lifecycle-revision",
-            Self::StaleAdmissionRevision { .. } => "stale-admission-revision",
+            Self::StaleAdmissionStateRevision { .. } | Self::StaleAdmissionRevision { .. } => {
+                "stale-admission-revision"
+            }
         }
     }
 }
@@ -1543,6 +1681,10 @@ impl Display for AgentEntityError {
                     "agent {scope} is terminated and accepts no further transition"
                 )
             }
+            Self::StaleDefinitionRevision { expected, current } => write!(
+                f,
+                "the definition publication expected definition revision {expected} but revision {current} is current"
+            ),
             Self::StaleSettingsRevision { expected, current } => write!(
                 f,
                 "the settings update expected revision {expected} but revision {current} is current"
@@ -1550,6 +1692,10 @@ impl Display for AgentEntityError {
             Self::StaleLifecycleRevision { expected, current } => write!(
                 f,
                 "the lifecycle command expected lifecycle revision {expected} but revision {current} is current"
+            ),
+            Self::StaleAdmissionStateRevision { expected, current } => write!(
+                f,
+                "the admission expected admission revision {expected} but revision {current} is current"
             ),
             Self::StaleAdmissionRevision {
                 record,

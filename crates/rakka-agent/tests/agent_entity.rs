@@ -512,6 +512,7 @@ async fn a_published_definition_may_not_strand_the_settings_already_in_force() {
                 operation_id: operation(AgentOperationKind::DefinitionUpdate, "2"),
                 definition: Box::new(definition),
                 provenance: Box::new(provenance(2)),
+                expected_revision: None,
             },
         )
         .await,
@@ -537,6 +538,7 @@ async fn a_published_definition_may_not_strand_the_settings_already_in_force() {
                 operation_id: operation(AgentOperationKind::DefinitionUpdate, "2"),
                 definition: Box::new(definition),
                 provenance: Box::new(provenance(3)),
+                expected_revision: None,
             },
         )
         .await,
@@ -572,6 +574,7 @@ async fn a_definition_that_bypasses_construction_is_rejected_at_the_entity() {
                 operation_id: operation(AgentOperationKind::DefinitionUpdate, "bypass"),
                 definition: Box::new(bypassed),
                 provenance: Box::new(provenance(2)),
+                expected_revision: None,
             },
         )
         .await,
@@ -699,6 +702,7 @@ fn the_command_protocol_is_serializable() {
             lifecycle_revision: AgentRevisionNumber::INITIAL,
             definition_revision: AgentRevisionNumber::INITIAL,
             settings_revision: AgentRevisionNumber::INITIAL,
+            admission_revision: AgentRevisionNumber::INITIAL,
         },
     };
     let encoded = serde_json::to_vec(&reply).expect("the reply should serialize");
