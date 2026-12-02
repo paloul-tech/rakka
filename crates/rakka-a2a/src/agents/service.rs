@@ -243,14 +243,22 @@ where
     /// shipped exactly that, each time by adding a `new` call *beside* the
     /// wiring instead of through it. Going through an accessor leaves nothing
     /// to forget: there is no second way to get a store.
+    ///
+    /// The ingress segment sink rides along: a cancel commits against a task
+    /// and runs its settle pass, which can end a continuous root's wake wait
+    /// (issue #225).
     fn task_store(&self, scope: AgentTaskScope) -> AgentTaskEntityStore<Tasks, Agents, History> {
-        AgentTaskEntityStore::new(
+        let store = AgentTaskEntityStore::new(
             scope,
             self.tasks.clone(),
             self.agents.clone(),
             self.history.clone(),
         )
-        .with_metrics(self.metrics.clone())
+        .with_metrics(self.metrics.clone());
+        match &self.segments {
+            Some(sink) => store.with_segments(Arc::clone(sink)),
+            None => store,
+        }
     }
 
     /// The team entity facade, wired — see [`Self::task_store`].
