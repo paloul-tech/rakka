@@ -46,7 +46,7 @@ use rakka_core::{MetricsRecorder, MetricsSnapshot};
 use crate::model::AgentModelUsage;
 use crate::observability::{
     AgentDecisionEvent, AgentSegmentOperation, AgentSegmentOutcome, AgentSegmentSink,
-    AgentSegmentSinkHealth, AgentTelemetrySegment,
+    AgentSegmentSinkHealth, AgentTelemetrySegment, AGENT_WAIT_KIND_WAKE,
 };
 
 /// The single source of the pinned revision literal, so the bare revision
@@ -167,6 +167,14 @@ pub const ATTR_RAKKA_AGENT_FAN_IN_POLICY: &str = crate::observability::SEGMENT_A
 /// wait resolved.
 pub const ATTR_RAKKA_AGENT_FAN_IN_RESOLUTION: &str =
     crate::observability::SEGMENT_ATTR_FAN_IN_RESOLUTION;
+/// Rakka attribute: how a continuous goal's wake wait ended.
+pub const ATTR_RAKKA_AGENT_WAIT_RESOLUTION: &str =
+    crate::observability::SEGMENT_ATTR_WAIT_RESOLUTION;
+/// Rakka attribute: the bounded trigger class of a wake delivery.
+pub const ATTR_RAKKA_AGENT_WAKE_TRIGGER: &str = crate::observability::SEGMENT_ATTR_WAKE_TRIGGER;
+/// Rakka attribute: the bounded disposition a wake delivery earned.
+pub const ATTR_RAKKA_AGENT_WAKE_DISPOSITION: &str =
+    crate::observability::SEGMENT_ATTR_WAKE_DISPOSITION;
 /// Rakka attribute: the bounded A2A operation class of an ingress segment.
 pub const ATTR_RAKKA_AGENT_A2A_OPERATION: &str = "rakka.agent.a2a.operation";
 /// Rakka attribute: the bounded memory tier of a memory segment.
@@ -243,6 +251,9 @@ pub const AGENT_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     ATTR_RAKKA_AGENT_TASK_ID,
     ATTR_RAKKA_AGENT_TURN_INDEX,
     ATTR_RAKKA_AGENT_WAIT_KIND,
+    ATTR_RAKKA_AGENT_WAIT_RESOLUTION,
+    ATTR_RAKKA_AGENT_WAKE_DISPOSITION,
+    ATTR_RAKKA_AGENT_WAKE_TRIGGER,
     ATTR_RAKKA_ERROR_CODE,
 ];
 
@@ -499,6 +510,12 @@ pub enum AgentGenAiOperation {
     /// The transition that ends a run's durable wait; the span links the park
     /// and the trigger.
     RunWaitResolve,
+    /// A continuous goal's root task waiting between epochs; the span ends at
+    /// the durable park (issue #225).
+    WakeWait,
+    /// The transition that ends a continuous goal's wake wait; the span links
+    /// the park and, when one was given, the trigger.
+    WakeWaitResolve,
     /// A fail-closed autonomy admission check.
     AutonomyAdmit,
     /// A dispatch-time budget reservation.
@@ -542,6 +559,8 @@ impl AgentGenAiOperation {
             Self::RunRecover => "rakka.agent.run.recover".to_string(),
             Self::RunWait => "rakka.agent.run.wait".to_string(),
             Self::RunWaitResolve => "rakka.agent.run.wait.resolve".to_string(),
+            Self::WakeWait => "rakka.agent.wake.wait".to_string(),
+            Self::WakeWaitResolve => "rakka.agent.wake.wait.resolve".to_string(),
             Self::AutonomyAdmit => "rakka.agent.autonomy.admit".to_string(),
             Self::BudgetReserve => "rakka.agent.budget.reserve".to_string(),
             Self::BudgetSettle => "rakka.agent.budget.settle".to_string(),
@@ -588,6 +607,8 @@ impl AgentGenAiOperation {
             | Self::RunRecover
             | Self::RunWait
             | Self::RunWaitResolve
+            | Self::WakeWait
+            | Self::WakeWaitResolve
             | Self::AutonomyAdmit
             | Self::BudgetReserve
             | Self::BudgetSettle
@@ -680,6 +701,12 @@ pub fn genai_operation(operation: &AgentSegmentOperation) -> AgentGenAiOperation
         AgentSegmentOperation::CheckpointResolve => AgentGenAiOperation::CheckpointResolve,
         AgentSegmentOperation::RunResume => AgentGenAiOperation::RunResume,
         AgentSegmentOperation::RunRecover => AgentGenAiOperation::RunRecover,
+        AgentSegmentOperation::Wait { kind } if *kind == AGENT_WAIT_KIND_WAKE => {
+            AgentGenAiOperation::WakeWait
+        }
+        AgentSegmentOperation::WaitResolve { kind } if *kind == AGENT_WAIT_KIND_WAKE => {
+            AgentGenAiOperation::WakeWaitResolve
+        }
         AgentSegmentOperation::Wait { .. } => AgentGenAiOperation::RunWait,
         AgentSegmentOperation::WaitResolve { .. } => AgentGenAiOperation::RunWaitResolve,
     }
@@ -1412,6 +1439,16 @@ mod tests {
             (
                 AgentGenAiOperation::RunWaitResolve,
                 "rakka.agent.run.wait.resolve",
+                AgentOtelSpanKind::Internal,
+            ),
+            (
+                AgentGenAiOperation::WakeWait,
+                "rakka.agent.wake.wait",
+                AgentOtelSpanKind::Internal,
+            ),
+            (
+                AgentGenAiOperation::WakeWaitResolve,
+                "rakka.agent.wake.wait.resolve",
                 AgentOtelSpanKind::Internal,
             ),
             (
