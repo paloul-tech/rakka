@@ -1192,7 +1192,10 @@ pub const METRIC_AGENT_COMMUNAL_INGRESS_OUTCOMES: &str = "rakka.agent.communal.i
 pub const METRIC_AGENT_WAKE_DISPOSITIONS: &str = "rakka.agent.wake.dispositions";
 
 /// Counter: epoch admissions and results, labeled by bounded outcome
-/// (`admitted` / `completed` / `failed` / `cancelled`).
+/// (`admitted` / `completed` / `failed` / `cancelled`), plus `refused` for an
+/// epoch whose creation its target refused (issue #246) and `stranded` for an
+/// epoch whose result an older build refused for the root's size, settled as
+/// cancelled with its whole allocation charged (issue #248).
 pub const METRIC_AGENT_EPOCHS: &str = "rakka.agent.epochs";
 
 /// Counter: continuous-goal lifecycle transitions, labeled by the bounded
@@ -1717,7 +1720,7 @@ pub const AGENT_DOMAIN_METRIC_INSTRUMENTS: &[AgentDomainMetricInstrument] = &[
         "{epoch}",
         &["outcome"],
         &[],
-        "Continuous-goal epoch admissions and results.",
+        "Continuous-goal epoch admissions, results, refused creations and stranded results.",
     ),
     AgentDomainMetricInstrument::new(
         METRIC_AGENT_GOAL_LIFECYCLE,
