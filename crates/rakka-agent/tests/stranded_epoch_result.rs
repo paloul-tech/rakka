@@ -1,0 +1,527 @@
+//! A settlement that shrinks the root is checked against the full bound
+//! (issue #248).
+//!
+//! A continuous goal's root keeps a growth reserve below its record's bound
+//! so that what an admitted epoch later adds is never refused. A goal
+//! decision may spend that reserve. The transitions that settle an epoch's
+//! end, release a wake by hand, or take a delivery that adds no occurrence
+//! add nothing the reserve guards, so they check the full bound: a decided
+//! root over the reserve line still takes its running epoch's result, frees
+//! the place and returns the budget. A promotion that does not fit under the
+//! reserve is dropped and the occurrence stays parked. Roots an older build
+//! stranded, whose journal holds the epoch's result as refused for the
+//! record's size, are repaired on the settle pass: the epoch is settled as
+//! cancelled with its whole allocation charged.
+//!
+//! Design: `docs/superpowers/specs/2026-12-01-stranded-epoch-result-design.md`.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use rakka_agent::testkit::{ExchangeFault, ScriptedDispatcher};
+use rakka_agent::{
+    epoch_result_operation_id, epoch_task_id_for_wake, load_agent_task_state,
+    wake_admission_command, AgentBudgetConsumption, AgentBudgetDimension, AgentEntityAddress,
+    AgentEpochResult, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
+    AgentExchangeReply, AgentExchangeState, AgentGoalDecision, AgentGoalMode,
+    AgentGoalTerminalReason, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskEntityCommand, AgentTaskHistoryKind,
+    AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentWakeBinding, AgentWakeControllerState,
+    ScheduleRevision, AGENT_EPOCH_RESULT_PAYLOAD_TYPE, AGENT_TASK_MATERIALIZED_MAX_BYTES,
+    AGENT_TASK_STATE_GROWTH_RESERVE_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION, METRIC_AGENT_EPOCHS,
+};
+use rakka_agent_workflow::{AgentCorrelationId, AgentTimestampMillis};
+use rakka_core::InMemoryMetricsRecorder;
+use rakka_persistence::DurableStateStore;
+
+/// The reserve line: the largest record an admission may leave.
+const LINE: usize = AGENT_TASK_MATERIALIZED_MAX_BYTES - AGENT_TASK_STATE_GROWTH_RESERVE_BYTES;
+
+fn proposing_turn() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Observed the nightly state.")
+        .with_proposal(
+            AgentTaskContent::inline(serde_json::json!({ "answer": "reconciled" }))
+                .expect("the proposal is inline-bounded"),
+        )
+}
+
+/// A fixture whose dispatcher answers one epoch, with its metrics recorder.
+fn fixture() -> (Fixture, Arc<InMemoryMetricsRecorder>) {
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let fx = Fixture::new(ScriptedDispatcher::new().with_turn(proposing_turn()))
+        .with_metrics(metrics.clone() as Arc<dyn rakka_core::MetricsRecorder>);
+    (fx, metrics)
+}
+
+/// Creates the fixture's continuous root under the default wake policy.
+async fn create_root(fx: &Fixture) {
+    fx.instantiate_agent().await;
+    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+        .await;
+}
+
+/// Delivers `binding` to the root by command; its settle pass drives the
+/// creation an admission owes.
+async fn admit(fx: &Fixture, binding: &AgentWakeBinding) {
+    fx.apply_task_command(wake_admission_command(binding.clone()).expect("the command derives"))
+        .await
+        .expect("the delivery applies");
+}
+
+async fn controller(fx: &Fixture) -> AgentWakeControllerState {
+    root(fx)
+        .await
+        .wake_controller
+        .expect("the controller exists")
+}
+
+/// How many settled epochs the root counted under `outcome`.
+fn epochs_counted(metrics: &InMemoryMetricsRecorder, outcome: &str) -> usize {
+    metrics
+        .snapshot()
+        .observations_named(METRIC_AGENT_EPOCHS)
+        .iter()
+        .filter(|observation| {
+            observation
+                .attributes()
+                .iter()
+                .any(|attribute| attribute.key() == "outcome" && attribute.value() == outcome)
+        })
+        .count()
+}
+
+/// How many settled epochs the root counted as refused creations.
+fn refused_count(metrics: &InMemoryMetricsRecorder) -> usize {
+    epochs_counted(metrics, "refused")
+}
+
+/// Whether the root still owes a creation exchange.
+async fn owes_a_creation(fx: &Fixture) -> bool {
+    state_at(fx, &task_scope())
+        .await
+        .expect("the root exists")
+        .exchange_journal()
+        .outstanding()
+        .iter()
+        .any(|pending| pending.envelope().kind() == AgentExchangeKind::Creation)
+}
+
+async fn state_at(fx: &Fixture, scope: &AgentTaskScope) -> Option<AgentTaskState> {
+    load_agent_task_state(&fx.tasks, scope, &AgentSchemaPolicy::default())
+        .await
+        .expect("the task state loads")
+}
+
+/// The loaded root task.
+async fn root(fx: &Fixture) -> AgentTask {
+    state_at(fx, &task_scope())
+        .await
+        .expect("the root exists")
+        .task()
+        .expect("the root is created")
+        .clone()
+}
+
+/// Takes the epoch scope `binding` derives with a task that is not the root's
+/// epoch: a human-owned finite task, created by command.
+async fn squat(fx: &Fixture, binding: &AgentWakeBinding) {
+    let (epoch_scope, _run) = epoch_scopes_for(binding.wake_id());
+    fx.apply_task_command_at(
+        &epoch_scope,
+        continuous_control_creation_command(AgentGoalMode::Finite),
+    )
+    .await
+    .expect("a squatter takes the epoch's scope");
+}
+
+/// Every history entry of the root, oldest first.
+async fn history_entries(fx: &Fixture) -> Vec<(AgentTaskHistoryKind, String)> {
+    let mut entries = Vec::new();
+    let mut cursor = Some(rakka_agent::AgentTaskHistoryCursor::start());
+    while let Some(position) = cursor {
+        let page = rakka_agent::AgentTaskHistoryStore::read(&fx.history, &task_scope(), position)
+            .await
+            .expect("the history reads");
+        entries.extend(
+            page.entries
+                .iter()
+                .map(|entry| (entry.kind, entry.detail.clone())),
+        );
+        cursor = page.next;
+    }
+    entries
+}
+
+/// The root's escrow child for the epoch `wake` derives.
+fn epoch_child(wake: &rakka_agent::AgentWakeId) -> rakka_agent::AgentEscrowChildId {
+    let task = epoch_task_id_for_wake(wake).expect("the epoch task derives");
+    let run =
+        rakka_agent::run_id_for_assignment(&task, rakka_agent::AgentAssignmentGeneration::new(1))
+            .expect("the epoch run derives");
+    rakka_agent::AgentEscrowChildId::for_run(&run).expect("the child id derives")
+}
+
+/// Whether the root's escrow still holds the epoch child of `binding`.
+async fn holds_the_child(fx: &Fixture, binding: &AgentWakeBinding) -> bool {
+    let child = epoch_child(binding.wake_id());
+    root(fx)
+        .await
+        .escrow
+        .outstanding()
+        .any(|(open, _)| *open == child)
+}
+
+fn operation(kind: AgentOperationKind, step: &str) -> AgentOperationId {
+    AgentOperationId::new(kind, [TENANT, TASK, step]).expect("the operation id derives")
+}
+
+fn cancel_command() -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::Cancel {
+        operation_id: operation(AgentOperationKind::Cancellation, "root-cancel"),
+        reason: "operator".to_string(),
+    }
+}
+
+fn hand_release(binding: &AgentWakeBinding) -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::CompleteWakeOccurrence {
+        operation_id: operation(AgentOperationKind::Command, "manual-release"),
+        wake: binding.wake_id().clone(),
+    }
+}
+
+/// The completed result the epoch `binding` derives would send its root.
+fn epoch_result_for(binding: &AgentWakeBinding) -> AgentExchangeEnvelope {
+    let epoch_task = epoch_task_id_for_wake(binding.wake_id()).expect("the epoch derives");
+    let epoch_scope =
+        AgentTaskScope::new(tenant(), epoch_task.clone()).expect("the scope is valid");
+    let operation_id = epoch_result_operation_id(&tenant(), &goal_id(), binding.wake_id())
+        .expect("the operation id derives");
+    let mut consumed = AgentBudgetConsumption::zero();
+    consumed.add(AgentBudgetDimension::LoopIterations, 1);
+    let result = AgentEpochResult {
+        wake: binding.wake_id().clone(),
+        task: epoch_task,
+        status: AgentTaskStatus::Completed,
+        consumed,
+        result_digest: None,
+    };
+    AgentExchangeEnvelope::new(
+        operation_id.clone(),
+        AgentExchangeKind::EpochResult,
+        AgentEntityAddress::Task(epoch_scope),
+        AgentEntityAddress::Task(task_scope()),
+        AgentExchangePayload::encode(AGENT_EPOCH_RESULT_PAYLOAD_TYPE, &result)
+            .expect("the payload encodes"),
+        AgentCorrelationId::new(operation_id.as_str()),
+        AgentTimestampMillis::new(9_000),
+    )
+    .expect("the envelope builds")
+}
+
+/// Hands the root an exchange and returns its reply, through an entity that
+/// counts its metrics on `metrics` when given.
+async fn hand_the_root(
+    fx: &Fixture,
+    envelope: &AgentExchangeEnvelope,
+    metrics: Option<Arc<InMemoryMetricsRecorder>>,
+) -> AgentExchangeReply {
+    let mut root = rakka_agent::AgentTaskEntityStore::new(
+        task_scope(),
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+    )
+    .with_wake_timers(fx.rewake_parker.clone());
+    if let Some(metrics) = metrics {
+        root = root.with_metrics(metrics);
+    }
+    root.recover(fx.now()).await.expect("the root recovers");
+    root.accept(envelope, &fx.router, fx.now())
+        .await
+        .expect("the exchange is answered")
+}
+
+/// A governed continuous root with the wake due at 5 admitted, decided
+/// satisfied by an evaluation whose evidence takes the record past the
+/// reserve line and keeps it under the bound: #248's probe.
+///
+/// With `refuse_creation`, the epoch's scope is squatted and the admission's
+/// creation lost, so the creation is refused once the root is over the line.
+/// The decision's own settle pass re-drives it, and before the fix that pass
+/// fails, so the decision's reply is not required to succeed then: its
+/// commit is proven by the record's size.
+async fn decided_over_the_line(fx: &Fixture, refuse_creation: bool) -> AgentWakeBinding {
+    fx.instantiate_agent().await;
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(wake_policy()),
+        goal_spec_draft(goal_spec(), true),
+    ))
+    .await
+    .expect("the governed root is created");
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    if refuse_creation {
+        fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    }
+    admit(fx, &binding).await;
+    if refuse_creation {
+        squat(fx, &binding).await;
+    }
+    let status_revision = root(fx)
+        .await
+        .goal_state
+        .as_ref()
+        .expect("the goal is governed")
+        .status_revision();
+    let mut evaluation = goal_evaluation();
+    evaluation.evidence = Some(rakka_agent_workflow::ArtifactRef {
+        artifact_id: "evidence-1".to_string(),
+        kind: rakka_agent_workflow::ArtifactKind::File,
+        uri: format!("s3://evidence/{}", "x".repeat(21_000)),
+        checksum: None,
+        content_type: None,
+        byte_len: None,
+        retention_class: None,
+        encryption: None,
+        redaction: rakka_agent_workflow::RedactionStatus::Unredacted,
+        created_at: AgentTimestampMillis::new(1),
+        metadata: rakka_agent_workflow::AgentAttributes::default(),
+    });
+    let decided = fx
+        .apply_task_command(AgentTaskEntityCommand::RecordGoalDecision {
+            operation_id: operation(AgentOperationKind::Command, "satisfy-oversized"),
+            decision: Box::new(AgentGoalDecision {
+                reason: AgentGoalTerminalReason::CriteriaSatisfied,
+                evaluation: Some(Box::new(evaluation)),
+                provenance: Some(Box::new(provenance(35))),
+                expected_status_revision: status_revision,
+            }),
+        })
+        .await;
+    if !refuse_creation {
+        decided.expect("the decision applies");
+    }
+    let size = root(fx).await.materialized_size_bytes();
+    assert!(
+        LINE < size && size < AGENT_TASK_MATERIALIZED_MAX_BYTES,
+        "the decision leaves the record between the reserve line and the bound, at {size}"
+    );
+    binding
+}
+
+/// The plain continuous root with the wake due at 5 admitted, its epoch out,
+/// and the wake due at 65,000 parked behind it.
+async fn live_world(fx: &Fixture) -> (AgentWakeBinding, AgentWakeBinding) {
+    create_root(fx).await;
+    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let b = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    admit(fx, &a).await;
+    admit(fx, &b).await;
+    let controller = controller(fx).await;
+    assert_eq!(
+        controller
+            .active()
+            .iter()
+            .map(|active| active.binding().wake_id().clone())
+            .collect::<Vec<_>>(),
+        vec![a.wake_id().clone()],
+        "the first occurrence is out"
+    );
+    assert_eq!(controller.pending(), [b.clone()], "the second is parked");
+    (a, b)
+}
+
+/// Rewrites the stored root so its record is exactly `target` bytes, by
+/// lengthening its input: the record surgery `forget_operations` makes. The
+/// root's input is never read after its creation, and an epoch's input is
+/// derived, so the padding changes the record's size and nothing else.
+async fn pad_root_to(fx: &Fixture, target: usize) {
+    write_input(fx, String::new()).await;
+    let unpadded = root(fx).await.materialized_size_bytes();
+    assert!(
+        unpadded < target,
+        "the root is under {target} before padding"
+    );
+    write_input(fx, "x".repeat(target - unpadded)).await;
+    assert_eq!(root(fx).await.materialized_size_bytes(), target);
+}
+
+async fn write_input(fx: &Fixture, pad: String) {
+    let id = task_scope().persistence_id();
+    let record = fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the task record loads")
+        .expect("the task record exists");
+    let mut value = serde_json::to_value(&record.state).expect("the task state serializes");
+    value["task"]["input"] = serde_json::json!({ "inline": pad });
+    let rewritten = serde_json::from_value(value).expect("the rewritten record deserializes");
+    fx.tasks
+        .compare_and_set(&id, record.revision, rewritten)
+        .await
+        .expect("the rewritten record persists");
+}
+
+/// The signed change in the root's size across `step`, measured in a fresh
+/// `live_world`: what the padded twin's step will add.
+async fn size_change_across<F, Fut>(step: F) -> i64
+where
+    F: FnOnce(Fixture, AgentWakeBinding, AgentWakeBinding) -> Fut,
+    Fut: std::future::Future<Output = Fixture>,
+{
+    let (fx, _metrics) = fixture();
+    let (a, b) = live_world(&fx).await;
+    let before = root(&fx).await.materialized_size_bytes();
+    let fx = step(fx, a, b).await;
+    let after = root(&fx).await.materialized_size_bytes();
+    i64::try_from(after).expect("sizes fit") - i64::try_from(before).expect("sizes fit")
+}
+
+/// A padding target `margin` bytes past the reserve line once a step that
+/// changes the size by `delta` has run.
+fn past_the_line_after(delta: i64, margin: i64) -> usize {
+    usize::try_from(i64::try_from(LINE).expect("the line fits") + margin - delta)
+        .expect("the target is positive")
+}
+
+#[tokio::test]
+async fn an_epoch_result_over_the_line_is_accepted() {
+    let (fx, _metrics) = fixture();
+    let a = decided_over_the_line(&fx, false).await;
+
+    let reply = hand_the_root(&fx, &epoch_result_for(&a), None).await;
+
+    assert!(
+        reply.result().is_accepted(),
+        "the result is accepted, got {:?}",
+        reply.result().status()
+    );
+    assert!(controller(&fx).await.active().is_empty(), "the place frees");
+    assert!(!holds_the_child(&fx, &a).await, "the budget comes back");
+    assert_eq!(
+        root(&fx)
+            .await
+            .escrow
+            .consumed()
+            .get(AgentBudgetDimension::LoopIterations),
+        1,
+        "the root counts what the epoch reported"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_of_the_decided_root_finishes_once_the_result_is_taken() {
+    let (fx, _metrics) = fixture();
+    let a = decided_over_the_line(&fx, false).await;
+    fx.apply_task_command(cancel_command())
+        .await
+        .expect("the cancel applies");
+    let reply = hand_the_root(&fx, &epoch_result_for(&a), None).await;
+    assert!(reply.result().is_accepted(), "the result is accepted");
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the settle pass runs");
+
+    let root = root(&fx).await;
+    assert_eq!(
+        root.status,
+        AgentTaskStatus::Cancelled,
+        "the cancel finishes"
+    );
+    assert_eq!(root.escrow.outstanding().count(), 0, "the ledger is closed");
+}
+
+#[tokio::test]
+async fn a_refused_creation_over_the_line_settles() {
+    let (fx, metrics) = fixture();
+    let a = decided_over_the_line(&fx, true).await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the settle pass settles the refusal");
+
+    assert!(!holds_the_child(&fx, &a).await, "the budget comes back");
+    assert_eq!(refused_count(&metrics), 1);
+}
+
+#[tokio::test]
+async fn a_settlement_that_promotes_still_promotes() {
+    let (fx, _metrics) = fixture();
+    let (a, b) = live_world(&fx).await;
+
+    let reply = hand_the_root(&fx, &epoch_result_for(&a), None).await;
+
+    assert!(reply.result().is_accepted(), "the result is accepted");
+    let controller = controller(&fx).await;
+    assert_eq!(
+        controller
+            .active()
+            .iter()
+            .map(|active| active.binding().wake_id().clone())
+            .collect::<Vec<_>>(),
+        vec![b.wake_id().clone()],
+        "the parked occurrence takes the place"
+    );
+    assert!(controller.pending().is_empty());
+    assert!(owes_a_creation(&fx).await, "the promoted epoch is owed");
+}
+
+#[tokio::test]
+async fn an_epoch_result_whose_promotion_does_not_fit_frees_the_place() {
+    let delta = size_change_across(|fx, a, _b| async move {
+        let reply = hand_the_root(&fx, &epoch_result_for(&a), None).await;
+        assert!(reply.result().is_accepted(), "the twin's result promotes");
+        fx
+    })
+    .await;
+    let (fx, _metrics) = fixture();
+    let (a, b) = live_world(&fx).await;
+    let admitted = controller(&fx).await.counters().admitted;
+    pad_root_to(&fx, past_the_line_after(delta, 64)).await;
+
+    let reply = hand_the_root(&fx, &epoch_result_for(&a), None).await;
+
+    assert!(
+        reply.result().is_accepted(),
+        "the result is accepted, got {:?}",
+        reply.result().status()
+    );
+    let controller = controller(&fx).await;
+    assert!(controller.active().is_empty(), "the place frees");
+    assert_eq!(
+        controller.pending(),
+        [b.clone()],
+        "the occurrence stays parked"
+    );
+    assert_eq!(
+        controller.counters().admitted,
+        admitted,
+        "nothing was admitted"
+    );
+    assert!(!owes_a_creation(&fx).await, "no creation is owed");
+    assert!(
+        !holds_the_child(&fx, &b).await,
+        "no budget was debited for it"
+    );
+    assert!(
+        !holds_the_child(&fx, &a).await,
+        "the result's budget came back"
+    );
+    assert!(root(&fx).await.materialized_size_bytes() <= AGENT_TASK_MATERIALIZED_MAX_BYTES);
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the settle pass runs");
+    let completed = format!("completed {}", a.wake_id());
+    assert!(
+        history_entries(&fx)
+            .await
+            .iter()
+            .any(|(kind, detail)| *kind == AgentTaskHistoryKind::EpochSettled
+                && *detail == completed),
+        "the settlement is recorded"
+    );
+}

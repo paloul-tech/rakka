@@ -7849,6 +7849,11 @@ fn epoch_escrow_child(wake: &AgentWakeId) -> AgentTaskResult<AgentEscrowChildId>
 ///
 /// It mutates before it can still fail, so callers run it on a scratch clone
 /// and commit only a whole success.
+///
+/// The settlement takes an occurrence and an escrow child off the record, so
+/// it checks the full bound; the growth reserve guards only the occurrence a
+/// promotion adds, and a promotion that does not fit under it is dropped,
+/// leaving the occurrence parked (issue #248).
 fn settle_epoch_end(
     state: &mut AgentTaskState,
     end: EpochEnd<'_>,
@@ -7857,20 +7862,22 @@ fn settle_epoch_end(
     Option<crate::wake::AgentWakeRelease>,
     Vec<AgentExchangeEnvelope>,
 )> {
-    let scope = state.scope.clone();
     let ended = state
         .task
         .as_ref()
         .is_some_and(|task| task.status.is_terminal() && task.goal_mode.is_continuous());
-    let task = if ended {
-        state.task_mut()?
-    } else {
-        continuous_task_mut(state)?
-    };
+    if ended {
+        return settle_ended_epoch_end(state, end, now);
+    }
+    apply_with_promotion_fallback(state, |state, promote| {
+        let settled = settle_live_epoch_end(state, &end, now, promote)?;
+        Ok(((settled.release, settled.owed), settled.promoted))
+    })
+}
 
-    // Settle and return the epoch's escrow, idempotently: a child the
-    // ledger no longer knows was settled and returned by an earlier
-    // delivery.
+/// Settles and returns the epoch's escrow, idempotently: a child the ledger
+/// no longer knows was settled and returned by an earlier delivery.
+fn settle_epoch_escrow(task: &mut AgentTask, end: &EpochEnd<'_>) -> AgentTaskResult<()> {
     let child = epoch_escrow_child(end.wake)?;
     match task.escrow.settle_child(&child, end.consumed) {
         Ok(_) => {
@@ -7879,51 +7886,121 @@ fn settle_epoch_end(
         Err(error) if error.code() == AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN => {}
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
 
-    let outcome_class = end.outcome;
-    if ended {
-        // The settlement above is all an ended goal takes from its
-        // epoch. The place is released without a promotion; a wake that
-        // is no longer active was released by hand, as below.
-        let release = match task
-            .wake_controller
-            .as_mut()
-            .map(|controller| controller.release_ended(end.wake))
-        {
-            Some(Ok(release)) => Some(release),
-            Some(Err(AgentWakeError::NotActive { .. })) | None => None,
-            Some(Err(error)) => return Err(error.into()),
-        };
-        // The settlement takes a ledger child and an active occurrence
-        // off the record and adds nothing to it; the history entry is
-        // kept beside the record. An ended record has no growth to
-        // reserve for.
-        task.check_bounds(0)?;
-        state.updated_at = now;
-        record_wake_history_with_digest(
-            state,
-            AgentTaskHistoryKind::EpochSettled,
-            end.operation_id,
-            end.detail,
-            end.digest,
-            now,
-        );
-        // This settlement may have closed the ended task's ledger, the
-        // gate its own reports upward wait behind: a control task that
-        // is a delegated child owes its parent run a result once it has
-        // ended and holds no budget out. Owed here, in the transition
-        // that closes the ledger, as the ledger exchanges owe it. A
-        // construction failure must not refuse the settlement, which
-        // would leave the ledger open for good.
-        let owed = match owed_child_reports(state, now, 0) {
-            Ok(owed) => owed,
-            Err(error) => {
-                debug_assert!(false, "child-report construction failed: {error}");
-                Vec::new()
-            }
-        };
-        return Ok((release, owed));
+/// [`settle_epoch_end`] on a control task that has ended: the settlement is
+/// all an ended goal takes from its epoch (issue #181).
+fn settle_ended_epoch_end(
+    state: &mut AgentTaskState,
+    end: EpochEnd<'_>,
+    now: AgentTimestampMillis,
+) -> AgentTaskResult<(
+    Option<crate::wake::AgentWakeRelease>,
+    Vec<AgentExchangeEnvelope>,
+)> {
+    let task = state.task_mut()?;
+    settle_epoch_escrow(task, &end)?;
+    // The place is released without a promotion; a wake that is no longer
+    // active was released by hand.
+    let release = match task
+        .wake_controller
+        .as_mut()
+        .map(|controller| controller.release_ended(end.wake))
+    {
+        Some(Ok(release)) => Some(release),
+        Some(Err(AgentWakeError::NotActive { .. })) | None => None,
+        Some(Err(error)) => return Err(error.into()),
+    };
+    // The settlement takes a ledger child and an active occurrence off the
+    // record and adds nothing to it; the history entry is kept beside the
+    // record. An ended record has no growth to reserve for.
+    task.check_bounds(0)?;
+    state.updated_at = now;
+    record_wake_history_with_digest(
+        state,
+        AgentTaskHistoryKind::EpochSettled,
+        end.operation_id,
+        end.detail,
+        end.digest,
+        now,
+    );
+    // This settlement may have closed the ended task's ledger, the gate its
+    // own reports upward wait behind: a control task that is a delegated
+    // child owes its parent run a result once it has ended and holds no
+    // budget out. Owed here, in the transition that closes the ledger, as the
+    // ledger exchanges owe it. A construction failure must not refuse the
+    // settlement, which would leave the ledger open for good.
+    let owed = match owed_child_reports(state, now, 0) {
+        Ok(owed) => owed,
+        Err(error) => {
+            debug_assert!(false, "child-report construction failed: {error}");
+            Vec::new()
+        }
+    };
+    Ok((release, owed))
+}
+
+/// What a live root's epoch settlement did, before its bound is checked.
+struct LiveEpochEnd {
+    /// The wake's release, when it was still active.
+    release: Option<crate::wake::AgentWakeRelease>,
+    /// The promoted occurrence's owed epoch creation, if any.
+    owed: Vec<AgentExchangeEnvelope>,
+    /// Whether a parked occurrence was promoted into the place: the growth
+    /// the reserve guards.
+    promoted: bool,
+}
+
+/// Applies a wake-path transition that may promote a parked occurrence, and
+/// checks the bound that fits what it did (issue #248).
+///
+/// `apply` runs first with promotion allowed, on a scratch clone, and reports
+/// whether it promoted. A transition that promoted keeps the growth reserve,
+/// since the promoted occurrence and its escrow are what the reserve is held
+/// for; one that did not checks the full bound. A promotion that does not
+/// fit under the reserve is dropped: `apply` runs again on the record it was
+/// given, with promotion off, and checks the full bound. It restarts from
+/// the record rather than undoing the promotion, which also charged the
+/// goal's window. Any other error is returned as it is.
+fn apply_with_promotion_fallback<T>(
+    state: &mut AgentTaskState,
+    apply: impl Fn(&mut AgentTaskState, bool) -> AgentTaskResult<(T, bool)>,
+) -> AgentTaskResult<T> {
+    let mut promoting = state.clone();
+    let (value, promoted) = apply(&mut promoting, true)?;
+    let reserve = if promoted {
+        AGENT_TASK_STATE_GROWTH_RESERVE_BYTES
+    } else {
+        0
+    };
+    match promoting.task_mut()?.check_bounds(reserve) {
+        Ok(()) => {
+            *state = promoting;
+            Ok(value)
+        }
+        Err(AgentTaskError::MaterializedStateTooLarge { .. }) if promoted => {
+            let (value, _) = apply(state, false)?;
+            state.task_mut()?.check_bounds(0)?;
+            Ok(value)
+        }
+        Err(error) => Err(error),
     }
+}
+
+/// [`settle_epoch_end`] on a control task that has not ended, with no bound
+/// check: [`apply_with_promotion_fallback`] checks the bound that fits what
+/// it did. With `promote` off, the release promotes nothing, as an ended
+/// goal's does.
+fn settle_live_epoch_end(
+    state: &mut AgentTaskState,
+    end: &EpochEnd<'_>,
+    now: AgentTimestampMillis,
+    promote: bool,
+) -> AgentTaskResult<LiveEpochEnd> {
+    let scope = state.scope.clone();
+    let task = continuous_task_mut(state)?;
+    settle_epoch_escrow(task, end)?;
 
     // A cancelling task's result releases and admits nothing: its gate
     // is closed before the lifecycle is read below (issue #198).
@@ -7934,6 +8011,7 @@ fn settle_epoch_end(
     // NotActive — still counts a failure exactly as its settlement still
     // counts. An escalation suspends here, and the release's own
     // promotion is gated by it in the same breath.
+    let outcome_class = end.outcome;
     let policy = task
         .goal_mode
         .continuous()
@@ -7959,8 +8037,9 @@ fn settle_epoch_end(
     // the place this result frees (issue #179).
     let ledger_shortfall = epoch_ledger_gate(task);
     // A goal whose epoch spec cannot run (issue #238) releases without
-    // promoting, as an ended goal does (issue #181).
-    let promotes = human_owned_epoch(task).is_none();
+    // promoting, as an ended goal does (issue #181); so does a settlement
+    // whose promotion did not fit (issue #248).
+    let promotes = promote && human_owned_epoch(task).is_none();
     let controller = task
         .wake_controller
         .get_or_insert_with(AgentWakeControllerState::new);
@@ -8032,7 +8111,6 @@ fn settle_epoch_end(
     if let Some(next) = &admitted_next {
         owed.push(owe_epoch_creation(&scope, task, next, now)?);
     }
-    task.check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES)?;
     state.updated_at = now;
     let operation_id = end.operation_id;
     if let Some(kind) = lifecycle_flip {
@@ -8050,8 +8128,8 @@ fn settle_epoch_end(
         state,
         AgentTaskHistoryKind::EpochSettled,
         operation_id,
-        end.detail,
-        end.digest,
+        end.detail.clone(),
+        end.digest.clone(),
         now,
     );
     if let Some(next) = &admitted_next {
@@ -8064,7 +8142,12 @@ fn settle_epoch_end(
         );
     }
     settle_epoch_ledger_gate(state, operation_id, now)?;
-    Ok((release, owed))
+    let promoted = admitted_next.is_some();
+    Ok(LiveEpochEnd {
+        release,
+        owed,
+        promoted,
+    })
 }
 
 /// The wake whose epoch `child` is the escrow of: the inverse of
