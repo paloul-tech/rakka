@@ -9,12 +9,13 @@
 use std::collections::BTreeSet;
 
 use rakka_agent::{
-    load_agent_entity_state, AgentAdmissionEvaluator, AgentAuthorityEnvelope, AgentDefinition,
-    AgentDefinitionId, AgentEntityCommand, AgentEntityOutcome, AgentEntityReply, AgentEntityState,
-    AgentEntityStore, AgentId, AgentModelProfileId, AgentOperationClass, AgentOperationId,
-    AgentOperationKind, AgentRevisionNumber, AgentRevisionProvenance, AgentSchemaPolicy,
-    AgentScope, AgentSettings, AgentToolDeclaration, AgentToolId, AutonomyAdmissionDecision,
-    TenantId, AGENT_TERMINATED_CODE,
+    load_agent_entity_state, AgentAdmissionEvaluator, AgentAdmissionRequirement,
+    AgentAuthorityEnvelope, AgentDefinition, AgentDefinitionId, AgentEntityCommand,
+    AgentEntityOutcome, AgentEntityReply, AgentEntitySnapshot, AgentEntityState, AgentEntityStore,
+    AgentId, AgentModelProfileId, AgentOperationClass, AgentOperationId, AgentOperationKind,
+    AgentRevisionNumber, AgentRevisionProvenance, AgentSchemaPolicy, AgentScope, AgentSettings,
+    AgentToolDeclaration, AgentToolId, AutonomyAdmissionDecision, TenantId,
+    AGENT_ADMISSION_DETAIL_MAX_LENGTH, AGENT_TERMINATED_CODE,
 };
 use rakka_agent_workflow::{
     AgentAuditEventId, AgentCausationId, AgentTimestampMillis, PrincipalRef,
@@ -314,4 +315,478 @@ fn a_publish_without_an_expectation_keeps_its_pre_change_bytes() {
     let decoded: AgentEntityCommand =
         serde_json::from_str(&encoded).expect("the fenced publish decodes");
     assert_eq!(decoded, fenced);
+}
+
+fn admit_command(
+    discriminator: &str,
+    decision: AutonomyAdmissionDecision,
+    expected_admission_revision: Option<AgentRevisionNumber>,
+    provenance: Option<AgentRevisionProvenance>,
+) -> AgentEntityCommand {
+    AgentEntityCommand::Admit {
+        operation_id: op(discriminator),
+        decision: Box::new(decision),
+        expected_admission_revision,
+        provenance: provenance.map(Box::new),
+    }
+}
+
+fn retract_command(discriminator: &str, reason: &str, at: u64) -> AgentEntityCommand {
+    AgentEntityCommand::Retract {
+        operation_id: op(discriminator),
+        reason: reason.to_string(),
+        provenance: Box::new(provenance(at)),
+    }
+}
+
+async fn described(agent: &mut AgentEntityStore<Store>) -> AgentEntitySnapshot {
+    match agent
+        .apply(AgentEntityCommand::Describe)
+        .await
+        .expect("describe answers")
+    {
+        AgentEntityReply::Snapshot(Some(snapshot)) => *snapshot,
+        other => panic!("expected a snapshot, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_admit_expecting_the_current_admission_revision_applies_and_advances_it() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    assert_eq!(
+        load(&store).await.admission_revision(),
+        AgentRevisionNumber::INITIAL
+    );
+    assert_eq!(
+        described(&mut agent).await.admission_revision,
+        AgentRevisionNumber::INITIAL
+    );
+
+    let outcome = applied(
+        agent
+            .apply(admit_command(
+                "admit-a",
+                interactive_decision(1, 1, 3),
+                Some(AgentRevisionNumber::INITIAL),
+                Some(provenance(5)),
+            ))
+            .await
+            .expect("an admission expecting the current revision applies"),
+    );
+
+    assert_eq!(outcome.admission_revision, AgentRevisionNumber::new(2));
+    let state = load(&store).await;
+    assert!(state.admission().is_some());
+    assert_eq!(state.admission_revision(), AgentRevisionNumber::new(2));
+    assert_eq!(
+        described(&mut agent).await.admission_revision,
+        AgentRevisionNumber::new(2)
+    );
+}
+
+#[tokio::test]
+async fn an_admit_sent_before_a_retract_is_refused_after_it() {
+    // The fail-open case the fence closes: an admission decided before a
+    // retraction, and delivered after it, must not re-admit the agent.
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    let read = load(&store).await.admission_revision();
+
+    let outcome = applied(
+        agent
+            .apply(retract_command("retract", "rotation", 4))
+            .await
+            .expect("the retraction applies"),
+    );
+    assert_eq!(outcome.admission_revision, AgentRevisionNumber::new(2));
+
+    let error = agent
+        .apply(admit_command(
+            "admit-a",
+            interactive_decision(1, 1, 3),
+            Some(read),
+            Some(provenance(5)),
+        ))
+        .await
+        .expect_err("an admission from before the retraction is refused");
+    assert_eq!(error.code(), "stale-admission-revision");
+    assert!(
+        error
+            .to_string()
+            .contains("expected admission revision 1 but revision 2 is current"),
+        "{error}"
+    );
+    let state = load(&store).await;
+    assert!(state.admission().is_none(), "the agent stays unadmitted");
+    assert_eq!(
+        state
+            .admission_retraction()
+            .expect("the retraction is kept")
+            .reason,
+        "rotation"
+    );
+    assert_eq!(state.admission_revision(), AgentRevisionNumber::new(2));
+
+    // Without an expectation the admission applies unchecked, as before.
+    agent
+        .apply(admit_command(
+            "admit-a",
+            interactive_decision(1, 1, 3),
+            None,
+            Some(provenance(5)),
+        ))
+        .await
+        .expect("an unfenced admission applies");
+    assert!(load(&store).await.admission().is_some());
+}
+
+/// Publishes an unfenced second definition, so a decision that evaluated
+/// definition revision 1 is stale.
+async fn move_the_definition_on(agent: &mut AgentEntityStore<Store>) {
+    agent
+        .apply(publish("publish-next", "Moved on.", None))
+        .await
+        .expect("the definition moves on");
+}
+
+#[tokio::test]
+async fn the_admission_expectation_is_checked_before_the_decision_revisions() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    move_the_definition_on(&mut agent).await;
+
+    let error = agent
+        .apply(admit_command(
+            "admit-a",
+            interactive_decision(1, 1, 3),
+            Some(AgentRevisionNumber::new(5)),
+            None,
+        ))
+        .await
+        .expect_err("both the expectation and the decision are stale");
+
+    assert!(
+        error.to_string().contains("expected admission revision 5"),
+        "the caller's stale view is reported first: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_matching_expectation_still_answers_a_stale_decision() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    move_the_definition_on(&mut agent).await;
+
+    let error = agent
+        .apply(admit_command(
+            "admit-a",
+            interactive_decision(1, 1, 3),
+            Some(AgentRevisionNumber::INITIAL),
+            None,
+        ))
+        .await
+        .expect_err("the decision evaluated a superseded definition");
+
+    assert_eq!(error.code(), "stale-admission-revision");
+    assert!(
+        error
+            .to_string()
+            .contains("evaluated definition revision 1"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_admit_changes_neither_the_admission_revision_nor_its_provenance() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    agent
+        .apply(admit_command(
+            "admit-a",
+            interactive_decision(1, 1, 3),
+            Some(AgentRevisionNumber::INITIAL),
+            Some(provenance(5)),
+        ))
+        .await
+        .expect("the first admission applies");
+    let unchanged = |state: &AgentEntityState| {
+        assert_eq!(state.admission_revision(), AgentRevisionNumber::new(2));
+        assert_eq!(state.admission_provenance(), Some(&provenance(5)));
+    };
+
+    // A stale expectation.
+    agent
+        .apply(admit_command(
+            "admit-stale-expectation",
+            interactive_decision(1, 1, 6),
+            Some(AgentRevisionNumber::INITIAL),
+            Some(provenance(6)),
+        ))
+        .await
+        .expect_err("a stale expectation is refused");
+    unchanged(&load(&store).await);
+
+    // A decision the definition fails: an unattended class against a
+    // definition that names none of the policies unattended work needs.
+    let unverifiable = AutonomyAdmissionDecision::new(
+        [AgentOperationClass::BoundedAsync].into_iter().collect(),
+        AgentRevisionNumber::INITIAL,
+        AgentRevisionNumber::INITIAL,
+        definition("golden").envelope,
+        AgentAdmissionEvaluator::Service("admission-policy".to_string()),
+        AgentAdmissionRequirement::ALL.into_iter().collect(),
+        AgentTimestampMillis::new(7),
+    )
+    .expect("a complete unattended decision");
+    agent
+        .apply(admit_command(
+            "admit-unverifiable",
+            unverifiable,
+            Some(AgentRevisionNumber::new(2)),
+            Some(provenance(7)),
+        ))
+        .await
+        .expect_err("a decision the definition fails is refused");
+    unchanged(&load(&store).await);
+
+    // A stale decision.
+    move_the_definition_on(&mut agent).await;
+    agent
+        .apply(admit_command(
+            "admit-stale-decision",
+            interactive_decision(1, 1, 8),
+            Some(AgentRevisionNumber::new(2)),
+            Some(provenance(8)),
+        ))
+        .await
+        .expect_err("a stale decision is refused");
+    unchanged(&load(&store).await);
+}
+
+#[tokio::test]
+async fn an_admit_records_its_provenance_and_a_retract_clears_it() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+
+    agent
+        .apply(admit_command(
+            "admit-a",
+            interactive_decision(1, 1, 6),
+            None,
+            Some(provenance(7)),
+        ))
+        .await
+        .expect("the admission applies");
+    let state = load(&store).await;
+    assert_eq!(state.admission_provenance(), Some(&provenance(7)));
+    assert_eq!(
+        state.updated_at(),
+        AgentTimestampMillis::new(7),
+        "an admission that carries provenance is accepted at its time"
+    );
+
+    agent
+        .apply(retract_command("retract", "rotation", 8))
+        .await
+        .expect("the retraction applies");
+    assert!(load(&store).await.admission_provenance().is_none());
+
+    agent
+        .apply(admit_command(
+            "admit-b",
+            interactive_decision(1, 1, 9),
+            None,
+            None,
+        ))
+        .await
+        .expect("an admission without provenance applies");
+    let state = load(&store).await;
+    assert!(
+        state.admission_provenance().is_none(),
+        "an admission without provenance records none"
+    );
+    assert_eq!(
+        state.updated_at(),
+        AgentTimestampMillis::new(9),
+        "without provenance the decision's own time stands"
+    );
+}
+
+#[tokio::test]
+async fn a_retract_advances_the_admission_revision_on_an_agent_never_admitted() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+
+    let outcome = applied(
+        agent
+            .apply(retract_command("retract", "never admitted", 4))
+            .await
+            .expect("the retraction applies"),
+    );
+
+    assert_eq!(outcome.admission_revision, AgentRevisionNumber::new(2));
+}
+
+#[tokio::test]
+async fn a_retract_refused_for_its_reason_does_not_advance_the_admission_revision() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+
+    agent
+        .apply(retract_command(
+            "retract",
+            &"x".repeat(AGENT_ADMISSION_DETAIL_MAX_LENGTH + 1),
+            4,
+        ))
+        .await
+        .expect_err("an unbounded reason is refused");
+
+    assert_eq!(
+        load(&store).await.admission_revision(),
+        AgentRevisionNumber::INITIAL
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_admit_answers_its_original_outcome_after_a_later_retract() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    let admission = admit_command(
+        "admit-a",
+        interactive_decision(1, 1, 3),
+        Some(AgentRevisionNumber::INITIAL),
+        Some(provenance(5)),
+    );
+    agent
+        .apply(admission.clone())
+        .await
+        .expect("the admission applies");
+    let outcome = applied(
+        agent
+            .apply(retract_command("retract", "rotation", 6))
+            .await
+            .expect("the retraction applies"),
+    );
+    assert_eq!(outcome.admission_revision, AgentRevisionNumber::new(3));
+
+    let reply = agent
+        .apply(admission)
+        .await
+        .expect("a replay answers from the operation log");
+
+    match reply {
+        AgentEntityReply::Duplicate { outcome } => {
+            assert_eq!(outcome.admission_revision, AgentRevisionNumber::new(2));
+        }
+        other => panic!("expected a duplicate, got {other:?}"),
+    }
+    assert!(
+        load(&store).await.admission().is_none(),
+        "a replay does not re-admit"
+    );
+}
+
+fn golden_admit(
+    expected_admission_revision: Option<AgentRevisionNumber>,
+    provenance: Option<AgentRevisionProvenance>,
+) -> AgentEntityCommand {
+    admit_command(
+        "admit-golden",
+        interactive_decision(1, 1, 3),
+        expected_admission_revision,
+        provenance,
+    )
+}
+
+#[test]
+fn an_admit_without_its_new_fields_keeps_its_pre_change_bytes() {
+    let unfenced = golden_admit(None, None);
+    assert_eq!(
+        serde_json::to_string(&unfenced).expect("the admission serializes"),
+        ADMIT_BEFORE
+    );
+    let decoded: AgentEntityCommand =
+        serde_json::from_str(ADMIT_BEFORE).expect("an admission from an earlier build decodes");
+    assert_eq!(decoded, unfenced);
+
+    let fenced = golden_admit(Some(AgentRevisionNumber::new(3)), Some(provenance(8)));
+    let encoded = serde_json::to_string(&fenced).expect("the fenced admission serializes");
+    assert!(
+        encoded.contains(r#""expected_admission_revision":3"#),
+        "{encoded}"
+    );
+    let decoded: AgentEntityCommand =
+        serde_json::from_str(&encoded).expect("the fenced admission decodes");
+    assert_eq!(decoded, fenced);
+}
+
+/// Removes `key` from every object in `value`, as a build before issue #71
+/// item 6 would have written it: without the field at all.
+fn strip(value: &mut serde_json::Value, key: &str) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove(key);
+            for child in map.values_mut() {
+                strip(child, key);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip(item, key);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn records_written_before_the_admission_revision_decode_to_its_defaults() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    let outcome = applied(
+        agent
+            .apply(admit_command(
+                "admit-a",
+                interactive_decision(1, 1, 3),
+                None,
+                Some(provenance(5)),
+            ))
+            .await
+            .expect("the admission applies"),
+    );
+    assert_eq!(outcome.admission_revision, AgentRevisionNumber::new(2));
+
+    let mut state = serde_json::to_value(load(&store).await).expect("the state serializes");
+    strip(&mut state, "admission_revision");
+    strip(&mut state, "admission_provenance");
+    let state: AgentEntityState =
+        serde_json::from_value(state).expect("a state without the new fields decodes");
+    assert_eq!(state.admission_revision(), AgentRevisionNumber::INITIAL);
+    assert!(state.admission_provenance().is_none());
+    assert_eq!(
+        state
+            .applied_operations()
+            .outcome(&op("admit-a"))
+            .expect("the admission is in the operation log")
+            .admission_revision,
+        AgentRevisionNumber::INITIAL
+    );
+
+    let mut snapshot =
+        serde_json::to_value(described(&mut agent).await).expect("the snapshot serializes");
+    strip(&mut snapshot, "admission_revision");
+    let snapshot: AgentEntitySnapshot =
+        serde_json::from_value(snapshot).expect("a snapshot without the field decodes");
+    assert_eq!(snapshot.admission_revision, AgentRevisionNumber::INITIAL);
+
+    let mut reply =
+        serde_json::to_value(AgentEntityReply::Applied { outcome }).expect("the reply serializes");
+    strip(&mut reply, "admission_revision");
+    match serde_json::from_value(reply).expect("a reply without the field decodes") {
+        AgentEntityReply::Applied { outcome } => {
+            assert_eq!(outcome.admission_revision, AgentRevisionNumber::INITIAL);
+        }
+        other => panic!("expected an applied reply, got {other:?}"),
+    }
 }

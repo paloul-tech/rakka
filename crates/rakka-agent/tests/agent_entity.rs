@@ -702,6 +702,7 @@ fn the_command_protocol_is_serializable() {
             lifecycle_revision: AgentRevisionNumber::INITIAL,
             definition_revision: AgentRevisionNumber::INITIAL,
             settings_revision: AgentRevisionNumber::INITIAL,
+            admission_revision: AgentRevisionNumber::INITIAL,
         },
     };
     let encoded = serde_json::to_vec(&reply).expect("the reply should serialize");

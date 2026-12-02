@@ -133,6 +133,8 @@ where
             )
             .expect("operation id should be derivable"),
             decision: Box::new(decision),
+            expected_admission_revision: None,
+            provenance: None,
         })
         .await
         .expect("the admission is accepted");
@@ -535,6 +537,8 @@ async fn drive_admitted_flow(fx: &Fixture) -> Result<(), String> {
             )
             .expect("operation id should be derivable"),
             decision: Box::new(decision),
+            expected_admission_revision: None,
+            provenance: None,
         })
         .await
         .map_err(|error| error.code().to_string())?;
