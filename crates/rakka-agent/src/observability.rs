@@ -1720,7 +1720,7 @@ pub const AGENT_DOMAIN_METRIC_INSTRUMENTS: &[AgentDomainMetricInstrument] = &[
         "{epoch}",
         &["outcome"],
         &[],
-        "Continuous-goal epoch admissions and results.",
+        "Continuous-goal epoch admissions, results, refused creations and stranded results.",
     ),
     AgentDomainMetricInstrument::new(
         METRIC_AGENT_GOAL_LIFECYCLE,

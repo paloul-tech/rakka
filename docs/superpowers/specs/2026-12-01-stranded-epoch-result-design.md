@@ -502,3 +502,122 @@ Falsification, recorded in section 10:
   dashboards key on a name the owner would have spelled differently.
 - **The repair matches the exact code `task-state-too-large` only (5.5).**
   Cost if wrong: an epoch stranded by another refusal stays stranded.
+
+## 11. As built
+
+Built natively from the plan (`docs/superpowers/plans/2026-12-01-stranded-epoch-result.md`),
+five tasks. The tests are in `crates/rakka-agent/tests/stranded_epoch_result.rs`
+(22 tests); #246's `refused_epoch_creation.rs` (24 tests) passes unchanged
+against the renamed step.
+
+**The shape.**
+- `settle_epoch_end` keeps its signature. An ended root takes the settlement
+  alone, checked against the full bound as before. A live root runs
+  `settle_live_epoch_end` through `apply_with_promotion_fallback`: the
+  settlement is applied to a clone with promotion allowed, and checked against
+  the bound less the reserve when it promoted, the full bound otherwise. When a
+  promotion does not fit, the settlement is applied again to the record with
+  promotion off and checked against the full bound. Nothing half-applied
+  commits (9, first point: two applications, not a threaded flag).
+- `complete_wake_occurrence` wraps `release_wake_occurrence` the same way.
+- `admit_wake` measures the controller's pending list around
+  `admit_within`: the reserve applies when anything was admitted or the list
+  grew (a park), the full bound otherwise. The check moved after
+  `settle_epoch_ledger_gate`.
+- The repair shares #246's step (9, second point): `RefusedEpochCreation`
+  became `OwedEpochEnd` with an `OwedEpochEndCause` of `CreationRefused` or
+  `ResultRefused { charge }`, found by `owed_epoch_ends` and settled by
+  `settle_owed_epoch_ends_in`. One write per pass for both kinds, with #246's
+  history cap and per-candidate isolation. The code literal is the new
+  private `TASK_STATE_TOO_LARGE_CODE`, which `AgentTaskError::code` uses too.
+- `allocation_as_charge` charges each conserved dimension its allocated
+  amount and an unbounded one 0 (9, third point).
+
+**Measured deltas.** The promotion-drop tests pad the root so the promoting
+transition lands 64 bytes past the reserve line, using the size change
+measured across the same transition in a twin fixture:
+- an epoch's result that promotes, on the plain root: −194 bytes. The
+  settlement shrinks the record even as it promotes, and is still held to the
+  reserve, because it added an occurrence;
+- a hand release that promotes, on the unbounded human-owned root: +102
+  bytes. A hand release frees the place but keeps the epoch's escrow child,
+  so the promoted epoch's child is added on top.
+
+**Falsifications.** Each was applied alone, the file run, and the source
+restored.
+- Task 1: the reserve for every settlement fails
+  `an_epoch_result_over_the_line_is_accepted`,
+  `a_cancel_of_the_decided_root_finishes_once_the_result_is_taken` and
+  `a_refused_creation_over_the_line_settles`. Dropping the fallback (the
+  promoting attempt's error returned) fails
+  `an_epoch_result_whose_promotion_does_not_fit_frees_the_place`.
+- Task 2: the reserve check restored in the hand release fails
+  `a_hand_release_over_the_line_applies` and
+  `a_hand_release_whose_promotion_does_not_fit_frees_the_place`. A wrapper that
+  always keeps the promotion fails the second.
+- Task 3: the full bound for a park fails
+  `a_park_past_the_reserve_line_is_still_refused`. The reserve whatever was
+  added fails `a_wake_delivery_to_the_decided_root_is_marked_terminal` and
+  `a_coalesce_that_replaces_a_parked_occurrence_over_the_line_is_answered`.
+- Task 4: dropping the `ResultRefused` source fails the seven repair tests.
+  Accepting any rejection code fails
+  `a_result_refused_for_another_reason_is_not_repaired`. Charging zero, and
+  settling as `Failed`, each fail
+  `a_stranded_result_is_settled_as_cancelled_with_its_allocation_charged` and
+  `a_live_goal_whose_ledger_the_charge_spends_applies_its_exhaustion_policy`.
+- **Two mutations survive, as recorded.**
+  - Checking `ResultRefused` before `CreationRefused` (22/22 pass). The two
+    refusals cannot both hold for one wake: a refused creation means no epoch
+    ran, so there is no result to refuse. Creation-first stays as the
+    documented order.
+  - The check's position (Task 5): moving the check back before the goal
+    projections, in both the settlement and the hand release, with the
+    fallback triggered by that earlier error. The file (22), #246's suite
+    (24), the wake-gate suite (16) and the whole crate (2,247 passed, 0
+    failed) all pass. As 10 predicted, no reachable test tells the two places
+    apart: what runs after the old place (a lifecycle history entry with its
+    goal projection, a stagnation action, the ledger gate's exhaustion) adds
+    a few bounded bytes, and no fixture lands a record within those bytes of
+    its bound at that point. The check stays at the end so that it sees the
+    whole transition. A first attempt that moved only the settlement's check
+    failed `a_hand_release_whose_promotion_does_not_fit_frees_the_place`, but
+    only because the changed wrapper also removed the hand release's one
+    check; it was not a verdict on the position.
+
+**Rulings made while building** (each in the execution ledger).
+- The plan's "the decided root ends once the result is taken" assumed a
+  decided root ends by itself. It stays `WaitingForInput`: a goal decision
+  retires the gate but does not end the root. The test follows 7 instead: a
+  cancel, then the result, then a settle pass end it `Cancelled`. It fails
+  without the fix.
+- The default root's ledger funds one epoch while another holds its budget
+  (#179), and a hand-released epoch keeps its budget, so a hand release there
+  never promotes. The hand-release promotion tests use the unbounded
+  human-owned root of the #198 tests.
+- A command's own settle pass delivers the creation it owes, so
+  `owes_a_creation` is false after any command. The command-path tests prove
+  a promotion by the promoted epoch's open escrow child, and its absence by no
+  child and no epoch at that wake's scope.
+- The coalesce test's third occurrence is due at 130,000, not 4,005: the
+  parked occurrence is due at 65,000, so 4,005 is under the scheduled
+  watermark and answers `Duplicate`.
+- The stranded state is built by writing the root's journal directly
+  (`exchange_journal_mut().record_applied` and a compare-and-set, the
+  `forget_operations` precedent), with the payload an older build's `refuse`
+  recorded: the fixed build never records that refusal.
+- The sharded actor test strands the record before the entity first loads it,
+  then sends it a wake delivery, so the actor's own settle pass does the
+  repair with no second writer behind a cached entity.
+
+**The exhaustion caveat is reachable.** On the governed root
+(`task_definition`'s ceilings), one epoch's allocation takes the goal's whole
+loop-iteration budget. Charging it in full leaves the ledger short with the
+next occurrence waiting, and the goal's exhaustion policy moves the goal in
+the same settlement. Charging zero, or settling as `Failed` (whose backoff
+holds the waiting occurrence), leaves the goal where it was.
+
+**Pre-existing, not changed here.** A settle-pass step's error inside
+`initiate_observing_wait` is reported as `exchange-payload-encoding`, with the
+original message: before the fix, a refused creation's settlement over the
+line surfaced that way. Under the fixed check it no longer arises on this
+path. It is a candidate minor, not filed.

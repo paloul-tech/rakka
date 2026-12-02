@@ -203,6 +203,15 @@ pub const AGENT_TASK_MATERIALIZED_MAX_BYTES: usize = 32 * 1024;
 /// refused its own assignment, rejection, or terminal reason because the
 /// record it was admitted with left no room. It is the same reservation
 /// [`AGENT_TASK_ASSIGNABLE_ID_MAX_LENGTH`] makes for derived run ids.
+///
+/// In a continuous root's wake path the reserve guards only the wake
+/// controller's growth (issue #248). A transition that adds an occurrence, by
+/// admitting, promoting or parking one, keeps it. Every other transition
+/// there, an epoch's settlement, a hand release, or a delivery that adds no
+/// occurrence, is checked against the full bound, so a root that something
+/// else took past the reserve line still takes its epochs' results. A release
+/// whose promotion would not fit within the reserve applies without it, and
+/// the occurrence stays parked.
 pub const AGENT_TASK_STATE_GROWTH_RESERVE_BYTES: usize = 6 * 1024;
 
 /// Default horizon, in milliseconds, a board-governed task may wait unclaimed
@@ -8340,9 +8349,19 @@ fn owed_epoch_ends(state: &AgentTaskState) -> Vec<OwedEpochEnd> {
         .collect()
 }
 
+/// What one settled owed epoch end reports once its write commits.
+struct SettledEpochEnd {
+    /// The `rakka.agent.epochs` outcome label.
+    metric_label: &'static str,
+    /// The warning to log, carrying no id.
+    warning: &'static str,
+    /// The refusal code the warning carries.
+    code: String,
+}
+
 /// Settles each owed epoch end ([`settle_epoch_end`]) as its cause accounts
-/// it, and returns, for each it settled, the metric label, the warning and
-/// the refusal code, with the exchanges the settlements owe.
+/// it, and returns what each it settled reports, with the exchanges the
+/// settlements owe.
 ///
 /// Each settlement runs on its own scratch clone and is kept only whole: one
 /// that fails leaves the others standing, and fails the transition only when
@@ -8353,10 +8372,7 @@ fn settle_owed_epoch_ends_in(
     state: &mut AgentTaskState,
     owed_ends: &[OwedEpochEnd],
     now: AgentTimestampMillis,
-) -> AgentTaskResult<(
-    Vec<(&'static str, &'static str, String)>,
-    Vec<AgentExchangeEnvelope>,
-)> {
+) -> AgentTaskResult<(Vec<SettledEpochEnd>, Vec<AgentExchangeEnvelope>)> {
     let history_before = state.pending_history.len();
     let mut settled = Vec::new();
     let mut owed = Vec::new();
@@ -8383,11 +8399,11 @@ fn settle_owed_epoch_ends_in(
                     break;
                 }
                 *state = scratch;
-                settled.push((
-                    end.cause.metric_label(),
-                    end.cause.warning(),
-                    end.code.clone(),
-                ));
+                settled.push(SettledEpochEnd {
+                    metric_label: end.cause.metric_label(),
+                    warning: end.cause.warning(),
+                    code: end.code.clone(),
+                });
                 owed.extend(envelopes);
             }
             Err(error) => {
@@ -14881,15 +14897,15 @@ where
         // result.
         self.record_lifecycle_transition(lifecycle_before);
         self.record_goal_status_transition(goal_before);
-        for (label, warning, code) in &settled {
+        for end in &settled {
             record_agent_domain_counter(
                 self.metrics.as_ref(),
                 METRIC_AGENT_EPOCHS,
                 1,
-                &[("outcome", label)],
+                &[("outcome", end.metric_label)],
             )
             .ok();
-            tracing::warn!(code = code.as_str(), "{warning}");
+            tracing::warn!(code = end.code.as_str(), "{}", end.warning);
         }
         // A failed epoch owes a backoff re-wake, recorded unparked by the
         // settlement just committed; the pass parked its re-wakes before the

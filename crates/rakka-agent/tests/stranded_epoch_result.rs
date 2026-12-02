@@ -364,7 +364,11 @@ async fn live_world_on(fx: &Fixture, unbounded: bool) -> (AgentWakeBinding, Agen
         vec![a.wake_id().clone()],
         "the first occurrence is out"
     );
-    assert_eq!(controller.pending(), [b.clone()], "the second is parked");
+    assert_eq!(
+        controller.pending(),
+        std::slice::from_ref(&b),
+        "the second is parked"
+    );
     (a, b)
 }
 
@@ -529,7 +533,7 @@ async fn an_epoch_result_whose_promotion_does_not_fit_frees_the_place() {
     assert!(controller.active().is_empty(), "the place frees");
     assert_eq!(
         controller.pending(),
-        [b.clone()],
+        std::slice::from_ref(&b),
         "the occurrence stays parked"
     );
     assert_eq!(
@@ -628,7 +632,7 @@ async fn a_hand_release_whose_promotion_does_not_fit_frees_the_place() {
     assert!(controller.active().is_empty(), "the place frees");
     assert_eq!(
         controller.pending(),
-        [b.clone()],
+        std::slice::from_ref(&b),
         "the occurrence stays parked"
     );
     assert_eq!(
@@ -721,7 +725,7 @@ async fn a_coalesce_that_replaces_a_parked_occurrence_over_the_line_is_answered(
 
     assert_eq!(
         controller(&fx).await.pending(),
-        [c.clone()],
+        std::slice::from_ref(&c),
         "the latest occurrence replaced the parked one"
     );
 }
@@ -827,13 +831,12 @@ async fn an_epoch_out(fx: &Fixture) -> (AgentWakeBinding, rakka_agent::AgentBudg
     create_root(fx).await;
     let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
     admit(fx, &a).await;
-    let allocated = root(fx)
+    let allocated = *root(fx)
         .await
         .escrow
         .child(&epoch_child(a.wake_id()))
         .expect("the epoch's budget is out")
-        .allocated()
-        .clone();
+        .allocated();
     (a, allocated)
 }
 
@@ -1176,7 +1179,11 @@ async fn a_live_goal_whose_ledger_the_charge_spends_applies_its_exhaustion_polic
     let b = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
     admit(&fx, &a).await;
     admit(&fx, &b).await;
-    assert_eq!(controller(&fx).await.pending(), [b.clone()], "b waits");
+    assert_eq!(
+        controller(&fx).await.pending(),
+        std::slice::from_ref(&b),
+        "b waits"
+    );
     let goal_before = root(&fx)
         .await
         .goal_state

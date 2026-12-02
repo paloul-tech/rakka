@@ -839,6 +839,60 @@ exchanges** (`AGENT_EXCHANGE_LOG_CAPACITY`). The root no longer holds the
 answer, and an open escrow child alone does not prove a refusal. A hand
 release frees the place there, and the budget stays reserved.
 
+**The record's bound in the wake path** (issue #248). A task's record is
+bounded at 32 KiB (`AGENT_TASK_MATERIALIZED_MAX_BYTES`), and admission keeps
+6 KiB of that in reserve (`AGENT_TASK_STATE_GROWTH_RESERVE_BYTES`) for the
+growth an admitted task can still make. In a continuous root's wake path the
+reserve guards only the wake controller's growth. A transition that adds an
+occurrence, by admitting, promoting or parking one, must leave the record
+within the bound less the reserve. Every other transition there is checked
+against the full bound: an epoch's result, a hand release
+(`CompleteWakeOccurrence`), the settlement of a refused creation, and a
+delivery answered without adding an occurrence, such as one a retired gate
+bars or a coalesce that replaces a parked occurrence. So a root that
+something else took past the reserve line, such as a goal decision with
+large evidence, still takes its epochs' results, frees their places and
+gets their budget back, and a cancel waiting on them finishes. A release
+whose promotion would not fit within the reserve applies without it: the
+place frees, and the occurrence stays parked. An admission or a park that
+does not fit is still refused `task-state-too-large`, and the wake scanner
+keeps that delivery pending. Each check sees the whole transition, the goal
+projections included. Before this, a root a goal decision took past the line
+refused its running epoch's genuine result, which is never sent again, so the
+epoch's place and budget were held for good.
+
+**A result an older build refused for the root's size** (issue #248). The
+root keeps the refusal it answered, not the result, so it cannot know what
+such an epoch spent. The settle-pass step that settles refused creations
+also settles these: an epoch's escrow child still open whose result the
+root's exchange log holds as refused with exactly the code
+`task-state-too-large`. Any other refusal is left alone. The step settles
+the epoch as cancelled, which neither grows nor resets the failure streak,
+and charges it the child's whole allocation: each bounded dimension at its
+allocated amount, and an unbounded one at nothing. As with any settlement,
+the place is released when it is still active and the budget comes back, so
+a cancel waiting on the epoch then finishes, and a root that has already
+ended takes the settlement alone. An `epoch-settled` history entry records
+`result-refused <wake> task-state-too-large`, and the settlement is counted
+on `rakka.agent.epochs` as `stranded` and logged as a warning that carries
+the code and no tenant, task, goal or wake id. The result, if it ever
+reaches the root again, is answered from the log with the stored refusal
+and changes nothing.
+
+The charge assumes the worst. A delegated root's report upward overstates its
+consumption by at most that epoch's allocation. On a live goal, when the
+charge leaves the goal's ledger short with an occurrence waiting, the goal's
+exhaustion policy runs in the same settlement, as it would had the epoch
+spent its whole allocation, and parks, escalates or terminates the goal. A
+goal a decision has settled, which is how a root is usually taken past the
+line, is not asked about exhaustion.
+
+The repair holds while the refusal is among the last 64 exchanges the root
+received (`AGENT_EXCHANGE_LOG_CAPACITY`). Commands and wake deliveries do not
+move that window; later epoch results, goal evaluations and other exchanges
+the root receives do. A refusal older than that stays stranded: a hand
+release frees the place, and the budget stays reserved.
+
 An operator asking what a goal or run is doing gets an **authoritative
 operational snapshot** from the durable record, with the revision it read,
 correct while every telemetry path is down. Each pending effect names its
