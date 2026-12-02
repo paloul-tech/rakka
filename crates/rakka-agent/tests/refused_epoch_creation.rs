@@ -527,7 +527,7 @@ async fn assert_settled_once(
 /// Every write of the settle pass that meets the refusal, killed on either
 /// side of its compare-and-set or lost to a second writer: the next pass
 /// settles the refusal, once. The window where the refusal itself settled but
-/// the step did not commit is repaired from the still-active occurrence.
+/// the step did not commit is repaired on the next pass.
 #[tokio::test]
 async fn a_crash_after_the_drive_is_repaired_on_the_next_pass() {
     let (reference, _metrics, _binding) = world_owing_a_refused_creation().await;
@@ -793,7 +793,7 @@ async fn world_with_a_parked_second_occurrence() -> (
 /// the refusal settled, the slot still held, the escrow child still open, a
 /// second occurrence parked. A crash at the write the settle-pass step makes
 /// reproduces it, because that step is all a newer build adds. Any later
-/// newer-build pass would settle it from the still-active occurrence, so the
+/// newer-build pass would settle it while the occurrence is still active, so the
 /// world is handed over before one runs.
 async fn world_an_older_build_left() -> (
     Fixture,
@@ -1172,4 +1172,167 @@ async fn the_sharded_actor_settles_a_refused_creation() {
         "the actor's settle pass settled the refusal"
     );
     assert!(root.escrow.child(&epoch_child(binding.wake_id())).is_none());
+}
+
+/// More refusals than one transition may record history for. The controller
+/// holds at most eight active epochs, but a hand release frees the place and
+/// leaves the epoch's escrow child open, so a root can owe many more refused
+/// epochs an end. The step stops before the settlement that would take its
+/// write past `AGENT_TASK_MAX_HISTORY_PER_TRANSITION`, and the next pass
+/// settles the rest, each once.
+#[tokio::test]
+async fn more_refusals_than_one_write_may_record_settle_across_passes() {
+    const EPOCHS: usize = 40;
+    let (fx, metrics) = fixture();
+    fx.instantiate_agent().await;
+    // An unbounded root, so its ledger pays for every epoch it reserves.
+    let mut command = continuous_control_creation_command(continuous_goal_mode(wake_policy()));
+    if let AgentTaskEntityCommand::Create { creation, .. } = &mut command {
+        creation.definition = unbounded_task_definition().with_ownership(AgentTaskOwnership::Human);
+    }
+    fx.apply_task_command(command)
+        .await
+        .expect("the root is created");
+    let bindings: Vec<_> = (0..EPOCHS)
+        .map(|index| scheduled_wake_binding(5 + index as u64, ScheduleRevision::INITIAL))
+        .collect();
+    for (index, binding) in bindings.iter().enumerate() {
+        // Every creation owed so far is lost on each of the two passes below.
+        for _ in 0..=index {
+            fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+        }
+        admit(&fx, binding).await;
+        for _ in 0..=index {
+            fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+        }
+        fx.apply_task_command(AgentTaskEntityCommand::CompleteWakeOccurrence {
+            operation_id: operation(AgentOperationKind::Command, &format!("release-{index}")),
+            wake: binding.wake_id().clone(),
+        })
+        .await
+        .expect("the hand release applies");
+    }
+    let root_before = root(&fx).await;
+    for binding in &bindings {
+        assert!(root_before
+            .escrow
+            .child(&epoch_child(binding.wake_id()))
+            .is_some());
+        squat(&fx, binding).await;
+    }
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the first pass settles");
+    let state = state_at(&fx, &task_scope()).await.expect("the root exists");
+    let recorded = state
+        .pending_history()
+        .iter()
+        .filter(|entry| entry.detail.starts_with("creation-refused "))
+        .count();
+    let root_after = root(&fx).await;
+    let settled = bindings
+        .iter()
+        .filter(|binding| {
+            root_after
+                .escrow
+                .child(&epoch_child(binding.wake_id()))
+                .is_none()
+        })
+        .count();
+    assert!(
+        settled > 0 && settled < EPOCHS,
+        "the first write settled {settled} of {EPOCHS}"
+    );
+    assert_eq!(recorded, settled, "one history entry per settlement");
+    assert!(
+        recorded <= rakka_agent::AGENT_TASK_MAX_HISTORY_PER_TRANSITION,
+        "the step recorded {recorded} entries in one write"
+    );
+
+    for _ in 0..2 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the next pass settles");
+    }
+    let root = root(&fx).await;
+    for binding in &bindings {
+        assert!(root.escrow.child(&epoch_child(binding.wake_id())).is_none());
+    }
+    assert_eq!(refusal_entries(&fx).await.len(), EPOCHS);
+    assert_eq!(refused_count(&metrics), EPOCHS);
+}
+
+/// A root a person ended while its epoch's creation was still undelivered
+/// takes the refusal as a settlement alone, as it takes an epoch's result
+/// (issue #181): the budget comes back to the ended goal's ledger and the
+/// refusal is recorded and counted, but no failure streak is counted and
+/// nothing moves the ended status.
+#[tokio::test]
+async fn an_ended_root_takes_a_refusal_as_a_settlement_alone() {
+    let (fx, metrics) = fixture();
+    create_root(&fx).await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &binding).await;
+    squat(&fx, &binding).await;
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    fx.apply_task_command(AgentTaskEntityCommand::SubmitHumanResult {
+        operation_id: rakka_agent::human_result_operation_id(
+            &tenant(),
+            task_scope().task(),
+            "done",
+        )
+        .expect("the operation id derives"),
+        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
+            principal: "user:operator".to_string(),
+            definition_id: task_definition_id(),
+            definition_version: rakka_agent::AgentRevisionNumber::INITIAL,
+            result_schema: schema("ticket-result"),
+            content: AgentTaskContent::inline(serde_json::json!({ "answer": "closed by hand" }))
+                .expect("the content is inline-bounded"),
+            evidence: Vec::new(),
+            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
+            submitted_at: rakka_agent_workflow::AgentTimestampMillis::new(0),
+        }),
+    })
+    .await
+    .expect("the person's result applies");
+    let ended = root(&fx).await;
+    assert_eq!(
+        ended.status,
+        AgentTaskStatus::Completed,
+        "the root has ended"
+    );
+    assert!(ended
+        .escrow
+        .child(&epoch_child(binding.wake_id()))
+        .is_some());
+    assert!(
+        owes_a_creation(&fx).await,
+        "the creation is still undelivered"
+    );
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the ended root settles");
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the history flushes");
+
+    let root = root(&fx).await;
+    assert_eq!(root.status, AgentTaskStatus::Completed);
+    assert!(
+        root.escrow.child(&epoch_child(binding.wake_id())).is_none(),
+        "the budget comes back to the ended goal's ledger"
+    );
+    let controller = root.wake_controller.expect("the controller exists");
+    assert!(controller.active().is_empty(), "the place is released");
+    assert_eq!(
+        controller.lifecycle().consecutive_failures(),
+        0,
+        "an ended goal counts no failure streak"
+    );
+    assert_eq!(refusal_entries(&fx).await.len(), 1);
+    assert_eq!(refused_count(&metrics), 1);
 }

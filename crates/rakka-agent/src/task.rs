@@ -8068,11 +8068,12 @@ fn settle_epoch_end(
 }
 
 /// The wake whose epoch `child` is the escrow of: the inverse of
-/// [`epoch_escrow_child`], so the settle pass can find a refused epoch whose
-/// occurrence was released by hand and left only its escrow child behind
-/// (issue #246). Any other child — a delegated run's, a later generation's —
-/// maps to no wake, and neither does a name that merely looks like an
-/// epoch's: the wake is re-derived and must give back `child` exactly.
+/// [`epoch_escrow_child`], through which the settle pass finds the epochs
+/// whose end the root still owes (issue #246). Any other child — a delegated
+/// run's, a later generation's — maps to no wake. The wake is re-derived and
+/// must give back `child` exactly: under today's id formats that always holds
+/// once the strip succeeds, and it keeps a later change to either format from
+/// settling an epoch through a child that is not its own.
 fn epoch_wake_for_escrow_child(child: &AgentEscrowChildId) -> Option<AgentWakeId> {
     let suffix = format!("-gen-{}", AgentAssignmentGeneration::new(1));
     let digest = child
@@ -8097,86 +8098,33 @@ struct RefusedEpochCreation {
     code: String,
 }
 
-/// The epoch creations the root still owes, read before the reply drive so a
-/// creation that drive settles as refused can be found after it (the first
-/// of the settle pass's three sources, issue #246). A pending creation whose
-/// payload does not decode, or that binds no wake, is no epoch's.
-fn outstanding_epoch_creations(state: &AgentTaskState) -> Vec<(AgentOperationId, AgentWakeId)> {
-    state
-        .journal
-        .outstanding()
-        .iter()
-        .map(crate::choreography::PendingExchange::envelope)
-        .filter(|envelope| envelope.kind() == AgentExchangeKind::Creation)
-        .filter_map(|envelope| {
-            let creation: AgentTaskCreation = envelope
-                .payload()
-                .decode(AGENT_TASK_CREATION_PAYLOAD_TYPE)
-                .ok()?;
-            Some((envelope.operation_id().clone(), creation.wake?))
-        })
-        .collect()
-}
-
-/// Whether the root still owes `wake`'s epoch an end: its occurrence is still
-/// active, or the epoch's escrow child is still open. Settling a refusal
-/// releases the one and returns the other, so a refusal already settled is
-/// never settled — or counted — twice.
-fn epoch_end_owed(task: &AgentTask, wake: &AgentWakeId) -> bool {
-    let active = task.wake_controller.as_ref().is_some_and(|controller| {
-        controller
-            .active()
-            .iter()
-            .any(|active| active.binding().wake_id() == wake)
-    });
-    active
-        || epoch_escrow_child(wake)
-            .ok()
-            .is_some_and(|child| task.escrow.child(&child).is_some())
-}
-
-/// The refused epoch creations whose epoch end the root still owes, from the
-/// creations outstanding before this pass's drive (`before_drive`), the
-/// occurrences still active, and the epochs' escrow children still open.
-/// Read-only, so a root with nothing to settle writes nothing.
-fn refused_epoch_creations(
-    state: &AgentTaskState,
-    before_drive: &[(AgentOperationId, AgentWakeId)],
-) -> Vec<RefusedEpochCreation> {
+/// The refused epoch creations whose epoch end the root still owes (issue
+/// #246), found through the escrow the root reserved for them.
+///
+/// An admission opens its epoch's escrow child in the same transition that
+/// owes the creation, and only settling the epoch's end
+/// ([`settle_epoch_end`]) closes it. So the open epoch children are exactly
+/// the epochs whose end the root still owes, whether the occurrence is still
+/// active or was released by hand, and whether the refusal was settled by
+/// this pass's drive, by a pass that failed after it, or by a build before
+/// this one. One whose creation the settled log holds as refused is a
+/// candidate; a running epoch's creation settled accepted, and one whose
+/// reply has not come is not settled at all. Settling a candidate returns its
+/// child, so it is never found, or counted, twice. Read-only, so a root with
+/// nothing to settle writes nothing.
+fn refused_epoch_creations(state: &AgentTaskState) -> Vec<RefusedEpochCreation> {
     let Some(task) = state.task.as_ref() else {
         return Vec::new();
     };
-    let Some(controller) = task.wake_controller.as_ref() else {
+    let Some(goal) = task.goal.as_ref() else {
         return Vec::new();
     };
-    let mut candidates: Vec<(AgentOperationId, AgentWakeId)> = before_drive.to_vec();
-    if let Some(goal) = task.goal.as_ref() {
-        let operation = |wake: &AgentWakeId| {
-            epoch_admission_operation_id(state.scope.tenant(), goal, wake)
-                .ok()
-                .map(|operation| (operation, wake.clone()))
-        };
-        candidates.extend(
-            controller
-                .active()
-                .iter()
-                .filter_map(|active| operation(active.binding().wake_id())),
-        );
-        // An occurrence released by hand leaves only its epoch's escrow child.
-        candidates.extend(
-            task.escrow
-                .outstanding()
-                .filter_map(|(child, _)| epoch_wake_for_escrow_child(child))
-                .filter_map(|wake| operation(&wake)),
-        );
-    }
-
-    let mut seen = BTreeSet::new();
-    candidates
-        .into_iter()
-        .filter(|(_, wake)| seen.insert(wake.clone()))
-        .filter(|(_, wake)| epoch_end_owed(task, wake))
-        .filter_map(|(operation_id, wake)| {
+    task.escrow
+        .outstanding()
+        .filter_map(|(child, _)| {
+            let wake = epoch_wake_for_escrow_child(child)?;
+            let operation_id =
+                epoch_admission_operation_id(state.scope.tenant(), goal, &wake).ok()?;
             let result = state
                 .journal
                 .settled_result(&operation_id, AgentExchangeKind::Creation)
@@ -8200,8 +8148,8 @@ fn refused_epoch_creations(
 }
 
 /// Settles each refused creation's epoch as a failed epoch that consumed
-/// nothing ([`settle_epoch_end`]), while its end is still owed, and returns
-/// the refusal codes it settled and the exchanges the settlements owe.
+/// nothing ([`settle_epoch_end`]), and returns the refusal codes it settled
+/// and the exchanges the settlements owe.
 ///
 /// Each settlement runs on its own scratch clone and is kept only whole: one
 /// that fails leaves the others standing, and fails the transition only when
@@ -8218,13 +8166,6 @@ fn settle_refused_epoch_creations_in(
     let mut owed = Vec::new();
     let mut first_failure = None;
     for refusal in refused {
-        let still_owed = state
-            .task
-            .as_ref()
-            .is_some_and(|task| epoch_end_owed(task, &refusal.wake));
-        if !still_owed {
-            continue;
-        }
         let mut scratch = state.clone();
         let applied = settle_epoch_end(
             &mut scratch,
@@ -14649,9 +14590,6 @@ where
         let flushed = self.flush_history(now).await?;
         let mut rewakes_parked = self.park_owed_rewakes(now).await?;
         let resolved_before = self.dependency_outcome_totals();
-        // Read before the drive, so the creations it settles as refused are
-        // found after it (issue #246).
-        let creations_before = outstanding_epoch_creations(self.state()?);
         // Settling a reply commits too (issue #225: #223's review found this
         // one missed). A drive that fails part-way leaves the cache at its
         // last commit, or drops it, so the comparison runs either way.
@@ -14662,9 +14600,8 @@ where
         let report = report?;
         self.record_dependency_outcomes(resolved_before);
         record_unsettleable_exchanges(self.metrics.as_ref(), &report.unsettleable);
-        let (_refused, parked) = self
-            .settle_refused_epoch_creations(&creations_before, now)
-            .await?;
+        // After the drive, which settles the replies (issue #246).
+        let (_refused, parked) = self.settle_refused_epoch_creations(now).await?;
         rewakes_parked += parked;
         Ok(AgentTaskProgress {
             assigned,
@@ -14683,19 +14620,17 @@ where
     /// <code>` and counts toward the failure streak.
     ///
     /// It runs after the reply drive, the only path that settles a reply, and
-    /// finds its work from three sources: creations outstanding before that
-    /// drive (`before_drive`) and now settled as refused; occurrences still
-    /// active whose creation the settled log holds as refused — a pass that
-    /// failed after its drive settled one; and, for an occurrence already
-    /// released by hand, its epoch's still-open escrow child. A root with
-    /// nothing to settle writes nothing. Returns how many refusals it settled
-    /// and how many re-wakes it then parked.
+    /// finds its work through the escrow children of the epochs whose end the
+    /// root still owes ([`refused_epoch_creations`]): a refusal this pass's
+    /// drive settled, one a pass that failed after its drive settled, one an
+    /// older build settled, and one whose occurrence was released by hand. A
+    /// root with nothing to settle writes nothing. Returns how many refusals
+    /// it settled and how many re-wakes it then parked.
     async fn settle_refused_epoch_creations(
         &mut self,
-        before_drive: &[(AgentOperationId, AgentWakeId)],
         now: AgentTimestampMillis,
     ) -> AgentTaskResult<(usize, usize)> {
-        let refused = refused_epoch_creations(self.state()?, before_drive);
+        let refused = refused_epoch_creations(self.state()?);
         if refused.is_empty() {
             return Ok((0, 0));
         }
