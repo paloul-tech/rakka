@@ -1,6 +1,6 @@
 # Expected revision and provenance on `PublishDefinition` and `Admit` (issue #71 item 6)
 
-**Status:** on 2026-12-02 the owner chose to close #71 item 6 as the host worded it, with optional fields (option B). A builder check (Fable, extra-high effort) found nothing left to ask, and corrected two claims, now fixed in §1 and §4. This design awaits approval. **Branch:** `publish-admit-expected-revision`, off `main` at `bb15ecaf`.
+**Status:** on 2026-12-02 the owner chose to close #71 item 6 as the host worded it, with optional fields (option B). A builder check (Fable, extra-high effort) found nothing left to ask, and corrected two claims, now fixed in §1 and §4. The owner approved the design on 2026-12-02. Plan: `docs/superpowers/plans/2026-12-02-publish-admit-expected-revision.md`. **Branch:** `publish-admit-expected-revision`, off `main` at `bb15ecaf`.
 
 ## 1. Intent
 
