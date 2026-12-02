@@ -204,14 +204,16 @@ pub const AGENT_TASK_MATERIALIZED_MAX_BYTES: usize = 32 * 1024;
 /// record it was admitted with left no room. It is the same reservation
 /// [`AGENT_TASK_ASSIGNABLE_ID_MAX_LENGTH`] makes for derived run ids.
 ///
-/// In a continuous root's wake path the reserve guards only the wake
-/// controller's growth (issue #248). A transition that adds an occurrence, by
-/// admitting, promoting or parking one, keeps it. Every other transition
-/// there, an epoch's settlement, a hand release, or a delivery that adds no
-/// occurrence, is checked against the full bound, so a root that something
-/// else took past the reserve line still takes its epochs' results. A release
-/// whose promotion would not fit within the reserve applies without it, and
-/// the occurrence stays parked.
+/// A continuous root's epochs and wake deliveries hold only the wake
+/// controller's growth to the reserve (issue #248). A transition that adds an
+/// occurrence, by admitting, promoting or parking one, keeps it; a delivery
+/// measures it where the occurrence is added, before the goal projections,
+/// whose own growth the reserve keeps room for. An epoch's settlement, a hand
+/// release, or a delivery that adds no occurrence is checked against the full
+/// bound, so a root that something else took past the reserve line still
+/// takes its epochs' results. A release whose promotion would not fit within
+/// the reserve applies without it, and the occurrence stays parked. The
+/// goal's other commands keep the reserve.
 pub const AGENT_TASK_STATE_GROWTH_RESERVE_BYTES: usize = 6 * 1024;
 
 /// Default horizon, in milliseconds, a board-governed task may wait unclaimed
@@ -8939,16 +8941,17 @@ fn admit_wake(
         admitted_wakes.push(disposition.wake_id().clone());
     }
     // An occurrence the delivery admitted, promoted or parked is growth the
-    // record's reserve is held for, so it must fit under the reserve. A
-    // delivery that adds no occurrence (barred, fenced, a duplicate, skipped,
-    // or a coalesce that replaces the parked one) checks the full bound, so a
-    // root over the reserve line still answers it and the scanner can mark
-    // its entry (issue #248). Checked after everything the transition adds.
-    let reserve = if parked || !admitted_wakes.is_empty() {
-        AGENT_TASK_STATE_GROWTH_RESERVE_BYTES
-    } else {
-        0
-    };
+    // record's reserve is held for, so it must fit under the reserve,
+    // measured here, before the goal projections: what they record (an
+    // exhaustion park or termination, a lifecycle observation) is the growth
+    // the reserve keeps room for, and holding it to the reserve line would
+    // refuse a spent goal's park for good. A delivery that adds no occurrence
+    // (barred, fenced, a duplicate, skipped, or a coalesce that replaces the
+    // parked one) checks the full bound only, so a root over the reserve line
+    // still answers it and the scanner can mark its entry (issue #248).
+    if parked || !admitted_wakes.is_empty() {
+        task.check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES)?;
+    }
     state.updated_at = now;
     if let Some(kind) = lifecycle_flip {
         record_wake_history(state, kind, operation_id, "observed".to_string(), now);
@@ -8971,7 +8974,9 @@ fn admit_wake(
         );
     }
     settle_epoch_ledger_gate(state, operation_id, now)?;
-    state.task_mut()?.check_bounds(reserve)?;
+    // The whole transition, the goal projections included, stays within the
+    // full bound.
+    state.task_mut()?.check_bounds(0)?;
     Ok((AgentWakeOutcome::Disposition(disposition), owed))
 }
 

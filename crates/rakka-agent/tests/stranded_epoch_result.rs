@@ -1208,3 +1208,113 @@ async fn a_live_goal_whose_ledger_the_charge_spends_applies_its_exhaustion_polic
         "the worst-case charge leaves the ledger short with b waiting, so the goal's exhaustion policy moves it"
     );
 }
+
+/// A governed root whose goal allows one loop iteration in all, under the
+/// exhaustion `action`, with its one epoch run to the end: the goal has spent
+/// all it had, and the next occurrence cannot be paid for.
+async fn spent_goal(fx: &Fixture, action: rakka_agent::AgentGoalExhaustionAction) {
+    fx.instantiate_agent().await;
+    let mut spec = goal_spec();
+    spec.allocation = rakka_agent::AgentBudgetAllocation {
+        loop_iterations: Some(1),
+        ..rakka_agent::AgentBudgetAllocation::unbounded()
+    };
+    spec.exhaustion.default = action;
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(wake_policy()),
+        goal_spec_draft(spec, true),
+    ))
+    .await
+    .expect("the governed root is created");
+    let first = deliver(fx, 5).await;
+    assert!(first.disposition.is_admission(), "{:?}", first.disposition);
+    let (epoch, run) = epoch_scopes_for(first.disposition.wake_id());
+    fx.pump_epoch(&epoch, &run)
+        .await
+        .expect("the epoch converges");
+    assert!(controller(fx).await.active().is_empty(), "the epoch ended");
+}
+
+/// How much the delivery that finds the spent goal grows the root, measured
+/// on a twin fixture: the parked occurrence and what the exhaustion policy
+/// records.
+async fn growth_of_the_exhausting_delivery(action: rakka_agent::AgentGoalExhaustionAction) -> i64 {
+    let (twin, _metrics) = fixture();
+    spent_goal(&twin, action).await;
+    let before = root(&twin).await.materialized_size_bytes();
+    let occurrence = deliver(&twin, 1_000_005).await;
+    assert!(
+        matches!(
+            occurrence.disposition,
+            AgentWakeDisposition::Deferred { .. }
+        ),
+        "{:?}",
+        occurrence.disposition
+    );
+    let after = root(&twin).await.materialized_size_bytes();
+    i64::try_from(after).expect("sizes fit") - i64::try_from(before).expect("sizes fit")
+}
+
+#[tokio::test]
+async fn a_spent_goal_near_the_line_still_parks_at_the_occurrence_it_cannot_pay_for() {
+    let action = rakka_agent::AgentGoalExhaustionAction::Park;
+    let delta = growth_of_the_exhausting_delivery(action).await;
+    let (fx, _metrics) = fixture();
+    spent_goal(&fx, action).await;
+    // The parked occurrence fits under the reserve line; what the exhaustion
+    // policy records on top of it takes the record 16 bytes past it.
+    pad_root_to(&fx, past_the_line_after(delta, 16)).await;
+
+    let occurrence = deliver(&fx, 1_000_005).await;
+
+    assert!(
+        matches!(
+            occurrence.disposition,
+            AgentWakeDisposition::Deferred { .. }
+        ),
+        "{:?}",
+        occurrence.disposition
+    );
+    let root = root(&fx).await;
+    let goal = root.goal_state.as_ref().expect("the goal is governed");
+    assert_eq!(goal.status(), rakka_agent::AgentGoalStatus::Waiting);
+    assert!(
+        matches!(
+            goal.wait(),
+            Some(rakka_agent::AgentGoalWaitReason::BudgetExhausted { .. })
+        ),
+        "the goal is parked for its budget, got {:?}",
+        goal.wait()
+    );
+    assert_eq!(root.materialized_size_bytes(), LINE + 16);
+}
+
+#[tokio::test]
+async fn a_spent_goal_near_the_line_still_terminates_at_the_occurrence_it_cannot_pay_for() {
+    let action = rakka_agent::AgentGoalExhaustionAction::Terminate;
+    let delta = growth_of_the_exhausting_delivery(action).await;
+    let (fx, _metrics) = fixture();
+    spent_goal(&fx, action).await;
+    pad_root_to(&fx, past_the_line_after(delta, 16)).await;
+
+    let occurrence = deliver(&fx, 1_000_005).await;
+
+    assert!(
+        matches!(
+            occurrence.disposition,
+            AgentWakeDisposition::Deferred { .. }
+        ),
+        "{:?}",
+        occurrence.disposition
+    );
+    let root = root(&fx).await;
+    assert!(
+        root.goal_state
+            .as_ref()
+            .expect("the goal is governed")
+            .status()
+            .is_terminal(),
+        "the goal ended"
+    );
+    assert!(root.status.is_terminal(), "the root ended with its goal");
+}

@@ -842,11 +842,11 @@ release frees the place there, and the budget stays reserved.
 **The record's bound in the wake path** (issue #248). A task's record is
 bounded at 32 KiB (`AGENT_TASK_MATERIALIZED_MAX_BYTES`), and admission keeps
 6 KiB of that in reserve (`AGENT_TASK_STATE_GROWTH_RESERVE_BYTES`) for the
-growth an admitted task can still make. In a continuous root's wake path the
-reserve guards only the wake controller's growth. A transition that adds an
-occurrence, by admitting, promoting or parking one, must leave the record
-within the bound less the reserve. Every other transition there is checked
-against the full bound: an epoch's result, a hand release
+growth an admitted task can still make. A continuous root's epochs and wake
+deliveries hold only the wake controller's growth to that reserve. A
+transition that adds an occurrence, by admitting, promoting or parking one,
+must leave the record within the bound less the reserve. Four are checked
+against the full bound instead: an epoch's result, a hand release
 (`CompleteWakeOccurrence`), the settlement of a refused creation, and a
 delivery answered without adding an occurrence, such as one a retired gate
 bars or a coalesce that replaces a parked occurrence. So a root that
@@ -856,8 +856,13 @@ gets their budget back, and a cancel waiting on them finishes. A release
 whose promotion would not fit within the reserve applies without it: the
 place frees, and the occurrence stays parked. An admission or a park that
 does not fit is still refused `task-state-too-large`, and the wake scanner
-keeps that delivery pending. Each check sees the whole transition, the goal
-projections included. Before this, a root a goal decision took past the line
+keeps that delivery pending. A delivery's occurrence is measured against the
+reserve where it is added, before the goal projections, because what those
+record, such as the park or termination a spent goal's exhaustion policy
+makes, is growth the reserve keeps room for; the whole delivery is then
+checked against the full bound. The goal's other commands, such as a
+schedule update, a resume, an activation or a criteria revision, keep the
+reserve as before. Before this, a root a goal decision took past the line
 refused its running epoch's genuine result, which is never sent again, so the
 epoch's place and budget were held for good.
 

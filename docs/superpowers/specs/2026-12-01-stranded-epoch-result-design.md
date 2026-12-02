@@ -522,8 +522,10 @@ against the renamed step.
 - `complete_wake_occurrence` wraps `release_wake_occurrence` the same way.
 - `admit_wake` measures the controller's pending list around
   `admit_within`: the reserve applies when anything was admitted or the list
-  grew (a park), the full bound otherwise. The check moved after
-  `settle_epoch_ledger_gate`.
+  grew (a park). After the final review (below), that reserve check stays
+  where it was, right after the controller step and before the goal
+  projections, and a full-bound check after `settle_epoch_ledger_gate`
+  covers the whole delivery.
 - The repair shares #246's step (9, second point): `RefusedEpochCreation`
   became `OwedEpochEnd` with an `OwedEpochEndCause` of `CreationRefused` or
   `ResultRefused { charge }`, found by `owed_epoch_ends` and settled by
@@ -566,10 +568,10 @@ restored.
   `a_stranded_result_is_settled_as_cancelled_with_its_allocation_charged` and
   `a_live_goal_whose_ledger_the_charge_spends_applies_its_exhaustion_policy`.
 - **Two mutations survive, as recorded.**
-  - Checking `ResultRefused` before `CreationRefused` (22/22 pass). The two
-    refusals cannot both hold for one wake: a refused creation means no epoch
-    ran, so there is no result to refuse. Creation-first stays as the
-    documented order.
+  - Checking `ResultRefused` before `CreationRefused` (22/22 pass). On a root
+    this build wrote, the two refusals cannot both hold for one wake: a
+    refused creation means no epoch ran. The final review found a cross-build
+    case where they can (deferred minor M2, below).
   - The check's position (Task 5): moving the check back before the goal
     projections, in both the settlement and the hand release, with the
     fallback triggered by that earlier error. The file (22), #246's suite
@@ -578,8 +580,10 @@ restored.
     apart: what runs after the old place (a lifecycle history entry with its
     goal projection, a stagnation action, the ledger gate's exhaustion) adds
     a few bounded bytes, and no fixture lands a record within those bytes of
-    its bound at that point. The check stays at the end so that it sees the
-    whole transition. A first attempt that moved only the settlement's check
+    its bound at that point. The check stays at the end of the settlement
+    and the hand release, so that it sees the whole transition. This
+    falsification never moved `admit_wake`'s check, and the final review
+    found that its position matters there (I1, below). A first attempt that moved only the settlement's check
     failed `a_hand_release_whose_promotion_does_not_fit_frees_the_place`, but
     only because the changed wrapper also removed the hand release's one
     check; it was not a verdict on the position.
@@ -621,3 +625,46 @@ holds the waiting occurrence), leaves the goal where it was.
 original message: before the fix, a refused creation's settlement over the
 line surfaced that way. Under the fixed check it no longer arises on this
 path. It is a candidate minor, not filed.
+
+**Final review** (fresh reviewer on the whole branch; verdict "with fixes").
+
+- **I1, fixed: `admit_wake` held the goal's exhaustion growth to the
+  reserve.** Moving its check after `settle_epoch_ledger_gate` made the park
+  or termination a spent goal's exhaustion policy records count against the
+  reserve line, which is the growth that reserve exists for. A delivery
+  deferred on a spent ledger, on a record where the parked occurrence fits
+  under the line but the exhaustion's record does not, was refused
+  `task-state-too-large` on every scan, and the goal never parked or
+  terminated: a regression from main, which checked before the projections.
+  Fixed by splitting the check: the reserve, for an added occurrence, where
+  main checked it; the full bound after everything.
+  - Tests:
+    `a_spent_goal_near_the_line_still_parks_at_the_occurrence_it_cannot_pay_for`
+    and `a_spent_goal_near_the_line_still_terminates_at_the_occurrence_it_cannot_pay_for`,
+    padded so that the parked occurrence fits and the exhaustion takes the
+    record 16 bytes past the line. Both failed `Rejected` before the fix.
+  - Falsified: the reserve back at the end fails both; dropping the early
+    reserve check fails `a_park_past_the_reserve_line_is_still_refused` and
+    `an_admission_past_the_reserve_line_is_still_refused`. Dropping the
+    trailing full-bound check survives: no fixture lands a delivery's
+    projections past 32 KiB. It stays as the bound's guarantee.
+  - The settlement and the hand release keep their one check at the end.
+    There a promotion that does not fit with the goal's growth is dropped by
+    the fallback, and the settlement still applies, so nothing wedges.
+- **M3, re-graded and fixed: the docs said every other wake-path transition
+  checks the full bound.** A schedule update, a resume, an activation and a
+  criteria revision keep the reserve. The docs now name the four transitions
+  that changed.
+- **Deferred minors** (not fixed, listed for the owner):
+  - M1: the repair step does not count a promotion it makes as `admitted`
+    (`record_admitted_epochs` is not called there, as in #246's step).
+  - M2: on a root stranded across builds older than #246 and #248, one wake
+    can hold both a refused re-driven creation and a size-refused result;
+    creation-first then settles it as a failed epoch charged nothing, where
+    result-first would assume the worst.
+  - M4: the docs do not say what a live root still past the line after a
+    dropped promotion meets: a later delivery whose promotion fires is
+    refused, and nothing in the wake path shrinks the record.
+  - M5: `a_cancelling_root_with_a_stranded_result_finalizes` ignores the
+    cancel command's result, and the combined-settlement test does not count
+    its writes.
