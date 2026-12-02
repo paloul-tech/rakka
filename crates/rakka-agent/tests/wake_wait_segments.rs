@@ -909,3 +909,100 @@ async fn a_dependency_outcome_settled_from_a_reply_resolves_it_ended() {
     );
     assert_eq!(resolution(&resolutions[0]), Some("ended"));
 }
+
+/// The sharded actor is the driver a deployment registers, and it carries the
+/// settings' sink into every entity it materializes: the park, the delivery
+/// and the resolution all close through one resident entity, whose store is
+/// cached between the two commands (final review I1).
+#[tokio::test]
+async fn a_sharded_task_entity_closes_the_wake_segments_through_its_settings_sink() {
+    use rakka_agent::{
+        init_agent_task_entity_sharding, registered_agent_task_entity_ref, AgentTaskEntityMessage,
+        AgentTaskEntityShardingSettings,
+    };
+    use rakka_core::ActorSystem;
+    use rakka_sharding::{ClusterSharding, EntityTypeKey};
+    use std::time::Duration;
+
+    let sink = sink();
+    let fx = Fixture::new(ScriptedDispatcher::new());
+    fx.instantiate_agent().await;
+    let system = ActorSystem::new("wake-wait-sharded");
+    let sharding = ClusterSharding::get(&system);
+    let key = EntityTypeKey::new("RakkaAgentTaskWakeWait")
+        .with_number_of_shards(4)
+        .expect("the entity type key is valid");
+    let settings = AgentTaskEntityShardingSettings::new(key)
+        .with_idle_passivation(Duration::from_secs(60))
+        .with_clock({
+            let clock = fx.clock.clone();
+            Arc::new(move || AgentTimestampMillis::new(clock.fetch_add(1, Ordering::SeqCst)))
+        })
+        .with_segments(Arc::clone(&sink) as Arc<dyn rakka_agent::AgentSegmentSink>);
+    let registration = init_agent_task_entity_sharding(
+        &sharding,
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+        fx.router.clone(),
+        settings,
+    )
+    .expect("task entity sharding initializes");
+    let entity = registered_agent_task_entity_ref(&registration, &task_scope());
+    let send = |command: AgentTaskEntityCommand| {
+        let entity = entity.clone();
+        async move {
+            entity
+                .ask(
+                    |reply_to| AgentTaskEntityMessage::Command {
+                        command: Box::new(command),
+                        reply_to,
+                    },
+                    Duration::from_secs(2),
+                )
+                .await
+                .expect("the task entity replies")
+        }
+    };
+
+    let created = send(with_creation_telemetry(
+        continuous_control_creation_command(continuous_goal_mode(wake_policy())),
+        context(ROOT_PARENT),
+    ))
+    .await;
+    assert!(
+        matches!(created, AgentTaskEntityReply::Applied { .. }),
+        "{created:?}"
+    );
+    let admitted = send(
+        wake_admission_command(scheduled_wake_binding(5, ScheduleRevision::INITIAL))
+            .expect("the command derives")
+            .with_telemetry(context(HOST_PARENT)),
+    )
+    .await;
+    assert!(
+        matches!(admitted, AgentTaskEntityReply::Applied { .. }),
+        "{admitted:?}"
+    );
+
+    let parks = parks(&sink);
+    assert_eq!(parks.len(), 1, "the creation parked through the actor");
+    assert_eq!(parks[0].span_id.as_deref(), Some(park_span(0).as_str()));
+    let admits = sink
+        .segments()
+        .into_iter()
+        .filter(|segment| segment.operation.as_label() == "wake-admit")
+        .count();
+    assert_eq!(admits, 1, "the delivery closed its wake-admit");
+    let resolutions = resolutions(&sink);
+    assert_eq!(resolutions.len(), 1);
+    assert_eq!(resolution(&resolutions[0]), Some("admitted"));
+    assert_eq!(
+        link(&resolutions[0], LINK_KIND_PARKED_WAIT),
+        Some(park_span(0).as_str())
+    );
+    assert_eq!(
+        link(&resolutions[0], LINK_KIND_RESUME_REQUEST),
+        Some(span_of(HOST_PARENT))
+    );
+}

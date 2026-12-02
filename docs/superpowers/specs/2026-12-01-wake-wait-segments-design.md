@@ -482,7 +482,10 @@ The wrapper and the drive compare even after an error. A failed write leaves
 the host's cached record as it was, so the reading after it equals the one
 before. A lost compare-and-set drops the record instead, and a dropped record
 reads as nothing to compare. A drive that fails part-way still reports the
-settlements it committed.
+settlements it committed, unless the failure is a lost compare-and-set: that
+drops the record, so a settlement earlier in the same drive that ended the
+wait closes no `wait-resolve` (final review M1, accepted as degraded
+telemetry).
 
 ### 10.3 The plan's review focus
 
@@ -548,6 +551,7 @@ restored (`git status` clean).
 | `wake-admit` closed on an entity `Duplicate` (in the replay's early return) | 2: `a_replayed_admission_closes_nothing`, `a_resolution_whose_settle_pass_fails_closes_once` |
 | `deny_unknown_fields` on the command enum | 1: `admit_wake_without_a_trace_context_decodes_to_an_empty_one` |
 | the A2A `task_store` without the sink | 1: `cancelling_an_idle_continuous_root_closes_its_wake_wait_resolve` |
+| the sharded entity factory without the settings' sink | 1: `a_sharded_task_entity_closes_the_wake_segments_through_its_settings_sink` (added by the final review's I1) |
 
 Three breaks first survived, each for a reason now fixed:
 
