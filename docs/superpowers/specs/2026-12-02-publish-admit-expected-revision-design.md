@@ -151,4 +151,47 @@ Existing callers (`rakka-agent` tests and `examples/durable-agent-acceptance`) g
 
 ## 8. As built
 
-*(To be written at the end of the build.)*
+Built natively on 2026-12-02 (owner: "go with native"), from `main` at `bb15ecaf`.
+
+**Commits:**
+- `24072599`: the design.
+- `d61717db`: the plan.
+- `91b19c02`: the two commands' bytes, captured at the unchanged code before any variant changed (`PUBLISH_DEFINITION_BEFORE`, `ADMIT_BEFORE`).
+- `a6d586dc`: the `PublishDefinition` fence (Task 1).
+- `f658e692`: the admission revision, the `Admit` fence and its provenance (Task 2).
+- `ac292686`: the docs, the operation-log rustdoc, and a strengthened test (Task 3).
+
+**Where the code differs from §4–§7:**
+- **The bytes fixture** was captured in this tree at `bb15ecaf`'s code, by printing the commands before the variants changed, and committed alone (`91b19c02`). It was not taken from a worktree of the old commit. The code at that point was `bb15ecaf`'s, so the bytes are the same.
+- **The refusal-leaves-nothing test** (Review Focus 3) refuses three admissions, not two. It adds a decision the definition fails, because the plan's Review Focus line names that case.
+- **The serde `default` on the three `Option` command fields is redundant.** `serde_derive` already decodes a missing `Option` field as `None`, so mutation M13 survives as an equivalent mutant. The attribute is kept, because it states the intent and still holds if a `deserialize_with` is ever added.
+- **The doc paragraph** went inside the Agent bullet of `docs/rakka-agents.md` as a continuation paragraph, so the bullet list stays one list.
+
+**Falsification** (`crates/rakka-agent/tests/publish_admit_fences.rs`, 17 tests). Each mutation was applied alone to `agent.rs`, and the file was restored after each:
+
+| Mutation | Tests failed |
+|---|---|
+| M1: drop the publish expectation check | 1 |
+| M2: drop the admit expectation check | 3 |
+| M3: `Admit` does not advance the admission revision | 4 |
+| M4: `Retract` does not advance it | 3 |
+| M5: `Admit` does not record its provenance | 2 |
+| M6: `Retract` does not clear it | 1 |
+| M7: an `Admit` without provenance keeps the earlier one | 0 at first; 1 after the provenance test admits without provenance straight over one with it |
+| M8: `updated_at` ignores the provenance | 1 |
+| M9: the admit expectation checked after the decision checks | 1 |
+| M10: `outcome()` reports `INITIAL` | 5 |
+| M11: `snapshot()` reports `INITIAL` | 1 |
+| M12: the publish field is always serialized | 1 |
+| M13: the admit fields lose serde `default` | 0: equivalent mutant (see above) |
+| M14: the state's `admission_revision` loses its serde default | 1 |
+| M15: the admit fields are always serialized (added) | 1 |
+
+**Validation:** `scripts/validate.sh` at `ac292686` exited 0 (`VALIDATE_EXIT=0`), with 6,402 tests passing across 554 test binaries and no failure. Clippy under rustup's 1.100.0 runs on `rakka-agent` and the example after every task. Homebrew's 1.99.1 runs inside `validate.sh`.
+
+**Rulings made while building** (from the ledger):
+- **No separate worktree.** The branch was built in the main checkout, as for earlier native items.
+- **Clippy per task covered the touched packages only.** The workspace clippy runs inside `validate.sh`.
+- **Task 1's clippy failed only on two Task 2 helpers** not yet used. Task 2's clippy was clean under both toolchains.
+- **The third refusal** in the Review Focus 3 test (above).
+- **The redundant `default` is kept**, and M15 was added (above).
