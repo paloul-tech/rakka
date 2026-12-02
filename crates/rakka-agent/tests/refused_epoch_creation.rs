@@ -1336,3 +1336,75 @@ async fn an_ended_root_takes_a_refusal_as_a_settlement_alone() {
     assert_eq!(refusal_entries(&fx).await.len(), 1);
     assert_eq!(refused_count(&metrics), 1);
 }
+
+/// A refusal that escalates the goal into suspension counts the lifecycle
+/// transition its write commits, as an epoch's result does: an operator
+/// alerting on `rakka.agent.goal.lifecycle{transition="suspended"}` hears of
+/// a goal whose target refuses every epoch.
+#[tokio::test]
+async fn a_refusal_that_suspends_the_goal_counts_the_suspension() {
+    let (fx, metrics) = fixture();
+    create_root_with(&fx, escalating_policy(1)).await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    squat(&fx, &binding).await;
+    admit(&fx, &binding).await;
+    assert_eq!(
+        controller(&fx).await.lifecycle().status(),
+        rakka_agent::AgentGoalLifecycleStatus::Suspended
+    );
+
+    let transitions: Vec<String> = metrics
+        .snapshot()
+        .observations_named(rakka_agent::METRIC_AGENT_GOAL_LIFECYCLE)
+        .iter()
+        .flat_map(|observation| {
+            observation
+                .attributes()
+                .iter()
+                .filter(|attribute| attribute.key() == "transition")
+                .map(|attribute| attribute.value().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(transitions, vec!["suspended".to_string()]);
+    assert_eq!(refused_count(&metrics), 1);
+}
+
+/// On a root that governs a goal contract, the same suspension parks the
+/// contract `admission-suspended`, and that goal-status change is counted
+/// too, as on an epoch's result.
+#[tokio::test]
+async fn a_refusal_that_suspends_a_governed_goal_counts_its_status_change() {
+    let (fx, metrics) = fixture();
+    fx.instantiate_agent().await;
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(escalating_policy(1)),
+        goal_spec_draft(goal_spec(), true),
+    ))
+    .await
+    .expect("the governed root is created");
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    squat(&fx, &binding).await;
+    let before = metrics
+        .snapshot()
+        .observations_named(rakka_agent::METRIC_AGENT_GOAL_STATUS)
+        .len();
+    admit(&fx, &binding).await;
+
+    let transitions: Vec<String> = metrics
+        .snapshot()
+        .observations_named(rakka_agent::METRIC_AGENT_GOAL_STATUS)
+        .iter()
+        .skip(before)
+        .flat_map(|observation| {
+            observation
+                .attributes()
+                .iter()
+                .filter(|attribute| attribute.key() == "transition")
+                .map(|attribute| attribute.value().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(transitions, vec!["waiting".to_string()]);
+    assert_eq!(refused_count(&metrics), 1);
+}

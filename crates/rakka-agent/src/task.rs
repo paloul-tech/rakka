@@ -14634,6 +14634,8 @@ where
         if refused.is_empty() {
             return Ok((0, 0));
         }
+        let lifecycle_before = self.goal_lifecycle_status();
+        let goal_before = self.goal_contract_status();
         let mut codes = Vec::new();
         self.initiate_observing_wait(now, |state| {
             let (settled, owed) = settle_refused_epoch_creations_in(state, &refused, now)?;
@@ -14641,6 +14643,12 @@ where
             Ok(owed)
         })
         .await?;
+        // A settlement can escalate the goal into suspension, or observe its
+        // expiry, and the gate's projection can move the goal contract: each
+        // is counted from the transition that commits it, as on an epoch's
+        // result.
+        self.record_lifecycle_transition(lifecycle_before);
+        self.record_goal_status_transition(goal_before);
         for code in &codes {
             record_agent_domain_counter(
                 self.metrics.as_ref(),

@@ -596,3 +596,31 @@ They guard Task 2's code, and each was falsified:
 
 The healthy-root and accepted-creation tests passed before Task 2, as the
 plan expected.
+
+### 11.5 Final review
+
+A fresh reviewer read the whole branch (`d8177947..23ca9a6d`). Verdict: with
+fixes. No critical findings, one important finding, five minor.
+
+- **Fixed: the step didn't count the goal transitions its write commits.** An
+  escalation into suspension went uncounted on `rakka.agent.goal.lifecycle`,
+  and so did a governed contract's `admission-suspended` park on
+  `rakka.agent.goal.status`. The epoch-result path counts both. The step now
+  reads both statuses before its write and records them after it commits.
+  - Tests: `a_refusal_that_suspends_the_goal_counts_the_suspension` and
+    `a_refusal_that_suspends_a_governed_goal_counts_its_status_change`.
+  - A failed outcome never trips stagnation, and its backoff never promotes,
+    so the other two counts on that path don't apply.
+- **Deferred minors:**
+  - Work the step makes possible waits for the next pass. That covers
+    flushing the entry, finalizing a cancelling root, and an expiry's
+    cancellation marker.
+  - The 35-entry cap ignores history already pending. The 64-entry soft
+    capacity can be passed mid-pass.
+  - The adopt check requires only the wake to be bound, not the goal.
+  - Three rustdoc comments don't mention `refused`.
+  - Three section 7 tests are missing:
+    - Parallel with one epoch running and one refused (a probe showed it
+      behaves correctly);
+    - the backoff after a hand release;
+    - the root unchanged after an adopt, checked end to end.
