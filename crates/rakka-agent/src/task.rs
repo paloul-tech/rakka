@@ -159,7 +159,7 @@ use crate::wake::{
     epoch_admission_operation_id, epoch_result_operation_id, epoch_task_id_for_wake,
     AgentEpochOutcomeClass, AgentEpochRef, AgentGoalLifecycleStatus, AgentWakeBinding,
     AgentWakeControllerState, AgentWakeError, AgentWakeOutcome, AgentWakePolicyRevision,
-    AgentWakeStatusView, ScheduleRevision,
+    AgentWakeStatusView, ScheduleRevision, AGENT_WAKE_ID_PREFIX,
 };
 use crate::wake_timers::{AgentWakeRewakeParker, AgentWakeTimerError};
 
@@ -8067,6 +8067,25 @@ fn settle_epoch_end(
     Ok((release, owed))
 }
 
+/// The wake whose epoch `child` is the escrow of: the inverse of
+/// [`epoch_escrow_child`], so the settle pass can find a refused epoch whose
+/// occurrence was released by hand and left only its escrow child behind
+/// (issue #246). Any other child — a delegated run's, a later generation's —
+/// maps to no wake, and neither does a name that merely looks like an
+/// epoch's: the wake is re-derived and must give back `child` exactly.
+fn epoch_wake_for_escrow_child(child: &AgentEscrowChildId) -> Option<AgentWakeId> {
+    let suffix = format!("-gen-{}", AgentAssignmentGeneration::new(1));
+    let digest = child
+        .as_str()
+        .strip_suffix(suffix.as_str())?
+        .strip_prefix("epoch-")?;
+    if digest.is_empty() {
+        return None;
+    }
+    let wake = AgentWakeId::new(format!("{AGENT_WAKE_ID_PREFIX}{digest}")).ok()?;
+    (epoch_escrow_child(&wake).ok()? == *child).then_some(wake)
+}
+
 /// An epoch creation the root's settled log holds as refused, whose epoch
 /// end the root still owes (issue #246).
 struct RefusedEpochCreation {
@@ -8117,9 +8136,9 @@ fn epoch_end_owed(task: &AgentTask, wake: &AgentWakeId) -> bool {
 }
 
 /// The refused epoch creations whose epoch end the root still owes, from the
-/// creations outstanding before this pass's drive (`before_drive`) and the
-/// occurrences still active. Read-only, so a root with nothing to settle
-/// writes nothing.
+/// creations outstanding before this pass's drive (`before_drive`), the
+/// occurrences still active, and the epochs' escrow children still open.
+/// Read-only, so a root with nothing to settle writes nothing.
 fn refused_epoch_creations(
     state: &AgentTaskState,
     before_drive: &[(AgentOperationId, AgentWakeId)],
@@ -8132,12 +8151,24 @@ fn refused_epoch_creations(
     };
     let mut candidates: Vec<(AgentOperationId, AgentWakeId)> = before_drive.to_vec();
     if let Some(goal) = task.goal.as_ref() {
-        candidates.extend(controller.active().iter().filter_map(|active| {
-            let wake = active.binding().wake_id();
+        let operation = |wake: &AgentWakeId| {
             epoch_admission_operation_id(state.scope.tenant(), goal, wake)
                 .ok()
                 .map(|operation| (operation, wake.clone()))
-        }));
+        };
+        candidates.extend(
+            controller
+                .active()
+                .iter()
+                .filter_map(|active| operation(active.binding().wake_id())),
+        );
+        // An occurrence released by hand leaves only its epoch's escrow child.
+        candidates.extend(
+            task.escrow
+                .outstanding()
+                .filter_map(|(child, _)| epoch_wake_for_escrow_child(child))
+                .filter_map(|wake| operation(&wake)),
+        );
     }
 
     let mut seen = BTreeSet::new();
@@ -16676,6 +16707,27 @@ impl From<AgentTaskError> for AgentChoreographyError {
             other => Self::PayloadEncoding {
                 message: other.to_string(),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod refused_epoch_creation_tests {
+    use super::*;
+
+    #[test]
+    fn an_epoch_child_maps_back_to_its_wake() {
+        let wake = AgentWakeId::new("wake-0f3a9c27b1d4").expect("a valid wake id");
+        let child = epoch_escrow_child(&wake).expect("the child derives");
+        assert_eq!(child.as_str(), "epoch-0f3a9c27b1d4-gen-1");
+        assert_eq!(epoch_wake_for_escrow_child(&child), Some(wake));
+    }
+
+    #[test]
+    fn a_non_epoch_child_maps_to_no_wake() {
+        for id in ["task-1-gen-1", "epoch-x-gen-2", "epoch--gen-1"] {
+            let child = AgentEscrowChildId::new(id).expect("a valid child id");
+            assert_eq!(epoch_wake_for_escrow_child(&child), None, "{id}");
         }
     }
 }

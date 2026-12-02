@@ -745,3 +745,431 @@ async fn an_accepted_creation_is_never_settled() {
         "the epoch exists"
     );
 }
+
+fn operation(kind: AgentOperationKind, step: &str) -> AgentOperationId {
+    AgentOperationId::new(kind, [TENANT, TASK, step]).expect("the operation id derives")
+}
+
+fn hand_release(binding: &AgentWakeBinding) -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::CompleteWakeOccurrence {
+        operation_id: operation(AgentOperationKind::Command, "manual-release"),
+        wake: binding.wake_id().clone(),
+    }
+}
+
+/// A wake policy whose failure streak escalates into a suspension after
+/// `failures` failures.
+fn escalating_policy(failures: u32) -> AgentWakePolicy {
+    wake_policy()
+        .with_failure_backoff(rakka_agent::AgentWakeBackoffPolicy {
+            escalate_after_failures: Some(failures),
+            ..rakka_agent::AgentWakeBackoffPolicy::DEFAULT
+        })
+        .expect("the backoff policy is valid")
+}
+
+/// The world #246's probe built: the root holds the first wake's slot and
+/// owes its creation, a second occurrence parks behind it, and a squatter
+/// waits at the first epoch's scope to refuse the creation.
+async fn world_with_a_parked_second_occurrence() -> (
+    Fixture,
+    Arc<InMemoryMetricsRecorder>,
+    AgentWakeBinding,
+    AgentWakeBinding,
+) {
+    let (fx, metrics) = fixture();
+    create_root(&fx).await;
+    let first = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let second = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &first).await;
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &second).await;
+    squat(&fx, &first).await;
+    (fx, metrics, first, second)
+}
+
+/// The state a build before issue #246 left behind, and #246's own probe:
+/// the refusal settled, the slot still held, the escrow child still open, a
+/// second occurrence parked. A crash at the write the settle-pass step makes
+/// reproduces it, because that step is all a newer build adds. Any later
+/// newer-build pass would settle it from the still-active occurrence, so the
+/// world is handed over before one runs.
+async fn world_an_older_build_left() -> (
+    Fixture,
+    Arc<InMemoryMetricsRecorder>,
+    AgentWakeBinding,
+    AgentWakeBinding,
+) {
+    let (reference, _metrics, _first, _second) = world_with_a_parked_second_occurrence().await;
+    reference.tasks.reset_writes();
+    reference
+        .settle_task_at(&task_scope())
+        .await
+        .expect("the reference pass settles");
+    let writes = reference.tasks.writes();
+    for nth in 1..=writes {
+        let (fx, metrics, first, second) = world_with_a_parked_second_occurrence().await;
+        fx.tasks.crash_at(nth, CrashPoint::BeforeWrite);
+        let _ = fx.settle_task_at(&task_scope()).await;
+        fx.tasks.survive();
+        let root = root(&fx).await;
+        let held = root
+            .wake_controller
+            .as_ref()
+            .is_some_and(|controller| controller.active().len() == 1);
+        if held
+            && !owes_a_creation(&fx).await
+            && root.escrow.child(&epoch_child(first.wake_id())).is_some()
+        {
+            return (fx, metrics, first, second);
+        }
+    }
+    panic!("no window left the refusal settled with the slot held");
+}
+
+#[tokio::test]
+async fn the_stuck_state_an_older_build_left_is_repaired_after_a_hand_release() {
+    let (fx, metrics, first, second) = world_an_older_build_left().await;
+    assert_eq!(controller(&fx).await.pending().len(), 1);
+
+    // The operator's hand release frees the slot; its settle pass finds the
+    // refusal through the epoch's still-open escrow child, the only trace an
+    // occurrence released by hand leaves.
+    fx.apply_task_command(hand_release(&first))
+        .await
+        .expect("the hand release applies");
+
+    let root = root(&fx).await;
+    assert!(
+        root.escrow.child(&epoch_child(first.wake_id())).is_none(),
+        "the budget a hand release left out is returned"
+    );
+    let state = root.wake_controller.clone().expect("the controller exists");
+    assert_eq!(state.lifecycle().consecutive_failures(), 1);
+    let until = state
+        .lifecycle()
+        .backoff_until()
+        .expect("the backoff is in force");
+    assert!(
+        state
+            .lifecycle()
+            .rewakes()
+            .backoff
+            .is_some_and(|slot| slot.parked),
+        "the backoff re-wake is parked"
+    );
+    assert_eq!(state.pending().len(), 1, "the backoff holds the promotion");
+    assert_eq!(refused_count(&metrics), 1);
+
+    fx.clock.store(until.as_millis() + 1, Ordering::SeqCst);
+    fx.wake_scanner()
+        .scan_due()
+        .await
+        .expect("the retry pass runs");
+    let state = controller(&fx).await;
+    assert!(state.pending().is_empty());
+    assert_eq!(state.active()[0].binding().wake_id(), second.wake_id());
+}
+
+#[tokio::test]
+async fn a_running_epoch_released_by_hand_keeps_its_budget() {
+    let (fx, metrics) = fixture();
+    create_root(&fx).await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    admit(&fx, &binding).await;
+    let (epoch_scope, _run) = epoch_scopes_for(binding.wake_id());
+    assert!(
+        state_at(&fx, &epoch_scope).await.is_some(),
+        "the epoch runs"
+    );
+
+    fx.apply_task_command(hand_release(&binding))
+        .await
+        .expect("the hand release applies");
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+
+    let root = root(&fx).await;
+    assert!(
+        root.escrow.child(&epoch_child(binding.wake_id())).is_some(),
+        "the running epoch's budget waits for its result"
+    );
+    assert_eq!(
+        root.wake_controller
+            .expect("the controller exists")
+            .lifecycle()
+            .consecutive_failures(),
+        0
+    );
+    assert_eq!(refused_count(&metrics), 0);
+}
+
+#[tokio::test]
+async fn an_ended_goal_returns_the_budget_and_promotes_nothing() {
+    let (fx, metrics) = fixture();
+    create_root(&fx).await;
+    let first = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let second = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &first).await;
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &second).await;
+    squat(&fx, &first).await;
+    let revision = controller(&fx).await.lifecycle().lifecycle_revision();
+
+    fx.apply_task_command(AgentTaskEntityCommand::RetireContinuousGoal {
+        operation_id: operation(AgentOperationKind::LifecycleTerminate, "retire"),
+        expected_lifecycle_revision: revision,
+        provenance: Box::new(provenance(13)),
+    })
+    .await
+    .expect("the retire applies");
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+
+    let root = root(&fx).await;
+    assert!(
+        root.escrow.child(&epoch_child(first.wake_id())).is_none(),
+        "the refused epoch's budget is returned"
+    );
+    let state = root.wake_controller.clone().expect("the controller exists");
+    assert!(state.active().is_empty(), "nothing is active");
+    let (second_epoch, _run) = epoch_scopes_for(second.wake_id());
+    assert!(
+        state_at(&fx, &second_epoch).await.is_none(),
+        "the parked occurrence was not promoted"
+    );
+    assert_eq!(refused_count(&metrics), 1);
+}
+
+#[tokio::test]
+async fn a_cancelling_root_admits_nothing_and_then_finalizes() {
+    let (fx, metrics) = fixture();
+    create_root(&fx).await;
+    let first = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let second = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &first).await;
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &second).await;
+    squat(&fx, &first).await;
+
+    fx.apply_task_command(AgentTaskEntityCommand::Cancel {
+        operation_id: operation(AgentOperationKind::Cancellation, "root-cancel"),
+        reason: "operator".to_string(),
+    })
+    .await
+    .expect("the cancel applies");
+
+    let root_after = root(&fx).await;
+    assert!(
+        root_after
+            .escrow
+            .child(&epoch_child(first.wake_id()))
+            .is_none(),
+        "the refused epoch's budget is returned"
+    );
+    let state = root_after
+        .wake_controller
+        .clone()
+        .expect("the controller exists");
+    assert!(state.active().is_empty(), "nothing is admitted");
+    let (second_epoch, _run) = epoch_scopes_for(second.wake_id());
+    assert!(state_at(&fx, &second_epoch).await.is_none());
+    assert_eq!(refused_count(&metrics), 1);
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+    assert_eq!(root(&fx).await.status, AgentTaskStatus::Cancelled);
+}
+
+/// Two parallel epochs refused in one pass: the step settles both in one
+/// write. Against one refused epoch, the second costs the target's refusal
+/// and the root's settlement of its reply, and nothing more.
+#[tokio::test]
+async fn two_refusals_settle_in_one_write() {
+    async fn writes_of_the_pass(wakes: usize) -> (Fixture, Arc<InMemoryMetricsRecorder>, usize) {
+        let (fx, metrics) = fixture();
+        create_root_with(&fx, parallel_policy()).await;
+        let bindings: Vec<_> = (0..wakes)
+            .map(|index| scheduled_wake_binding(5 + index as u64, ScheduleRevision::INITIAL))
+            .collect();
+        for (index, binding) in bindings.iter().enumerate() {
+            // Every creation owed so far is lost on this admission's pass.
+            for _ in 0..=index {
+                fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+            }
+            admit(&fx, binding).await;
+        }
+        for binding in &bindings {
+            squat(&fx, binding).await;
+        }
+        fx.tasks.reset_writes();
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the root settles");
+        let writes = fx.tasks.writes();
+        (fx, metrics, writes)
+    }
+
+    let (_one, _metrics, one) = writes_of_the_pass(1).await;
+    let (fx, metrics, two) = writes_of_the_pass(2).await;
+    assert_eq!(
+        two - one,
+        2,
+        "the second refusal adds its target's refusal and the reply's settlement only"
+    );
+    let first = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let second = scheduled_wake_binding(6, ScheduleRevision::INITIAL);
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the history flushes");
+    assert_settled_once(&fx, &metrics, &[&first, &second], 2..=2, "one write").await;
+}
+
+#[tokio::test]
+async fn refusals_escalate_into_suspension() {
+    let (fx, _metrics) = fixture();
+    create_root_with(&fx, escalating_policy(2)).await;
+    let first = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let second = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    squat(&fx, &first).await;
+    squat(&fx, &second).await;
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &first).await;
+    admit(&fx, &second).await;
+    let state = controller(&fx).await;
+    assert_eq!(state.lifecycle().consecutive_failures(), 1);
+    let until = state
+        .lifecycle()
+        .backoff_until()
+        .expect("the backoff is in force");
+
+    fx.clock.store(until.as_millis() + 1, Ordering::SeqCst);
+    fx.wake_scanner()
+        .scan_due()
+        .await
+        .expect("the retry pass runs");
+
+    let state = controller(&fx).await;
+    assert_eq!(state.lifecycle().consecutive_failures(), 2);
+    assert_eq!(
+        state.lifecycle().status(),
+        rakka_agent::AgentGoalLifecycleStatus::Suspended,
+        "a target that refuses every epoch escalates instead of looping"
+    );
+    assert!(state.active().is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_that_escalates_at_once_parks_no_rewake() {
+    let (fx, _metrics) = fixture();
+    create_root_with(&fx, escalating_policy(1)).await;
+    let first = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let second = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    squat(&fx, &first).await;
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &first).await;
+    admit(&fx, &second).await;
+
+    let state = controller(&fx).await;
+    assert_eq!(
+        state.lifecycle().status(),
+        rakka_agent::AgentGoalLifecycleStatus::Suspended
+    );
+    assert!(
+        state.lifecycle().rewakes().backoff.is_none(),
+        "a suspended goal owes no backoff re-wake"
+    );
+    assert!(state.active().is_empty());
+    assert_eq!(
+        state.pending().len(),
+        1,
+        "the second occurrence waits for a resume"
+    );
+}
+
+#[tokio::test]
+async fn the_sharded_actor_settles_a_refused_creation() {
+    use rakka_agent::{
+        init_agent_task_entity_sharding, registered_agent_task_entity_ref, AgentTaskEntityMessage,
+        AgentTaskEntityShardingSettings,
+    };
+    use rakka_core::ActorSystem;
+    use rakka_sharding::{ClusterSharding, EntityTypeKey};
+    use std::time::Duration;
+
+    let (fx, _metrics) = fixture();
+    fx.instantiate_agent().await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    squat(&fx, &binding).await;
+    let system = ActorSystem::new("refused-epoch-creation-sharded");
+    let sharding = ClusterSharding::get(&system);
+    let key = EntityTypeKey::new("RakkaAgentTaskRefusedEpoch")
+        .with_number_of_shards(4)
+        .expect("the entity type key is valid");
+    let settings = AgentTaskEntityShardingSettings::new(key)
+        .with_idle_passivation(Duration::from_secs(60))
+        .with_clock({
+            let clock = fx.clock.clone();
+            Arc::new(move || {
+                rakka_agent_workflow::AgentTimestampMillis::new(
+                    clock.fetch_add(1, Ordering::SeqCst),
+                )
+            })
+        });
+    let registration = init_agent_task_entity_sharding(
+        &sharding,
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+        fx.router.clone(),
+        settings,
+    )
+    .expect("task entity sharding initializes");
+    let entity = registered_agent_task_entity_ref(&registration, &task_scope());
+    let send = |command: AgentTaskEntityCommand| {
+        let entity = entity.clone();
+        async move {
+            entity
+                .ask(
+                    |reply_to| AgentTaskEntityMessage::Command {
+                        command: Box::new(command),
+                        reply_to,
+                    },
+                    Duration::from_secs(2),
+                )
+                .await
+                .expect("the task entity replies")
+        }
+    };
+
+    let created = send(continuous_control_creation_command(continuous_goal_mode(
+        wake_policy(),
+    )))
+    .await;
+    assert!(
+        matches!(created, rakka_agent::AgentTaskEntityReply::Applied { .. }),
+        "{created:?}"
+    );
+    let admitted =
+        send(wake_admission_command(binding.clone()).expect("the command derives")).await;
+    assert!(
+        matches!(admitted, rakka_agent::AgentTaskEntityReply::Applied { .. }),
+        "{admitted:?}"
+    );
+
+    let root = root(&fx).await;
+    assert!(
+        root.wake_controller
+            .expect("the controller exists")
+            .active()
+            .is_empty(),
+        "the actor's settle pass settled the refusal"
+    );
+    assert!(root.escrow.child(&epoch_child(binding.wake_id())).is_none());
+}
