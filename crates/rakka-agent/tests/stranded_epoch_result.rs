@@ -17,6 +17,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::*;
@@ -29,8 +30,9 @@ use rakka_agent::{
     AgentGoalTerminalReason, AgentModelTurn, AgentOperationId, AgentOperationKind,
     AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskEntityCommand, AgentTaskHistoryKind,
     AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentWakeBinding, AgentWakeControllerState,
-    ScheduleRevision, AGENT_EPOCH_RESULT_PAYLOAD_TYPE, AGENT_TASK_MATERIALIZED_MAX_BYTES,
-    AGENT_TASK_STATE_GROWTH_RESERVE_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION, METRIC_AGENT_EPOCHS,
+    AgentWakeDisposition, AgentWakeScanOutcome, ScheduleRevision, AGENT_EPOCH_RESULT_PAYLOAD_TYPE,
+    AGENT_TASK_MATERIALIZED_MAX_BYTES, AGENT_TASK_STATE_GROWTH_RESERVE_BYTES,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION, METRIC_AGENT_EPOCHS,
 };
 use rakka_agent_workflow::{AgentCorrelationId, AgentTimestampMillis};
 use rakka_core::InMemoryMetricsRecorder;
@@ -630,5 +632,117 @@ async fn a_hand_release_whose_promotion_does_not_fit_frees_the_place() {
             .await
             .is_none(),
         "no epoch was created for it"
+    );
+}
+
+/// One occurrence the scanner delivered: its binding, how the controller
+/// dispositioned it, and whether the scanner marked its entry terminal.
+struct Occurrence {
+    disposition: AgentWakeDisposition,
+    marked_terminal: bool,
+}
+
+/// Parks one occurrence due at `due_at`, moves the clock past it, and has
+/// the scanner deliver it.
+async fn deliver(fx: &Fixture, due_at: u64) -> Occurrence {
+    fx.schedule_wake(due_at, ScheduleRevision::INITIAL).await;
+    fx.clock.store(due_at + 1_000, Ordering::SeqCst);
+    let scan = fx
+        .wake_scanner()
+        .scan_due()
+        .await
+        .expect("the scan pass runs");
+    assert_eq!(scan.outcomes.len(), 1, "one occurrence was due");
+    let AgentWakeScanOutcome::Dispositioned {
+        disposition,
+        marked,
+        ..
+    } = &scan.outcomes[0]
+    else {
+        panic!(
+            "the controller dispositions the occurrence, got {:?}",
+            scan.outcomes[0]
+        );
+    };
+    Occurrence {
+        disposition: disposition.clone(),
+        marked_terminal: marked.is_terminal(),
+    }
+}
+
+/// The code a command's refusal carries.
+fn refused_code(
+    result: Result<rakka_agent::AgentTaskEntityReply, rakka_agent::AgentTaskError>,
+) -> String {
+    match result {
+        Err(error) => error.code().to_string(),
+        Ok(other) => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_wake_delivery_to_the_decided_root_is_marked_terminal() {
+    let (fx, _metrics) = fixture();
+    decided_over_the_line(&fx, false).await;
+
+    let occurrence = deliver(&fx, 2_005).await;
+
+    assert!(
+        matches!(occurrence.disposition, AgentWakeDisposition::Barred { .. }),
+        "the retired gate bars the delivery, got {:?}",
+        occurrence.disposition
+    );
+    assert!(occurrence.marked_terminal, "the scanner marks its entry");
+}
+
+#[tokio::test]
+async fn a_coalesce_that_replaces_a_parked_occurrence_over_the_line_is_answered() {
+    let (fx, _metrics) = fixture();
+    let (_a, _b) = live_world(&fx).await;
+    pad_root_to(&fx, LINE + 200).await;
+    let c = scheduled_wake_binding(130_000, ScheduleRevision::INITIAL);
+
+    fx.apply_task_command(wake_admission_command(c.clone()).expect("the command derives"))
+        .await
+        .expect("the delivery is answered");
+
+    assert_eq!(
+        controller(&fx).await.pending(),
+        [c.clone()],
+        "the latest occurrence replaced the parked one"
+    );
+}
+
+#[tokio::test]
+async fn an_admission_past_the_reserve_line_is_still_refused() {
+    let (fx, _metrics) = fixture();
+    create_root(&fx).await;
+    pad_root_to(&fx, LINE - 100).await;
+    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+
+    let refusal = fx
+        .apply_task_command(wake_admission_command(a).expect("the command derives"))
+        .await;
+
+    assert_eq!(refused_code(refusal), "task-state-too-large");
+    assert!(controller(&fx).await.active().is_empty());
+}
+
+#[tokio::test]
+async fn a_park_past_the_reserve_line_is_still_refused() {
+    let (fx, _metrics) = fixture();
+    create_root(&fx).await;
+    admit(&fx, &scheduled_wake_binding(5, ScheduleRevision::INITIAL)).await;
+    pad_root_to(&fx, LINE - 50).await;
+    let b = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+
+    let refusal = fx
+        .apply_task_command(wake_admission_command(b).expect("the command derives"))
+        .await;
+
+    assert_eq!(refused_code(refusal), "task-state-too-large");
+    assert!(
+        controller(&fx).await.pending().is_empty(),
+        "nothing was parked"
     );
 }

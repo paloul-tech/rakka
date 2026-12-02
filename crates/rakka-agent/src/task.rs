@@ -8784,14 +8784,16 @@ fn admit_wake(
         admitted_wakes.push(wake);
     }
     let ledger_shortfall = epoch_ledger_gate(task);
-    let disposition = {
+    let (disposition, parked) = {
         let controller = task
             .wake_controller
             .get_or_insert_with(AgentWakeControllerState::new);
+        let pending_before = controller.pending().len();
         let disposition =
             controller.admit_within(&policy, current_revision, binding, now, ledger_shortfall)?;
+        let parked = controller.pending().len() > pending_before;
         controller.ensure_rewakes(&policy, now);
-        disposition
+        (disposition, parked)
     };
     if disposition.is_admission() {
         if let Some(refusal) = not_agent_owned {
@@ -8805,9 +8807,17 @@ fn admit_wake(
         )?);
         admitted_wakes.push(disposition.wake_id().clone());
     }
-    // Admission stores at most the bounded slots, but the record must still
-    // keep its lifecycle growth reserve free.
-    task.check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES)?;
+    // An occurrence the delivery admitted, promoted or parked is growth the
+    // record's reserve is held for, so it must fit under the reserve. A
+    // delivery that adds no occurrence (barred, fenced, a duplicate, skipped,
+    // or a coalesce that replaces the parked one) checks the full bound, so a
+    // root over the reserve line still answers it and the scanner can mark
+    // its entry (issue #248). Checked after everything the transition adds.
+    let reserve = if parked || !admitted_wakes.is_empty() {
+        AGENT_TASK_STATE_GROWTH_RESERVE_BYTES
+    } else {
+        0
+    };
     state.updated_at = now;
     if let Some(kind) = lifecycle_flip {
         record_wake_history(state, kind, operation_id, "observed".to_string(), now);
@@ -8830,6 +8840,7 @@ fn admit_wake(
         );
     }
     settle_epoch_ledger_gate(state, operation_id, now)?;
+    state.task_mut()?.check_bounds(reserve)?;
     Ok((AgentWakeOutcome::Disposition(disposition), owed))
 }
 
