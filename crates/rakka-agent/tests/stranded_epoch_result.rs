@@ -26,11 +26,13 @@ use rakka_agent::{
     epoch_result_operation_id, epoch_task_id_for_wake, load_agent_task_state,
     wake_admission_command, AgentBudgetConsumption, AgentBudgetDimension, AgentEntityAddress,
     AgentEpochResult, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
-    AgentExchangeReply, AgentExchangeState, AgentGoalDecision, AgentGoalMode,
+    AgentExchangeReply, AgentExchangeResult, AgentExchangeState, AgentGoalDecision, AgentGoalMode,
     AgentGoalTerminalReason, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskEntityCommand, AgentTaskHistoryKind,
-    AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentWakeBinding, AgentWakeControllerState,
-    AgentWakeDisposition, AgentWakeScanOutcome, ScheduleRevision, AGENT_EPOCH_RESULT_PAYLOAD_TYPE,
+    AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskDecision, AgentTaskEntityCommand,
+    AgentTaskHistoryKind, AgentTaskId, AgentTaskScope, AgentTaskState, AgentTaskStatus,
+    AgentWakeBinding, AgentWakeControllerState, AgentWakeDisposition, AgentWakePolicy,
+    AgentWakeScanOutcome, ScheduleRevision, AGENT_EPOCH_RESULT_OUTCOME_PAYLOAD_TYPE,
+    AGENT_EPOCH_RESULT_PAYLOAD_TYPE, AGENT_TASK_DECISION_PAYLOAD_TYPE,
     AGENT_TASK_MATERIALIZED_MAX_BYTES, AGENT_TASK_STATE_GROWTH_RESERVE_BYTES,
     CURRENT_AGENT_LOOP_ADAPTER_VERSION, METRIC_AGENT_EPOCHS,
 };
@@ -60,8 +62,13 @@ fn fixture() -> (Fixture, Arc<InMemoryMetricsRecorder>) {
 
 /// Creates the fixture's continuous root under the default wake policy.
 async fn create_root(fx: &Fixture) {
+    create_root_with(fx, wake_policy()).await;
+}
+
+/// Creates the fixture's continuous root under `policy`.
+async fn create_root_with(fx: &Fixture, policy: AgentWakePolicy) {
     fx.instantiate_agent().await;
-    fx.create_continuous_control_task(continuous_goal_mode(wake_policy()))
+    fx.create_continuous_control_task(continuous_goal_mode(policy))
         .await;
 }
 
@@ -197,8 +204,14 @@ fn hand_release(binding: &AgentWakeBinding) -> AgentTaskEntityCommand {
 /// The completed result the epoch `binding` derives would send its root.
 fn epoch_result_for(binding: &AgentWakeBinding) -> AgentExchangeEnvelope {
     let epoch_task = epoch_task_id_for_wake(binding.wake_id()).expect("the epoch derives");
-    let epoch_scope =
-        AgentTaskScope::new(tenant(), epoch_task.clone()).expect("the scope is valid");
+    let epoch_scope = AgentTaskScope::new(tenant(), epoch_task).expect("the scope is valid");
+    epoch_result_from(binding, epoch_scope)
+}
+
+/// [`epoch_result_for`], sent from `sender`: from any scope but the epoch's
+/// own, a forgery the root refuses `task-epoch-forged`.
+fn epoch_result_from(binding: &AgentWakeBinding, sender: AgentTaskScope) -> AgentExchangeEnvelope {
+    let epoch_task = epoch_task_id_for_wake(binding.wake_id()).expect("the epoch derives");
     let operation_id = epoch_result_operation_id(&tenant(), &goal_id(), binding.wake_id())
         .expect("the operation id derives");
     let mut consumed = AgentBudgetConsumption::zero();
@@ -213,7 +226,7 @@ fn epoch_result_for(binding: &AgentWakeBinding) -> AgentExchangeEnvelope {
     AgentExchangeEnvelope::new(
         operation_id.clone(),
         AgentExchangeKind::EpochResult,
-        AgentEntityAddress::Task(epoch_scope),
+        AgentEntityAddress::Task(sender),
         AgentEntityAddress::Task(task_scope()),
         AgentExchangePayload::encode(AGENT_EPOCH_RESULT_PAYLOAD_TYPE, &result)
             .expect("the payload encodes"),
@@ -744,5 +757,447 @@ async fn a_park_past_the_reserve_line_is_still_refused() {
     assert!(
         controller(&fx).await.pending().is_empty(),
         "nothing was parked"
+    );
+}
+
+/// How many settled epochs the root counted as stranded results.
+fn stranded_count(metrics: &InMemoryMetricsRecorder) -> usize {
+    epochs_counted(metrics, "stranded")
+}
+
+/// The refusal an older build recorded for an epoch result it could not fit:
+/// the code, and the payload `refuse` records.
+fn refused_for_size() -> AgentExchangeResult {
+    AgentExchangeResult::rejected(
+        "task-state-too-large",
+        "the materialized task record is 27446 bytes, which exceeds the 26624 byte limit",
+        AgentExchangePayload::encode(
+            AGENT_TASK_DECISION_PAYLOAD_TYPE,
+            &AgentTaskDecision::Refused {
+                code: "task-state-too-large".to_string(),
+                status: AgentTaskStatus::WaitingForInput,
+            },
+        )
+        .expect("the payload encodes"),
+    )
+}
+
+/// Writes into the root's journal that it answered the epoch `binding`
+/// derives with `result`: the state an older build left when it refused a
+/// running epoch's result for the record's size. The fixed build never
+/// records that refusal, so the journal is written directly, the record
+/// surgery `forget_operations` makes.
+async fn strand_the_result(fx: &Fixture, binding: &AgentWakeBinding, result: AgentExchangeResult) {
+    let id = task_scope().persistence_id();
+    let record = fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the task record loads")
+        .expect("the task record exists");
+    let mut state = record.state.clone();
+    state.exchange_journal_mut().record_applied(
+        epoch_result_operation_id(&tenant(), &goal_id(), binding.wake_id())
+            .expect("the operation id derives"),
+        AgentExchangeKind::EpochResult,
+        result,
+        fx.now(),
+    );
+    fx.tasks
+        .compare_and_set(&id, record.revision, state)
+        .await
+        .expect("the rewritten record persists");
+}
+
+/// The root's history entries recording a repaired result.
+async fn stranded_entries(fx: &Fixture) -> Vec<String> {
+    history_entries(fx)
+        .await
+        .into_iter()
+        .filter(|(kind, detail)| {
+            *kind == AgentTaskHistoryKind::EpochSettled && detail.starts_with("result-refused ")
+        })
+        .map(|(_, detail)| detail)
+        .collect()
+}
+
+/// The plain root with the wake due at 5 admitted and its epoch out, and
+/// that epoch's escrow allocation.
+async fn an_epoch_out(fx: &Fixture) -> (AgentWakeBinding, rakka_agent::AgentBudgetAllocation) {
+    create_root(fx).await;
+    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    admit(fx, &a).await;
+    let allocated = root(fx)
+        .await
+        .escrow
+        .child(&epoch_child(a.wake_id()))
+        .expect("the epoch's budget is out")
+        .allocated()
+        .clone();
+    (a, allocated)
+}
+
+#[tokio::test]
+async fn a_stranded_result_is_settled_as_cancelled_with_its_allocation_charged() {
+    let (fx, metrics) = fixture();
+    let (a, allocated) = an_epoch_out(&fx).await;
+    assert!(
+        AgentBudgetDimension::CONSERVED
+            .iter()
+            .any(|dimension| allocated.get(*dimension).unwrap_or(0) > 0),
+        "the epoch holds some budget to charge"
+    );
+    let consumed_before = *root(&fx).await.escrow.consumed();
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the settle pass repairs the root");
+
+    let repaired = root(&fx).await;
+    assert!(!holds_the_child(&fx, &a).await, "the budget comes back");
+    for dimension in AgentBudgetDimension::CONSERVED {
+        assert_eq!(
+            repaired.escrow.consumed().get(dimension) - consumed_before.get(dimension),
+            allocated.get(dimension).unwrap_or(0),
+            "the whole allocation is charged in {dimension:?}"
+        );
+    }
+    let controller = repaired.wake_controller.expect("the controller exists");
+    assert!(controller.active().is_empty(), "the place frees");
+    assert_eq!(
+        controller.lifecycle().consecutive_failures(),
+        0,
+        "a cancelled epoch neither grows nor resets the streak"
+    );
+    assert_eq!(stranded_count(&metrics), 1);
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the history flushes");
+    assert_eq!(
+        stranded_entries(&fx).await,
+        vec![format!(
+            "result-refused {} task-state-too-large",
+            a.wake_id()
+        )]
+    );
+    fx.tasks.reset_writes();
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles again");
+    assert_eq!(fx.tasks.writes(), 0, "nothing is left to repair");
+    assert_eq!(stranded_count(&metrics), 1);
+}
+
+#[tokio::test]
+async fn the_genuine_result_after_the_repair_is_answered_from_the_journal() {
+    let (fx, metrics) = fixture();
+    let (a, _allocated) = an_epoch_out(&fx).await;
+    strand_the_result(&fx, &a, refused_for_size()).await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the settle pass repairs the root");
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the history flushes");
+    let consumed = *root(&fx).await.escrow.consumed();
+    let entries = history_entries(&fx).await.len();
+
+    let reply = hand_the_root(&fx, &epoch_result_for(&a), Some(metrics.clone())).await;
+
+    assert_eq!(
+        reply.result().status().rejection_code(),
+        Some("task-state-too-large"),
+        "the stored refusal answers"
+    );
+    assert_eq!(*root(&fx).await.escrow.consumed(), consumed);
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+    assert_eq!(history_entries(&fx).await.len(), entries);
+    assert_eq!(stranded_count(&metrics), 1);
+    assert_eq!(epochs_counted(&metrics, "completed"), 0);
+}
+
+#[tokio::test]
+async fn a_result_refused_for_another_reason_is_not_repaired() {
+    let (fx, metrics) = fixture();
+    let (a, _allocated) = an_epoch_out(&fx).await;
+    let impostor = AgentTaskScope::new(
+        tenant(),
+        AgentTaskId::new("impostor").expect("the task id is valid"),
+    )
+    .expect("the scope is valid");
+    let reply = hand_the_root(&fx, &epoch_result_from(&a, impostor), None).await;
+    assert_eq!(
+        reply.result().status().rejection_code(),
+        Some("task-epoch-forged")
+    );
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+
+    assert!(holds_the_child(&fx, &a).await, "the epoch still runs");
+    assert_eq!(stranded_count(&metrics), 0);
+}
+
+#[tokio::test]
+async fn an_accepted_result_with_the_child_open_is_not_repaired() {
+    let (fx, metrics) = fixture();
+    let (a, _allocated) = an_epoch_out(&fx).await;
+    strand_the_result(
+        &fx,
+        &a,
+        AgentExchangeResult::accepted(AgentExchangePayload::empty(
+            AGENT_EPOCH_RESULT_OUTCOME_PAYLOAD_TYPE,
+        )),
+    )
+    .await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+
+    assert!(holds_the_child(&fx, &a).await);
+    assert_eq!(stranded_count(&metrics), 0);
+}
+
+#[tokio::test]
+async fn a_running_epoch_is_not_repaired() {
+    let (fx, metrics) = fixture();
+    let (a, _allocated) = an_epoch_out(&fx).await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+
+    fx.tasks.reset_writes();
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles again");
+
+    assert_eq!(fx.tasks.writes(), 0, "a running epoch owes no repair");
+    assert!(holds_the_child(&fx, &a).await);
+    assert_eq!(stranded_count(&metrics), 0);
+}
+
+fn parallel_policy() -> AgentWakePolicy {
+    let mut budget = rakka_agent::AgentBudgetAllocation::unbounded();
+    budget.set(AgentBudgetDimension::ModelCalls, Some(8));
+    budget.set(AgentBudgetDimension::LoopIterations, Some(1));
+    AgentWakePolicy::new(
+        [rakka_agent::AgentWakeTriggerKind::DurableTimer],
+        budget,
+        Some(60_000),
+    )
+    .expect("the wake policy is valid")
+    .with_parallel_epochs(
+        2,
+        rakka_agent::AgentPolicyRef::new("merge-results").expect("a valid policy ref"),
+    )
+    .expect("the parallel policy is valid")
+}
+
+#[tokio::test]
+async fn a_refused_creation_and_a_stranded_result_settle_together() {
+    let (fx, metrics) = fixture();
+    create_root_with(&fx, parallel_policy()).await;
+    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let b = scheduled_wake_binding(6, ScheduleRevision::INITIAL);
+    admit(&fx, &a).await;
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    admit(&fx, &b).await;
+    squat(&fx, &b).await;
+    assert!(holds_the_child(&fx, &a).await && holds_the_child(&fx, &b).await);
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("one settle pass settles both");
+
+    assert!(
+        !holds_the_child(&fx, &a).await,
+        "the stranded result is repaired"
+    );
+    assert!(
+        !holds_the_child(&fx, &b).await,
+        "the refused creation is settled"
+    );
+    assert_eq!(refused_count(&metrics), 1);
+    assert_eq!(stranded_count(&metrics), 1);
+}
+
+#[tokio::test]
+async fn a_cancelling_root_with_a_stranded_result_finalizes() {
+    let (fx, _metrics) = fixture();
+    let (a, _allocated) = an_epoch_out(&fx).await;
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    let _ = fx.apply_task_command(cancel_command()).await;
+    for _pass in 0..3 {
+        if root(&fx).await.status.is_terminal() {
+            break;
+        }
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the root settles");
+    }
+
+    let root = root(&fx).await;
+    assert_eq!(
+        root.status,
+        AgentTaskStatus::Cancelled,
+        "the cancel finishes"
+    );
+    assert_eq!(root.escrow.outstanding().count(), 0, "the ledger is closed");
+}
+
+#[tokio::test]
+async fn an_ended_root_takes_the_repair_as_a_settlement_alone() {
+    let (fx, metrics) = fixture();
+    let (a, _allocated) = an_epoch_out(&fx).await;
+    fx.apply_task_command(AgentTaskEntityCommand::SubmitHumanResult {
+        operation_id: rakka_agent::human_result_operation_id(
+            &tenant(),
+            task_scope().task(),
+            "done",
+        )
+        .expect("the operation id derives"),
+        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
+            principal: "user:operator".to_string(),
+            definition_id: task_definition_id(),
+            definition_version: rakka_agent::AgentRevisionNumber::INITIAL,
+            result_schema: schema("ticket-result"),
+            content: AgentTaskContent::inline(serde_json::json!({ "answer": "closed by hand" }))
+                .expect("the content is inline-bounded"),
+            evidence: Vec::new(),
+            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
+            submitted_at: AgentTimestampMillis::new(0),
+        }),
+    })
+    .await
+    .expect("the person's result applies");
+    assert_eq!(root(&fx).await.status, AgentTaskStatus::Completed);
+    assert!(
+        holds_the_child(&fx, &a).await,
+        "the epoch's budget is still out"
+    );
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the ended root settles");
+
+    let root = root(&fx).await;
+    assert_eq!(
+        root.status,
+        AgentTaskStatus::Completed,
+        "nothing moves the status"
+    );
+    assert!(!holds_the_child(&fx, &a).await, "the budget comes back");
+    let controller = root.wake_controller.expect("the controller exists");
+    assert!(controller.active().is_empty(), "the place is released");
+    assert!(
+        controller.pending().is_empty(),
+        "nothing is promoted or parked"
+    );
+    assert_eq!(stranded_count(&metrics), 1);
+}
+
+#[tokio::test]
+async fn the_sharded_actor_repairs_a_stranded_result() {
+    use rakka_agent::{
+        init_agent_task_entity_sharding, registered_agent_task_entity_ref, AgentTaskEntityMessage,
+        AgentTaskEntityShardingSettings,
+    };
+    use rakka_core::ActorSystem;
+    use rakka_sharding::{ClusterSharding, EntityTypeKey};
+    use std::time::Duration;
+
+    let (fx, _metrics) = fixture();
+    let (a, _allocated) = an_epoch_out(&fx).await;
+    strand_the_result(&fx, &a, refused_for_size()).await;
+    let system = ActorSystem::new("stranded-epoch-result-sharded");
+    let sharding = ClusterSharding::get(&system);
+    let key = EntityTypeKey::new("RakkaAgentTaskStrandedEpoch")
+        .with_number_of_shards(4)
+        .expect("the entity type key is valid");
+    let settings = AgentTaskEntityShardingSettings::new(key)
+        .with_idle_passivation(Duration::from_secs(60))
+        .with_clock({
+            let clock = fx.clock.clone();
+            Arc::new(move || AgentTimestampMillis::new(clock.fetch_add(1, Ordering::SeqCst)))
+        });
+    let registration = init_agent_task_entity_sharding(
+        &sharding,
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+        fx.router.clone(),
+        settings,
+    )
+    .expect("task entity sharding initializes");
+    let entity = registered_agent_task_entity_ref(&registration, &task_scope());
+    let b = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+
+    let reply = entity
+        .ask(
+            |reply_to| AgentTaskEntityMessage::Command {
+                command: Box::new(wake_admission_command(b).expect("the command derives")),
+                reply_to,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("the task entity replies");
+
+    assert!(
+        matches!(reply, rakka_agent::AgentTaskEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
+    assert!(
+        !holds_the_child(&fx, &a).await,
+        "the actor's settle pass repaired the stranded result"
+    );
+}
+
+#[tokio::test]
+async fn a_live_goal_whose_ledger_the_charge_spends_applies_its_exhaustion_policy() {
+    let (fx, metrics) = fixture();
+    fx.instantiate_agent().await;
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(wake_policy()),
+        goal_spec_draft(goal_spec(), true),
+    ))
+    .await
+    .expect("the governed root is created");
+    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let b = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    admit(&fx, &a).await;
+    admit(&fx, &b).await;
+    assert_eq!(controller(&fx).await.pending(), [b.clone()], "b waits");
+    let goal_before = root(&fx)
+        .await
+        .goal_state
+        .as_ref()
+        .expect("the goal is governed")
+        .status();
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the settle pass repairs the root");
+
+    assert_eq!(stranded_count(&metrics), 1);
+    let goal_after = root(&fx)
+        .await
+        .goal_state
+        .as_ref()
+        .expect("the goal is governed")
+        .status();
+    assert_ne!(
+        goal_after, goal_before,
+        "the worst-case charge leaves the ledger short with b waiting, so the goal's exhaustion policy moves it"
     );
 }

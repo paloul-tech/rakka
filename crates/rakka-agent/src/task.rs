@@ -8170,32 +8170,123 @@ fn epoch_wake_for_escrow_child(child: &AgentEscrowChildId) -> Option<AgentWakeId
     (epoch_escrow_child(&wake).ok()? == *child).then_some(wake)
 }
 
-/// An epoch creation the root's settled log holds as refused, whose epoch
-/// end the root still owes (issue #246).
-struct RefusedEpochCreation {
-    /// The wake whose epoch the creation would have started.
-    wake: AgentWakeId,
-    /// The creation's operation id.
-    operation_id: AgentOperationId,
-    /// The target's refusal code.
-    code: String,
+/// The code a record too large for its bound is refused with
+/// ([`AgentTaskError::MaterializedStateTooLarge`]).
+const TASK_STATE_TOO_LARGE_CODE: &str = "task-state-too-large";
+
+/// Why the root still owes an epoch's end.
+enum OwedEpochEndCause {
+    /// The epoch's creation was refused by its target, so no epoch ran
+    /// (issue #246).
+    CreationRefused,
+    /// The epoch ran, and the root refused its result for the size of its
+    /// record, as builds before issue #248 did. The root kept the refusal,
+    /// not the result, so it does not know what the epoch spent and charges
+    /// `charge`, the epoch's whole allocation.
+    ResultRefused {
+        /// The epoch's whole allocation, as consumption.
+        charge: AgentBudgetConsumption,
+    },
 }
 
-/// The refused epoch creations whose epoch end the root still owes (issue
-/// #246), found through the escrow the root reserved for them.
+impl OwedEpochEndCause {
+    /// How the epoch is accounted: a refused creation is a failed epoch, and
+    /// a refused result a cancelled one, which neither grows nor resets the
+    /// failure streak.
+    const fn outcome(&self) -> AgentEpochOutcomeClass {
+        match self {
+            Self::CreationRefused => AgentEpochOutcomeClass::Failed,
+            Self::ResultRefused { .. } => AgentEpochOutcomeClass::Cancelled,
+        }
+    }
+
+    /// What the epoch is charged.
+    fn consumed(&self) -> AgentBudgetConsumption {
+        match self {
+            Self::CreationRefused => AgentBudgetConsumption::default(),
+            Self::ResultRefused { charge } => *charge,
+        }
+    }
+
+    /// The `epoch-settled` history entry's detail.
+    fn detail(&self, wake: &AgentWakeId, code: &str) -> String {
+        let prefix = match self {
+            Self::CreationRefused => "creation-refused",
+            Self::ResultRefused { .. } => "result-refused",
+        };
+        bounded_detail(format!("{prefix} {wake} {code}"))
+    }
+
+    /// The `rakka.agent.epochs` outcome label.
+    const fn metric_label(&self) -> &'static str {
+        match self {
+            Self::CreationRefused => "refused",
+            Self::ResultRefused { .. } => "stranded",
+        }
+    }
+
+    /// The warning logged once the settlement commits, carrying no id.
+    const fn warning(&self) -> &'static str {
+        match self {
+            Self::CreationRefused => {
+                "an epoch creation was refused by its target; the epoch is settled as failed"
+            }
+            Self::ResultRefused { .. } => {
+                "an epoch result was refused for the root's size; the epoch is settled as cancelled with its whole allocation charged"
+            }
+        }
+    }
+}
+
+/// An epoch whose end the root still owes because a refusal left it open
+/// (issues #246 and #248).
+struct OwedEpochEnd {
+    /// The wake the epoch was admitted for.
+    wake: AgentWakeId,
+    /// The refused exchange's operation id: the creation's, or the result's.
+    operation_id: AgentOperationId,
+    /// The refusal code.
+    code: String,
+    /// Which refusal left the epoch's end owed.
+    cause: OwedEpochEndCause,
+}
+
+/// The consumption that charges an escrow child its whole allocation: each
+/// conserved dimension at its allocated amount, and an unbounded one at
+/// zero, since an unbounded grant has no amount to charge (issue #248).
+fn allocation_as_charge(allocated: &AgentBudgetAllocation) -> AgentBudgetConsumption {
+    let mut charge = AgentBudgetConsumption::default();
+    for dimension in AgentBudgetDimension::CONSERVED {
+        charge.add(dimension, allocated.get(dimension).unwrap_or(0));
+    }
+    charge
+}
+
+/// The epochs whose end the root still owes because a refusal left it open,
+/// found through the escrow the root reserved for them.
 ///
 /// An admission opens its epoch's escrow child in the same transition that
 /// owes the creation, and only settling the epoch's end
 /// ([`settle_epoch_end`]) closes it. So the open epoch children are exactly
 /// the epochs whose end the root still owes, whether the occurrence is still
-/// active or was released by hand, and whether the refusal was settled by
-/// this pass's drive, by a pass that failed after it, or by a build before
-/// this one. One whose creation the settled log holds as refused is a
-/// candidate; a running epoch's creation settled accepted, and one whose
-/// reply has not come is not settled at all. Settling a candidate returns its
+/// active or was released by hand. Two refusals leave one owed for good:
+///
+/// - the epoch's creation, refused by its target and held in the settled
+///   log (issue #246), whether this pass's drive, a pass that failed after
+///   it, or an older build settled it;
+/// - the epoch's result, refused by this root for the size of its record and
+///   held in the applied log (issue #248). Builds before that fix refused a
+///   running epoch's genuine result when a goal decision had spent the
+///   record's growth reserve, and a refused result is never re-sent. Only
+///   that exact code qualifies: any other refusal is not this repair's to
+///   undo.
+///
+/// The creation is checked first: a refused creation means no epoch ran. A
+/// running epoch's creation settled accepted and its result has not come; an
+/// ended epoch's result returned its child. Settling a candidate returns its
 /// child, so it is never found, or counted, twice. Read-only, so a root with
 /// nothing to settle writes nothing.
-fn refused_epoch_creations(state: &AgentTaskState) -> Vec<RefusedEpochCreation> {
+fn owed_epoch_ends(state: &AgentTaskState) -> Vec<OwedEpochEnd> {
     let Some(task) = state.task.as_ref() else {
         return Vec::new();
     };
@@ -8204,64 +8295,84 @@ fn refused_epoch_creations(state: &AgentTaskState) -> Vec<RefusedEpochCreation> 
     };
     task.escrow
         .outstanding()
-        .filter_map(|(child, _)| {
+        .filter_map(|(child, escrow)| {
             let wake = epoch_wake_for_escrow_child(child)?;
-            let operation_id =
-                epoch_admission_operation_id(state.scope.tenant(), goal, &wake).ok()?;
+            let creation = epoch_admission_operation_id(state.scope.tenant(), goal, &wake).ok()?;
+            if let Some(result) = state
+                .journal
+                .settled_result(&creation, AgentExchangeKind::Creation)
+                .ok()
+                .flatten()
+            {
+                if !result.is_accepted() {
+                    let code = result
+                        .status()
+                        .rejection_code()
+                        .unwrap_or("refused")
+                        .to_string();
+                    return Some(OwedEpochEnd {
+                        wake,
+                        operation_id: creation,
+                        code,
+                        cause: OwedEpochEndCause::CreationRefused,
+                    });
+                }
+            }
+            let result_operation =
+                epoch_result_operation_id(state.scope.tenant(), goal, &wake).ok()?;
             let result = state
                 .journal
-                .settled_result(&operation_id, AgentExchangeKind::Creation)
+                .applied_result(&result_operation, AgentExchangeKind::EpochResult)
                 .ok()
                 .flatten()?;
-            if result.is_accepted() {
+            if result.status().rejection_code() != Some(TASK_STATE_TOO_LARGE_CODE) {
                 return None;
             }
-            let code = result
-                .status()
-                .rejection_code()
-                .unwrap_or("refused")
-                .to_string();
-            Some(RefusedEpochCreation {
+            Some(OwedEpochEnd {
                 wake,
-                operation_id,
-                code,
+                operation_id: result_operation,
+                code: TASK_STATE_TOO_LARGE_CODE.to_string(),
+                cause: OwedEpochEndCause::ResultRefused {
+                    charge: allocation_as_charge(escrow.allocated()),
+                },
             })
         })
         .collect()
 }
 
-/// Settles each refused creation's epoch as a failed epoch that consumed
-/// nothing ([`settle_epoch_end`]), and returns the refusal codes it settled
-/// and the exchanges the settlements owe.
+/// Settles each owed epoch end ([`settle_epoch_end`]) as its cause accounts
+/// it, and returns, for each it settled, the metric label, the warning and
+/// the refusal code, with the exchanges the settlements owe.
 ///
 /// Each settlement runs on its own scratch clone and is kept only whole: one
 /// that fails leaves the others standing, and fails the transition only when
 /// nothing settled. The transition stops before a settlement that would take
 /// its history past [`AGENT_TASK_MAX_HISTORY_PER_TRANSITION`]; the next pass
 /// settles the rest.
-fn settle_refused_epoch_creations_in(
+fn settle_owed_epoch_ends_in(
     state: &mut AgentTaskState,
-    refused: &[RefusedEpochCreation],
+    owed_ends: &[OwedEpochEnd],
     now: AgentTimestampMillis,
-) -> AgentTaskResult<(Vec<String>, Vec<AgentExchangeEnvelope>)> {
+) -> AgentTaskResult<(
+    Vec<(&'static str, &'static str, String)>,
+    Vec<AgentExchangeEnvelope>,
+)> {
     let history_before = state.pending_history.len();
     let mut settled = Vec::new();
     let mut owed = Vec::new();
     let mut first_failure = None;
-    for refusal in refused {
+    for end in owed_ends {
         let mut scratch = state.clone();
+        let consumed = end.cause.consumed();
         let applied = settle_epoch_end(
             &mut scratch,
             EpochEnd {
-                wake: &refusal.wake,
-                outcome: AgentEpochOutcomeClass::Failed,
-                consumed: &AgentBudgetConsumption::default(),
+                wake: &end.wake,
+                outcome: end.cause.outcome(),
+                consumed: &consumed,
                 digest: None,
-                detail: bounded_detail(format!(
-                    "creation-refused {} {}",
-                    refusal.wake, refusal.code
-                )),
-                operation_id: &refusal.operation_id,
+                detail: end.cause.detail(&end.wake, &end.code),
+                operation_id: &end.operation_id,
             },
             now,
         );
@@ -8272,13 +8383,17 @@ fn settle_refused_epoch_creations_in(
                     break;
                 }
                 *state = scratch;
-                settled.push(refusal.code.clone());
+                settled.push((
+                    end.cause.metric_label(),
+                    end.cause.warning(),
+                    end.code.clone(),
+                ));
                 owed.extend(envelopes);
             }
             Err(error) => {
                 tracing::warn!(
                     code = error.code(),
-                    "a refused epoch creation could not be settled; the next settle pass retries it"
+                    "an owed epoch end could not be settled; the next settle pass retries it"
                 );
                 first_failure.get_or_insert(error);
             }
@@ -14716,8 +14831,8 @@ where
         let report = report?;
         self.record_dependency_outcomes(resolved_before);
         record_unsettleable_exchanges(self.metrics.as_ref(), &report.unsettleable);
-        // After the drive, which settles the replies (issue #246).
-        let (_refused, parked) = self.settle_refused_epoch_creations(now).await?;
+        // After the drive, which settles the replies (issues #246, #248).
+        let (_settled, parked) = self.settle_owed_epoch_ends(now).await?;
         rewakes_parked += parked;
         Ok(AgentTaskProgress {
             assigned,
@@ -14730,32 +14845,33 @@ where
         })
     }
 
-    /// Settles the epoch creations this root's targets refused (issue #246):
-    /// each as a failed epoch that consumed nothing, which releases its
-    /// occurrence, returns its escrow, records `creation-refused <wake>
-    /// <code>` and counts toward the failure streak.
+    /// Settles the epoch ends this root owes because a refusal left them open
+    /// ([`owed_epoch_ends`]): a creation its target refused (issue #246), as a
+    /// failed epoch that consumed nothing, recording `creation-refused <wake>
+    /// <code>` and counting toward the failure streak; and a result this root
+    /// refused for its record's size before issue #248, as a cancelled epoch
+    /// charged its whole allocation, recording `result-refused <wake>
+    /// task-state-too-large`. Each releases its occurrence and returns its
+    /// escrow.
     ///
-    /// It runs after the reply drive, the only path that settles a reply, and
-    /// finds its work through the escrow children of the epochs whose end the
-    /// root still owes ([`refused_epoch_creations`]): a refusal this pass's
-    /// drive settled, one a pass that failed after its drive settled, one an
-    /// older build settled, and one whose occurrence was released by hand. A
-    /// root with nothing to settle writes nothing. Returns how many refusals
-    /// it settled and how many re-wakes it then parked.
-    async fn settle_refused_epoch_creations(
+    /// It runs after the reply drive, the only path that settles a reply, so
+    /// a refusal this pass's drive settled is found too. A root with nothing
+    /// to settle writes nothing. Returns how many epoch ends it settled and
+    /// how many re-wakes it then parked.
+    async fn settle_owed_epoch_ends(
         &mut self,
         now: AgentTimestampMillis,
     ) -> AgentTaskResult<(usize, usize)> {
-        let refused = refused_epoch_creations(self.state()?);
-        if refused.is_empty() {
+        let owed_ends = owed_epoch_ends(self.state()?);
+        if owed_ends.is_empty() {
             return Ok((0, 0));
         }
         let lifecycle_before = self.goal_lifecycle_status();
         let goal_before = self.goal_contract_status();
-        let mut codes = Vec::new();
+        let mut settled = Vec::new();
         self.initiate_observing_wait(now, |state| {
-            let (settled, owed) = settle_refused_epoch_creations_in(state, &refused, now)?;
-            codes = settled;
+            let (ends, owed) = settle_owed_epoch_ends_in(state, &owed_ends, now)?;
+            settled = ends;
             Ok(owed)
         })
         .await?;
@@ -14765,28 +14881,25 @@ where
         // result.
         self.record_lifecycle_transition(lifecycle_before);
         self.record_goal_status_transition(goal_before);
-        for code in &codes {
+        for (label, warning, code) in &settled {
             record_agent_domain_counter(
                 self.metrics.as_ref(),
                 METRIC_AGENT_EPOCHS,
                 1,
-                &[("outcome", "refused")],
+                &[("outcome", label)],
             )
             .ok();
-            tracing::warn!(
-                code = code.as_str(),
-                "an epoch creation was refused by its target; the epoch is settled as failed"
-            );
+            tracing::warn!(code = code.as_str(), "{warning}");
         }
         // A failed epoch owes a backoff re-wake, recorded unparked by the
         // settlement just committed; the pass parked its re-wakes before the
         // drive, so it parks this one now.
-        let parked = if codes.is_empty() {
+        let parked = if settled.is_empty() {
             0
         } else {
             self.park_owed_rewakes(now).await?
         };
-        Ok((codes.len(), parked))
+        Ok((settled.len(), parked))
     }
 
     /// Parks the controller-originated re-wakes the controller owes, when a
@@ -16514,7 +16627,7 @@ impl AgentTaskError {
             Self::DependencyConflict { .. } => "task-dependency-conflict",
             Self::UnknownDependency { .. } => "task-unknown-dependency",
             Self::ContentTooLarge { .. } => "task-content-too-large",
-            Self::MaterializedStateTooLarge { .. } => "task-state-too-large",
+            Self::MaterializedStateTooLarge { .. } => TASK_STATE_TOO_LARGE_CODE,
             Self::HistoryConflict { .. } => "task-history-conflict",
             Self::HistoryWindowExpired { .. } => "task-history-window-expired",
             Self::HistoryBacklog { .. } => "task-history-backlog",
