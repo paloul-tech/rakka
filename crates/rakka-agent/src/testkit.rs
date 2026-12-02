@@ -893,6 +893,7 @@ where
     clock: Arc<AtomicU64>,
     faults: Arc<Mutex<VecDeque<ExchangeFault>>>,
     acceptances: Arc<AtomicUsize>,
+    segments: Arc<Mutex<Option<Arc<dyn crate::observability::AgentSegmentSink>>>>,
 }
 
 impl<Store, Agents, History> Clone for InProcessTaskEntityTransport<Store, Agents, History>
@@ -910,6 +911,7 @@ where
             clock: self.clock.clone(),
             faults: self.faults.clone(),
             acceptances: self.acceptances.clone(),
+            segments: self.segments.clone(),
         }
     }
 }
@@ -937,7 +939,18 @@ where
             clock,
             faults: Arc::new(Mutex::new(VecDeque::new())),
             acceptances: Arc::new(AtomicUsize::new(0)),
+            segments: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Wires every task entity this transport builds with a bounded-segment
+    /// sink. The slot is shared by every clone, so a sink installed after the
+    /// transport was handed to a router reaches the deliveries it routes.
+    pub fn install_segments(&self, sink: Arc<dyn crate::observability::AgentSegmentSink>) {
+        *self
+            .segments
+            .lock()
+            .expect("the segment slot should not be poisoned") = Some(sink);
     }
 
     /// Queues a fault to inject into the next delivery.
@@ -1001,6 +1014,14 @@ where
                 self.agents.clone(),
                 self.history.clone(),
             );
+            let installed = self
+                .segments
+                .lock()
+                .expect("the segment slot should not be poisoned")
+                .clone();
+            if let Some(sink) = installed {
+                entity = entity.with_segments(sink);
+            }
 
             self.acceptances.fetch_add(1, Ordering::SeqCst);
             let now = self.now();
@@ -1374,6 +1395,7 @@ where
     faults: Arc<Mutex<VecDeque<ExchangeFault>>>,
     deliveries: Arc<AtomicUsize>,
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
+    segments: Arc<Mutex<Option<Arc<dyn crate::observability::AgentSegmentSink>>>>,
 }
 
 impl<Store, Agents, History> Clone for InProcessWakeDelivery<Store, Agents, History>
@@ -1392,6 +1414,7 @@ where
             faults: self.faults.clone(),
             deliveries: self.deliveries.clone(),
             rewake_parker: self.rewake_parker.clone(),
+            segments: self.segments.clone(),
         }
     }
 }
@@ -1420,7 +1443,18 @@ where
             faults: Arc::new(Mutex::new(VecDeque::new())),
             deliveries: Arc::new(AtomicUsize::new(0)),
             rewake_parker: None,
+            segments: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Wires every task entity this delivery builds with a bounded-segment
+    /// sink, under the same shared-slot rule as
+    /// [`InProcessTaskEntityTransport::install_segments`].
+    pub fn install_segments(&self, sink: Arc<dyn crate::observability::AgentSegmentSink>) {
+        *self
+            .segments
+            .lock()
+            .expect("the segment slot should not be poisoned") = Some(sink);
     }
 
     /// Wires the wake-timer parker the delivered entities' settle passes park
@@ -1470,6 +1504,14 @@ where
         );
         if let Some(parker) = self.rewake_parker.clone() {
             entity = entity.with_wake_timers(parker);
+        }
+        let installed = self
+            .segments
+            .lock()
+            .expect("the segment slot should not be poisoned")
+            .clone();
+        if let Some(sink) = installed {
+            entity = entity.with_segments(sink);
         }
         self.deliveries.fetch_add(1, Ordering::SeqCst);
         let now = self.now();

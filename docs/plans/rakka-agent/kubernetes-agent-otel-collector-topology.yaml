@@ -334,7 +334,8 @@ data:
                   "rakka.agent.memory.tier", "rakka.agent.model.cached_input_tokens",
                   "rakka.agent.model.reasoning_tokens", "rakka.agent.settings_revision",
                   "rakka.agent.task.id", "rakka.agent.turn.index", "rakka.agent.wait.kind",
-                  "rakka.error.code"])
+                  "rakka.agent.wait.resolution", "rakka.agent.wake.disposition",
+                  "rakka.agent.wake.trigger", "rakka.error.code"])
                 where instrumentation_scope.name == "rakka.agent"
         log_statements:
           - context: log
@@ -356,7 +357,8 @@ data:
                   "rakka.agent.memory.tier", "rakka.agent.model.cached_input_tokens",
                   "rakka.agent.model.reasoning_tokens", "rakka.agent.settings_revision",
                   "rakka.agent.task.id", "rakka.agent.turn.index", "rakka.agent.wait.kind",
-                  "rakka.error.code", "redaction",
+                  "rakka.agent.wait.resolution", "rakka.agent.wake.disposition",
+                  "rakka.agent.wake.trigger", "rakka.error.code", "redaction",
                   "run_id", "step_id", "tenant_id", "workflow_id", "workflow_type"])
         metric_statements:
           - context: datapoint

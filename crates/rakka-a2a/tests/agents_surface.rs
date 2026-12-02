@@ -1147,3 +1147,131 @@ async fn every_ingress_entry_point_closes_its_server_segment() {
         "answering the empty context here mapped every refusal to no span"
     );
 }
+
+/// An idle continuous root cancelled over A2A ends its wake wait, and the
+/// service's own task store closes the `wait-resolve` (issue #225). The
+/// cancel commits against the task and runs its settle pass there, so a
+/// store built beside the wiring would close nothing.
+#[tokio::test]
+async fn cancelling_an_idle_continuous_root_closes_its_wake_wait_resolve() {
+    const ROOT: &str = "wake-root";
+    const ROOT_PARENT: &str = "00-8ef7651916cd43dd8448eb211c803301-e7ad6b7169203501-01";
+
+    let segments = Arc::new(rakka_agent::InMemoryAgentSegmentSink::new());
+    let fixture = Fixture::with_segments(ScriptedDispatcher::new(), Some(segments.clone()));
+    fixture.instantiate_agent().await;
+
+    // The root, created through the service's own stores by an unwired
+    // facade: nothing it closes reaches the sink.
+    let provenance = AgentRevisionProvenance {
+        principal: principal(),
+        accepted_at: AgentTimestampMillis::new(1),
+        causation_id: rakka_agent_workflow::AgentCausationId::new("cause-1"),
+        audit_ref: rakka_agent_workflow::AgentAuditEventId::new("audit-1"),
+    };
+    let mut budget = rakka_agent::AgentBudgetAllocation::unbounded();
+    budget.set(rakka_agent::AgentBudgetDimension::ModelCalls, Some(8));
+    let policy = rakka_agent::AgentWakePolicy::new(
+        [rakka_agent::AgentWakeTriggerKind::DurableTimer],
+        budget,
+        Some(60_000),
+    )
+    .expect("the wake policy is valid");
+    let goal_mode =
+        rakka_agent::AgentGoalMode::Continuous(Box::new(rakka_agent::AgentContinuousGoalSpec {
+            schedule_revision: rakka_agent::ScheduleRevision::INITIAL,
+            wake_policy: rakka_agent::AgentWakePolicyRevision::initial(policy, provenance)
+                .expect("the policy revision is valid"),
+            health_condition: rakka_agent::AgentPolicyRef::new("nightly-health")
+                .expect("the policy ref is valid"),
+            epoch: Some(Box::new(rakka_agent::AgentEpochSpec {
+                definition: task_definition(),
+                assignee: agent_id(),
+                observation_scope: None,
+            })),
+        }));
+    let scope = AgentTaskScope::new(
+        tenant(),
+        AgentTaskId::new(ROOT).expect("the task id is valid"),
+    )
+    .expect("the scope is valid");
+    let mut seed = AgentTaskEntityStore::new(
+        scope.clone(),
+        fixture.tasks.clone(),
+        fixture.agents.clone(),
+        fixture.history.clone(),
+    );
+    seed.recover(fixture.now())
+        .await
+        .expect("the root recovers");
+    seed.apply(
+        rakka_agent::AgentTaskEntityCommand::Create {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::TaskCreation,
+                [TENANT, ROOT, "1"],
+            )
+            .expect("the operation id derives"),
+            creation: Box::new(rakka_agent::AgentTaskCreation {
+                definition: task_definition()
+                    .with_ownership(rakka_agent::AgentTaskOwnership::Human),
+                input: AgentTaskContent::inline(json!({ "goal": 1 }))
+                    .expect("the input is inline-bounded"),
+                assignee: None,
+                team: None,
+                goal: Some(rakka_agent::AgentGoalId::new("nightly").expect("a goal id")),
+                goal_mode,
+                goal_spec: None,
+                parent: None,
+                dependencies: Vec::new(),
+                escrow: None,
+                wake: None,
+                delegation: None,
+                telemetry: rakka_agent_workflow::AgentTelemetryContext {
+                    trace_parent: Some(ROOT_PARENT.to_string()),
+                    ..rakka_agent_workflow::AgentTelemetryContext::default()
+                },
+            }),
+        },
+        &fixture.router,
+        fixture.now(),
+    )
+    .await
+    .expect("the root is created");
+    drop(seed);
+    let waits = |label: &str| -> Vec<rakka_agent::AgentTelemetrySegment> {
+        segments
+            .segments()
+            .into_iter()
+            .filter(|segment| segment.operation.as_label() == label)
+            .collect()
+    };
+    assert!(waits("wait").is_empty(), "the seeding facade is unwired");
+
+    fixture
+        .service
+        .cancel_task(
+            &params(),
+            &a2a::CancelTaskRequest {
+                id: ROOT.to_string(),
+                metadata: None,
+                tenant: Some(TENANT.to_string()),
+            },
+        )
+        .await
+        .expect("the cancel is accepted");
+
+    let resolutions = waits("wait-resolve");
+    assert_eq!(resolutions.len(), 1, "the service's task store closed it");
+    assert_eq!(
+        resolutions[0]
+            .attributes
+            .get(rakka_agent::SEGMENT_ATTR_WAIT_RESOLUTION)
+            .map(String::as_str),
+        Some("ended")
+    );
+    assert_eq!(
+        resolutions[0].telemetry.trace_parent.as_deref(),
+        Some(ROOT_PARENT),
+        "a child of the root's own context"
+    );
+}

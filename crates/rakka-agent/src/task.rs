@@ -86,7 +86,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rakka_agent_workflow::{
-    AgentCausationId, AgentCorrelationId, AgentTelemetryContext, AgentTimestampMillis, ArtifactRef,
+    require_agent_trace_context, AgentCausationId, AgentCorrelationId, AgentSpanLink,
+    AgentTelemetryContext, AgentTimestampMillis, AgentTraceContext, ArtifactRef,
     StateSchemaVersion,
 };
 use rakka_core::{
@@ -112,10 +113,11 @@ use crate::budget::{
     AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
 };
 use crate::choreography::{
-    drive_pending_exchanges, AgentChoreographyError, AgentEntityAddress, AgentExchangeEnvelope,
-    AgentExchangeHost, AgentExchangeJournal, AgentExchangeKind, AgentExchangeParticipant,
-    AgentExchangePayload, AgentExchangeReply, AgentExchangeResult, AgentExchangeRouter,
-    AgentExchangeState, AgentExchangeTransition, AGENT_EXCHANGE_PENDING_CAPACITY,
+    drive_pending_exchanges, AgentChoreographyError, AgentChoreographyResult, AgentEntityAddress,
+    AgentExchangeEnvelope, AgentExchangeHost, AgentExchangeInitiation, AgentExchangeJournal,
+    AgentExchangeKind, AgentExchangeParticipant, AgentExchangePayload, AgentExchangeReply,
+    AgentExchangeResult, AgentExchangeRouter, AgentExchangeState, AgentExchangeTransition,
+    AGENT_EXCHANGE_PENDING_CAPACITY,
 };
 use crate::decision_ledger::AgentDecisionLedger;
 use crate::definition::{
@@ -138,9 +140,15 @@ use crate::identity::{
     AgentWakeId, TenantId, AGENT_IDENTITY_MAX_LENGTH,
 };
 use crate::observability::{
-    record_agent_domain_counter, record_unsettleable_exchanges, METRIC_AGENT_DEPENDENCY_OUTCOMES,
+    agent_durable_span_identity, agent_linked_telemetry_context, agent_span_link,
+    record_agent_domain_counter, record_unsettleable_exchanges, AgentSegmentIdentity,
+    AgentSegmentOperation, AgentSegmentSink, AgentSegmentTimer, AgentTelemetrySegment,
+    AGENT_WAIT_KIND_WAKE, AGENT_WAIT_RESOLUTION_ADMITTED, AGENT_WAIT_RESOLUTION_ENDED,
+    LINK_KIND_PARKED_WAIT, LINK_KIND_RESUME_REQUEST, METRIC_AGENT_DEPENDENCY_OUTCOMES,
     METRIC_AGENT_EPOCHS, METRIC_AGENT_GOAL_LIFECYCLE, METRIC_AGENT_GOAL_STAGNATION,
     METRIC_AGENT_GOAL_STATUS, METRIC_AGENT_HUMAN_RESULTS, METRIC_AGENT_WAKE_DISPOSITIONS,
+    SEGMENT_ATTR_WAIT_KIND, SEGMENT_ATTR_WAIT_RESOLUTION, SEGMENT_ATTR_WAKE_DISPOSITION,
+    SEGMENT_ATTR_WAKE_TRIGGER,
 };
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
@@ -6632,6 +6640,69 @@ fn continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
         .map(|epoch| epoch.assignee.clone())
 }
 
+/// The marker of a continuous root's wake wait (issue #225): `Some(admitted)`
+/// while the root holds no epoch and could still admit one, where `admitted`
+/// is its controller's admission count (0 before a controller exists), and
+/// `None` otherwise.
+///
+/// It is [`continuous_epoch_agent`]'s guard (a continuous root with an epoch
+/// spec, not terminal, carrying no cancellation marker, its gate neither
+/// retired nor expired), plus an agent-owned epoch definition
+/// ([`human_owned_epoch`] names none) and an empty active list. A suspended
+/// gate and a `Proposed` or paused goal count as waiting: the root holds no
+/// epoch and could admit one later. Under a parallel overlap policy a free
+/// slot beside a running epoch is not a wait.
+///
+/// The count is what makes the marker an identity: it moves only on an
+/// admission, which ends the wait, so the park and its resolution read the
+/// same value ([`wake_wait_span_identity`]).
+fn wake_wait_marker(task: &AgentTask) -> Option<u64> {
+    continuous_epoch_agent(task)?;
+    if human_owned_epoch(task).is_some() {
+        return None;
+    }
+    match task.wake_controller.as_ref() {
+        None => Some(0),
+        Some(controller) if controller.active().is_empty() => Some(controller.counters().admitted),
+        Some(_) => None,
+    }
+}
+
+/// What [`AgentTaskEntityStore`] reads of a root's wake wait around a commit
+/// (issue #225).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WakeWaitReading {
+    /// The record's [`wake_wait_marker`].
+    marker: Option<u64>,
+    /// Its controller's admission count, 0 before a controller exists: a
+    /// resolution whose count moved was an admission.
+    admitted: u64,
+}
+
+/// The span identity of the park of a root's wake wait at `admitted`
+/// admissions (issue #225), derived from the root's trace context, its scope
+/// and the count, and stored nowhere: the park exports under it and the
+/// resolution links it. `None` for a root with no trace context.
+///
+/// The scope key (tenant and task) keeps two roots created inside one request
+/// apart. The context is never rewritten after creation, and the count moves
+/// only on the admission that ends the wait, so both ends derive the same id.
+pub(crate) fn wake_wait_span_identity(
+    scope: &AgentTaskScope,
+    context: &AgentTelemetryContext,
+    admitted: u64,
+) -> Option<AgentTraceContext> {
+    agent_durable_span_identity(
+        context,
+        &[
+            "wait",
+            AGENT_WAIT_KIND_WAKE,
+            &scope.key(),
+            &admitted.to_string(),
+        ],
+    )
+}
+
 /// The agent an idle continuous root reads on its settle pass (issue #236):
 /// its epoch spec's assignee, while no epoch runs.
 ///
@@ -12348,6 +12419,7 @@ where
     policy: AgentSchemaPolicy,
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
+    segments: Option<Arc<dyn AgentSegmentSink>>,
     recovered: bool,
 }
 
@@ -12388,6 +12460,7 @@ where
             policy: AgentSchemaPolicy::default(),
             rewake_parker: None,
             metrics: Arc::new(NoopMetricsRecorder),
+            segments: None,
             recovered: false,
         }
     }
@@ -12397,6 +12470,25 @@ where
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Wires a bounded-segment sink for the segments this entity closes
+    /// ([specification 17.4](../../../docs/plans/rakka-agent/spec.md)): a
+    /// continuous goal's `wake-admit` on every committed wake delivery, and
+    /// the `wait` and `wait-resolve` of its root's wait between epochs
+    /// (issue #225).
+    ///
+    /// A segment is closed after the transition it describes has committed
+    /// and is never held open across a durable wait, so a passivating task
+    /// leaves nothing in flight. The sink may neither block nor fail:
+    /// telemetry is not a correctness input. Every driver of a task — this
+    /// facade, the sharded actor, and any other caller that commits a task
+    /// transition — must carry the same wiring, or the transitions it commits
+    /// close nothing. An unwired store closes nothing.
+    #[must_use]
+    pub fn with_segments(mut self, sink: Arc<dyn AgentSegmentSink>) -> Self {
+        self.segments = Some(sink);
         self
     }
 
@@ -12586,6 +12678,15 @@ where
             AgentTaskEntityCommand::AdmitWake { binding, .. } => Some(binding.trigger().as_label()),
             _ => None,
         };
+        // The request that sent the command, for the `resume-request` link of
+        // the segments its committed transition closes (issue #225), and the
+        // timer the `wake-admit` segment measures the call with.
+        let trigger = command.trigger_telemetry();
+        let timer = AgentSegmentTimer::start(now);
+        // Every arm below commits through one `transition`, so one comparison
+        // around the match covers every command (issue #225).
+        let wait_timer = AgentSegmentTimer::start(now);
+        let wait_before = self.read_wake_wait();
 
         let records_decision = command.records_decision();
         let reply = match command {
@@ -12718,6 +12819,7 @@ where
             AgentTaskEntityCommand::AdmitWake {
                 operation_id,
                 binding,
+                ..
             } => {
                 self.transition(now, None, records_decision, move |state| {
                     let (wake, owed) = admit_wake(state, &operation_id, *binding, now)?;
@@ -12912,8 +13014,190 @@ where
         };
 
         self.record_command_metrics(&reply, lifecycle_transition, wake_trigger);
+        self.close_wake_admit(&reply, wake_trigger, trigger.as_ref(), timer);
+        if matches!(reply, AgentTaskEntityReply::Applied { .. }) {
+            self.close_wake_wait(wait_before, trigger.as_ref(), wait_timer, now);
+        }
         self.settle_side_effects(router, now).await?;
         Ok(reply)
+    }
+
+    /// Closes the `wake-admit` segment of a committed wake delivery
+    /// ([specification 17.6](../../../docs/plans/rakka-agent/spec.md), issue
+    /// #225): one per disposition [`Self::record_command_metrics`] counts,
+    /// including a committed `duplicate`, and none for a duplicate reply or a
+    /// refusal, which commit nothing.
+    ///
+    /// It closes here, before the settle pass, so a settle pass that fails
+    /// after the commit cannot lose it, and a re-drive answers from the
+    /// journal and closes none. It links the request that delivered the
+    /// occurrence when the command carried a valid trace context.
+    fn close_wake_admit(
+        &self,
+        reply: &AgentTaskEntityReply,
+        wake_trigger: Option<&'static str>,
+        trigger: Option<&AgentTelemetryContext>,
+        timer: AgentSegmentTimer,
+    ) {
+        if self.segments.is_none() {
+            return;
+        }
+        let (Some(wake_trigger), AgentTaskEntityReply::Applied { outcome }) = (wake_trigger, reply)
+        else {
+            return;
+        };
+        let Some(AgentWakeOutcome::Disposition(disposition)) = &outcome.wake else {
+            return;
+        };
+        let segment = timer
+            .close(AgentSegmentOperation::WakeAdmit)
+            .ok()
+            .attribute(SEGMENT_ATTR_WAKE_TRIGGER, wake_trigger)
+            .attribute(SEGMENT_ATTR_WAKE_DISPOSITION, disposition.as_label());
+        let links = trigger
+            .and_then(|trigger| require_agent_trace_context(trigger).ok())
+            .map(|request| agent_span_link(&request, LINK_KIND_RESUME_REQUEST))
+            .into_iter()
+            .collect();
+        self.close_task_segment(segment, links);
+    }
+
+    /// Closes one segment into the wired sink as a child of the task's own
+    /// trace context — the context its creation recorded, never rewritten —
+    /// with `links` naming what else caused it, and the task's and goal's
+    /// identities attached ([specification 17.3](../../../docs/plans/rakka-agent/spec.md)).
+    /// An unwired store closes nothing.
+    fn close_task_segment(&self, segment: AgentTelemetrySegment, links: Vec<AgentSpanLink>) {
+        let Some(sink) = self.segments.as_ref() else {
+            return;
+        };
+        let task = self.state().ok().and_then(AgentTaskState::task);
+        let telemetry = task.map(|task| task.telemetry.clone()).unwrap_or_default();
+        let mut identity = AgentSegmentIdentity::of_task(&self.scope);
+        identity.goal = task
+            .and_then(|task| task.goal.as_ref())
+            .map(|goal| goal.as_str().to_string());
+        let telemetry = if links.is_empty() {
+            telemetry
+        } else {
+            agent_linked_telemetry_context(&telemetry, links)
+        };
+        sink.record(&segment.identity(identity).telemetry(telemetry));
+    }
+
+    /// What the wake wait comparison reads from the cached record (issue
+    /// #225), or `None` when there is nothing to compare: no sink is wired, or
+    /// the record is not readable because a lost compare-and-set dropped it.
+    /// A write that fails any other way leaves the cached record as it was, so
+    /// a reading after it equals the reading before.
+    fn read_wake_wait(&self) -> Option<WakeWaitReading> {
+        self.segments.as_ref()?;
+        let state = self.host.state().ok()?;
+        Some(state.task.as_ref().map_or(
+            WakeWaitReading {
+                marker: None,
+                admitted: 0,
+            },
+            |task| {
+                WakeWaitReading {
+                    marker: wake_wait_marker(task),
+                    admitted: task
+                        .wake_controller
+                        .as_ref()
+                        .map_or(0, |controller| controller.counters().admitted),
+                }
+            },
+        ))
+    }
+
+    /// Closes what one committed transition did to the root's wake wait
+    /// (issue #225), from the reading taken before it and the cached record
+    /// after it:
+    ///
+    /// - `wait-resolve`, when the root was waiting before and is not waiting on
+    ///   the same count after. It is measured by `timer`, the call that
+    ///   committed the transition. Its resolution is `admitted` when the count
+    ///   moved (an epoch was admitted) and `ended` otherwise (the root can no
+    ///   longer admit one). It links the park and, when `trigger` holds a valid
+    ///   context, the request that ended the wait.
+    /// - `wait`, when the root is waiting after and was not waiting on that
+    ///   count before: zero-width at `now`, exported under the park's derived
+    ///   identity.
+    ///
+    /// A transition that leaves the marker as it was closes nothing.
+    fn close_wake_wait(
+        &self,
+        before: Option<WakeWaitReading>,
+        trigger: Option<&AgentTelemetryContext>,
+        timer: AgentSegmentTimer,
+        now: AgentTimestampMillis,
+    ) {
+        let (Some(before), Some(after)) = (before, self.read_wake_wait()) else {
+            return;
+        };
+        if let Some(waited) = before.marker.filter(|waited| after.marker != Some(*waited)) {
+            let resolution = if after.admitted > waited {
+                AGENT_WAIT_RESOLUTION_ADMITTED
+            } else {
+                AGENT_WAIT_RESOLUTION_ENDED
+            };
+            let segment = timer
+                .close(AgentSegmentOperation::WaitResolve {
+                    kind: AGENT_WAIT_KIND_WAKE,
+                })
+                .attribute(SEGMENT_ATTR_WAIT_KIND, AGENT_WAIT_KIND_WAKE)
+                .attribute(SEGMENT_ATTR_WAIT_RESOLUTION, resolution);
+            let mut links = Vec::new();
+            if let Some(parked) = self.wake_wait_identity(waited) {
+                links.push(agent_span_link(&parked, LINK_KIND_PARKED_WAIT));
+            }
+            if let Some(request) =
+                trigger.and_then(|trigger| require_agent_trace_context(trigger).ok())
+            {
+                links.push(agent_span_link(&request, LINK_KIND_RESUME_REQUEST));
+            }
+            self.close_task_segment(segment.ok(), links);
+        }
+        if let Some(parked) = after.marker.filter(|parked| before.marker != Some(*parked)) {
+            let mut segment = AgentSegmentTimer::start(now)
+                .close(AgentSegmentOperation::Wait {
+                    kind: AGENT_WAIT_KIND_WAKE,
+                })
+                .attribute(SEGMENT_ATTR_WAIT_KIND, AGENT_WAIT_KIND_WAKE);
+            if let Some(identity) = self.wake_wait_identity(parked) {
+                segment = segment.span_id(identity.span_id);
+            }
+            self.close_task_segment(segment.ok(), Vec::new());
+        }
+    }
+
+    /// [`wake_wait_span_identity`] of this root's wait at `admitted`, under
+    /// the trace context its creation recorded.
+    fn wake_wait_identity(&self, admitted: u64) -> Option<AgentTraceContext> {
+        let task = self.state().ok().and_then(AgentTaskState::task)?;
+        wake_wait_span_identity(&self.scope, &task.telemetry, admitted)
+    }
+
+    /// One settle-pass commit through the choreography host, with the wake
+    /// wait compared around it (issue #225): a deadline or expiry observation,
+    /// a cancellation step, an assignment decision, a parked re-wake, a history
+    /// flush, a handoff, team or dependency settlement. Each runs on the
+    /// task's own clock and carries no request, so its resolution links only
+    /// the park. A command's own transition is compared in
+    /// [`Self::apply_once`] instead, where its trigger is known.
+    async fn initiate_observing_wait<F>(
+        &mut self,
+        now: AgentTimestampMillis,
+        transition: F,
+    ) -> AgentChoreographyResult<Vec<AgentExchangeInitiation>>
+    where
+        F: FnOnce(&mut AgentTaskState) -> AgentChoreographyResult<Vec<AgentExchangeEnvelope>>,
+    {
+        let timer = AgentSegmentTimer::start(now);
+        let before = self.read_wake_wait();
+        let committed = self.host.initiate(now, transition).await;
+        self.close_wake_wait(before, None, timer, now);
+        committed
     }
 
     /// Emits the bounded wake-disposition and lifecycle counters for a command
@@ -13150,7 +13434,11 @@ where
         let lifecycle_before = self.goal_lifecycle_status();
         let goal_before = self.goal_contract_status();
         let resolved_before = self.dependency_outcome_totals();
+        let timer = AgentSegmentTimer::start(now);
+        let wait_before = self.read_wake_wait();
         let reply = self.host.accept(envelope, now).await?;
+        // An epoch's result releases its slot here (issue #225).
+        self.close_wake_wait(wait_before, None, timer, now);
         self.record_admitted_epochs(admitted_before);
         self.record_stagnation_trips(stagnation_before);
         self.record_lifecycle_transition(lifecycle_before);
@@ -13248,8 +13536,7 @@ where
         }
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| match owed_handoff_result(state, now) {
+            .initiate_observing_wait(now, |state| match owed_handoff_result(state, now) {
                 Ok(owed) => Ok(owed.into_iter().collect()),
                 Err(error) => {
                     let carried = AgentChoreographyError::from(error.clone());
@@ -13298,8 +13585,7 @@ where
         }
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| match owed_team_claim_result(state, now) {
+            .initiate_observing_wait(now, |state| match owed_team_claim_result(state, now) {
                 Ok(owed) => Ok(owed.into_iter().collect()),
                 Err(error) => {
                     let carried = AgentChoreographyError::from(error.clone());
@@ -13351,8 +13637,7 @@ where
         }
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| match owed_team_terminal_notice(state, now) {
+            .initiate_observing_wait(now, |state| match owed_team_terminal_notice(state, now) {
                 Ok(owed) => Ok(owed.into_iter().collect()),
                 Err(error) => {
                     let carried = AgentChoreographyError::from(error.clone());
@@ -13407,8 +13692,7 @@ where
         }
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| {
+            .initiate_observing_wait(now, |state| {
                 match owed_dependency_registrations(state, now) {
                     Ok(owed) => Ok(owed),
                     Err(error) => {
@@ -13469,8 +13753,7 @@ where
         }
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| {
+            .initiate_observing_wait(now, |state| {
                 // A task that terminalized under a binary predating the
                 // withdrawal — or one whose registrations were still owed when
                 // it terminalized — reclaims their slots here, before the
@@ -13528,8 +13811,7 @@ where
         let goal_before = self.goal_contract_status();
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| {
+            .initiate_observing_wait(now, |state| {
                 let observe = |state: &mut AgentTaskState| -> AgentTaskResult<()> {
                     let task = state.task_mut()?;
                     let Some(goal) = task.goal_state.as_deref_mut() else {
@@ -13601,8 +13883,7 @@ where
         let goal_before = self.goal_contract_status();
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| {
+            .initiate_observing_wait(now, |state| {
                 let step =
                     |state: &mut AgentTaskState| -> AgentTaskResult<Vec<AgentExchangeEnvelope>> {
                         let updated_at = state.updated_at;
@@ -13895,8 +14176,7 @@ where
         let goal_before = self.goal_contract_status();
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| {
+            .initiate_observing_wait(now, |state| {
                 let step =
                     |state: &mut AgentTaskState| -> AgentTaskResult<Vec<AgentExchangeEnvelope>> {
                         let Some(task) = state.task.as_ref() else {
@@ -13982,8 +14262,7 @@ where
         )?;
         let mut rejection = None;
         let committed = self
-            .host
-            .initiate(now, |state| {
+            .initiate_observing_wait(now, |state| {
                 let step =
                     |state: &mut AgentTaskState| -> AgentTaskResult<Vec<AgentExchangeEnvelope>> {
                         let Some(task) = state.task.as_ref() else {
@@ -14102,7 +14381,14 @@ where
         let flushed = self.flush_history(now).await?;
         let rewakes_parked = self.park_owed_rewakes(now).await?;
         let resolved_before = self.dependency_outcome_totals();
-        let report = drive_pending_exchanges(&mut self.host, router, now).await?;
+        // Settling a reply commits too (issue #225: #223's review found this
+        // one missed). A drive that fails part-way leaves the cache at its
+        // last commit, or drops it, so the comparison runs either way.
+        let timer = AgentSegmentTimer::start(now);
+        let wait_before = self.read_wake_wait();
+        let report = drive_pending_exchanges(&mut self.host, router, now).await;
+        self.close_wake_wait(wait_before, None, timer, now);
+        let report = report?;
         self.record_dependency_outcomes(resolved_before);
         record_unsettleable_exchanges(self.metrics.as_ref(), &report.unsettleable);
         Ok(AgentTaskProgress {
@@ -14194,19 +14480,18 @@ where
                 .park(entry)
                 .await
                 .map_err(AgentTaskError::WakeTimer)?;
-            self.host
-                .initiate(now, |state| {
-                    if let Some(controller) = state
-                        .task
-                        .as_mut()
-                        .and_then(|task| task.wake_controller.as_mut())
-                    {
-                        controller.mark_rewake_parked(cause, due_at, attempt);
-                    }
-                    state.updated_at = now;
-                    Ok(Vec::new())
-                })
-                .await?;
+            self.initiate_observing_wait(now, |state| {
+                if let Some(controller) = state
+                    .task
+                    .as_mut()
+                    .and_then(|task| task.wake_controller.as_mut())
+                {
+                    controller.mark_rewake_parked(cause, due_at, attempt);
+                }
+                state.updated_at = now;
+                Ok(Vec::new())
+            })
+            .await?;
             parked += 1;
         }
         Ok(parked)
@@ -14251,8 +14536,7 @@ where
         // path does.
         let goal_before = self.goal_contract_status();
         let committed = self
-            .host
-            .initiate(now, |state| {
+            .initiate_observing_wait(now, |state| {
                 match decide_assignment(state, &readiness, now) {
                     Ok(envelopes) => {
                         // The decision may instead have exhausted the task's
@@ -14299,12 +14583,11 @@ where
             flushed.push(entry.sequence);
         }
 
-        self.host
-            .initiate(now, |state| {
-                state.clear_flushed_history(&flushed);
-                Ok(Vec::new())
-            })
-            .await?;
+        self.initiate_observing_wait(now, |state| {
+            state.clear_flushed_history(&flushed);
+            Ok(Vec::new())
+        })
+        .await?;
         Ok(flushed.len())
     }
 
@@ -14744,6 +15027,16 @@ pub enum AgentTaskEntityCommand {
         operation_id: AgentOperationId,
         /// The wake to disposition.
         binding: Box<AgentWakeBinding>,
+        /// The trace context of the request that delivered the occurrence,
+        /// when the trigger path has one: an event's, an A2A command's, or a
+        /// callback's ingress span (issue #225). The admission's
+        /// `wake-admit` segment, and the `wait-resolve` of a wait it ends,
+        /// link it as `resume-request`. Observability only: it is never
+        /// persisted, it moves no state, and a command written without it
+        /// decodes to an empty context. Set it with
+        /// [`AgentTaskEntityCommand::with_telemetry`].
+        #[serde(default)]
+        telemetry: AgentTelemetryContext,
     },
     /// Release the active occurrence a completed execution owned.
     CompleteWakeOccurrence {
@@ -14875,6 +15168,36 @@ pub enum AgentTaskEntityCommand {
 }
 
 impl AgentTaskEntityCommand {
+    /// This command with `telemetry` as the trace context it carries, when it
+    /// is [`Self::AdmitWake`]: the one command whose trigger a continuous
+    /// goal's `wake-admit` and `wait-resolve` segments link (issue #225).
+    /// Every other command is returned unchanged. The context is admitted
+    /// through [`crate::observability::sanitize_agent_telemetry_context`].
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: AgentTelemetryContext) -> Self {
+        if let Self::AdmitWake {
+            telemetry: carried, ..
+        } = &mut self
+        {
+            *carried = crate::observability::sanitize_agent_telemetry_context(telemetry);
+        }
+        self
+    }
+
+    /// The sanitized trace context of the request that sent this command,
+    /// for the `resume-request` link of the segments it closes: an
+    /// [`Self::AdmitWake`]'s own field, sanitized again here because a
+    /// command decoded from the wire never passed through
+    /// [`Self::with_telemetry`]. `None` for every other command.
+    pub(crate) fn trigger_telemetry(&self) -> Option<AgentTelemetryContext> {
+        match self {
+            Self::AdmitWake { telemetry, .. } => Some(
+                crate::observability::sanitize_agent_telemetry_context(telemetry.clone()),
+            ),
+            _ => None,
+        }
+    }
+
     /// Whether the command is a decision the task remembers past its
     /// operation window ([`AgentTaskState::decision_ledger`]): its creation
     /// and cancellation, and every command fenced on a goal status, criteria,
@@ -15089,6 +15412,14 @@ where
         self
     }
 
+    /// Wires a bounded-segment sink for the hosted entity's segments
+    /// ([`AgentTaskEntityStore::with_segments`]).
+    #[must_use]
+    pub fn with_segments(mut self, sink: Arc<dyn AgentSegmentSink>) -> Self {
+        self.entity = self.entity.map(|store| store.with_segments(sink));
+        self
+    }
+
     fn store(
         &mut self,
     ) -> Result<&mut AgentTaskEntityStore<Store, Agents, History>, AgentTaskError> {
@@ -15178,6 +15509,7 @@ pub struct AgentTaskEntityShardingSettings {
     clock: AgentTaskClock,
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
+    segments: Option<Arc<dyn AgentSegmentSink>>,
 }
 
 impl Debug for AgentTaskEntityShardingSettings {
@@ -15205,6 +15537,7 @@ impl AgentTaskEntityShardingSettings {
             clock: system_task_clock(),
             rewake_parker: None,
             metrics: Arc::new(NoopMetricsRecorder),
+            segments: None,
         }
     }
 
@@ -15221,6 +15554,14 @@ impl AgentTaskEntityShardingSettings {
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Wires a bounded-segment sink for every hosted entity's segments
+    /// ([`AgentTaskEntityStore::with_segments`]).
+    #[must_use]
+    pub fn with_segments(mut self, sink: Arc<dyn AgentSegmentSink>) -> Self {
+        self.segments = Some(sink);
         self
     }
 
@@ -15392,6 +15733,7 @@ where
     let clock = settings.clock.clone();
     let rewake_parker = settings.rewake_parker.clone();
     let metrics = settings.metrics.clone();
+    let segments = settings.segments.clone();
     let mut entity = Entity::of(settings.key.clone(), move |context: EntityContext<_>| {
         let mut entity = AgentTaskEntity::new(
             context.entity_id(),
@@ -15405,6 +15747,9 @@ where
         .with_metrics(metrics.clone());
         if let Some(parker) = rewake_parker.clone() {
             entity = entity.with_wake_timers(parker);
+        }
+        if let Some(sink) = segments.clone() {
+            entity = entity.with_segments(sink);
         }
         entity
     })
@@ -17273,6 +17618,69 @@ mod lifecycle_agent_tests {
         assert_eq!(
             idle_continuous_epoch_agent(&task),
             Some(agent("specialist"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod wake_wait_tests {
+    //! The wake wait's derived identity (issue #225): stored nowhere, so the
+    //! park and its resolution must derive the same id from the same inputs
+    //! and different ids from anything that names a different wait.
+
+    use super::*;
+
+    const PARENT: &str = "00-6cf7651916cd43dd8448eb211c803201-c7ad6b7169203401-01";
+
+    fn scope(task: &str) -> AgentTaskScope {
+        AgentTaskScope::new(
+            TenantId::new("acme"),
+            AgentTaskId::new(task).expect("the task id is valid"),
+        )
+        .expect("the scope is valid")
+    }
+
+    fn traced() -> AgentTelemetryContext {
+        AgentTelemetryContext {
+            trace_parent: Some(PARENT.to_string()),
+            ..AgentTelemetryContext::default()
+        }
+    }
+
+    #[test]
+    fn the_wake_wait_identity_is_stable_for_the_same_inputs() {
+        let first = wake_wait_span_identity(&scope("root"), &traced(), 3);
+        let second = wake_wait_span_identity(&scope("root"), &traced(), 3);
+        assert!(first.is_some(), "a traced root derives an identity");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn two_roots_under_one_context_derive_different_identities() {
+        let one = wake_wait_span_identity(&scope("root-a"), &traced(), 0);
+        let other = wake_wait_span_identity(&scope("root-b"), &traced(), 0);
+        assert_ne!(
+            one.map(|context| context.span_id),
+            other.map(|context| context.span_id),
+            "two roots created inside one request must not share a park id"
+        );
+    }
+
+    #[test]
+    fn the_next_admission_count_derives_a_different_identity() {
+        let now = wake_wait_span_identity(&scope("root"), &traced(), 3);
+        let next = wake_wait_span_identity(&scope("root"), &traced(), 4);
+        assert_ne!(
+            now.map(|context| context.span_id),
+            next.map(|context| context.span_id)
+        );
+    }
+
+    #[test]
+    fn an_untraced_root_derives_no_identity() {
+        assert_eq!(
+            wake_wait_span_identity(&scope("root"), &AgentTelemetryContext::default(), 0),
+            None
         );
     }
 }

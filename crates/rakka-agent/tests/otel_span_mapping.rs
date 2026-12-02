@@ -27,11 +27,12 @@ use rakka_agent::{
     AgentRunEffect, AgentRunEffectRequest, AgentSegmentIdentity, AgentSegmentOperation,
     AgentSegmentSink, AgentSegmentTimer, AgentTaskContent, AgentTelemetrySegment, AgentToolCallId,
     AgentToolCallRequest, AgentToolId, AGENT_GENAI_CONVENTION_REVISION, AGENT_OTEL_SCOPE_NAME,
-    AGENT_SPAN_ATTRIBUTE_KEYS, AGENT_WAIT_KIND_CHILDREN, ATTR_ERROR_TYPE, ATTR_GEN_AI_AGENT_ID,
-    ATTR_GEN_AI_CONVERSATION_ID, ATTR_GEN_AI_OPERATION_NAME, ATTR_GEN_AI_PROVIDER_NAME,
-    ATTR_GEN_AI_RESPONSE_FINISH_REASONS, ATTR_GEN_AI_RESPONSE_MODEL, ATTR_GEN_AI_TOOL_NAME,
-    ATTR_GEN_AI_TOOL_TYPE, ATTR_RAKKA_AGENT_MODEL_CACHED_INPUT_TOKENS,
-    ATTR_RAKKA_AGENT_MODEL_REASONING_TOKENS, ATTR_RAKKA_ERROR_CODE,
+    AGENT_SPAN_ATTRIBUTE_KEYS, AGENT_WAIT_KIND_CHILDREN, AGENT_WAIT_KIND_WAKE, ATTR_ERROR_TYPE,
+    ATTR_GEN_AI_AGENT_ID, ATTR_GEN_AI_CONVERSATION_ID, ATTR_GEN_AI_OPERATION_NAME,
+    ATTR_GEN_AI_PROVIDER_NAME, ATTR_GEN_AI_RESPONSE_FINISH_REASONS, ATTR_GEN_AI_RESPONSE_MODEL,
+    ATTR_GEN_AI_TOOL_NAME, ATTR_GEN_AI_TOOL_TYPE, ATTR_RAKKA_AGENT_MODEL_CACHED_INPUT_TOKENS,
+    ATTR_RAKKA_AGENT_MODEL_REASONING_TOKENS, ATTR_RAKKA_AGENT_WAIT_RESOLUTION,
+    ATTR_RAKKA_AGENT_WAKE_DISPOSITION, ATTR_RAKKA_AGENT_WAKE_TRIGGER, ATTR_RAKKA_ERROR_CODE,
     CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{
@@ -144,6 +145,49 @@ fn the_child_wait_classes_map_to_the_run_wait_spans() {
         let mapped = genai_operation(&operation);
         assert_eq!(mapped.span_name(), name, "{label}");
         assert_eq!(mapped.span_kind(), AgentOtelSpanKind::Internal, "{label}");
+    }
+}
+
+/// A continuous goal's wake wait is a task's, not a run's (issue #225): its
+/// kind maps to the `rakka.agent.wake.*` names beside `wake-admit`, while the
+/// child kind keeps the run names the test above holds.
+#[test]
+fn the_wake_wait_classes_map_to_the_wake_wait_spans() {
+    for (operation, label, name) in [
+        (
+            AgentSegmentOperation::Wait {
+                kind: AGENT_WAIT_KIND_WAKE,
+            },
+            "wait",
+            "rakka.agent.wake.wait",
+        ),
+        (
+            AgentSegmentOperation::WaitResolve {
+                kind: AGENT_WAIT_KIND_WAKE,
+            },
+            "wait-resolve",
+            "rakka.agent.wake.wait.resolve",
+        ),
+        (
+            AgentSegmentOperation::WakeAdmit,
+            "wake-admit",
+            "rakka.agent.wake.admit",
+        ),
+    ] {
+        assert_eq!(operation.as_label(), label);
+        let mapped = genai_operation(&operation);
+        assert_eq!(mapped.span_name(), name, "{label}");
+        assert_eq!(mapped.span_kind(), AgentOtelSpanKind::Internal, "{label}");
+    }
+    for key in [
+        ATTR_RAKKA_AGENT_WAKE_TRIGGER,
+        ATTR_RAKKA_AGENT_WAKE_DISPOSITION,
+        ATTR_RAKKA_AGENT_WAIT_RESOLUTION,
+    ] {
+        assert!(
+            AGENT_SPAN_ATTRIBUTE_KEYS.contains(&key),
+            "{key} is allowlisted"
+        );
     }
 }
 

@@ -1974,8 +1974,9 @@ pub enum AgentSegmentOperation {
     /// own record, so the transition that ends the wait links to it without
     /// either storing it.
     Wait {
-        /// The bounded wait kind: [`AGENT_WAIT_KIND_CHILDREN`] for a fan-in
-        /// group, the only one written today.
+        /// The bounded wait kind: [`AGENT_WAIT_KIND_CHILDREN`] for a run's
+        /// fan-in group, or [`AGENT_WAIT_KIND_WAKE`] for a continuous goal's
+        /// root task holding no epoch.
         kind: &'static str,
     },
     /// The transition that ends a [`Self::Wait`]: the child wait's
@@ -1992,6 +1993,18 @@ pub enum AgentSegmentOperation {
 /// Wait-kind value: a run parked on its closed, unresolved fan-in group
 /// ([`AgentSegmentOperation::Wait`]).
 pub const AGENT_WAIT_KIND_CHILDREN: &str = "children";
+
+/// Wait-kind value: a continuous goal's root task waiting between epochs, with
+/// no epoch running while it could still admit one (issue #225,
+/// [`AgentSegmentOperation::Wait`]).
+pub const AGENT_WAIT_KIND_WAKE: &str = "wake";
+
+/// Wake-wait resolution value: the wait ended because an epoch became active.
+pub const AGENT_WAIT_RESOLUTION_ADMITTED: &str = "admitted";
+
+/// Wake-wait resolution value: the wait ended because the root can no longer
+/// admit an epoch — it was retired, expired, cancelled, or ended.
+pub const AGENT_WAIT_RESOLUTION_ENDED: &str = "ended";
 
 impl AgentSegmentOperation {
     /// Stable kebab-case class label, for logs and bounded metric labels.
@@ -2368,6 +2381,17 @@ pub const SEGMENT_ATTR_FAN_IN_POLICY: &str = "rakka.agent.fan_in.policy";
 /// `wait-resolve` segment resolved, the codes
 /// [`METRIC_AGENT_FAN_IN_RESOLUTIONS`] counts.
 pub const SEGMENT_ATTR_FAN_IN_RESOLUTION: &str = "rakka.agent.fan_in.resolution";
+/// Segment attribute: how a wake wait ended, [`AGENT_WAIT_RESOLUTION_ADMITTED`]
+/// or [`AGENT_WAIT_RESOLUTION_ENDED`], on a `wait-resolve` segment of kind
+/// [`AGENT_WAIT_KIND_WAKE`].
+pub const SEGMENT_ATTR_WAIT_RESOLUTION: &str = "rakka.agent.wait.resolution";
+/// Segment attribute: the bounded trigger class that delivered a wake
+/// occurrence to a `wake-admit` segment (`AgentWakeTriggerKind::as_label`).
+pub const SEGMENT_ATTR_WAKE_TRIGGER: &str = "rakka.agent.wake.trigger";
+/// Segment attribute: the bounded disposition a `wake-admit` segment's
+/// delivery earned (`AgentWakeDisposition::as_label`): the outcome class
+/// specification 17.6 asks the admission span to carry.
+pub const SEGMENT_ATTR_WAKE_DISPOSITION: &str = "rakka.agent.wake.disposition";
 
 /// Measures one *live* bounded operation — a transition, a dispatch attempt,
 /// a provider call — and closes it into a segment.
