@@ -57,7 +57,7 @@ without re-bucketing.
 | `rakka.agent.communal.ingress.outcomes` | Counter | `{record}` | `outcome` | — | Re-check, guardrail and coverage outcomes on ranked communal claims. |
 | `rakka.agent.wake.dispositions` | Counter | `{wake}` | `outcome`, `trigger` | — | Wake dispositions the continuous controller durably recorded. |
 | `rakka.agent.wakes` | Counter | `{wake}` | `outcome`, `trigger` | — | Wake delivery attempts made by the shared scanner. |
-| `rakka.agent.epochs` | Counter | `{epoch}` | `outcome` | — | Continuous-goal epoch admissions and results. |
+| `rakka.agent.epochs` | Counter | `{epoch}` | `outcome` | — | Continuous-goal epoch admissions, results and refused creations: `admitted`, `completed`, `failed`, `cancelled`, and `refused` for an epoch whose creation its target refused, settled as a failed epoch with an `epoch-settled` history entry whose detail is `creation-refused <wake> <code>` (issue #246). |
 | `rakka.agent.goal.lifecycle` | Counter | `{transition}` | `transition` | — | Continuous-goal lifecycle transitions at the admission gate. |
 | `rakka.agent.goal.status` | Counter | `{transition}` | `transition` | — | Goal-contract status transitions, by the status arrived at. |
 | `rakka.agent.goal.stagnation` | Counter | `{trip}` | `trigger` | — | Stagnation-threshold trips the wake controller detected. |

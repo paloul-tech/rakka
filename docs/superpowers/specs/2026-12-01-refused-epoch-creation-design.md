@@ -458,3 +458,141 @@ Falsification, recorded in section 10:
   as an outcome class sees `creation-refused`.
 - **The adopt check compares `parent`, `goal` and `wake`, and answers with the
   current outcome.**
+
+## 11. As built
+
+Branch `refused-epoch-creation`, off main `d8177947`. Plan:
+`docs/superpowers/plans/2026-12-01-refused-epoch-creation.md`, executed
+inline.
+
+### 11.1 What was built
+
+- **The adopt answer (5.2)**, in `apply_creation_exchange`. When the scope
+  already holds a task and the creation carries a wake, a task with the same
+  `parent`, `goal` and `wake` is answered `accepted` with its current outcome
+  before `create_task` runs.
+- **The shared settlement (5.4).** `settle_epoch_end` is the former body of
+  `apply_epoch_result`'s transition. It takes an `EpochEnd`: wake, outcome
+  class, consumption, digest, history detail, operation id.
+  `apply_epoch_result` keeps its decode and forgery checks and calls it with
+  the detail `<outcome> <wake>`.
+- **The step (5.3)**, `settle_refused_epoch_creations`, runs in
+  `settle_side_effects` after the drive and after
+  `record_unsettleable_exchanges`. Its candidates have **one source**, not
+  three (11.2, first call): each open escrow child that
+  `epoch_wake_for_escrow_child` maps back to a wake, whose creation the
+  settled log holds as refused. With none, it returns without writing.
+  Otherwise one `initiate_observing_wait` settles each candidate on its own
+  scratch clone, with `Failed`, zero consumption, no digest and the detail
+  `creation-refused <wake> <code>`. After the write, one
+  `rakka.agent.epochs{outcome="refused"}` and one code-only warning are
+  emitted per settlement, then `park_owed_rewakes` runs again when anything
+  settled. The second park is counted in the pass's `rewakes_parked`.
+- **The parser** `epoch_wake_for_escrow_child` strips `-gen-1` and `epoch-`,
+  refuses an empty digest, and keeps the round trip through
+  `epoch_escrow_child`.
+
+### 11.2 Calls made while building
+
+- **One candidate source instead of three, and no "active or child open"
+  guard.** Falsification at `5ec7506f` showed that sources 1 and 2 and the
+  guard, in the pre-check and in the transition, survive deletion: no test
+  fails. They are implied:
+  - an admission opens its epoch's escrow child in the same transition that
+    owes the creation;
+  - only `settle_epoch_end` returns an epoch's child. The other
+    `return_child` callers take a run's own settlement and a refused
+    generation of the task's own assignment;
+  - so the open epoch children are exactly the epoch ends still owed.
+  The guard could never fire either: `initiate` runs the transition once
+  (`FnOnce`) on the record the pre-check read and persists with a revision
+  check. A conflict fails the write, and the next pass re-derives from a
+  fresh load. The step lost the pre-drive read, `outstanding_epoch_creations`
+  and `epoch_end_owed`, and its behaviour is unchanged. Every check left is
+  caught (11.3, round 2).
+  Cost if wrong: a refused epoch whose child some other path closed while its
+  occurrence stays active would not be found. No such path exists today.
+- **The round trip stays, uncaught.** Under today's id formats it always
+  holds once the strip succeeds, so no test can fail without it. It keeps a
+  later change to either format from settling an epoch through a child that
+  isn't its own, as 5.3 asked. Cost if wrong: one redundant comparison per
+  open child per settle pass.
+- **Per-candidate isolation and a history cap** (Task 2):
+  - each refusal settles on its own scratch clone;
+  - a failing one is skipped with a code-only warning;
+  - the transition fails only when nothing settled;
+  - the step stops before a settlement that would take the transition past
+    `AGENT_TASK_MAX_HISTORY_PER_TRANSITION` (35), and the next pass settles
+    the rest.
+  Cost if wrong: a refusal whose settlement errors forever fails every settle
+  pass of that root, visibly, as other steps' errors do.
+- **The codes, not a count**: the transition returns the codes it settled,
+  and the step returns `(settled, re-wakes parked)`.
+- **The crash test is an exhaustive sweep** over every write of the pass
+  (`AfterWrite`, `BeforeWrite`, `ConflictBeforeWrite`). An `AfterWrite` at
+  the step's own write loses its metric count, the commit-then-error loss
+  #225 accepted. Cost if wrong: the `refused` counter undercounts by one per
+  such store failure.
+- **Test-shape calls:**
+  - the adopt negatives are created by command, since the state's task field
+    is private;
+  - the Parallel worlds bound each epoch to one loop iteration, because an
+    epoch budget's unbounded dimension takes all the root has left;
+  - the probe world delivers the second wake before the crashed pass;
+  - the one-write check is relative to a one-refusal world.
+- **Two tests the plan didn't name**, each pinning a branch no planned test
+  reached:
+  - `more_refusals_than_one_write_may_record_settle_across_passes`: 40
+    refusals, held open by hand releases since the controller keeps at most
+    eight active, settle across passes, within the history cap.
+  - `an_ended_root_takes_a_refusal_as_a_settlement_alone`: a root a person
+    ended while its creation was undelivered.
+- **The design's "ended goal" test is a retiring root.** A retired goal
+  requests the root's cancellation, which waits for the ledger to close, so
+  the root is not yet terminal when the refusal settles, and the streak is
+  counted as an epoch result's would be. The ended branch, with no streak,
+  is the person-submitted root above.
+- **Section 7's "root's own run with an epoch-form child" has no dedicated
+  test.**
+  Such a child is skipped by the presence check on the creation's settled
+  result. Break 13 below shows that check is pinned by eight tests.
+
+### 11.3 Falsification
+
+Each break was applied to `src/task.rs` and run against
+`--test refused_epoch_creation --test wake_wait_segments --lib`, then
+restored. Round 1 ran on `5ec7506f`, round 2 on the final code.
+
+| Break | Round 1 | Round 2 |
+|---|---|---|
+| 1 drop the step | 14 | 15 |
+| 2a/2b/2c drop one adopt comparison | 1 each | 1 each |
+| 3 settle an accepted result | 12 | 12 |
+| 4 skip the escrow return | 13 | 14 |
+| 5 drop source 1 (refused by this drive) | **0** | removed |
+| 5b drop source 2 (refused earlier, still active) | **0** | removed |
+| 5 drop the escrow-child source (source 3) | 1 | 15 |
+| 7 drop the child-id round trip | **0** | **0** (kept, 11.2) |
+| 8 drop the guard, both layers | **0** | removed |
+| 8b drop the guard in the transition | **0** | removed |
+| 9 skip the second `park_owed_rewakes` | 3 | 3 |
+| 10 count `Cancelled` | 10 | 10 |
+| 11 skip the pre-check | 2 | 2 |
+| 12 drop the history cap | — | 1 |
+| 13 count an unsettled creation as refused | — | 8 |
+| 14 skip a terminal root | — | 1 |
+
+### 11.4 Tests that passed on arrival
+
+They guard Task 2's code, and each was falsified:
+- `a_running_epoch_released_by_hand_keeps_its_budget`;
+- `an_ended_goal_returns_the_budget_and_promotes_nothing`;
+- `a_cancelling_root_admits_nothing_and_then_finalizes`;
+- `two_refusals_settle_in_one_write`;
+- `refusals_escalate_into_suspension`;
+- `a_refusal_that_escalates_at_once_parks_no_rewake`;
+- `the_sharded_actor_settles_a_refused_creation`;
+- `an_ended_root_takes_a_refusal_as_a_settlement_alone` (break 14).
+
+The healthy-root and accepted-creation tests passed before Task 2, as the
+plan expected.

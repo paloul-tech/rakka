@@ -799,6 +799,46 @@ next pass reads again. The settle pass's cancel is not counted on
 `rakka.agent.goal.lifecycle`, as no request the settle pass makes is. A
 cancel on accepting a cancelled result is counted.
 
+**A refused epoch creation** (issue #246). An admitted epoch is created at
+its own derived task scope, and its target can refuse the creation: another
+task already lives at that scope, say, or the creation fails validation. The
+root settles a refusal as a failed epoch that consumed nothing. It releases
+the occurrence, returns the epoch's budget to the goal's ledger, records an
+`epoch-settled` history entry whose detail is `creation-refused <wake>
+<code>`, and counts the failure toward the goal's failure streak. So the
+backoff holds the next occurrence until its re-wake, which the same pass
+parks, and an escalation threshold suspends a goal whose target refuses every
+epoch. A root that has already ended, because a person submitted its
+result, takes the settlement alone, as it takes an epoch's result: the budget
+comes back and the place is released, and no streak is counted. The refusal
+is counted on `rakka.agent.epochs` as `refused` and logged
+as a warning that carries its code and no tenant, task, goal or wake id; its
+message is not kept. Before this, the root kept the place and the budget for
+good, and the goal admitted no further epoch.
+
+The settlement is a step of the root's settle pass, after the reply drive. It
+finds its work through the budget the root reserved: each epoch's escrow
+child still open whose creation the root's exchange log holds as refused.
+That covers a refusal this pass settled, one a pass that failed after its
+drive left behind, one an earlier build settled and left stuck, and one whose
+occurrence an operator released by hand with `CompleteWakeOccurrence`, which
+frees the place but not the budget. Settling a refusal returns its child, so
+each is settled once, and a root with nothing to settle writes nothing. The
+step stops before it settles more refusals than one transition may record
+history for, and the next pass settles the rest.
+
+The target answers `accepted`, with the task's current outcome, when the task
+already at the epoch's scope is that root's epoch for that wake: the same
+parent, goal and wake. A creation re-driven after the target's exchange
+journal has forgotten its first delivery is therefore not refused while its
+epoch runs. Any other task at the scope is refused `task-already-created`, as
+before.
+
+**One case stays stuck: a refusal older than the root's last 64 settled
+exchanges** (`AGENT_EXCHANGE_LOG_CAPACITY`). The root no longer holds the
+answer, and an open escrow child alone does not prove a refusal. A hand
+release frees the place there, and the budget stays reserved.
+
 An operator asking what a goal or run is doing gets an **authoritative
 operational snapshot** from the durable record, with the revision it read,
 correct while every telemetry path is down. Each pending effect names its
