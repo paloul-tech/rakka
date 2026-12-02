@@ -734,6 +734,7 @@ async fn a_definition_narrowed_while_a_task_is_blocked_refuses_its_later_assignm
             .expect("operation id should be derivable"),
             definition: Box::new(definition),
             provenance: Box::new(provenance(3)),
+            expected_revision: None,
         })
         .await
         .expect("the narrowing definition publishes");

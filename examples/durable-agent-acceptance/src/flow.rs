@@ -848,6 +848,7 @@ pub async fn run_acceptance() -> AcceptanceReport {
                     .expect("the operation id derives"),
                     definition: Box::new(widened_definition),
                     provenance: Box::new(provenance(4)),
+                    expected_revision: Some(AgentRevisionNumber::INITIAL),
                 },
                 reply_to,
             },

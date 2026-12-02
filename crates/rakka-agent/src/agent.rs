@@ -508,6 +508,11 @@ pub enum AgentEntityCommand {
         definition: Box<AgentDefinition>,
         /// Who published the revision, when, and under which audit reference.
         provenance: Box<AgentRevisionProvenance>,
+        /// Definition revision the caller believes is current. A mismatch is
+        /// rejected rather than published over a revision the caller never
+        /// saw. `None` publishes unchecked, as before issue #71 item 6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<AgentRevisionNumber>,
     },
     /// Accept a settings update against an expected current revision.
     UpdateSettings {
@@ -840,8 +845,9 @@ where
                 operation_id,
                 definition,
                 provenance,
+                expected_revision,
             } => {
-                self.publish_definition(operation_id, *definition, *provenance)
+                self.publish_definition(operation_id, *definition, *provenance, expected_revision)
                     .await
             }
             AgentEntityCommand::UpdateSettings {
@@ -940,6 +946,7 @@ where
         operation_id: AgentOperationId,
         definition: AgentDefinition,
         provenance: AgentRevisionProvenance,
+        expected_revision: Option<AgentRevisionNumber>,
     ) -> AgentEntityResult<AgentEntityReply> {
         // The definition's fields are public, so its bounded invariants cannot
         // be assumed from construction; the entity re-checks them before
@@ -948,6 +955,14 @@ where
 
         let accepted_at = provenance.accepted_at;
         self.mutate(operation_id, accepted_at, |state| {
+            // A caller that names the revision it read is fenced on it: a
+            // publish delivered after a newer one must not replace it.
+            let current = state.definition.revision();
+            if let Some(expected) = expected_revision {
+                if expected != current {
+                    return Err(AgentEntityError::StaleDefinitionRevision { expected, current });
+                }
+            }
             let definition = state.definition.succeed(definition, provenance);
             // A published definition may narrow its envelope, so the settings
             // already in force must still be legal under the new one. If they
@@ -1473,6 +1488,15 @@ pub enum AgentEntityError {
         /// Scope of the entity.
         scope: AgentScope,
     },
+    /// The definition publication expected a definition revision that is no
+    /// longer current, so publishing it would replace a revision the caller
+    /// never saw.
+    StaleDefinitionRevision {
+        /// Definition revision the caller expected to be current.
+        expected: AgentRevisionNumber,
+        /// Definition revision that is actually current.
+        current: AgentRevisionNumber,
+    },
     /// The settings update expected a revision that is no longer current.
     StaleSettingsRevision {
         /// Revision the caller expected to be current.
@@ -1515,6 +1539,7 @@ impl AgentEntityError {
             Self::NotInstantiated { .. } => "agent-not-instantiated",
             Self::AlreadyInstantiated { .. } => "agent-already-instantiated",
             Self::Terminated { .. } => AGENT_TERMINATED_CODE,
+            Self::StaleDefinitionRevision { .. } => "stale-definition-revision",
             Self::StaleSettingsRevision { .. } => "stale-settings-revision",
             Self::StaleLifecycleRevision { .. } => "stale-lifecycle-revision",
             Self::StaleAdmissionRevision { .. } => "stale-admission-revision",
@@ -1543,6 +1568,10 @@ impl Display for AgentEntityError {
                     "agent {scope} is terminated and accepts no further transition"
                 )
             }
+            Self::StaleDefinitionRevision { expected, current } => write!(
+                f,
+                "the definition publication expected definition revision {expected} but revision {current} is current"
+            ),
             Self::StaleSettingsRevision { expected, current } => write!(
                 f,
                 "the settings update expected revision {expected} but revision {current} is current"

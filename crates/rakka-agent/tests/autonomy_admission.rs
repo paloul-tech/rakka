@@ -257,6 +257,7 @@ async fn a_definition_that_widens_after_admission_stops_unattended_work() {
             .expect("operation id should be derivable"),
             definition: Box::new(definition),
             provenance: Box::new(provenance(3)),
+            expected_revision: None,
         })
         .await
         .expect("the widening definition publishes");
@@ -329,6 +330,7 @@ async fn a_definition_that_adds_a_coordination_capability_stops_unattended_work(
             .expect("operation id should be derivable"),
             definition: Box::new(definition),
             provenance: Box::new(provenance(3)),
+            expected_revision: None,
         })
         .await
         .expect("the widening definition publishes");

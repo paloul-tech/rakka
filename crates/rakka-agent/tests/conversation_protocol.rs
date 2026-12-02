@@ -1300,6 +1300,7 @@ async fn an_early_end_from_a_moderator_without_the_moderation_capability_refuses
             .expect("the operation id derives"),
             definition: Box::new(definition),
             provenance: Box::new(provenance(2)),
+            expected_revision: None,
         })
         .await
         .expect("the narrowing definition publishes");
