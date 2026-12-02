@@ -159,7 +159,7 @@ use crate::wake::{
     epoch_admission_operation_id, epoch_result_operation_id, epoch_task_id_for_wake,
     AgentEpochOutcomeClass, AgentEpochRef, AgentGoalLifecycleStatus, AgentWakeBinding,
     AgentWakeControllerState, AgentWakeError, AgentWakeOutcome, AgentWakePolicyRevision,
-    AgentWakeStatusView, ScheduleRevision,
+    AgentWakeStatusView, ScheduleRevision, AGENT_WAKE_ID_PREFIX,
 };
 use crate::wake_timers::{AgentWakeRewakeParker, AgentWakeTimerError};
 
@@ -7817,6 +7817,396 @@ fn owed_child_reports(
     Ok(owed)
 }
 
+/// One epoch's end, as the controller that admitted its wake settles it.
+struct EpochEnd<'a> {
+    /// The wake the epoch was admitted for.
+    wake: &'a AgentWakeId,
+    /// How the epoch ended, for the failure streak and the stagnation detector.
+    outcome: AgentEpochOutcomeClass,
+    /// What the epoch consumed, settled against its escrow child.
+    consumed: &'a AgentBudgetConsumption,
+    /// The epoch's result fingerprint, when it produced one.
+    digest: Option<AgentContentDigest>,
+    /// The `epoch-settled` history entry's detail.
+    detail: String,
+    /// The operation the settlement is recorded under.
+    operation_id: &'a AgentOperationId,
+}
+
+/// The root's escrow child for the epoch `wake` derives: the down-front
+/// debit [`owe_epoch_creation`] opened under the epoch's generation-one run.
+fn epoch_escrow_child(wake: &AgentWakeId) -> AgentTaskResult<AgentEscrowChildId> {
+    let task = epoch_task_id_for_wake(wake)?;
+    let run = run_id_for_assignment(&task, AgentAssignmentGeneration::new(1))?;
+    Ok(AgentEscrowChildId::for_run(&run)?)
+}
+
+/// Settles one epoch's end on the controller that admitted its wake: settles
+/// and returns the epoch's escrow, accounts the outcome, releases the wake,
+/// and owes the promoted occurrence's epoch creation. The body
+/// [`apply_epoch_result`] commits for an epoch's result, and the settle pass
+/// for a refused epoch creation (issue #246).
+///
+/// It mutates before it can still fail, so callers run it on a scratch clone
+/// and commit only a whole success.
+fn settle_epoch_end(
+    state: &mut AgentTaskState,
+    end: EpochEnd<'_>,
+    now: AgentTimestampMillis,
+) -> AgentTaskResult<(
+    Option<crate::wake::AgentWakeRelease>,
+    Vec<AgentExchangeEnvelope>,
+)> {
+    let scope = state.scope.clone();
+    let ended = state
+        .task
+        .as_ref()
+        .is_some_and(|task| task.status.is_terminal() && task.goal_mode.is_continuous());
+    let task = if ended {
+        state.task_mut()?
+    } else {
+        continuous_task_mut(state)?
+    };
+
+    // Settle and return the epoch's escrow, idempotently: a child the
+    // ledger no longer knows was settled and returned by an earlier
+    // delivery.
+    let child = epoch_escrow_child(end.wake)?;
+    match task.escrow.settle_child(&child, end.consumed) {
+        Ok(_) => {
+            task.escrow.return_child(&child)?;
+        }
+        Err(error) if error.code() == AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let outcome_class = end.outcome;
+    if ended {
+        // The settlement above is all an ended goal takes from its
+        // epoch. The place is released without a promotion; a wake that
+        // is no longer active was released by hand, as below.
+        let release = match task
+            .wake_controller
+            .as_mut()
+            .map(|controller| controller.release_ended(end.wake))
+        {
+            Some(Ok(release)) => Some(release),
+            Some(Err(AgentWakeError::NotActive { .. })) | None => None,
+            Some(Err(error)) => return Err(error.into()),
+        };
+        // The settlement takes a ledger child and an active occurrence
+        // off the record and adds nothing to it; the history entry is
+        // kept beside the record. An ended record has no growth to
+        // reserve for.
+        task.check_bounds(0)?;
+        state.updated_at = now;
+        record_wake_history_with_digest(
+            state,
+            AgentTaskHistoryKind::EpochSettled,
+            end.operation_id,
+            end.detail,
+            end.digest,
+            now,
+        );
+        // This settlement may have closed the ended task's ledger, the
+        // gate its own reports upward wait behind: a control task that
+        // is a delegated child owes its parent run a result once it has
+        // ended and holds no budget out. Owed here, in the transition
+        // that closes the ledger, as the ledger exchanges owe it. A
+        // construction failure must not refuse the settlement, which
+        // would leave the ledger open for good.
+        let owed = match owed_child_reports(state, now, 0) {
+            Ok(owed) => owed,
+            Err(error) => {
+                debug_assert!(false, "child-report construction failed: {error}");
+                Vec::new()
+            }
+        };
+        return Ok((release, owed));
+    }
+
+    // A cancelling task's result releases and admits nothing: its gate
+    // is closed before the lifecycle is read below (issue #198).
+    close_admission_on_cancellation(task);
+
+    // Account the epoch's outcome *before* the release attempt, so the
+    // raced-CompleteWakeOccurrence path — where the release answers
+    // NotActive — still counts a failure exactly as its settlement still
+    // counts. An escalation suspends here, and the release's own
+    // promotion is gated by it in the same breath.
+    let policy = task
+        .goal_mode
+        .continuous()
+        .expect("continuous_task_mut proved the mode")
+        .wake_policy
+        .policy()
+        .clone();
+    // The stagnation facts, read before the controller borrow: the
+    // detector always accounts, but an action fires only against a goal
+    // that is authorized or parked — the exhaustion executor's guards.
+    let (stagnation_policy, stagnation_allowed) = match task.goal_state.as_deref() {
+        Some(goal) => (
+            goal.spec().spec().stagnation_policy.clone(),
+            matches!(
+                goal.status(),
+                AgentGoalStatus::Active | AgentGoalStatus::Waiting
+            ),
+        ),
+        None => (AgentGoalStagnationPolicy::default(), false),
+    };
+    // The goal's ledger, read after it settled what this epoch returned:
+    // what it can pay for now decides whether a parked occurrence takes
+    // the place this result frees (issue #179).
+    let ledger_shortfall = epoch_ledger_gate(task);
+    // A goal whose epoch spec cannot run (issue #238) releases without
+    // promoting, as an ended goal does (issue #181).
+    let promotes = human_owned_epoch(task).is_none();
+    let controller = task
+        .wake_controller
+        .get_or_insert_with(AgentWakeControllerState::new);
+    let lifecycle_before = controller.lifecycle().status();
+    controller.observe_lifecycle(&policy, now);
+    controller.record_epoch_outcome(&policy, outcome_class, now);
+    // The outcome accounting itself may have flipped the lifecycle — an
+    // escalated failure streak auto-suspends — so the flip window spans
+    // both the observation and the accounting. It deliberately excludes
+    // the stagnation action below: a stagnation park is the contract
+    // door's own wait, and projecting the gate's view of it would hand
+    // the park to the wrong resume door.
+    let lifecycle_flip =
+        observed_lifecycle_history(lifecycle_before, controller.lifecycle().status());
+    // Account the epoch's progress evidence. Only a completed epoch moves
+    // the detector, so a stagnation trip and a failure flip can never
+    // fire from one settlement.
+    let tripped =
+        controller.record_epoch_progress(&stagnation_policy, outcome_class, end.digest.as_ref());
+    let stagnation = tripped.filter(|_| stagnation_allowed).map(|trigger| {
+        let epochs = match trigger {
+            AgentStagnationTrigger::RepeatedResult => {
+                controller.lifecycle().repeated_result_epochs()
+            }
+            AgentStagnationTrigger::NoProgress => controller.lifecycle().no_progress_epochs(),
+        };
+        (trigger, epochs)
+    });
+    // A gate-closing action lands *before* the release, the failure
+    // escalation's precedent: the release's promotion is gated by the
+    // lifecycle in the same breath, so a closed gate releases the active
+    // wake without promoting a coalesced occurrence nobody should admit.
+    if let Some((trigger, _)) = stagnation {
+        match stagnation_policy.action_for(trigger) {
+            AgentGoalStagnationAction::Wait | AgentGoalStagnationAction::Escalate => {
+                controller.suspend_by_policy(AgentGoalWaitReason::Stagnant { trigger }.code());
+            }
+            AgentGoalStagnationAction::Terminate => {
+                controller.retire_by_policy();
+            }
+            AgentGoalStagnationAction::Continue | AgentGoalStagnationAction::Replan => {}
+        }
+    }
+
+    // Release the wake. A wake that is no longer active was released by
+    // an explicit CompleteWakeOccurrence; the settlement above still
+    // counted.
+    let released = if promotes {
+        controller.release_within(&policy, end.wake, now, ledger_shortfall)
+    } else {
+        controller.release_ended(end.wake)
+    };
+    let release = match released {
+        Ok(release) => Some(release),
+        Err(AgentWakeError::NotActive { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    // A result that arrives after its wake was released by hand frees no
+    // place, but it returns budget. An occurrence that waited for that
+    // budget is retried here: nothing else is promised to retry it.
+    let admitted_next = match &release {
+        Some(release) => release.admitted_next.clone(),
+        None if promotes => controller.promote_admittable_within(&policy, now, ledger_shortfall),
+        None => None,
+    };
+    controller.ensure_rewakes(&policy, now);
+
+    let mut owed = Vec::new();
+    if let Some(next) = &admitted_next {
+        owed.push(owe_epoch_creation(&scope, task, next, now)?);
+    }
+    task.check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES)?;
+    state.updated_at = now;
+    let operation_id = end.operation_id;
+    if let Some(kind) = lifecycle_flip {
+        record_wake_history(state, kind, operation_id, "observed".to_string(), now);
+        project_gate_onto_goal(state, operation_id, None, now)?;
+    }
+    if let Some((trigger, epochs)) = stagnation {
+        let digest = match trigger {
+            AgentStagnationTrigger::RepeatedResult => end.digest.clone(),
+            AgentStagnationTrigger::NoProgress => None,
+        };
+        apply_goal_stagnation(state, operation_id, trigger, epochs, digest, now)?;
+    }
+    record_wake_history_with_digest(
+        state,
+        AgentTaskHistoryKind::EpochSettled,
+        operation_id,
+        end.detail,
+        end.digest,
+        now,
+    );
+    if let Some(next) = &admitted_next {
+        record_wake_history(
+            state,
+            AgentTaskHistoryKind::EpochAdmitted,
+            operation_id,
+            next.to_string(),
+            now,
+        );
+    }
+    settle_epoch_ledger_gate(state, operation_id, now)?;
+    Ok((release, owed))
+}
+
+/// The wake whose epoch `child` is the escrow of: the inverse of
+/// [`epoch_escrow_child`], through which the settle pass finds the epochs
+/// whose end the root still owes (issue #246). Any other child — a delegated
+/// run's, a later generation's — maps to no wake. The wake is re-derived and
+/// must give back `child` exactly: under today's id formats that always holds
+/// once the strip succeeds, and it keeps a later change to either format from
+/// settling an epoch through a child that is not its own.
+fn epoch_wake_for_escrow_child(child: &AgentEscrowChildId) -> Option<AgentWakeId> {
+    let suffix = format!("-gen-{}", AgentAssignmentGeneration::new(1));
+    let digest = child
+        .as_str()
+        .strip_suffix(suffix.as_str())?
+        .strip_prefix("epoch-")?;
+    if digest.is_empty() {
+        return None;
+    }
+    let wake = AgentWakeId::new(format!("{AGENT_WAKE_ID_PREFIX}{digest}")).ok()?;
+    (epoch_escrow_child(&wake).ok()? == *child).then_some(wake)
+}
+
+/// An epoch creation the root's settled log holds as refused, whose epoch
+/// end the root still owes (issue #246).
+struct RefusedEpochCreation {
+    /// The wake whose epoch the creation would have started.
+    wake: AgentWakeId,
+    /// The creation's operation id.
+    operation_id: AgentOperationId,
+    /// The target's refusal code.
+    code: String,
+}
+
+/// The refused epoch creations whose epoch end the root still owes (issue
+/// #246), found through the escrow the root reserved for them.
+///
+/// An admission opens its epoch's escrow child in the same transition that
+/// owes the creation, and only settling the epoch's end
+/// ([`settle_epoch_end`]) closes it. So the open epoch children are exactly
+/// the epochs whose end the root still owes, whether the occurrence is still
+/// active or was released by hand, and whether the refusal was settled by
+/// this pass's drive, by a pass that failed after it, or by a build before
+/// this one. One whose creation the settled log holds as refused is a
+/// candidate; a running epoch's creation settled accepted, and one whose
+/// reply has not come is not settled at all. Settling a candidate returns its
+/// child, so it is never found, or counted, twice. Read-only, so a root with
+/// nothing to settle writes nothing.
+fn refused_epoch_creations(state: &AgentTaskState) -> Vec<RefusedEpochCreation> {
+    let Some(task) = state.task.as_ref() else {
+        return Vec::new();
+    };
+    let Some(goal) = task.goal.as_ref() else {
+        return Vec::new();
+    };
+    task.escrow
+        .outstanding()
+        .filter_map(|(child, _)| {
+            let wake = epoch_wake_for_escrow_child(child)?;
+            let operation_id =
+                epoch_admission_operation_id(state.scope.tenant(), goal, &wake).ok()?;
+            let result = state
+                .journal
+                .settled_result(&operation_id, AgentExchangeKind::Creation)
+                .ok()
+                .flatten()?;
+            if result.is_accepted() {
+                return None;
+            }
+            let code = result
+                .status()
+                .rejection_code()
+                .unwrap_or("refused")
+                .to_string();
+            Some(RefusedEpochCreation {
+                wake,
+                operation_id,
+                code,
+            })
+        })
+        .collect()
+}
+
+/// Settles each refused creation's epoch as a failed epoch that consumed
+/// nothing ([`settle_epoch_end`]), and returns the refusal codes it settled
+/// and the exchanges the settlements owe.
+///
+/// Each settlement runs on its own scratch clone and is kept only whole: one
+/// that fails leaves the others standing, and fails the transition only when
+/// nothing settled. The transition stops before a settlement that would take
+/// its history past [`AGENT_TASK_MAX_HISTORY_PER_TRANSITION`]; the next pass
+/// settles the rest.
+fn settle_refused_epoch_creations_in(
+    state: &mut AgentTaskState,
+    refused: &[RefusedEpochCreation],
+    now: AgentTimestampMillis,
+) -> AgentTaskResult<(Vec<String>, Vec<AgentExchangeEnvelope>)> {
+    let history_before = state.pending_history.len();
+    let mut settled = Vec::new();
+    let mut owed = Vec::new();
+    let mut first_failure = None;
+    for refusal in refused {
+        let mut scratch = state.clone();
+        let applied = settle_epoch_end(
+            &mut scratch,
+            EpochEnd {
+                wake: &refusal.wake,
+                outcome: AgentEpochOutcomeClass::Failed,
+                consumed: &AgentBudgetConsumption::default(),
+                digest: None,
+                detail: bounded_detail(format!(
+                    "creation-refused {} {}",
+                    refusal.wake, refusal.code
+                )),
+                operation_id: &refusal.operation_id,
+            },
+            now,
+        );
+        match applied {
+            Ok((_release, envelopes)) => {
+                let recorded = scratch.pending_history.len() - history_before;
+                if !settled.is_empty() && recorded > AGENT_TASK_MAX_HISTORY_PER_TRANSITION {
+                    break;
+                }
+                *state = scratch;
+                settled.push(refusal.code.clone());
+                owed.extend(envelopes);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "a refused epoch creation could not be settled; the next settle pass retries it"
+                );
+                first_failure.get_or_insert(error);
+            }
+        }
+    }
+    match first_failure {
+        Some(error) if settled.is_empty() => Err(error),
+        _ => Ok((settled, owed)),
+    }
+}
+
 /// Applies one epoch's result to the controller that admitted its wake:
 /// settles and returns the epoch's escrow, releases the wake, and owes the
 /// promoted occurrence's epoch creation — all in this one accepted
@@ -7872,7 +8262,13 @@ fn apply_epoch_result(
         ));
     }
 
-    let scope = state.scope.clone();
+    let outcome = match result.status {
+        AgentTaskStatus::Completed => AgentEpochOutcomeClass::Completed,
+        AgentTaskStatus::Failed => AgentEpochOutcomeClass::Failed,
+        // Cancellation — and, defensively, anything that is not a
+        // terminal outcome — neither resets nor grows the streak.
+        _ => AgentEpochOutcomeClass::Cancelled,
+    };
     // The sequence below mutates before it can still fail: the settlement and
     // the release land ahead of the owed creation and the bounds check, either
     // of which may yet refuse. It therefore runs on a scratch clone, committed
@@ -7880,231 +8276,18 @@ fn apply_epoch_result(
     // half-applied release that promoted an occurrence whose epoch nobody
     // owes.
     let mut scratch = state.clone();
-    let applied = (|state: &mut AgentTaskState| -> AgentTaskResult<(
-        Option<crate::wake::AgentWakeRelease>,
-        Vec<AgentExchangeEnvelope>,
-    )> {
-        let ended = state
-            .task
-            .as_ref()
-            .is_some_and(|task| task.status.is_terminal() && task.goal_mode.is_continuous());
-        let task = if ended {
-            state.task_mut()?
-        } else {
-            continuous_task_mut(state)?
-        };
-
-        // Settle and return the epoch's escrow, idempotently: a child the
-        // ledger no longer knows was settled and returned by an earlier
-        // delivery.
-        let generation = AgentAssignmentGeneration::new(1);
-        let run = run_id_for_assignment(&result.task, generation)?;
-        let child = AgentEscrowChildId::for_run(&run)?;
-        match task.escrow.settle_child(&child, &result.consumed) {
-            Ok(_) => {
-                task.escrow.return_child(&child)?;
-            }
-            Err(error) if error.code() == AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN => {}
-            Err(error) => return Err(error.into()),
-        }
-
-        let outcome_class = match result.status {
-            AgentTaskStatus::Completed => AgentEpochOutcomeClass::Completed,
-            AgentTaskStatus::Failed => AgentEpochOutcomeClass::Failed,
-            // Cancellation — and, defensively, anything that is not a
-            // terminal outcome — neither resets nor grows the streak.
-            _ => AgentEpochOutcomeClass::Cancelled,
-        };
-        if ended {
-            // The settlement above is all an ended goal takes from its
-            // epoch. The place is released without a promotion; a wake that
-            // is no longer active was released by hand, as below.
-            let release = match task
-                .wake_controller
-                .as_mut()
-                .map(|controller| controller.release_ended(&result.wake))
-            {
-                Some(Ok(release)) => Some(release),
-                Some(Err(AgentWakeError::NotActive { .. })) | None => None,
-                Some(Err(error)) => return Err(error.into()),
-            };
-            // The settlement takes a ledger child and an active occurrence
-            // off the record and adds nothing to it; the history entry is
-            // kept beside the record. An ended record has no growth to
-            // reserve for.
-            task.check_bounds(0)?;
-            state.updated_at = now;
-            record_wake_history_with_digest(
-                state,
-                AgentTaskHistoryKind::EpochSettled,
-                envelope.operation_id(),
-                format!("{} {}", outcome_class.as_label(), result.wake),
-                result.result_digest.clone(),
-                now,
-            );
-            // This settlement may have closed the ended task's ledger, the
-            // gate its own reports upward wait behind: a control task that
-            // is a delegated child owes its parent run a result once it has
-            // ended and holds no budget out. Owed here, in the transition
-            // that closes the ledger, as the ledger exchanges owe it. A
-            // construction failure must not refuse the settlement, which
-            // would leave the ledger open for good.
-            let owed = match owed_child_reports(state, now, 0) {
-                Ok(owed) => owed,
-                Err(error) => {
-                    debug_assert!(false, "child-report construction failed: {error}");
-                    Vec::new()
-                }
-            };
-            return Ok((release, owed));
-        }
-
-        // A cancelling task's result releases and admits nothing: its gate
-        // is closed before the lifecycle is read below (issue #198).
-        close_admission_on_cancellation(task);
-
-        // Account the epoch's outcome *before* the release attempt, so the
-        // raced-CompleteWakeOccurrence path — where the release answers
-        // NotActive — still counts a failure exactly as its settlement still
-        // counts. An escalation suspends here, and the release's own
-        // promotion is gated by it in the same breath.
-        let policy = task
-            .goal_mode
-            .continuous()
-            .expect("continuous_task_mut proved the mode")
-            .wake_policy
-            .policy()
-            .clone();
-        // The stagnation facts, read before the controller borrow: the
-        // detector always accounts, but an action fires only against a goal
-        // that is authorized or parked — the exhaustion executor's guards.
-        let (stagnation_policy, stagnation_allowed) = match task.goal_state.as_deref() {
-            Some(goal) => (
-                goal.spec().spec().stagnation_policy.clone(),
-                matches!(
-                    goal.status(),
-                    AgentGoalStatus::Active | AgentGoalStatus::Waiting
-                ),
-            ),
-            None => (AgentGoalStagnationPolicy::default(), false),
-        };
-        // The goal's ledger, read after it settled what this epoch returned:
-        // what it can pay for now decides whether a parked occurrence takes
-        // the place this result frees (issue #179).
-        let ledger_shortfall = epoch_ledger_gate(task);
-        // A goal whose epoch spec cannot run (issue #238) releases without
-        // promoting, as an ended goal does (issue #181).
-        let promotes = human_owned_epoch(task).is_none();
-        let controller = task
-            .wake_controller
-            .get_or_insert_with(AgentWakeControllerState::new);
-        let lifecycle_before = controller.lifecycle().status();
-        controller.observe_lifecycle(&policy, now);
-        controller.record_epoch_outcome(&policy, outcome_class, now);
-        // The outcome accounting itself may have flipped the lifecycle — an
-        // escalated failure streak auto-suspends — so the flip window spans
-        // both the observation and the accounting. It deliberately excludes
-        // the stagnation action below: a stagnation park is the contract
-        // door's own wait, and projecting the gate's view of it would hand
-        // the park to the wrong resume door.
-        let lifecycle_flip =
-            observed_lifecycle_history(lifecycle_before, controller.lifecycle().status());
-        // Account the epoch's progress evidence. Only a completed epoch moves
-        // the detector, so a stagnation trip and a failure flip can never
-        // fire from one settlement.
-        let tripped = controller.record_epoch_progress(
-            &stagnation_policy,
-            outcome_class,
-            result.result_digest.as_ref(),
-        );
-        let stagnation = tripped.filter(|_| stagnation_allowed).map(|trigger| {
-            let epochs = match trigger {
-                AgentStagnationTrigger::RepeatedResult => {
-                    controller.lifecycle().repeated_result_epochs()
-                }
-                AgentStagnationTrigger::NoProgress => controller.lifecycle().no_progress_epochs(),
-            };
-            (trigger, epochs)
-        });
-        // A gate-closing action lands *before* the release, the failure
-        // escalation's precedent: the release's promotion is gated by the
-        // lifecycle in the same breath, so a closed gate releases the active
-        // wake without promoting a coalesced occurrence nobody should admit.
-        if let Some((trigger, _)) = stagnation {
-            match stagnation_policy.action_for(trigger) {
-                AgentGoalStagnationAction::Wait | AgentGoalStagnationAction::Escalate => {
-                    controller.suspend_by_policy(AgentGoalWaitReason::Stagnant { trigger }.code());
-                }
-                AgentGoalStagnationAction::Terminate => {
-                    controller.retire_by_policy();
-                }
-                AgentGoalStagnationAction::Continue | AgentGoalStagnationAction::Replan => {}
-            }
-        }
-
-        // Release the wake. A wake that is no longer active was released by
-        // an explicit CompleteWakeOccurrence; the settlement above still
-        // counted.
-        let released = if promotes {
-            controller.release_within(&policy, &result.wake, now, ledger_shortfall)
-        } else {
-            controller.release_ended(&result.wake)
-        };
-        let release = match released {
-            Ok(release) => Some(release),
-            Err(AgentWakeError::NotActive { .. }) => None,
-            Err(error) => return Err(error.into()),
-        };
-        // A result that arrives after its wake was released by hand frees no
-        // place, but it returns budget. An occurrence that waited for that
-        // budget is retried here: nothing else is promised to retry it.
-        let admitted_next = match &release {
-            Some(release) => release.admitted_next.clone(),
-            None if promotes => {
-                controller.promote_admittable_within(&policy, now, ledger_shortfall)
-            }
-            None => None,
-        };
-        controller.ensure_rewakes(&policy, now);
-
-        let mut owed = Vec::new();
-        if let Some(next) = &admitted_next {
-            owed.push(owe_epoch_creation(&scope, task, next, now)?);
-        }
-        task.check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES)?;
-        state.updated_at = now;
-        let operation_id = envelope.operation_id();
-        if let Some(kind) = lifecycle_flip {
-            record_wake_history(state, kind, operation_id, "observed".to_string(), now);
-            project_gate_onto_goal(state, operation_id, None, now)?;
-        }
-        if let Some((trigger, epochs)) = stagnation {
-            let digest = match trigger {
-                AgentStagnationTrigger::RepeatedResult => result.result_digest.clone(),
-                AgentStagnationTrigger::NoProgress => None,
-            };
-            apply_goal_stagnation(state, operation_id, trigger, epochs, digest, now)?;
-        }
-        record_wake_history_with_digest(
-            state,
-            AgentTaskHistoryKind::EpochSettled,
-            operation_id,
-            format!("{} {}", outcome_class.as_label(), result.wake),
-            result.result_digest.clone(),
-            now,
-        );
-        if let Some(next) = &admitted_next {
-            record_wake_history(
-                state,
-                AgentTaskHistoryKind::EpochAdmitted,
-                operation_id,
-                next.to_string(),
-                now,
-            );
-        }
-        settle_epoch_ledger_gate(state, operation_id, now)?;
-        Ok((release, owed))
-    })(&mut scratch);
+    let applied = settle_epoch_end(
+        &mut scratch,
+        EpochEnd {
+            wake: &result.wake,
+            outcome,
+            consumed: &result.consumed,
+            digest: result.result_digest.clone(),
+            detail: format!("{} {}", outcome.as_label(), result.wake),
+            operation_id: envelope.operation_id(),
+        },
+        now,
+    );
 
     match applied {
         Ok((release, owed)) => {
@@ -12198,6 +12381,32 @@ fn apply_creation_exchange(
             Err(error) => return refuse(state, error.code(), error.to_string()),
         };
 
+    // Create-or-adopt by derived identity (issue #246). An epoch's creation
+    // re-driven after this scope's exchange journal has forgotten the first
+    // delivery reaches `create_task`, which refuses any replay that has aged
+    // out of the deduplication window. When the task already here is this
+    // root's epoch for this wake, the creation already happened: answering
+    // `accepted` keeps the root from settling a refusal — releasing the slot
+    // and returning the budget — while its epoch runs. A task that differs in
+    // any of the three is someone else's, and is refused as before.
+    if let Some(existing) = state.task.as_ref() {
+        if creation.wake.is_some()
+            && existing.parent == creation.parent
+            && existing.goal == creation.goal
+            && existing.wake == creation.wake
+        {
+            return AgentExchangeResult::accepted(
+                AgentExchangePayload::encode(
+                    AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE,
+                    &state.outcome(),
+                )
+                .unwrap_or_else(|_| {
+                    AgentExchangePayload::empty(AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE)
+                }),
+            );
+        }
+    }
+
     match create_task(state, envelope.operation_id(), creation, now) {
         Ok(outcome) => AgentExchangeResult::accepted(
             AgentExchangePayload::encode(AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE, &outcome)
@@ -14379,7 +14588,7 @@ where
         self.settle_dependent_notifications(now).await?;
         let assigned = self.decide_assignment(now).await?;
         let flushed = self.flush_history(now).await?;
-        let rewakes_parked = self.park_owed_rewakes(now).await?;
+        let mut rewakes_parked = self.park_owed_rewakes(now).await?;
         let resolved_before = self.dependency_outcome_totals();
         // Settling a reply commits too (issue #225: #223's review found this
         // one missed). A drive that fails part-way leaves the cache at its
@@ -14391,6 +14600,9 @@ where
         let report = report?;
         self.record_dependency_outcomes(resolved_before);
         record_unsettleable_exchanges(self.metrics.as_ref(), &report.unsettleable);
+        // After the drive, which settles the replies (issue #246).
+        let (_refused, parked) = self.settle_refused_epoch_creations(now).await?;
+        rewakes_parked += parked;
         Ok(AgentTaskProgress {
             assigned,
             history_flushed: flushed,
@@ -14400,6 +14612,65 @@ where
             outstanding: self.host.outstanding()?.len(),
             rewakes_parked,
         })
+    }
+
+    /// Settles the epoch creations this root's targets refused (issue #246):
+    /// each as a failed epoch that consumed nothing, which releases its
+    /// occurrence, returns its escrow, records `creation-refused <wake>
+    /// <code>` and counts toward the failure streak.
+    ///
+    /// It runs after the reply drive, the only path that settles a reply, and
+    /// finds its work through the escrow children of the epochs whose end the
+    /// root still owes ([`refused_epoch_creations`]): a refusal this pass's
+    /// drive settled, one a pass that failed after its drive settled, one an
+    /// older build settled, and one whose occurrence was released by hand. A
+    /// root with nothing to settle writes nothing. Returns how many refusals
+    /// it settled and how many re-wakes it then parked.
+    async fn settle_refused_epoch_creations(
+        &mut self,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<(usize, usize)> {
+        let refused = refused_epoch_creations(self.state()?);
+        if refused.is_empty() {
+            return Ok((0, 0));
+        }
+        let lifecycle_before = self.goal_lifecycle_status();
+        let goal_before = self.goal_contract_status();
+        let mut codes = Vec::new();
+        self.initiate_observing_wait(now, |state| {
+            let (settled, owed) = settle_refused_epoch_creations_in(state, &refused, now)?;
+            codes = settled;
+            Ok(owed)
+        })
+        .await?;
+        // A settlement can escalate the goal into suspension, or observe its
+        // expiry, and the gate's projection can move the goal contract: each
+        // is counted from the transition that commits it, as on an epoch's
+        // result.
+        self.record_lifecycle_transition(lifecycle_before);
+        self.record_goal_status_transition(goal_before);
+        for code in &codes {
+            record_agent_domain_counter(
+                self.metrics.as_ref(),
+                METRIC_AGENT_EPOCHS,
+                1,
+                &[("outcome", "refused")],
+            )
+            .ok();
+            tracing::warn!(
+                code = code.as_str(),
+                "an epoch creation was refused by its target; the epoch is settled as failed"
+            );
+        }
+        // A failed epoch owes a backoff re-wake, recorded unparked by the
+        // settlement just committed; the pass parked its re-wakes before the
+        // drive, so it parks this one now.
+        let parked = if codes.is_empty() {
+            0
+        } else {
+            self.park_owed_rewakes(now).await?
+        };
+        Ok((codes.len(), parked))
     }
 
     /// Parks the controller-originated re-wakes the controller owes, when a
@@ -16379,6 +16650,27 @@ impl From<AgentTaskError> for AgentChoreographyError {
             other => Self::PayloadEncoding {
                 message: other.to_string(),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod refused_epoch_creation_tests {
+    use super::*;
+
+    #[test]
+    fn an_epoch_child_maps_back_to_its_wake() {
+        let wake = AgentWakeId::new("wake-0f3a9c27b1d4").expect("a valid wake id");
+        let child = epoch_escrow_child(&wake).expect("the child derives");
+        assert_eq!(child.as_str(), "epoch-0f3a9c27b1d4-gen-1");
+        assert_eq!(epoch_wake_for_escrow_child(&child), Some(wake));
+    }
+
+    #[test]
+    fn a_non_epoch_child_maps_to_no_wake() {
+        for id in ["task-1-gen-1", "epoch-x-gen-2", "epoch--gen-1"] {
+            let child = AgentEscrowChildId::new(id).expect("a valid child id");
+            assert_eq!(epoch_wake_for_escrow_child(&child), None, "{id}");
         }
     }
 }
