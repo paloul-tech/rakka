@@ -438,3 +438,142 @@ CHANGELOG states the measured figures for the three new spans.
   first writer alongside `rakka.agent.task.id`.
 - **The command's context is sanitized where it is read (5.5),** closing for
   `AdmitWake` what #223 deferred as a minor.
+
+## 10. As built
+
+Branch `wake-wait-segments` off main `68b435ba`, executed natively from
+`docs/superpowers/plans/2026-12-01-wake-wait-segments.md`.
+
+### 10.1 What was built
+
+- **Vocabulary and mapping** (`observability.rs`, `otel.rs`, the Collector
+  YAML): `AGENT_WAIT_KIND_WAKE`, `AGENT_WAIT_RESOLUTION_ADMITTED` /
+  `_ENDED`, and the three attribute keys
+  (`rakka.agent.wait.resolution`, `rakka.agent.wake.trigger`,
+  `rakka.agent.wake.disposition`) in `AGENT_SPAN_ATTRIBUTE_KEYS` and both
+  allowlists. `AgentGenAiOperation::WakeWait` and `::WakeWaitResolve` map the
+  `wake` kind; the `children` kind is unchanged.
+- **The task entity's sink and `wake-admit`** (`task.rs`, `testkit.rs`):
+  `with_segments` on the store, the actor and the sharding settings;
+  `install_segments` on the test kit's task transport and wake delivery;
+  `AdmitWake`'s `telemetry` field, `with_telemetry`, and
+  `trigger_telemetry`, which sanitizes at read. `close_wake_admit` runs after
+  the command's metrics and before the settle pass.
+- **The wait's park and resolution** (`task.rs`): `wake_wait_marker`,
+  `wake_wait_span_identity`, a `WakeWaitReading` (marker and admission count)
+  taken before a commit and read again after it, and `close_wake_wait`, which
+  closes the resolution, then the park. The resolution is `admitted` when the
+  admission count moved past the waited count, `ended` otherwise.
+- **`rakka-a2a`:** `task_store` passes the service's sink.
+
+### 10.2 The commit points
+
+Re-searched (`.initiate(`, `self.transition(`, `host.accept`,
+`drive_pending_exchanges`); none is skipped.
+
+| Commit point | How it is compared |
+| --- | --- |
+| A command's transition (all 17 `.transition(` calls, every one inside `apply_once`) | once around `apply_once`'s match, on an `Applied` reply, with the command's trigger; `transition` keeps the raw host call, so nothing closes twice |
+| `accept` (an epoch's result) | around `self.host.accept`, on success |
+| The 12 settle-pass `initiate`s: `settle_handoff_resolution`, `settle_team_claim_resolution`, `settle_team_terminal_notice`, `settle_dependency_registrations`, `settle_dependent_notifications`, `observe_goal_deadline`, `observe_unclaimed_expiry`, `request_agent_terminated_cancellation`, `settle_requested_cancellation`, `park_owed_rewakes`, `decide_assignment`, `flush_history` | one wrapper, `initiate_observing_wait`; some cannot change the marker (a history flush, a parked re-wake), and wrapping them costs one reading each |
+| `drive_pending_exchanges` in the settle pass | around the drive, whether or not it errored |
+
+The wrapper and the drive compare even after an error. A failed write leaves
+the host's cached record as it was, so the reading after it equals the one
+before. A lost compare-and-set drops the record instead, and a dropped record
+reads as nothing to compare. A drive that fails part-way still reports the
+settlements it committed.
+
+### 10.3 The plan's review focus
+
+1. **Parallel policy with two epochs:** the root parks only when neither
+   runs, under count 2 (`a_parallel_root_parks_only_when_no_epoch_runs`; the
+   fixture needs `unbounded_task_definition()`, or its loop budget defers the
+   second epoch on `LoopIterations`).
+2. **An epoch creation refused by its target:** the target refuses with
+   `task-already-created` when a task already lives at the epoch's derived
+   scope. The root's participant settles nothing on a `Creation` reply, so the
+   root holds the slot: no park follows, and the admission's resolution
+   stands (`an_epoch_creation_refused_by_its_target_leaves_the_root_holding_its_slot`).
+   The held slot is pre-existing behaviour and not this issue's; it is raised
+   with the owner.
+3. **Two roots in one request:** the scope key separates them
+   (`two_roots_under_one_context_derive_different_identities`).
+4. **A suspended idle root resumed with nothing parked:** the wait stays open,
+   and the next admission links the count-0 park
+   (`resuming_with_nothing_parked_keeps_the_wait_open`).
+5. **A crash after the commit, then a re-drive:** a settle pass that fails
+   after the resolving commit leaves `wake-admit` and `wait-resolve` closed
+   once, and the re-drive's `Duplicate` closes neither
+   (`a_resolution_whose_settle_pass_fails_closes_once`). A store that commits
+   the resolving write and then reports an error leaves the cache at the old
+   record, so that call closes nothing and the re-drive answers `Duplicate`:
+   the segments of that one commit are lost. Telemetry never fails a
+   transition.
+
+### 10.4 Measured
+
+Every segment the `rakka-agent` and `rakka-a2a` tests close was tallied by
+binary, test, class and wait kind, through a temporary hook in
+`InMemoryAgentSegmentSink::record`, on main (a worktree at `68b435ba`) and
+on the branch (`--tests --no-fail-fast`, both exit 0):
+
+- main closes 2,200 segments, the branch 2,285;
+- no (binary, test, class, kind) count that main has changed;
+- the new tests close 31 `wait` (kind `wake`) in 28 tests, 26 `wait-resolve`
+  in 25, and 27 `wake-admit` in 20, plus one `a2a-ingress`, the new A2A
+  test's own cancel. No earlier test wires a sink on a continuous root's
+  task entity, so none closes a new span.
+
+### 10.5 Falsification
+
+Each guard was broken, its proofs run (`--lib`, `wake_wait_segments`,
+`wake_admit_segment`; the A2A break ran `agents_surface`), and the source
+restored (`git status` clean).
+
+| Break | Failing proofs |
+| --- | --- |
+| the resolution's identity from `admitted + 1` | 9, e.g. `a_scanned_admission_resolves_the_wait_and_links_the_park`, `a_park_survives_passivation` |
+| the scope key dropped from the material | 11, including the unit test `two_roots_under_one_context_derive_different_identities` |
+| no comparison around `accept` | 3: the release, the controller retry, the parallel root |
+| no comparison around a command | 21 |
+| no comparison in the settle-pass wrapper | 2: the goal deadline, the terminated agent's idle root |
+| `observe_goal_deadline` through the raw host | 1: `a_goal_deadline_observed_on_a_settle_pass_resolves_it_ended` |
+| `request_agent_terminated_cancellation` through the raw host | 1: `a_terminated_agents_idle_root_resolves_it_ended_on_its_settle_pass` |
+| no comparison around the reply drive | 1: `a_dependency_outcome_settled_from_a_reply_resolves_it_ended` |
+| the resolution without the "waiting before" check | 18 |
+| `wait` closed when the marker is unchanged | 15, e.g. `suspending_an_idle_root_closes_nothing` |
+| the marker ignores a human-owned epoch | 1: `a_root_whose_epoch_is_human_owned_waits_for_nothing` |
+| the marker ignores a missing epoch spec | 3, including `a_root_with_no_epoch_spec_parks_nothing` |
+| `wake-admit` closed on an entity `Duplicate` (in the replay's early return) | 2: `a_replayed_admission_closes_nothing`, `a_resolution_whose_settle_pass_fails_closes_once` |
+| `deny_unknown_fields` on the command enum | 1: `admit_wake_without_a_trace_context_decodes_to_an_empty_one` |
+| the A2A `task_store` without the sink | 1: `cancelling_an_idle_continuous_root_closes_its_wake_wait_resolve` |
+
+Three breaks first survived, each for a reason now fixed:
+
+- **The settle-pass wrapper, and the drive.** No test ended a wait through a
+  settle-pass commit or a reply's settlement. Three tests were added:
+  - a goal deadline observed on the settle pass;
+  - a terminated agent's idle root (#236);
+  - a dependency outcome carried on a registration receipt.
+- **`wake-admit` on a `Duplicate`.** The first break widened the close's
+  pattern, which an entity `Duplicate` never reaches: `apply_once` answers a
+  replay before any close. The break was moved into that early return.
+- **`deny_unknown_fields`.** The first attempt put the attribute before the
+  derive, a compile error. It now sits on the enum's `serde` attribute.
+
+### 10.6 Calls made while building
+
+- The resolution's label follows the admission count, not "an active epoch
+  after": `admit_binding` is the only writer of `active` and always moves the
+  count, so the two agree whenever the root was waiting, and the count also
+  labels a commit that moves the marker from one count to another.
+- The command path is compared around `apply_once`'s match, not inside
+  `transition`, where the trigger is not in scope.
+- The settle-pass wrapper and the drive compare after an error too (10.2).
+- `trigger_telemetry` returns an owned, sanitized context. The test kit's
+  transports take `install_segments(&self, ..)` over a shared slot, because
+  the fixture installs its sink after the router has cloned them.
+- Test names split where one brief name covered several cases, and the A2A
+  test lives in `agents_surface.rs`, whose fixture already gives the service
+  a sink.

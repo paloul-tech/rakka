@@ -233,8 +233,8 @@ a resume link back to the operation that parked.
 | `checkpoint-open` | Checkpoint open |
 | `checkpoint-resolve` | Checkpoint resolution — the transition an incoming human or service decision commits (17.11's resolution span) |
 | `run-resume`, `run-recover` | Run resume/recovery |
-| `wait` | A run parked on its children: the commit after which it waits on its fan-in group (17.4's park; no 17.6 row) |
-| `wait-resolve` | The transition that ends that wait: a child's result, a workflow result, the deadline, or the run's end (17.4's resume; no 17.6 row) |
+| `wait` | A run parked on its children: the commit after which it waits on its fan-in group; or a continuous goal's root task waiting between epochs: the commit after which it holds no epoch and could admit one (17.4's park; no 17.6 row) |
+| `wait-resolve` | The transition that ends that wait: for a child wait, a child's result, a workflow result, the deadline, or the run's end; for a wake wait, an epoch's admission or the root's end (17.4's resume; no 17.6 row) |
 
 A `run-resume` segment is closed by a command applied to a run that finds it
 on a wait of its phase, and whose pass leaves it ended or with nothing
@@ -260,9 +260,49 @@ resolution, `parked-wait` and `resume-request`; a request the checkpoint
 resolution already linked is not linked twice.
 
 `wait` and `wait-resolve` have no 17.6 row either way: they are 17.4's park
-and resume of a child wait (issue #70), mapped to `rakka.agent.run.wait` and
-`rakka.agent.run.wait.resolve`, both `INTERNAL`. Model, tool, handoff,
-checkpoint and wake waits close neither.
+and resume, and `rakka.agent.wait.kind` says whose. A run's wait on its
+children (kind `children`, issue #70) maps to `rakka.agent.run.wait` and
+`rakka.agent.run.wait.resolve`. A continuous root's wait on its next wake
+(kind `wake`, issue #225) maps to `rakka.agent.wake.wait` and
+`rakka.agent.wake.wait.resolve`. All four are `INTERNAL`. Model, tool, handoff
+and checkpoint waits close neither.
+
+**The wake wait.** A continuous goal's root task is waiting while it holds no
+epoch and could still admit one: it has an agent-owned epoch spec, it is not
+terminal and carries no cancellation marker, its wake gate is neither retired
+nor expired, and its controller lists no active occurrence. A suspended gate
+and a `Proposed` or paused goal count as waiting, since the root could admit
+later; under a parallel overlap policy a free slot beside a running epoch is
+not a wait. Every committed transition of the task compares that state before
+and after:
+
+- the commit after which the root is waiting and was not closes `wait`,
+  zero-width at the commit: the root's creation, an epoch's release that
+  promotes nothing, a hand release;
+- the commit after which it is no longer waiting closes `wait-resolve`, timed
+  by the call that committed it, with `rakka.agent.wait.resolution`:
+  `admitted` when an epoch was admitted (a delivery, a promotion, a controller
+  retry, a resume or an activation), `ended` when the root can no longer admit
+  one (a retirement, an expiry, a cancellation, a terminal task).
+
+A suspension, a renewal, a delivery coalesced or deferred behind a running
+epoch, a release that promotes a parked occurrence in the same transition, a
+duplicate, a replay and a refusal close neither. Every committed wake delivery
+also closes one `wake-admit` with `rakka.agent.wake.trigger` (the trigger
+class) and `rakka.agent.wake.disposition`, the disposition
+`rakka.agent.wake.dispositions` counts, including a committed `duplicate`; it
+admits nothing and so closes no `wait` or `wait-resolve`. All three are
+children of the root's own context, the one its creation recorded, and carry
+`rakka.agent.task.id` and `rakka.agent.goal.id`.
+
+So every span of a goal is in the root's creation trace, where its epochs
+already are: a goal that runs for months has one long trace of bounded spans.
+The task entity takes a sink through `AgentTaskEntityStore::with_segments`,
+`AgentTaskEntity::with_segments` and
+`AgentTaskEntityShardingSettings::with_segments`, and `rakka-a2a`'s agent
+service passes its own to the task stores it builds. A task entity with no
+sink closes none of the three, which is degraded telemetry and never an
+error.
 
 Two rows of 17.6 are absent because the operations do not exist: `embeddings
 {model}` and `plan {agent.name}`. 17.6 asks for the planning span "only when
@@ -277,15 +317,17 @@ milestones; the emission is not, and this is the list rather than a silence.
 | --- | --- |
 | The run entity | `decide`, `invoke-agent`, `effect-schedule`, `checkpoint-open`, `checkpoint-resolve`, `wait`, `wait-resolve`, `run-resume`, `run-recover` |
 | The dispatcher | `tool-authorize`, `effect-dispatch`, `model-inference`, `execute-tool` |
+| The task entity | `wake-admit`, and the wake wait's `wait` and `wait-resolve` |
 | The A2A service | `a2a-ingress` |
 
-The remaining classes — `wake-admit`, `autonomy-admit`, `budget-reserve`,
+The remaining classes — `autonomy-admit`, `budget-reserve`,
 `budget-settle`, `validate-task-result`, `handoff`, `team-operation`,
 `moderation-turn`, `workflow-invoke`, `goal-evaluate`, `delegate-to-peer`,
 `memory-operation`, and `retrieval` — map to spans today but are closed by
 nobody. Wiring them means threading the sink
-through the task, team, and conversation entities, which is the same shape as
-the run entity's and is owed rather than blocked. `delegate-to-peer`,
+through the team and conversation entities, as the run and task entities
+already take it, and closing it at the task entity's other transitions; that
+is owed rather than blocked. `delegate-to-peer`,
 `workflow-invoke`, and `goal-evaluate` are additionally *covered in interval*
 by `effect-dispatch`, whose `effect_kind` label distinguishes an A2A send from
 a workflow start from a goal evaluation — what they lack is the convention's
@@ -322,7 +364,7 @@ that id verbatim. An identity is derived, never drawn
 (`agent_durable_span_identity`): a hash of the trace context a durable record
 already holds and the record's own identity, so two components holding the
 same record derive the same id without a message between them, and one can
-link to a span the other closes — before it closes. Four records carry one:
+link to a span the other closes — before it closes. Five records carry one:
 
 | Segment | Identity derived from | Stored on |
 | --- | --- | --- |
@@ -330,6 +372,7 @@ link to a span the other closes — before it closes. Four records carry one:
 | `checkpoint-open` | the gated effect's context and the checkpoint id | `AgentCheckpoint::telemetry`, at open |
 | `checkpoint-resolve` | the gated effect's context and the checkpoint id | nothing — named forward by the park, re-derived at resolution |
 | `wait` (a child wait's park) | the run's context, the run, and the fan-in group's turn and timestamp (`AgentFanInCell::parked_span_identity`) | nothing — re-derived by the transition that resolves the group |
+| `wait` (a wake wait's park) | the root task's context, its scope (tenant and task), and its wake controller's admission count | nothing — re-derived by the transition that ends the wait; the count moves only on the admission that ends it |
 
 Every span link carries one attribute, `rakka.agent.link.kind`, and its
 values are a bounded vocabulary held as data in `AGENT_TELEMETRY_LINK_KINDS`,
@@ -340,8 +383,8 @@ checked against the writers in both directions by
 | --- | --- | --- |
 | `superseded-generation` | a regenerated effect's context | the generation it replaced |
 | `parked-checkpoint` | `checkpoint-resolve`, and the `run-resume` the same command discharged | the `checkpoint-open` span that parked |
-| `parked-wait` | `wait-resolve`, and the `run-resume` the same command closed | the `wait` span that parked the run on its children |
-| `resume-request` | `checkpoint-resolve`, `wait-resolve`, and the `run-resume` the same command closed | the span that caused the resume: the incoming request's, from the resolving command's `telemetry`; for a child wait, the child's result envelope, or the `telemetry` of `RecordWorkflowResult` or `FireFanInDeadline` when the relay or the scheduler sets one |
+| `parked-wait` | `wait-resolve`, and the `run-resume` the same command closed | the `wait` span that parked the run on its children, or the root on its next wake |
+| `resume-request` | `checkpoint-resolve`, `wait-resolve`, `wake-admit`, and the `run-resume` the same command closed | the span that caused the resume: the incoming request's, from the resolving command's `telemetry`; for a child wait, the child's result envelope, or the `telemetry` of `RecordWorkflowResult` or `FireFanInDeadline` when the relay or the scheduler sets one; for a wake, the `telemetry` an `AdmitWake` carries when the deliverer sets one (`AgentTaskEntityCommand::with_telemetry`) |
 | `ambiguous-attempt` | the dispatcher's indeterminate `effect-dispatch` close, and the run's reconciliation `checkpoint-open` | the attempt whose outcome could not be established |
 | `reconciliation-decision` | the same two segments | the `checkpoint-resolve` span of the decision the run now waits for — linked forward |
 
@@ -349,7 +392,9 @@ checked against the writers in both directions by
 the identity the park derived, and no span was exported under it when the
 park was committed by a build from before issue #70, while no segment sink was
 wired, or under a run context that a later `Assignment` rewrote on a build
-from before issue #224's fix. A tail sampler that drops the park span has the
+from before issue #224's fix. A wake wait's link does the same for a park
+committed by a build from before issue #225 (a goal idle at the upgrade) or
+while the task entity had no sink. A tail sampler that drops the park span has the
 same effect, routinely. A link to an absent span is valid OpenTelemetry; read
 it as a park the backend does not hold, not as an error. Storing the identity
 would remove only the rewrite, which a build with that fix no longer makes, so

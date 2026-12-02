@@ -792,3 +792,120 @@ async fn a_park_survives_passivation() {
         "the second activation links what the first exported"
     );
 }
+
+/// A settle-pass commit can end the wait too: the goal's deadline, observed
+/// on the root's settle pass, retires its gate.
+#[tokio::test]
+async fn a_goal_deadline_observed_on_a_settle_pass_resolves_it_ended() {
+    let sink = sink();
+    let fx = fixture(&sink);
+    fx.instantiate_agent().await;
+    let mut spec = goal_spec();
+    spec.deadline = Some(AgentTimestampMillis::new(50_000));
+    fx.apply_task_command(with_creation_telemetry(
+        continuous_goal_control_creation_command(
+            continuous_goal_mode(wake_policy()),
+            goal_spec_draft(spec, true),
+        ),
+        context(ROOT_PARENT),
+    ))
+    .await
+    .expect("the root is created");
+    assert_eq!(parks(&sink).len(), 1);
+
+    fx.clock.store(60_000, Ordering::SeqCst);
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+
+    let resolutions = resolutions(&sink);
+    assert_eq!(
+        resolutions.len(),
+        1,
+        "the settle pass observed the deadline"
+    );
+    assert_eq!(resolution(&resolutions[0]), Some("ended"));
+    assert_eq!(
+        link(&resolutions[0], LINK_KIND_PARKED_WAIT),
+        Some(park_span(0).as_str())
+    );
+}
+
+/// An idle root whose epoch agent is terminated is cancelled on its settle
+/// pass (issue #236), which ends its wait.
+#[tokio::test]
+async fn a_terminated_agents_idle_root_resolves_it_ended_on_its_settle_pass() {
+    let sink = sink();
+    let fx = traced_root(&sink).await;
+    fx.terminate_agent().await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles");
+
+    let resolutions = resolutions(&sink);
+    assert_eq!(resolutions.len(), 1, "the idle-root step ended the wait");
+    assert_eq!(resolution(&resolutions[0]), Some("ended"));
+}
+
+/// A reply's settlement can end the wait too: the root registers a
+/// dependency on an upstream that already ended, the receipt carries that
+/// outcome, and settling it cancels the root inside the settle pass's reply
+/// drive.
+#[tokio::test]
+async fn a_dependency_outcome_settled_from_a_reply_resolves_it_ended() {
+    let sink = sink();
+    let fx = traced_root(&sink).await;
+    let blocker = rakka_agent::AgentTaskId::new("blocker-1").expect("the task id is valid");
+    let blocker_scope = AgentTaskScope::new(tenant(), blocker.clone()).expect("a scope");
+    fx.apply_task_command_at(
+        &blocker_scope,
+        continuous_control_creation_command(AgentGoalMode::Finite),
+    )
+    .await
+    .expect("the upstream is created");
+    fx.apply_task_command_at(
+        &blocker_scope,
+        AgentTaskEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Cancellation,
+                [TENANT, "blocker-1", "cancel"],
+            )
+            .expect("the operation id derives"),
+            reason: "operator".to_string(),
+        },
+    )
+    .await
+    .expect("the upstream ends");
+    assert!(resolutions(&sink).is_empty());
+
+    fx.apply_task_command(AgentTaskEntityCommand::DeclareDependency {
+        operation_id: lifecycle_operation(AgentOperationKind::Command, "declare-blocker"),
+        declaration: Box::new(rakka_agent::AgentTaskDependencyDeclaration::new(blocker)),
+    })
+    .await
+    .expect("the declaration applies");
+    for _ in 0..4 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the root settles");
+    }
+
+    let root = load_agent_task_state(&fx.tasks, &task_scope(), &AgentSchemaPolicy::default())
+        .await
+        .expect("the root loads")
+        .expect("the root exists");
+    let task = root.task().expect("the root is created");
+    assert!(
+        task.status.is_terminal() || task.cancellation.is_some(),
+        "the upstream's outcome ended the root, got {:?}",
+        task.status
+    );
+    let resolutions = resolutions(&sink);
+    assert_eq!(
+        resolutions.len(),
+        1,
+        "the reply's settlement ended the wait"
+    );
+    assert_eq!(resolution(&resolutions[0]), Some("ended"));
+}
