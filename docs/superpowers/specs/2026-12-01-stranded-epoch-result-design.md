@@ -37,6 +37,8 @@ All references are to `crates/rakka-agent/src/task.rs` unless named.
   - With the full bound (`0`): the ended half of `settle_epoch_end`
     (`:7901`), `apply_goal_decision` (`:9691`), `decide_assignment`,
     `accept_result_core`, `record_handoff`, `record_team_claim`.
+  - With a variable reserve: `apply_conversation_terminal` (`:11583`), outside
+    the wake path.
 - **`settle_epoch_end`** (`:7852`) is the body that settles an epoch's end. An
   epoch's result (`apply_epoch_result`, `:8223`) and a refused creation
   (#246's step, `settle_refused_epoch_creations`, `:14629`) both run through
@@ -57,10 +59,15 @@ All references are to `crates/rakka-agent/src/task.rs` unless named.
   reserve. It frees the place, not the budget.
 - **`admit_wake`** (`:8637`) promotes the oldest admittable parked occurrence,
   dispositions the fresh delivery, owes a creation for each admission, then
-  checks the reserve whatever was admitted. A delivery to a retired gate
-  admits nothing and still fails the check on a root over the line. The wake
-  scanner reports it `Rejected`, keeps the entry pending, and holds back the
-  task's later entries (`wake_scanner.rs`, `AgentWakeScanOutcome`).
+  checks the reserve whatever was admitted. After the check it still runs
+  `project_gate_onto_goal` and `settle_epoch_ledger_gate`.
+  - **Parking grows the record.** A coalesced, deferred, backed-off or
+    suspended disposition pushes a binding onto the controller's pending
+    list (`park_binding`, `wake.rs:3167`).
+  - **A delivery that adds nothing still fails on a root over the line.** A
+    delivery to a retired gate adds nothing, and is still refused there. The
+    wake scanner reports it `Rejected`, keeps the entry pending, and holds
+    back the task's later entries (`wake_scanner.rs`, `AgentWakeScanOutcome`).
 - **`release_ended`** (`wake.rs:3047`) releases an active occurrence and
   promotes nothing. Ended goals use it, and so do live goals whose epoch
   definition is human-owned (#238).
@@ -73,6 +80,9 @@ All references are to `crates/rakka-agent/src/task.rs` unless named.
   - The `applied` log keeps the last `AGENT_EXCHANGE_LOG_CAPACITY` (64)
     entries. It keeps the result (status and code), not the payload, so the
     root does not know what a refused epoch spent.
+  - Only exchanges the root receives move that log (`record_applied` has one
+    caller, `choreography.rs:2261`). Commands, wake deliveries among them,
+    are deduplicated separately, in `applied_operations`.
   - `applied_result(op, kind)` (`choreography.rs:1676`) reads it, and
     `epoch_result_operation_id(tenant, goal, wake)` (`wake.rs:365`) derives an
     epoch result's operation id.
@@ -108,15 +118,16 @@ All references are to `crates/rakka-agent/src/task.rs` unless named.
   never refused for size on a root whose record is within the full bound.
 - A promotion that doesn't fit under the reserve doesn't block the settlement
   that frees the place.
-- A wake delivery that admits nothing is not refused for size on a root
+- A wake delivery that adds no occurrence is not refused for size on a root
   within the full bound.
 - Roots stranded before the fix recover on a settle pass, while the refusal
-  is among the root's last 64 applied exchanges.
+  is among the last 64 exchanges the root received.
 
 **Non-goals:**
-- **Admission keeps the reserve.** An admission or promotion that doesn't
-  fit is still refused, as today. That includes a fresh delivery whose
-  admission doesn't fit: it is `Rejected` and retried by the scanner.
+- **Admission and parking keep the reserve.** An admission, promotion or
+  park that doesn't fit is still refused, as today. That includes a fresh
+  delivery whose admission or park doesn't fit: it is `Rejected` and retried
+  by the scanner.
 - **Decisions are not narrowed.** `apply_goal_decision` keeps checking the
   full bound, and the decision door is not changed (#248's option c).
 - **The other zero-reserve transitions** (`decide_assignment`,
@@ -140,12 +151,20 @@ All references are to `crates/rakka-agent/src/task.rs` unless named.
 
 ### 5.1 The rule
 
-The reserve guards the admission of an epoch, and nothing else in the wake
-path. A transition in the wake path checks:
-- the reserve, when it admitted or promoted an occurrence;
+The reserve guards the growth of the wake controller, and nothing else in
+the wake path. A transition in the wake path checks:
+- the reserve, when it added an occurrence to the controller, whether by
+  admitting, promoting or parking one;
 - the full bound otherwise.
 
 The check runs after everything the transition adds to the task record.
+
+What "added" means at each site:
+- `settle_epoch_end` and `complete_wake_occurrence`: the release promoted,
+  `admitted_next.is_some()`;
+- `admit_wake`: anything was admitted (`admitted_wakes` is not empty), or the
+  controller holds more occurrences than before the transition (a park). A
+  coalesce that replaces a parked binding adds none.
 
 ### 5.2 `settle_epoch_end`
 
@@ -159,6 +178,9 @@ The check runs after everything the transition adds to the task record.
   of `release_within`, and no `promote_admittable_within`. It then checks the
   full bound. The rest of the settlement doesn't change: the escrow, the
   outcome, the stagnation action and the history entry.
+  - It restarts from a copy rather than undoing the promotion, because
+    `promote_admittable_within` also charges the goal's window
+    (`wake.rs:3014`).
 - **The parked occurrence stays parked.** It is retried at the next release,
   re-wake or delivery, as an occurrence the ledger couldn't fund is today
   (#179).
@@ -176,16 +198,39 @@ The same rule:
 
 ### 5.4 `admit_wake`
 
-- **The reserve applies when the transition admitted anything,** a promoted
-  parked occurrence or the fresh delivery. Otherwise it checks the full
-  bound.
-- **A delivery that admits nothing** (coalesced, skipped, deferred, or barred
-  by a retired or cancelling gate) is recorded on a root within the full
-  bound, and the scanner marks its entry terminal.
-- **An admission that doesn't fit is still refused,** as today (non-goal).
-  This is my call. The design doesn't drop the admission and park the
-  delivery instead, because that changes a door's answer. Only a settlement
-  falls back.
+- **The reserve applies when the transition added an occurrence:** a
+  promoted parked occurrence, the fresh delivery admitted, or the fresh
+  delivery parked (coalesced into a new pending slot, deferred, backed off,
+  or parked behind a suspension).
+- **A delivery that adds nothing** (skipped, a duplicate, fenced, a coalesce
+  that replaces a parked binding, or barred by a retired or cancelling gate)
+  checks the full bound. It is recorded on a root within the full bound, and
+  the scanner marks its entry terminal.
+- **Parking keeps the reserve,** as today. If parking used the full bound,
+  parked bindings could fill the reserve on a live root. Every later
+  delivery would then be refused, because its pre-admission promotion
+  wouldn't fit. An operator's resume would be refused too
+  (`resume_continuous_goal` promotes and keeps the reserve), and nothing in
+  the wake path would free the space.
+- **An admission or park that doesn't fit is still refused,** as today
+  (non-goal). The design doesn't drop the admission and park the delivery
+  instead, because that changes a door's answer. Only a settlement falls
+  back.
+- **The check moves after `project_gate_onto_goal` and
+  `settle_epoch_ledger_gate`** (5.1).
+- **A delivery that adds no occurrence still grows the record a little,**
+  and that is why it is safe to check it against the full bound:
+  - it records its wake id in the controller's recent-delivery list
+    (`note_seen`, `wake.rs:3243`), and a scheduled delivery may set the
+    due-time watermark once;
+  - that list holds at most `AGENT_WAKE_RECENT_CAPACITY` (16) ids and drops
+    the oldest. Every delivery the controller consumes fills it, admissions
+    included, so it reaches its full size within a goal's first 16
+    deliveries, whatever they are;
+  - so a delivery that adds no occurrence can't take the record past the size
+    admissions take it to anyway. The counters grow by digits only.
+  - Parked bindings are different: they stay until promoted, and promoting
+    needs the reserve.
 
 ### 5.5 The repair: a stranded epoch result
 
@@ -236,11 +281,19 @@ until the next pass that can. That is the same cost #246 accepted.
 - The lifecycle and goal-status transitions the write makes are counted, as
   for #246's refusals.
 
-**The window.** The repair holds while the refusal is among the root's last
-64 applied exchanges. A stranded root does little else, but each wake
-delivery and each later exchange it applies moves the window. A refusal
-older than that stays stranded. Under the fixed check, a hand release then
-frees the place, and the budget stays reserved.
+**The window.** The repair holds while the refusal is among the last 64
+exchanges the root received. Commands and wake deliveries don't move that
+window; later epoch results, goal evaluations and other received exchanges
+do. A decided root receives few. A refusal older than that stays stranded.
+Under the fixed check, a hand release then frees the place, and the budget
+stays reserved.
+
+**On a live goal, the worst-case charge can run the goal's exhaustion
+policy.** If the charge leaves the ledger short with an occurrence waiting,
+`settle_epoch_ledger_gate` (`:9279`) applies the policy (park, escalate or
+terminate) in the same settlement, as it would had the epoch spent its whole
+allocation. On a decided goal, which is #248's case, it doesn't: exhaustion
+is asked only of an Active or Waiting goal.
 
 **After the fix,** a new `task-state-too-large` refusal of an epoch result can
 only come from a record already past the full bound, which no checked
@@ -260,6 +313,8 @@ transition leaves. The repair then settles it on the next pass.
 - **A delegated root's upward report** after a repair overstates its
   consumption by at most that epoch's allocation. This is the "assume the
   worst" cost the owner chose.
+- **A live goal repaired this way** may be parked, escalated or terminated by
+  its exhaustion policy, if the charge leaves its ledger short (5.5).
 
 ### 5.7 Mixed builds and rollback
 
@@ -279,8 +334,8 @@ transition leaves. The repair then settles it on the next pass.
 
 - A goal decision can still take a root over the line. The root then admits
   nothing: its gate is retired by the decision anyway.
-- An admission that doesn't fit is a scanner `Rejected`, retried every pass
-  and holding back the task's later entries, as today.
+- An admission or park that doesn't fit is a scanner `Rejected`, retried
+  every pass and holding back the task's later entries, as today.
 
 ## 6. Approaches considered
 
@@ -320,33 +375,61 @@ unless noted. Each fails first, then passes. The world is #248's probe:
 - **A wake delivery over the line is answered.** A delivery to the decided
   root is dispositioned without error, and the scanner marks its entry
   terminal.
-- **A promotion that doesn't fit is dropped:**
-  - on a live root whose record, after the release, has room only under the
-    full bound, an epoch result with a parked occurrence frees the place;
-  - the occurrence stays parked;
-  - no creation is owed;
-  - the settlement is recorded.
-  - The builder finds the padding that reaches this window, as #248's probe
-    did.
+- **A promotion that doesn't fit is dropped, on a hand release.**
+  - A promoting hand release keeps the released epoch's escrow child and
+    opens the promoted one's, so it grows by about an escrow child less a
+    binding.
+  - A live root padded into that window (the builder searches the padding,
+    as #248's probe did) releases by hand with an occurrence parked.
+  - The place frees, the occurrence stays parked, and no creation is owed.
+- **A promotion that doesn't fit is dropped, on an epoch result.**
+  - A settlement that promotes after releasing the active occurrence shrinks
+    the record. So on a root the wake path keeps within the line, it can't
+    fail to fit.
+  - It can fail after a hand release (the result then returns the old child
+    and promotes into the free place), or on a record over the line for
+    another reason.
+  - The builder reaches it through the hand-release route if a window
+    exists there. Otherwise the test edits the stored record to put a live
+    root over the line, following the record-editing precedent of
+    `forget_operations` (`tests/common/mod.rs:4036`).
+  - Either way: the place frees, the occurrence stays parked, no creation is
+    owed, and the settlement is recorded.
 - **A promotion that fits still promotes** (an existing behaviour, pinned
   here).
 - **An admission still keeps the reserve.** A delivery whose admission would
   take the record past the reserve line is refused, as today.
+- **A park still keeps the reserve.** A delivery that would park a new
+  binding past the reserve line is refused, as today.
 - **The repair:**
-  - the stranded state is built by a test-only route, one of:
-    - a crash sweep;
-    - writing the refused `applied` entry through the journal's API;
-    - the older-build-record recipe used for #246;
+  - the stranded state can only be built by writing the journal: the fixed
+    build never records that refusal, so a crash sweep or the older-build
+    recipe can't produce it.
+    - Load the root's record, call
+      `exchange_journal_mut().record_applied(op, EpochResult,
+      AgentExchangeResult::rejected("task-state-too-large", …))`, then
+      `compare_and_set`.
+    - The precedent is `forget_operations` (`tests/common/mod.rs:4036`).
+      The trait method and the constructor are public;
   - on the next settle pass the child is returned, charged its whole
     allocation;
   - the place is released and the streak is unchanged;
   - one `result-refused` history entry and one `stranded` count;
   - a further pass writes nothing.
 - **The repair skips what it must:**
-  - an accepted result;
-  - a result refused with any other code (for example `task-epoch-forged`);
-  - an open child with no applied result.
-- **The repair on an ended root** takes the settlement alone.
+  - **a result refused with another code:** a forged envelope under the
+    derived operation id is refused `task-epoch-forged` and stored, for
+    real;
+  - **an accepted result with the child still open:** reached only by
+    writing the journal, since an accepted result always returns the child;
+  - **an open child with no applied result:** an ordinary running epoch.
+- **The repair on an ended root** takes the settlement alone: a person
+  submits the root's result, as in #246's ended-root test, plus the journal
+  write.
+- **The repair on a live goal whose ledger the charge leaves short** applies
+  the exhaustion policy, if the builder finds a reachable world for it.
+  Otherwise the property is documented and recorded in section 10 as
+  untested.
 - **No write on a healthy root:** the settle pass leaves the revision
   unchanged.
 - **The sharded actor** settles a stranded result, so the step runs in the
@@ -355,8 +438,14 @@ unless noted. Each fails first, then passes. The world is #248's probe:
 Falsification, recorded in section 10:
 - keep the reserve in each changed site (settlement, hand release, wake
   delivery);
-- move the check back before the goal projections;
-- drop the promotion fallback;
+- use the full bound for a park;
+- move the check back before the goal projections. This may survive: when a
+  settlement promotes, nothing after today's check adds bytes, except
+  `settle_epoch_ledger_gate` under `Parallel` overlap with a permanent ledger
+  shortfall. When it doesn't promote, the release frees more than any
+  projection adds. If no test reaches that window, the survival is recorded
+  with this reasoning;
+- drop the promotion fallback, in each of the two sites;
 - drop the repair kind;
 - accept any refusal code;
 - charge zero instead of the allocation;
@@ -385,19 +474,27 @@ Falsification, recorded in section 10:
   kinds) or runs beside it in the same step. Either way it is one write per
   pass for all candidates, with the history cap and per-candidate isolation
   kept.
-- How to build the stranded state in tests.
 - How to compute the allocation-as-consumption.
+- How `admit_wake` tells a park from a delivery that adds nothing, within
+  the meaning in 5.1.
 
 ## 10. Calls made in the design (the owner's to reverse)
 
-- **Wake deliveries that admit nothing check the full bound (5.4).** I
-  raised it with the owner before the choice. It follows the same rule.
-  Cost if wrong: a decided root over the line keeps rejecting deliveries.
-- **An admission that doesn't fit is still refused, not parked (5.4).** Cost
-  if wrong: a live root near the line retries a rejected delivery each scan,
-  as today.
-- **The check moves after the goal projections (5.2, 5.3).** Cost if wrong:
-  none found. It makes the check see the whole transition.
+- **Wake deliveries that add nothing check the full bound (5.4).** I raised
+  it with the owner before the choice. The builder check narrowed it: a
+  delivery that parks keeps the reserve, because parked bindings could
+  otherwise fill the reserve and wedge a live root. Cost if wrong: a decided
+  root over the line keeps rejecting deliveries.
+- **An admission or park that doesn't fit is still refused, not dropped
+  (5.4).** Cost if wrong: a live root near the line retries a rejected
+  delivery each scan, as today.
+- **The check moves after the goal projections (5.2, 5.3, 5.4).** Cost if
+  wrong: none found. It makes the check see the whole transition, though no
+  reachable test may tell the two places apart.
+- **The worst-case charge may run a live goal's exhaustion policy (5.5).**
+  It follows from "assume the worst". Cost if wrong: a live goal repaired
+  this way is parked, escalated or terminated where the epoch had in fact
+  spent less.
 - **An unbounded dimension is charged 0 by the repair (5.5).** Cost if wrong:
   a delegated root's report understates that dimension for a repaired epoch.
 - **The metric label is `stranded`, and the history detail is
