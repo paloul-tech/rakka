@@ -8840,12 +8840,33 @@ fn admit_wake(
 /// The epoch-result exchange drives this same transition; the command exists
 /// so the release is a durable, deduplicated act rather than an implicit
 /// consequence of anything resident.
+///
+/// The release takes an occurrence off the record, so it checks the full
+/// bound; the growth reserve guards only the occurrence a promotion adds, and
+/// a promotion that does not fit under it is dropped, leaving the occurrence
+/// parked (issue #248).
 fn complete_wake_occurrence(
     state: &mut AgentTaskState,
     operation_id: &AgentOperationId,
     wake: &AgentWakeId,
     now: AgentTimestampMillis,
 ) -> AgentTaskResult<(AgentWakeOutcome, Vec<AgentExchangeEnvelope>)> {
+    apply_with_promotion_fallback(state, |state, promote| {
+        release_wake_occurrence(state, operation_id, wake, now, promote)
+    })
+}
+
+/// [`complete_wake_occurrence`] with no bound check, reporting whether it
+/// promoted: [`apply_with_promotion_fallback`] checks the bound that fits
+/// what it did. With `promote` off, the release promotes nothing, as an
+/// ended goal's does.
+fn release_wake_occurrence(
+    state: &mut AgentTaskState,
+    operation_id: &AgentOperationId,
+    wake: &AgentWakeId,
+    now: AgentTimestampMillis,
+    promote: bool,
+) -> AgentTaskResult<((AgentWakeOutcome, Vec<AgentExchangeEnvelope>), bool)> {
     let scope = state.scope.clone();
     let task = continuous_task_mut(state)?;
     // A cancelling task's release admits nothing (issue #198).
@@ -8862,8 +8883,9 @@ fn complete_wake_occurrence(
     // now or waits for that epoch's result (issue #179).
     let ledger_shortfall = epoch_ledger_gate(task);
     // A goal whose epoch spec cannot run (issue #238) frees the place and
-    // admits nothing into it, as an ended goal does (issue #181).
-    let promotes = human_owned_epoch(task).is_none();
+    // admits nothing into it, as an ended goal does (issue #181); so does a
+    // release whose promotion did not fit (issue #248).
+    let promotes = promote && human_owned_epoch(task).is_none();
     let (release, lifecycle_flip) = {
         let controller = task
             .wake_controller
@@ -8885,7 +8907,6 @@ fn complete_wake_occurrence(
     } else {
         Vec::new()
     };
-    task.check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES)?;
     state.updated_at = now;
     if let Some(kind) = lifecycle_flip {
         record_wake_history(state, kind, operation_id, "observed".to_string(), now);
@@ -8900,7 +8921,8 @@ fn complete_wake_occurrence(
             now,
         );
     }
-    Ok((AgentWakeOutcome::Release(release), owed))
+    let promoted = release.admitted_next.is_some();
+    Ok(((AgentWakeOutcome::Release(release), owed), promoted))
 }
 
 /// Takes a schedule update into force, fencing every parked occurrence the

@@ -314,7 +314,27 @@ async fn decided_over_the_line(fx: &Fixture, refuse_creation: bool) -> AgentWake
 /// The plain continuous root with the wake due at 5 admitted, its epoch out,
 /// and the wake due at 65,000 parked behind it.
 async fn live_world(fx: &Fixture) -> (AgentWakeBinding, AgentWakeBinding) {
-    create_root(fx).await;
+    live_world_on(fx, false).await
+}
+
+/// [`live_world`], on a root whose ledger is unbounded when `unbounded` is
+/// set: a hand-released epoch still holds its budget, so only a ledger that
+/// can fund a second epoch lets a hand release promote (issue #179).
+async fn live_world_on(fx: &Fixture, unbounded: bool) -> (AgentWakeBinding, AgentWakeBinding) {
+    if unbounded {
+        fx.instantiate_agent().await;
+        let mut command = continuous_control_creation_command(continuous_goal_mode(wake_policy()));
+        let AgentTaskEntityCommand::Create { creation, .. } = &mut command else {
+            panic!("the helper builds a creation");
+        };
+        creation.definition =
+            unbounded_task_definition().with_ownership(rakka_agent::AgentTaskOwnership::Human);
+        fx.apply_task_command(command)
+            .await
+            .expect("the unbounded root is created");
+    } else {
+        create_root(fx).await;
+    }
     let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
     let b = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
     admit(fx, &a).await;
@@ -366,14 +386,14 @@ async fn write_input(fx: &Fixture, pad: String) {
 }
 
 /// The signed change in the root's size across `step`, measured in a fresh
-/// `live_world`: what the padded twin's step will add.
-async fn size_change_across<F, Fut>(step: F) -> i64
+/// [`live_world_on`]: what the padded twin's step will add.
+async fn size_change_across<F, Fut>(unbounded: bool, step: F) -> i64
 where
     F: FnOnce(Fixture, AgentWakeBinding, AgentWakeBinding) -> Fut,
     Fut: std::future::Future<Output = Fixture>,
 {
     let (fx, _metrics) = fixture();
-    let (a, b) = live_world(&fx).await;
+    let (a, b) = live_world_on(&fx, unbounded).await;
     let before = root(&fx).await.materialized_size_bytes();
     let fx = step(fx, a, b).await;
     let after = root(&fx).await.materialized_size_bytes();
@@ -472,7 +492,7 @@ async fn a_settlement_that_promotes_still_promotes() {
 
 #[tokio::test]
 async fn an_epoch_result_whose_promotion_does_not_fit_frees_the_place() {
-    let delta = size_change_across(|fx, a, _b| async move {
+    let delta = size_change_across(false, |fx, a, _b| async move {
         let reply = hand_the_root(&fx, &epoch_result_for(&a), None).await;
         assert!(reply.result().is_accepted(), "the twin's result promotes");
         fx
@@ -523,5 +543,92 @@ async fn an_epoch_result_whose_promotion_does_not_fit_frees_the_place() {
             .any(|(kind, detail)| *kind == AgentTaskHistoryKind::EpochSettled
                 && *detail == completed),
         "the settlement is recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_hand_release_over_the_line_applies() {
+    let (fx, _metrics) = fixture();
+    let a = decided_over_the_line(&fx, false).await;
+
+    fx.apply_task_command(hand_release(&a))
+        .await
+        .expect("the hand release applies");
+
+    assert!(controller(&fx).await.active().is_empty(), "the place frees");
+}
+
+#[tokio::test]
+async fn a_promoting_hand_release_that_fits_still_promotes() {
+    let (fx, _metrics) = fixture();
+    let (a, b) = live_world_on(&fx, true).await;
+
+    fx.apply_task_command(hand_release(&a))
+        .await
+        .expect("the hand release applies");
+
+    let controller = controller(&fx).await;
+    assert_eq!(
+        controller
+            .active()
+            .iter()
+            .map(|active| active.binding().wake_id().clone())
+            .collect::<Vec<_>>(),
+        vec![b.wake_id().clone()],
+        "the parked occurrence takes the place"
+    );
+    assert!(
+        holds_the_child(&fx, &b).await,
+        "the promoted epoch's budget is debited"
+    );
+    assert!(
+        holds_the_child(&fx, &a).await,
+        "a hand release frees the place, not the budget"
+    );
+}
+
+#[tokio::test]
+async fn a_hand_release_whose_promotion_does_not_fit_frees_the_place() {
+    let delta = size_change_across(true, |fx, a, b| async move {
+        fx.apply_task_command(hand_release(&a))
+            .await
+            .expect("the twin's hand release applies");
+        assert!(
+            controller(&fx).await.pending().is_empty() && holds_the_child(&fx, &b).await,
+            "the twin's hand release promotes"
+        );
+        fx
+    })
+    .await;
+    let (fx, _metrics) = fixture();
+    let (a, b) = live_world_on(&fx, true).await;
+    let admitted = controller(&fx).await.counters().admitted;
+    pad_root_to(&fx, past_the_line_after(delta, 64)).await;
+
+    fx.apply_task_command(hand_release(&a))
+        .await
+        .expect("the hand release applies");
+
+    let controller = controller(&fx).await;
+    assert!(controller.active().is_empty(), "the place frees");
+    assert_eq!(
+        controller.pending(),
+        [b.clone()],
+        "the occurrence stays parked"
+    );
+    assert_eq!(
+        controller.counters().admitted,
+        admitted,
+        "nothing was admitted"
+    );
+    assert!(
+        !holds_the_child(&fx, &b).await,
+        "no budget was debited for it"
+    );
+    assert!(
+        state_at(&fx, &epoch_scopes_for(b.wake_id()).0)
+            .await
+            .is_none(),
+        "no epoch was created for it"
     );
 }
