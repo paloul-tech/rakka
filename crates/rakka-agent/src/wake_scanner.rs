@@ -81,6 +81,7 @@ pub fn wake_admission_command(
     Ok(AgentTaskEntityCommand::AdmitWake {
         operation_id,
         binding: Box::new(binding),
+        telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
     })
 }
 

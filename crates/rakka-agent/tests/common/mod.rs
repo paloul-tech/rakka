@@ -613,6 +613,28 @@ pub fn continuous_control_creation_command(goal_mode: AgentGoalMode) -> AgentTas
     }
 }
 
+/// `command`, a task creation, carrying `telemetry` as the creating request's
+/// trace context (issue #225: a root's wake-wait segments are children of the
+/// context its creation recorded). Any other command is returned unchanged.
+pub fn with_creation_telemetry(
+    command: AgentTaskEntityCommand,
+    telemetry: rakka_agent_workflow::AgentTelemetryContext,
+) -> AgentTaskEntityCommand {
+    match command {
+        AgentTaskEntityCommand::Create {
+            operation_id,
+            mut creation,
+        } => {
+            creation.telemetry = telemetry;
+            AgentTaskEntityCommand::Create {
+                operation_id,
+                creation,
+            }
+        }
+        other => other,
+    }
+}
+
 /// The creation command of a human-owned continuous root control task that
 /// also institutes the full goal contract.
 pub fn continuous_goal_control_creation_command(
@@ -1248,11 +1270,16 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
         self
     }
 
-    /// Wires the run entity with a bounded-segment sink, under the same
-    /// every-driver rule as [`Self::with_memory`].
+    /// Wires the run and task entities with a bounded-segment sink, under the
+    /// same every-driver rule as [`Self::with_memory`].
     #[must_use]
     pub fn with_segments(mut self, sink: Arc<dyn rakka_agent::AgentSegmentSink>) -> Self {
         self.run_transport.install_segments(sink.clone());
+        // The task entity's drivers too (issue #225): the facades below, the
+        // exchange transport an epoch's result reaches the root through, and
+        // the scanner's delivery.
+        self.task_transport.install_segments(sink.clone());
+        self.wake_delivery.install_segments(sink.clone());
         self.segments = Some(sink);
         self
     }
@@ -1410,6 +1437,9 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             self.history.clone(),
         );
         task = task.with_wake_timers(self.rewake_parker.clone());
+        if let Some(segments) = &self.segments {
+            task = task.with_segments(segments.clone());
+        }
         if let Some(metrics) = &self.metrics {
             task = task.with_metrics(metrics.clone());
         }
@@ -1476,6 +1506,9 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             self.history.clone(),
         );
         task = task.with_wake_timers(self.rewake_parker.clone());
+        if let Some(segments) = &self.segments {
+            task = task.with_segments(segments.clone());
+        }
         if let Some(metrics) = &self.metrics {
             task = task.with_metrics(metrics.clone());
         }
@@ -1528,6 +1561,9 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             self.history.clone(),
         );
         task = task.with_wake_timers(self.rewake_parker.clone());
+        if let Some(segments) = &self.segments {
+            task = task.with_segments(segments.clone());
+        }
         if let Some(metrics) = &self.metrics {
             task = task.with_metrics(metrics.clone());
         }
@@ -1605,6 +1641,9 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             self.history.clone(),
         );
         task = task.with_wake_timers(self.rewake_parker.clone());
+        if let Some(segments) = &self.segments {
+            task = task.with_segments(segments.clone());
+        }
         if let Some(metrics) = &self.metrics {
             task = task.with_metrics(metrics.clone());
         }
@@ -1626,6 +1665,9 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             self.history.clone(),
         );
         task = task.with_wake_timers(self.rewake_parker.clone());
+        if let Some(segments) = &self.segments {
+            task = task.with_segments(segments.clone());
+        }
         if let Some(metrics) = &self.metrics {
             task = task.with_metrics(metrics.clone());
         }
@@ -1888,6 +1930,9 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
                 self.history.clone(),
             );
             task = task.with_wake_timers(self.rewake_parker.clone());
+            if let Some(segments) = &self.segments {
+                task = task.with_segments(segments.clone());
+            }
             if let Some(metrics) = &self.metrics {
                 task = task.with_metrics(metrics.clone());
             }
@@ -1986,6 +2031,9 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             self.history.clone(),
         );
         task = task.with_wake_timers(self.rewake_parker.clone());
+        if let Some(segments) = &self.segments {
+            task = task.with_segments(segments.clone());
+        }
         if let Some(metrics) = &self.metrics {
             task = task.with_metrics(metrics.clone());
         }

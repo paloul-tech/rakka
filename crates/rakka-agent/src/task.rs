@@ -86,8 +86,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rakka_agent_workflow::{
-    AgentCausationId, AgentCorrelationId, AgentTelemetryContext, AgentTimestampMillis, ArtifactRef,
-    StateSchemaVersion,
+    require_agent_trace_context, AgentCausationId, AgentCorrelationId, AgentSpanLink,
+    AgentTelemetryContext, AgentTimestampMillis, ArtifactRef, StateSchemaVersion,
 };
 use rakka_core::{
     actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, MetricsRecorder,
@@ -138,9 +138,12 @@ use crate::identity::{
     AgentWakeId, TenantId, AGENT_IDENTITY_MAX_LENGTH,
 };
 use crate::observability::{
-    record_agent_domain_counter, record_unsettleable_exchanges, METRIC_AGENT_DEPENDENCY_OUTCOMES,
-    METRIC_AGENT_EPOCHS, METRIC_AGENT_GOAL_LIFECYCLE, METRIC_AGENT_GOAL_STAGNATION,
-    METRIC_AGENT_GOAL_STATUS, METRIC_AGENT_HUMAN_RESULTS, METRIC_AGENT_WAKE_DISPOSITIONS,
+    agent_linked_telemetry_context, agent_span_link, record_agent_domain_counter,
+    record_unsettleable_exchanges, AgentSegmentIdentity, AgentSegmentOperation, AgentSegmentSink,
+    AgentSegmentTimer, AgentTelemetrySegment, LINK_KIND_RESUME_REQUEST,
+    METRIC_AGENT_DEPENDENCY_OUTCOMES, METRIC_AGENT_EPOCHS, METRIC_AGENT_GOAL_LIFECYCLE,
+    METRIC_AGENT_GOAL_STAGNATION, METRIC_AGENT_GOAL_STATUS, METRIC_AGENT_HUMAN_RESULTS,
+    METRIC_AGENT_WAKE_DISPOSITIONS, SEGMENT_ATTR_WAKE_DISPOSITION, SEGMENT_ATTR_WAKE_TRIGGER,
 };
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
@@ -12348,6 +12351,7 @@ where
     policy: AgentSchemaPolicy,
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
+    segments: Option<Arc<dyn AgentSegmentSink>>,
     recovered: bool,
 }
 
@@ -12388,6 +12392,7 @@ where
             policy: AgentSchemaPolicy::default(),
             rewake_parker: None,
             metrics: Arc::new(NoopMetricsRecorder),
+            segments: None,
             recovered: false,
         }
     }
@@ -12397,6 +12402,25 @@ where
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Wires a bounded-segment sink for the segments this entity closes
+    /// ([specification 17.4](../../../docs/plans/rakka-agent/spec.md)): a
+    /// continuous goal's `wake-admit` on every committed wake delivery, and
+    /// the `wait` and `wait-resolve` of its root's wait between epochs
+    /// (issue #225).
+    ///
+    /// A segment is closed after the transition it describes has committed
+    /// and is never held open across a durable wait, so a passivating task
+    /// leaves nothing in flight. The sink may neither block nor fail:
+    /// telemetry is not a correctness input. Every driver of a task — this
+    /// facade, the sharded actor, and any other caller that commits a task
+    /// transition — must carry the same wiring, or the transitions it commits
+    /// close nothing. An unwired store closes nothing.
+    #[must_use]
+    pub fn with_segments(mut self, sink: Arc<dyn AgentSegmentSink>) -> Self {
+        self.segments = Some(sink);
         self
     }
 
@@ -12586,6 +12610,11 @@ where
             AgentTaskEntityCommand::AdmitWake { binding, .. } => Some(binding.trigger().as_label()),
             _ => None,
         };
+        // The request that sent the command, for the `resume-request` link of
+        // the segments its committed transition closes (issue #225), and the
+        // timer the `wake-admit` segment measures the call with.
+        let trigger = command.trigger_telemetry();
+        let timer = AgentSegmentTimer::start(now);
 
         let records_decision = command.records_decision();
         let reply = match command {
@@ -12718,6 +12747,7 @@ where
             AgentTaskEntityCommand::AdmitWake {
                 operation_id,
                 binding,
+                ..
             } => {
                 self.transition(now, None, records_decision, move |state| {
                     let (wake, owed) = admit_wake(state, &operation_id, *binding, now)?;
@@ -12912,8 +12942,72 @@ where
         };
 
         self.record_command_metrics(&reply, lifecycle_transition, wake_trigger);
+        self.close_wake_admit(&reply, wake_trigger, trigger.as_ref(), timer);
         self.settle_side_effects(router, now).await?;
         Ok(reply)
+    }
+
+    /// Closes the `wake-admit` segment of a committed wake delivery
+    /// ([specification 17.6](../../../docs/plans/rakka-agent/spec.md), issue
+    /// #225): one per disposition [`Self::record_command_metrics`] counts,
+    /// including a committed `duplicate`, and none for a duplicate reply or a
+    /// refusal, which commit nothing.
+    ///
+    /// It closes here, before the settle pass, so a settle pass that fails
+    /// after the commit cannot lose it, and a re-drive answers from the
+    /// journal and closes none. It links the request that delivered the
+    /// occurrence when the command carried a valid trace context.
+    fn close_wake_admit(
+        &self,
+        reply: &AgentTaskEntityReply,
+        wake_trigger: Option<&'static str>,
+        trigger: Option<&AgentTelemetryContext>,
+        timer: AgentSegmentTimer,
+    ) {
+        if self.segments.is_none() {
+            return;
+        }
+        let (Some(wake_trigger), AgentTaskEntityReply::Applied { outcome }) = (wake_trigger, reply)
+        else {
+            return;
+        };
+        let Some(AgentWakeOutcome::Disposition(disposition)) = &outcome.wake else {
+            return;
+        };
+        let segment = timer
+            .close(AgentSegmentOperation::WakeAdmit)
+            .ok()
+            .attribute(SEGMENT_ATTR_WAKE_TRIGGER, wake_trigger)
+            .attribute(SEGMENT_ATTR_WAKE_DISPOSITION, disposition.as_label());
+        let links = trigger
+            .and_then(|trigger| require_agent_trace_context(trigger).ok())
+            .map(|request| agent_span_link(&request, LINK_KIND_RESUME_REQUEST))
+            .into_iter()
+            .collect();
+        self.close_task_segment(segment, links);
+    }
+
+    /// Closes one segment into the wired sink as a child of the task's own
+    /// trace context — the context its creation recorded, never rewritten —
+    /// with `links` naming what else caused it, and the task's and goal's
+    /// identities attached ([specification 17.3](../../../docs/plans/rakka-agent/spec.md)).
+    /// An unwired store closes nothing.
+    fn close_task_segment(&self, segment: AgentTelemetrySegment, links: Vec<AgentSpanLink>) {
+        let Some(sink) = self.segments.as_ref() else {
+            return;
+        };
+        let task = self.state().ok().and_then(AgentTaskState::task);
+        let telemetry = task.map(|task| task.telemetry.clone()).unwrap_or_default();
+        let mut identity = AgentSegmentIdentity::of_task(&self.scope);
+        identity.goal = task
+            .and_then(|task| task.goal.as_ref())
+            .map(|goal| goal.as_str().to_string());
+        let telemetry = if links.is_empty() {
+            telemetry
+        } else {
+            agent_linked_telemetry_context(&telemetry, links)
+        };
+        sink.record(&segment.identity(identity).telemetry(telemetry));
     }
 
     /// Emits the bounded wake-disposition and lifecycle counters for a command
@@ -14744,6 +14838,16 @@ pub enum AgentTaskEntityCommand {
         operation_id: AgentOperationId,
         /// The wake to disposition.
         binding: Box<AgentWakeBinding>,
+        /// The trace context of the request that delivered the occurrence,
+        /// when the trigger path has one: an event's, an A2A command's, or a
+        /// callback's ingress span (issue #225). The admission's
+        /// `wake-admit` segment, and the `wait-resolve` of a wait it ends,
+        /// link it as `resume-request`. Observability only: it is never
+        /// persisted, it moves no state, and a command written without it
+        /// decodes to an empty context. Set it with
+        /// [`AgentTaskEntityCommand::with_telemetry`].
+        #[serde(default)]
+        telemetry: AgentTelemetryContext,
     },
     /// Release the active occurrence a completed execution owned.
     CompleteWakeOccurrence {
@@ -14875,6 +14979,36 @@ pub enum AgentTaskEntityCommand {
 }
 
 impl AgentTaskEntityCommand {
+    /// This command with `telemetry` as the trace context it carries, when it
+    /// is [`Self::AdmitWake`]: the one command whose trigger a continuous
+    /// goal's `wake-admit` and `wait-resolve` segments link (issue #225).
+    /// Every other command is returned unchanged. The context is admitted
+    /// through [`crate::observability::sanitize_agent_telemetry_context`].
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: AgentTelemetryContext) -> Self {
+        if let Self::AdmitWake {
+            telemetry: carried, ..
+        } = &mut self
+        {
+            *carried = crate::observability::sanitize_agent_telemetry_context(telemetry);
+        }
+        self
+    }
+
+    /// The sanitized trace context of the request that sent this command,
+    /// for the `resume-request` link of the segments it closes: an
+    /// [`Self::AdmitWake`]'s own field, sanitized again here because a
+    /// command decoded from the wire never passed through
+    /// [`Self::with_telemetry`]. `None` for every other command.
+    pub(crate) fn trigger_telemetry(&self) -> Option<AgentTelemetryContext> {
+        match self {
+            Self::AdmitWake { telemetry, .. } => Some(
+                crate::observability::sanitize_agent_telemetry_context(telemetry.clone()),
+            ),
+            _ => None,
+        }
+    }
+
     /// Whether the command is a decision the task remembers past its
     /// operation window ([`AgentTaskState::decision_ledger`]): its creation
     /// and cancellation, and every command fenced on a goal status, criteria,
@@ -15089,6 +15223,14 @@ where
         self
     }
 
+    /// Wires a bounded-segment sink for the hosted entity's segments
+    /// ([`AgentTaskEntityStore::with_segments`]).
+    #[must_use]
+    pub fn with_segments(mut self, sink: Arc<dyn AgentSegmentSink>) -> Self {
+        self.entity = self.entity.map(|store| store.with_segments(sink));
+        self
+    }
+
     fn store(
         &mut self,
     ) -> Result<&mut AgentTaskEntityStore<Store, Agents, History>, AgentTaskError> {
@@ -15178,6 +15320,7 @@ pub struct AgentTaskEntityShardingSettings {
     clock: AgentTaskClock,
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
+    segments: Option<Arc<dyn AgentSegmentSink>>,
 }
 
 impl Debug for AgentTaskEntityShardingSettings {
@@ -15205,6 +15348,7 @@ impl AgentTaskEntityShardingSettings {
             clock: system_task_clock(),
             rewake_parker: None,
             metrics: Arc::new(NoopMetricsRecorder),
+            segments: None,
         }
     }
 
@@ -15221,6 +15365,14 @@ impl AgentTaskEntityShardingSettings {
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// Wires a bounded-segment sink for every hosted entity's segments
+    /// ([`AgentTaskEntityStore::with_segments`]).
+    #[must_use]
+    pub fn with_segments(mut self, sink: Arc<dyn AgentSegmentSink>) -> Self {
+        self.segments = Some(sink);
         self
     }
 
@@ -15392,6 +15544,7 @@ where
     let clock = settings.clock.clone();
     let rewake_parker = settings.rewake_parker.clone();
     let metrics = settings.metrics.clone();
+    let segments = settings.segments.clone();
     let mut entity = Entity::of(settings.key.clone(), move |context: EntityContext<_>| {
         let mut entity = AgentTaskEntity::new(
             context.entity_id(),
@@ -15405,6 +15558,9 @@ where
         .with_metrics(metrics.clone());
         if let Some(parker) = rewake_parker.clone() {
             entity = entity.with_wake_timers(parker);
+        }
+        if let Some(sink) = segments.clone() {
+            entity = entity.with_segments(sink);
         }
         entity
     })
