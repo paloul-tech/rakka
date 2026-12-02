@@ -679,13 +679,13 @@ async fn a_resolution_whose_settle_pass_fails_closes_once() {
     assert_eq!(admits, 1);
 }
 
-/// An epoch whose creation its target refuses leaves the root holding the
-/// slot: the root's participant settles nothing on a creation reply, so no
-/// park follows the admission (the plan's review focus 2). The target refuses
-/// with `task-already-created` because a task already lives at the epoch's
-/// derived scope.
+/// An epoch whose creation its target refuses ends as a failed epoch that
+/// consumed nothing (issue #246): the settle-pass step that settles the
+/// refusal frees the slot, and its commit parks the wait again. The target
+/// refuses with `task-already-created` because a task that is not the root's
+/// epoch already lives at the epoch's derived scope.
 #[tokio::test]
-async fn an_epoch_creation_refused_by_its_target_leaves_the_root_holding_its_slot() {
+async fn an_epoch_creation_refused_by_its_target_frees_its_slot() {
     let sink = sink();
     let fx = traced_root(&sink).await;
     let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
@@ -702,13 +702,16 @@ async fn an_epoch_creation_refused_by_its_target_leaves_the_root_holding_its_slo
         .await
         .expect("the root settles");
 
-    assert_eq!(
-        controller(&fx).await.active().len(),
-        1,
-        "the slot stays held"
+    assert!(
+        controller(&fx).await.active().is_empty(),
+        "the refusal settled as a failed epoch and freed the slot (issue #246)"
     );
     assert_eq!(resolutions(&sink).len(), 1, "the admission ended the wait");
-    assert_eq!(parks(&sink).len(), 1, "no park follows a refused creation");
+    assert_eq!(
+        parks(&sink).len(),
+        2,
+        "the settlement that freed the slot parked the wait again"
+    );
 }
 
 #[tokio::test]
