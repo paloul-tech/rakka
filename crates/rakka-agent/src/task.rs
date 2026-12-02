@@ -12198,6 +12198,32 @@ fn apply_creation_exchange(
             Err(error) => return refuse(state, error.code(), error.to_string()),
         };
 
+    // Create-or-adopt by derived identity (issue #246). An epoch's creation
+    // re-driven after this scope's exchange journal has forgotten the first
+    // delivery reaches `create_task`, which refuses any replay that has aged
+    // out of the deduplication window. When the task already here is this
+    // root's epoch for this wake, the creation already happened: answering
+    // `accepted` keeps the root from settling a refusal — releasing the slot
+    // and returning the budget — while its epoch runs. A task that differs in
+    // any of the three is someone else's, and is refused as before.
+    if let Some(existing) = state.task.as_ref() {
+        if creation.wake.is_some()
+            && existing.parent == creation.parent
+            && existing.goal == creation.goal
+            && existing.wake == creation.wake
+        {
+            return AgentExchangeResult::accepted(
+                AgentExchangePayload::encode(
+                    AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE,
+                    &state.outcome(),
+                )
+                .unwrap_or_else(|_| {
+                    AgentExchangePayload::empty(AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE)
+                }),
+            );
+        }
+    }
+
     match create_task(state, envelope.operation_id(), creation, now) {
         Ok(outcome) => AgentExchangeResult::accepted(
             AgentExchangePayload::encode(AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE, &outcome)
