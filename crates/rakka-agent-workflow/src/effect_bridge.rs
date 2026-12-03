@@ -65,6 +65,18 @@
 //!   earlier iteration's, or a superseded generation's) is a no-op. That
 //!   replaces the node-generation fence, and the command completes, fails or
 //!   resumes the iteration through the scheduler's iteration transitions.
+//! - **A lost generation is refused** (issue #234). The re-encode of a build
+//!   that does not know an iteration's generation can put a re-offered
+//!   iteration back on an earlier one. Two states it leaves are refused, and
+//!   the refusal writes nothing:
+//!   - a command naming the active iteration's effect, already listed on the
+//!     node, at a generation above the iteration's is refused under
+//!     `effect-generation-ahead`, before the inbox accepts it;
+//!   - a schedule while the node is `Running` that would mint an effect the
+//!     node already lists is refused under `effect-already-scheduled`,
+//!     before the outbox write.
+//!
+//!   A plain effect node keeps its answers to the same loss.
 //! - **Recovery** treats an effect whose `loop_instance_id` attribute names
 //!   its own node as exactly `<node>:<index>` as an iteration's: it is
 //!   linked only when the node's active, running iteration has that index
@@ -1100,7 +1112,10 @@ impl AgentGraphEffectBridge {
     /// ([`Self::effect_from_node_in_state`]), so the node schedules one
     /// effect per iteration at a time: a repeat of the active iteration's
     /// schedule is that dedupe hit, and a parked node refuses a schedule until
-    /// its iteration is resumed.
+    /// its iteration is resumed. A `Running` node whose minted id it already
+    /// lists, a state only a lost iteration generation leaves, is refused
+    /// under [`AgentGraphEffectBridgeError::EffectAlreadyScheduled`] before
+    /// the outbox write (issue #234).
     pub async fn schedule_node_effect<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1469,7 +1484,10 @@ impl AgentGraphEffectBridge {
     /// expected id, not the node's generation: that id completes the
     /// iteration with the result as its output, and the node runs again for
     /// the owner's next iteration. Any other id of the node's, an earlier
-    /// iteration's or a superseded generation's, is a no-op.
+    /// iteration's or a superseded generation's, is a no-op. An id of the
+    /// active iteration at a generation above its own is refused under
+    /// [`AgentGraphEffectBridgeError::EffectGenerationAhead`] before
+    /// acceptance (issue #234).
     pub async fn accept_and_apply_effect_completed<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1514,7 +1532,10 @@ impl AgentGraphEffectBridge {
     /// settles the cancelled nodes' entries as above; a retry report keeps
     /// the node waiting, and a `Reconcile` parks it with the iteration still
     /// running. Any other id of the node's, an earlier iteration's or a
-    /// superseded generation's, is a no-op.
+    /// superseded generation's, is a no-op. An id of the active iteration at
+    /// a generation above its own is refused under
+    /// [`AgentGraphEffectBridgeError::EffectGenerationAhead`] before
+    /// acceptance, after the `Reconcile` entry check (issue #234).
     pub async fn accept_and_apply_effect_failed<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1563,7 +1584,9 @@ impl AgentGraphEffectBridge {
     /// node's stays 0, and the state is stamped
     /// [`CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION`]), and `Abandon` fails the
     /// iteration, the node and the graph. Any other id of the node's is a
-    /// no-op.
+    /// no-op. An id of the active iteration at a generation above its own is
+    /// refused under [`AgentGraphEffectBridgeError::EffectGenerationAhead`]
+    /// before acceptance (issue #234).
     pub async fn accept_and_apply_reconciliation_decision<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,

@@ -1920,6 +1920,70 @@ async fn a_schedule_onto_a_dropped_generation_is_refused_and_writes_nothing() {
     assert_eq!(revision(&inbox), before, "the refusal writes nothing");
 }
 
+/// The same schedule once retention has removed the generation-0 entry and
+/// its dedupe key (`WorkflowState::compact` removes an `Exhausted` entry):
+/// the outbox would take the id as new and run the generation-0 call again.
+/// The refusal comes before the outbox write, so no entry is written. An
+/// inbox that never held the entry stands for that outbox.
+#[tokio::test]
+async fn a_schedule_onto_a_dropped_generation_writes_no_entry_once_its_entry_is_gone() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-compacted");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (gen0_id, parked) = park_iteration(
+        &bridge,
+        &plan,
+        &run_id,
+        &mut inbox,
+        running(&plan, &["iterate"]),
+        0,
+    )
+    .await;
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            parked,
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-not-executed-0",
+                &gen0_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("not-executed resumes iteration 0")
+        .transition
+        .state;
+    let dropped = drop_iteration_generation(resumed, 0);
+    let mut compacted = recovered_inbox(&run_id).await;
+
+    let before = revision(&compacted);
+    let error = schedule(
+        &bridge,
+        &plan,
+        dropped,
+        request(&run_id, 300),
+        &mut compacted,
+    )
+    .await
+    .expect_err("a schedule onto a listed id is refused");
+    assert_already_scheduled(&error, &gen0_id);
+    assert_eq!(revision(&compacted), before, "the refusal writes nothing");
+    assert!(
+        compacted
+            .inner()
+            .state()
+            .expect("the inbox is recovered")
+            .outbox_entry(&message_id(&gen0_id))
+            .is_none(),
+        "no generation-0 entry is written again"
+    );
+}
+
 /// The drop while generation 1 is parked: a decision naming the id the
 /// dropped state expects (generation 0's) applies and re-offers generation
 /// 1, whose id the node already lists, so its schedule is refused.
