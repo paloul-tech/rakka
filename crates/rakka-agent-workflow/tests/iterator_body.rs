@@ -15,18 +15,19 @@ use rakka_agent_workflow::{
     AgentCompiledPlanEdge, AgentCompiledPlanFingerprint, AgentCompiledPlanId,
     AgentCompiledPlanNode, AgentCompiledPlanPort, AgentCompiledPortDirection, AgentCompiledPortId,
     AgentCorrelationId, AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffectId,
-    AgentEffectKind, AgentGraphEffectBridge, AgentGraphEffectFailureDisposition,
-    AgentGraphEffectScheduleOutcome, AgentGraphEffectScheduleRequest, AgentGraphNodeState,
-    AgentGraphNodeStatus, AgentGraphReconciliationDecision, AgentGraphRunState,
-    AgentGraphScheduler, AgentGraphTerminalStatus, AgentGraphWaitReason, AgentOutboxSettlement,
-    AgentRunCore, AgentRunId, AgentRunInbox, AgentRunState, AgentRunStatus, AgentStatePayload,
-    AgentStep, AgentStepId, AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis,
+    AgentEffectKind, AgentGraphEffectBridge, AgentGraphEffectBridgeError,
+    AgentGraphEffectFailureDisposition, AgentGraphEffectScheduleOutcome,
+    AgentGraphEffectScheduleRequest, AgentGraphNodeState, AgentGraphNodeStatus,
+    AgentGraphReconciliationDecision, AgentGraphRunState, AgentGraphScheduler,
+    AgentGraphTerminalStatus, AgentGraphWaitReason, AgentOutboxSettlement, AgentRunCore,
+    AgentRunId, AgentRunInbox, AgentRunState, AgentRunStatus, AgentStatePayload, AgentStep,
+    AgentStepId, AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis,
     AgentWorkflow, AgentWorkflowId, ArtifactKind, ArtifactRef, RedactionStatus, StateSchemaVersion,
     WorkflowDefinitionVersion, COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY,
     CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION, CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
     INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
-use rakka_persistence::InMemoryDurableStateStore;
+use rakka_persistence::{InMemoryDurableStateStore, Revision};
 use rakka_workflow::{
     ManualWorkflowClock, OutboxDispatchFuture, OutboxDispatchResult, OutboxDispatcher, OutboxEntry,
     OutboxMessageId, OutboxStatus, WorkflowState, WorkflowTimestamp,
@@ -1613,6 +1614,715 @@ async fn the_bound_through_the_core_settles_the_siblings_entry() {
         entry(core.parts_mut().inbox, &sibling_id).status(),
         OutboxStatus::Cancelled
     );
+}
+
+// ---- a lost generation (issue #234) ----
+//
+// A build from before issue #71 item 2, rolled back to after plans with a body
+// are registered, can drop a re-offered iteration's generation when it
+// re-encodes the graph state (the issue #71 item 2 entry in
+// `docs/rakka-compatibility.md`, "Not covered"). The states that leaves are
+// refused, not waited on silently. A plain effect node keeps today's answers.
+
+/// A completion of the re-offered generation, after the iteration was
+/// dropped back to generation 0, is refused before the inbox accepts it.
+#[tokio::test]
+async fn a_completion_of_a_dropped_generation_is_refused_and_writes_nothing() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-complete");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(waiting, 0);
+
+    let before = revision(&inbox);
+    let error = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            dropped,
+            completed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-ahead-complete",
+                &gen1_id,
+                "late",
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect_err("a completion ahead of the iteration is refused");
+    assert_ahead(&error, &gen1_id);
+    assert_eq!(revision(&inbox), before, "the refusal writes nothing");
+}
+
+/// A failure of the re-offered generation, after the drop, is refused too.
+#[tokio::test]
+async fn a_failure_of_a_dropped_generation_is_refused() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-fail");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(waiting, 0);
+
+    let before = revision(&inbox);
+    let error = bridge
+        .accept_and_apply_effect_failed(
+            &plan,
+            dropped,
+            failed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-ahead-fail",
+                &gen1_id,
+                "tool-exhausted",
+                AgentGraphEffectFailureDisposition::Exhausted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect_err("a failure ahead of the iteration is refused");
+    assert_ahead(&error, &gen1_id);
+    assert_eq!(revision(&inbox), before, "the refusal writes nothing");
+}
+
+/// The re-offered generation parks too; after the drop, a decision naming
+/// it is refused, `abandon` as well as `not-executed`.
+#[tokio::test]
+async fn a_decision_on_a_dropped_generation_is_refused() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-decision");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(
+        park_on(&bridge, &plan, &run_id, &mut inbox, waiting, &gen1_id).await,
+        0,
+    );
+
+    for (command_id, decision) in [
+        (
+            "cmd-ahead-not-executed",
+            AgentGraphReconciliationDecision::NotExecuted,
+        ),
+        (
+            "cmd-ahead-abandon",
+            AgentGraphReconciliationDecision::Abandon {
+                error_code: "abandoned-by-operator".to_string(),
+            },
+        ),
+    ] {
+        let before = revision(&inbox);
+        let error = bridge
+            .accept_and_apply_reconciliation_decision(
+                &plan,
+                dropped.clone(),
+                decided(&bridge, &plan, &run_id, command_id, &gen1_id, decision),
+                &mut inbox,
+            )
+            .await
+            .expect_err("a decision ahead of the iteration is refused");
+        assert_ahead(&error, &gen1_id);
+        assert_eq!(revision(&inbox), before, "the refusal writes nothing");
+    }
+}
+
+/// A `reconcile` failure needs a finished entry before anything else is
+/// asked of it: ahead of the iteration with its entry still live, it is
+/// answered as it was before issue #234.
+#[tokio::test]
+async fn a_reconcile_failure_ahead_of_a_live_entry_answers_not_terminal_first() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-live-reconcile");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(waiting, 0);
+    assert_eq!(entry(&inbox, &gen1_id).status(), OutboxStatus::Pending);
+
+    let error = bridge
+        .accept_and_apply_effect_failed(
+            &plan,
+            dropped,
+            failed(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-ahead-reconcile",
+                &gen1_id,
+                "effect-outcome-unknown",
+                AgentGraphEffectFailureDisposition::Reconcile,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect_err("a reconcile on a live entry is refused");
+    assert_eq!(error.code(), "graph-effect-not-terminal", "{error:?}");
+}
+
+/// Reachable on this build: iteration 0's re-offered completion arrives
+/// again while iteration 1 runs on generation 0. Its generation is higher,
+/// but it is not the active iteration's, so it is still a no-op.
+#[tokio::test]
+async fn a_late_duplicate_of_an_earlier_iterations_re_offered_effect_stays_a_no_op() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-late-re-offer");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let done = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            waiting,
+            completed(&bridge, &plan, &run_id, "cmd-gen1", &gen1_id, "out-0"),
+            &mut inbox,
+        )
+        .await
+        .expect("generation 1 completes iteration 0")
+        .transition
+        .state;
+    assert_eq!(
+        done.loop_instances[0].status,
+        AgentGraphNodeStatus::Completed
+    );
+    let next = schedule(
+        &bridge,
+        &plan,
+        start_iteration(&plan, done, 1),
+        request(&run_id, at(1, 10)),
+        &mut inbox,
+    )
+    .await
+    .expect("iteration 1 schedules")
+    .transition
+    .state;
+    assert_eq!(next.loop_instances[1].effect_generation, 0);
+
+    let outcome = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            next.clone(),
+            completed(&bridge, &plan, &run_id, "cmd-gen1-late", &gen1_id, "late"),
+            &mut inbox,
+        )
+        .await
+        .expect("a late duplicate of an earlier iteration is a no-op");
+    assert!(outcome.transition.changed_node_ids.is_empty());
+    assert_eq!(outcome.transition.state, next);
+}
+
+/// A command sent with a plan the state was not built from is answered as
+/// before issue #234, by the plan check after acceptance.
+#[tokio::test]
+async fn a_dropped_generation_under_another_plan_answers_the_plan_mismatch() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-other-plan");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(waiting, 0);
+    let mut other = plan.clone();
+    other.plan_fingerprint = AgentCompiledPlanFingerprint::new("sha256:other");
+
+    let error = bridge
+        .accept_and_apply_effect_completed(
+            &other,
+            dropped,
+            completed(&bridge, &other, &run_id, "cmd-other-plan", &gen1_id, "late"),
+            &mut inbox,
+        )
+        .await
+        .expect_err("another plan is refused");
+    assert_eq!(error.code(), "graph-plan-state-mismatch", "{error:?}");
+}
+
+/// The same with a plan that keeps the state's fingerprint and differs only
+/// in its id: the effect id the check mints still matches the command's, so
+/// only the plan check stands between it and a refusal answered first.
+#[tokio::test]
+async fn a_dropped_generation_under_another_plan_id_answers_the_plan_mismatch() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-other-plan-id");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(waiting, 0);
+    let mut other = plan.clone();
+    other.plan_id = AgentCompiledPlanId::new("plan-iterator-body-other");
+    assert_eq!(other.plan_fingerprint, plan.plan_fingerprint);
+
+    let error = bridge
+        .accept_and_apply_effect_completed(
+            &other,
+            dropped,
+            completed(
+                &bridge,
+                &other,
+                &run_id,
+                "cmd-other-plan-id",
+                &gen1_id,
+                "late",
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect_err("another plan is refused");
+    assert_eq!(error.code(), "graph-plan-state-mismatch", "{error:?}");
+}
+
+/// Scope: a plain effect node whose node generation an older build dropped
+/// keeps today's no-op for the re-offered generation's completion.
+#[tokio::test]
+async fn a_plain_node_with_a_dropped_generation_keeps_todays_no_op() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = sibling_plan();
+    let run_id = AgentRunId::new("run-plain-dropped-complete");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (gen0_id, resumed) = plain_resumed(&bridge, &plan, &run_id, &mut inbox).await;
+    let scheduled = schedule(
+        &bridge,
+        &plan,
+        resumed,
+        request_for(&run_id, "sibling", 300),
+        &mut inbox,
+    )
+    .await
+    .expect("the sibling's generation 1 schedules");
+    let gen1_id = scheduled.effect.effect_id.clone();
+    assert_eq!(gen1_id.as_str(), format!("{};gen=1", gen0_id.as_str()));
+    let dropped = drop_node_generation(scheduled.transition.state, "sibling");
+
+    let outcome = bridge
+        .accept_and_apply_effect_completed(
+            &plan,
+            dropped.clone(),
+            completed(&bridge, &plan, &run_id, "cmd-plain-late", &gen1_id, "late"),
+            &mut inbox,
+        )
+        .await
+        .expect("a plain node keeps today's no-op");
+    assert!(outcome.transition.changed_node_ids.is_empty());
+    assert_eq!(outcome.transition.state, dropped);
+}
+
+/// After the resume, and before the re-schedule, the drop puts the iteration
+/// back on generation 0: the schedule would mint the generation-0 id, which
+/// the node already lists on an `Exhausted` entry. It is refused before the
+/// outbox write.
+#[tokio::test]
+async fn a_schedule_onto_a_dropped_generation_is_refused_and_writes_nothing() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-schedule");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (gen0_id, parked) = park_iteration(
+        &bridge,
+        &plan,
+        &run_id,
+        &mut inbox,
+        running(&plan, &["iterate"]),
+        0,
+    )
+    .await;
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            parked,
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-not-executed-0",
+                &gen0_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("not-executed resumes iteration 0")
+        .transition
+        .state;
+    let dropped = drop_iteration_generation(resumed, 0);
+
+    let before = revision(&inbox);
+    let error = schedule(&bridge, &plan, dropped, request(&run_id, 300), &mut inbox)
+        .await
+        .expect_err("a schedule onto a listed id is refused");
+    assert_already_scheduled(&error, &gen0_id);
+    assert_eq!(revision(&inbox), before, "the refusal writes nothing");
+}
+
+/// The same schedule once retention has removed the generation-0 entry and
+/// its dedupe key (`WorkflowState::compact` removes an `Exhausted` entry):
+/// the outbox would take the id as new and run the generation-0 call again.
+/// The refusal comes before the outbox write, so no entry is written. An
+/// inbox that never held the entry stands for that outbox.
+#[tokio::test]
+async fn a_schedule_onto_a_dropped_generation_writes_no_entry_once_its_entry_is_gone() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-compacted");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (gen0_id, parked) = park_iteration(
+        &bridge,
+        &plan,
+        &run_id,
+        &mut inbox,
+        running(&plan, &["iterate"]),
+        0,
+    )
+    .await;
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            parked,
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-not-executed-0",
+                &gen0_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("not-executed resumes iteration 0")
+        .transition
+        .state;
+    let dropped = drop_iteration_generation(resumed, 0);
+    let mut compacted = recovered_inbox(&run_id).await;
+
+    let before = revision(&compacted);
+    let error = schedule(
+        &bridge,
+        &plan,
+        dropped,
+        request(&run_id, 300),
+        &mut compacted,
+    )
+    .await
+    .expect_err("a schedule onto a listed id is refused");
+    assert_already_scheduled(&error, &gen0_id);
+    assert_eq!(revision(&compacted), before, "the refusal writes nothing");
+    assert!(
+        compacted
+            .inner()
+            .state()
+            .expect("the inbox is recovered")
+            .outbox_entry(&message_id(&gen0_id))
+            .is_none(),
+        "no generation-0 entry is written again"
+    );
+}
+
+/// The drop while generation 1 is parked: a decision naming the id the
+/// dropped state expects (generation 0's) applies and re-offers generation
+/// 1, whose id the node already lists, so its schedule is refused.
+#[tokio::test]
+async fn a_decision_on_the_dropped_state_applies_and_its_re_schedule_is_refused() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-re-decided");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (gen0_id, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(
+        park_on(&bridge, &plan, &run_id, &mut inbox, waiting, &gen1_id).await,
+        0,
+    );
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            dropped,
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-not-executed-dropped",
+                &gen0_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect("a decision naming the dropped state's own id applies")
+        .transition
+        .state;
+    assert_eq!(
+        node_state(&resumed, "iterate").status,
+        AgentGraphNodeStatus::Running
+    );
+    assert_eq!(resumed.loop_instances[0].effect_generation, 1);
+
+    let before = revision(&inbox);
+    let error = schedule(&bridge, &plan, resumed, request(&run_id, 400), &mut inbox)
+        .await
+        .expect_err("a schedule onto a listed id is refused");
+    assert_already_scheduled(&error, &gen1_id);
+    assert_eq!(revision(&inbox), before, "the refusal writes nothing");
+}
+
+/// Scope: a plain effect node whose node generation an older build dropped
+/// keeps today's schedule, a duplicate of its generation-0 entry it waits on.
+#[tokio::test]
+async fn a_plain_node_with_a_dropped_generation_keeps_todays_wait() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = sibling_plan();
+    let run_id = AgentRunId::new("run-plain-dropped-schedule");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (gen0_id, resumed) = plain_resumed(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_node_generation(resumed, "sibling");
+
+    let outcome = schedule(
+        &bridge,
+        &plan,
+        dropped,
+        request_for(&run_id, "sibling", 300),
+        &mut inbox,
+    )
+    .await
+    .expect("a plain node keeps today's schedule");
+    assert!(outcome.acceptance.is_duplicate());
+    assert_eq!(outcome.effect.effect_id, gen0_id);
+    let node = node_state(&outcome.transition.state, "sibling");
+    assert_eq!(node.status, AgentGraphNodeStatus::Waiting);
+    assert_eq!(node.scheduled_effect_ids, vec![gen0_id]);
+}
+
+/// The refusal reaches a caller that schedules through the run core.
+#[tokio::test]
+async fn the_core_surfaces_a_schedule_onto_a_dropped_generation() {
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-core-dropped");
+    let mut core = core_with_iterator_started(&run_id, &plan).await;
+    let gen0_id = core_schedule_iteration(&mut core, &plan, &run_id, 0).await;
+    core_park(&mut core, &plan, &run_id, &gen0_id).await;
+
+    let bridge = AgentGraphEffectBridge::new();
+    core.refresh_if_stale().await.expect("the core is fresh");
+    let parts = core.parts_mut();
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            graph_of(parts.runner),
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-core-not-executed",
+                &gen0_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            &mut *parts.inbox,
+        )
+        .await
+        .expect("not-executed resumes iteration 0")
+        .transition
+        .state;
+    persist(&mut core, resumed, 460).await;
+    let dropped = drop_iteration_generation(graph_of(core.parts_mut().runner), 0);
+    persist(&mut core, dropped, 470).await;
+
+    let error = core
+        .schedule_graph_node_effect(&plan, request(&run_id, 480))
+        .await
+        .expect_err("the core refuses a schedule onto a listed id");
+    assert_eq!(error.code(), "effect-already-scheduled", "{error:?}");
+}
+
+/// `error` refuses the schedule of `effect_id` for iteration 0 of `iterate`.
+fn assert_already_scheduled(error: &AgentGraphEffectBridgeError, effect_id: &AgentEffectId) {
+    assert_eq!(error.code(), "effect-already-scheduled", "{error:?}");
+    assert!(
+        matches!(
+            error,
+            AgentGraphEffectBridgeError::EffectAlreadyScheduled {
+                node_id: refused_node,
+                effect_id: refused,
+                iteration_index: 0,
+            } if *refused_node == node_id("iterate") && refused == effect_id
+        ),
+        "{error:?}"
+    );
+}
+
+/// `error` refuses `effect_id`, generation 1 of iteration 0 of `iterate`,
+/// which the state holds on generation 0.
+fn assert_ahead(error: &AgentGraphEffectBridgeError, effect_id: &AgentEffectId) {
+    assert_eq!(error.code(), "effect-generation-ahead", "{error:?}");
+    assert!(
+        matches!(
+            error,
+            AgentGraphEffectBridgeError::EffectGenerationAhead {
+                node_id: refused_node,
+                effect_id: refused,
+                iteration_index: 0,
+                generation: 1,
+                current: 0,
+            } if *refused_node == node_id("iterate") && refused == effect_id
+        ),
+        "{error:?}"
+    );
+}
+
+fn revision(inbox: &TestInbox) -> Revision {
+    inbox.inner().revision().expect("the inbox is recovered")
+}
+
+/// `state` with iteration `index` of `iterate` back on generation 0, as the
+/// re-encode of a build that does not know the field leaves it.
+fn drop_iteration_generation(mut state: AgentGraphRunState, index: u32) -> AgentGraphRunState {
+    let iteration = state
+        .loop_instances
+        .iter_mut()
+        .find(|instance| {
+            instance.node_id == node_id("iterate") && instance.iteration_index == index
+        })
+        .expect("the iteration exists");
+    assert_ne!(
+        iteration.effect_generation, 0,
+        "the fixture drops a re-offered generation"
+    );
+    iteration.effect_generation = 0;
+    state
+}
+
+/// `state` with `node`'s own generation back on 0, as the re-encode of a
+/// build from before issue #110 leaves it.
+fn drop_node_generation(mut state: AgentGraphRunState, node: &str) -> AgentGraphRunState {
+    let node_state = state
+        .node_states
+        .get_mut(&node_id(node))
+        .expect("the node exists");
+    assert_ne!(
+        node_state.effect_generation, 0,
+        "the fixture drops a re-offered generation"
+    );
+    node_state.effect_generation = 0;
+    state
+}
+
+/// Parks iteration 0, re-offers it (`not-executed`) and schedules its
+/// generation 1: the generation-0 id, the generation-1 id, and the state
+/// waiting on generation 1, nothing dropped.
+async fn reoffered(
+    bridge: &AgentGraphEffectBridge,
+    plan: &AgentCompiledExecutionPlan,
+    run_id: &AgentRunId,
+    inbox: &mut TestInbox,
+) -> (AgentEffectId, AgentEffectId, AgentGraphRunState) {
+    let (gen0_id, parked) =
+        park_iteration(bridge, plan, run_id, inbox, running(plan, &["iterate"]), 0).await;
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            plan,
+            parked,
+            decided(
+                bridge,
+                plan,
+                run_id,
+                "cmd-not-executed-0",
+                &gen0_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            inbox,
+        )
+        .await
+        .expect("not-executed resumes iteration 0")
+        .transition
+        .state;
+    let scheduled = schedule(bridge, plan, resumed, request(run_id, 300), inbox)
+        .await
+        .expect("generation 1 schedules");
+    let gen1_id = scheduled.effect.effect_id.clone();
+    assert_eq!(gen1_id.as_str(), format!("{};gen=1", gen0_id.as_str()));
+    (gen0_id, gen1_id, scheduled.transition.state)
+}
+
+/// Exhausts `effect_id`'s entry and parks the node on it with a `reconcile`
+/// failure: the parked state.
+async fn park_on(
+    bridge: &AgentGraphEffectBridge,
+    plan: &AgentCompiledExecutionPlan,
+    run_id: &AgentRunId,
+    inbox: &mut TestInbox,
+    state: AgentGraphRunState,
+    effect_id: &AgentEffectId,
+) -> AgentGraphRunState {
+    exhaust(inbox, effect_id).await;
+    bridge
+        .accept_and_apply_effect_failed(
+            plan,
+            state,
+            failed(
+                bridge,
+                plan,
+                run_id,
+                &format!("cmd-reconcile:{}", effect_id.as_str()),
+                effect_id,
+                "effect-outcome-unknown",
+                AgentGraphEffectFailureDisposition::Reconcile,
+            ),
+            inbox,
+        )
+        .await
+        .expect("the reconcile parks the node")
+        .transition
+        .state
+}
+
+/// On `sibling_plan()`: schedules the plain `sibling` node, parks it and
+/// re-offers it (`not-executed`): its generation-0 id, and the state with
+/// the node running on generation 1.
+async fn plain_resumed(
+    bridge: &AgentGraphEffectBridge,
+    plan: &AgentCompiledExecutionPlan,
+    run_id: &AgentRunId,
+    inbox: &mut TestInbox,
+) -> (AgentEffectId, AgentGraphRunState) {
+    let scheduled = schedule(
+        bridge,
+        plan,
+        running(plan, &["iterate", "sibling"]),
+        request_for(run_id, "sibling", 200),
+        inbox,
+    )
+    .await
+    .expect("the sibling schedules");
+    let gen0_id = scheduled.effect.effect_id.clone();
+    let parked = park_on(
+        bridge,
+        plan,
+        run_id,
+        inbox,
+        scheduled.transition.state,
+        &gen0_id,
+    )
+    .await;
+    let resumed = bridge
+        .accept_and_apply_reconciliation_decision(
+            plan,
+            parked,
+            decided(
+                bridge,
+                plan,
+                run_id,
+                "cmd-plain-not-executed",
+                &gen0_id,
+                AgentGraphReconciliationDecision::NotExecuted,
+            ),
+            inbox,
+        )
+        .await
+        .expect("not-executed resumes the sibling")
+        .transition
+        .state;
+    let node = node_state(&resumed, "sibling");
+    assert_eq!(node.status, AgentGraphNodeStatus::Running);
+    assert_eq!(node.effect_generation, 1);
+    (gen0_id, resumed)
 }
 
 // ---- fixtures ----
