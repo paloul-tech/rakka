@@ -292,7 +292,9 @@ pub enum AgentGraphEffectBridgeError {
     /// scheduled, so a listed one means the iteration lost a generation: the
     /// re-encode of a build that does not know an iteration's generation
     /// leaves this state (issue #234). Scheduling it would wait on an entry
-    /// that already ran. The schedule is refused before the outbox write.
+    /// already spent: `Exhausted`, with its outcome decided as never
+    /// executed, or removed where the application compacts its workflow
+    /// state. The schedule is refused before the outbox write.
     EffectAlreadyScheduled {
         /// The iterator node.
         node_id: AgentCompiledNodeId,
@@ -2492,8 +2494,9 @@ fn ensure_known_node<'a>(
 /// scheduled: a completion moves to the next iteration, and a `not-executed`
 /// resume bumps the iteration's generation first. A listed one means the
 /// iteration lost a generation, and scheduling it would dedupe onto an entry
-/// that already ran and wait on it. A plain effect node, and a `Waiting`
-/// repeat (the dedupe hit), pass through.
+/// already spent (`Exhausted`, its outcome decided as never executed) and
+/// wait on it, or write that entry again where it was compacted away. A
+/// plain effect node, and a `Waiting` repeat (the dedupe hit), pass through.
 fn ensure_iteration_effect_not_listed(
     plan: &AgentCompiledExecutionPlan,
     state: &AgentGraphRunState,

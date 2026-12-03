@@ -1838,6 +1838,40 @@ async fn a_dropped_generation_under_another_plan_answers_the_plan_mismatch() {
     assert_eq!(error.code(), "graph-plan-state-mismatch", "{error:?}");
 }
 
+/// The same with a plan that keeps the state's fingerprint and differs only
+/// in its id: the effect id the check mints still matches the command's, so
+/// only the plan check stands between it and a refusal answered first.
+#[tokio::test]
+async fn a_dropped_generation_under_another_plan_id_answers_the_plan_mismatch() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-other-plan-id");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(waiting, 0);
+    let mut other = plan.clone();
+    other.plan_id = AgentCompiledPlanId::new("plan-iterator-body-other");
+    assert_eq!(other.plan_fingerprint, plan.plan_fingerprint);
+
+    let error = bridge
+        .accept_and_apply_effect_completed(
+            &other,
+            dropped,
+            completed(
+                &bridge,
+                &other,
+                &run_id,
+                "cmd-other-plan-id",
+                &gen1_id,
+                "late",
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect_err("another plan is refused");
+    assert_eq!(error.code(), "graph-plan-state-mismatch", "{error:?}");
+}
+
 /// Scope: a plain effect node whose node generation an older build dropped
 /// keeps today's no-op for the re-offered generation's completion.
 #[tokio::test]

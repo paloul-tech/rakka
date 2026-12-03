@@ -134,7 +134,7 @@ Built natively on 2026-12-02 (owner: "go with native"), from `main` at `9e2b5b6e
 
 **Where the build differs from §5 and §6:**
 - **Test placement.** The tests are in `crates/rakka-agent-workflow/tests/iterator_body.rs`, under "a lost generation (issue #234)", not in a new file. The fixtures they need already live there, about 500 lines that a new file would have to copy. The plan recorded this before the build.
-- **A finding beyond §1.** A re-schedule onto the lost generation does not always wait silently. Retention (`WorkflowState::compact`) can remove an `Exhausted` entry and its dedupe key. Once it has, today's schedule writes a new generation-0 entry and sends that call again. The S2 check runs before the outbox write, so it refuses there too and writes no entry. `a_schedule_onto_a_dropped_generation_writes_no_entry_once_its_entry_is_gone` pins this. No durable compaction call exists on the inbox, so the test uses an inbox that never held the entry to stand for one whose entry was removed. The compatibility entry and the changelog say so.
+- **A finding beyond §1.** A re-schedule onto the lost generation does not always wait silently. Compaction (`WorkflowState::compact`, which an application may run on its stored workflow state; no Rakka or rakka.host path calls it) can remove an `Exhausted` entry and its dedupe key. Once it has, today's schedule writes a new generation-0 entry and sends that call again. The S2 check runs before the outbox write, so it refuses there too and writes no entry. `a_schedule_onto_a_dropped_generation_writes_no_entry_once_its_entry_is_gone` pins this. No durable compaction call exists on the inbox, so the test uses an inbox that never held the entry to stand for one whose entry was removed. The compatibility entry and the changelog say so.
 - **The body-iterator gates are redundant today.** In both checks the active-iteration lookup already enforces scope A: only an iterator has loop instances, a body-less iterator lists no effect, and `effect_from_node_in_state` refuses a body-less iterator before S2 runs. The gates are kept because they state the scope where it is read. Mutations M4 and M9 therefore survive as equivalent.
 - **Helpers the plan does not name:** `park_on`, `plain_resumed`, `assert_ahead`, `assert_already_scheduled` and `revision`. They factor steps the plan spells out.
 
@@ -154,6 +154,8 @@ Built natively on 2026-12-02 (owner: "go with native"), from `main` at `9e2b5b6e
 | M10: S2's `Running` condition dropped | 2 (including the idempotent repeat) |
 | M11: S2 after the outbox write | 0 at first; 1 after the compacted-entry test was added |
 | M12: S2's listed condition dropped | 32 |
+| M13: S1's plan-check fall-through dropped (final review I1) | 0 at first; 1 after `a_dropped_generation_under_another_plan_id_answers_the_plan_mismatch` was added |
+| M14: S1 moved before the blank-cause check (final review M1) | 0: the order is unpinned (deferred minor) |
 
 **Validation:**
 - `scripts/validate.sh` at `ffa7ce9f` exited 0 (`VALIDATE_EXIT=0`), with 6,414 tests passing across 554 test binaries and no failure or warning. That is 12 more tests than at `9e2b5b6e`: the 12 added here.
@@ -165,3 +167,13 @@ Built natively on 2026-12-02 (owner: "go with native"), from `main` at `9e2b5b6e
 - **The node re-read in the S2 check.** `ensure_iteration_effect_not_listed` re-reads the node. The errors it could raise there (`unknown-graph-node`, `missing-graph-node-state`) are already raised the same way by `effect_from_node_in_state` just before, so it gives no new answer.
 - **The redundant gates are kept** (above).
 - **M11 was killed by the compacted-entry test,** which brought the finding above to light.
+
+**Final review** (Fable, fresh context, on `9e2b5b6e..31523098`): no Critical issues. The reviewer did not reach either state on this build alone, and found no changed answer.
+- **I1 fixed:** the plan-mismatch test changed the fingerprint, which changes the minted id, so it never relied on the fall-through. A test that changes only `plan_id` now pins it (M13).
+- **Four doc sentences corrected** (re-graded from Minor, because each is a claim a reader acts on):
+  - compaction is the application's, not a Rakka path;
+  - an `Exhausted` entry is "already spent", not "already ran";
+  - only `effect-generation-ahead` names generations;
+  - rakka.host keeps the message, not the code, and the three commands have no run-core entry point.
+- **Deferred:** the blank-cause ordering is unpinned (M14).
+- **After the fixes,** `scripts/validate.sh` exited 0 with 6,415 tests passing across 554 binaries: one more than before, the plan-id test.
