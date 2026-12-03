@@ -273,6 +273,22 @@ pub enum AgentGraphEffectBridgeError {
         /// The generation the active iteration is on.
         current: u32,
     },
+    /// A schedule of an iterator with an effect body while it is `Running`
+    /// would mint an effect the node already lists.
+    ///
+    /// A running node's active iteration has never had its expected effect
+    /// scheduled, so a listed one means the iteration lost a generation: the
+    /// re-encode of a build that does not know an iteration's generation
+    /// leaves this state (issue #234). Scheduling it would wait on an entry
+    /// that already ran. The schedule is refused before the outbox write.
+    EffectAlreadyScheduled {
+        /// The iterator node.
+        node_id: AgentCompiledNodeId,
+        /// The effect the schedule would mint.
+        effect_id: AgentEffectId,
+        /// The active iteration's index.
+        iteration_index: u32,
+    },
 }
 
 impl AgentGraphEffectBridgeError {
@@ -303,6 +319,7 @@ impl AgentGraphEffectBridgeError {
             Self::Timer { error } => error.code(),
             Self::HumanCheckpoint { error } => error.code(),
             Self::EffectGenerationAhead { .. } => "effect-generation-ahead",
+            Self::EffectAlreadyScheduled { .. } => "effect-already-scheduled",
         }
     }
 }
@@ -402,6 +419,14 @@ impl Display for AgentGraphEffectBridgeError {
                 f,
                 "effect `{effect_id}` names generation {generation} of iteration {iteration_index} of iterator `{node_id}`, which is on generation {current}: the iteration's generation is behind an effect the node already lists"
             ),
+            Self::EffectAlreadyScheduled {
+                node_id,
+                effect_id,
+                iteration_index,
+            } => write!(
+                f,
+                "iterator `{node_id}` is running iteration {iteration_index}, but its effect `{effect_id}` is already listed: the iteration's generation is behind an effect it already scheduled"
+            ),
         }
     }
 }
@@ -430,7 +455,8 @@ impl Error for AgentGraphEffectBridgeError {
             | Self::UnknownTimer { .. }
             | Self::UnknownCheckpoint { .. }
             | Self::InvalidFailureDisposition { .. }
-            | Self::EffectGenerationAhead { .. } => None,
+            | Self::EffectGenerationAhead { .. }
+            | Self::EffectAlreadyScheduled { .. } => None,
         }
     }
 }
@@ -1089,6 +1115,7 @@ impl AgentGraphEffectBridge {
         validate_plan_state(plan, &state)?;
         validate_inbox_matches_run(&request, inbox)?;
         let effect = self.effect_from_node_in_state(plan, &state, &request)?;
+        ensure_iteration_effect_not_listed(plan, &state, &request.node_id, &effect.effect_id)?;
         let wait_reason = wait_reason_for_effect_node(plan, &request.node_id)?;
         ensure_node_can_schedule_effect(&state, &request.node_id, &effect.effect_id, wait_reason)?;
 
@@ -2433,6 +2460,48 @@ fn ensure_known_node<'a>(
         .ok_or_else(|| AgentGraphEffectBridgeError::UnknownNode {
             node_id: node_id.clone(),
         })
+}
+
+/// Refuses a schedule of an iterator with an effect body that is `Running`
+/// while it already lists the effect the schedule minted (issue #234).
+///
+/// A running node's active iteration has never had its expected effect
+/// scheduled: a completion moves to the next iteration, and a `not-executed`
+/// resume bumps the iteration's generation first. A listed one means the
+/// iteration lost a generation, and scheduling it would dedupe onto an entry
+/// that already ran and wait on it. A plain effect node, and a `Waiting`
+/// repeat (the dedupe hit), pass through.
+fn ensure_iteration_effect_not_listed(
+    plan: &AgentCompiledExecutionPlan,
+    state: &AgentGraphRunState,
+    node_id: &AgentCompiledNodeId,
+    effect_id: &AgentEffectId,
+) -> AgentGraphEffectBridgeResult<()> {
+    let node = ensure_known_node(plan, node_id)?;
+    if body_kind(node).is_none() {
+        return Ok(());
+    }
+    let node_state = state.node_states.get(node_id).ok_or_else(|| {
+        AgentGraphEffectBridgeError::MissingNodeState {
+            node_id: node_id.clone(),
+        }
+    })?;
+    if node_state.status != AgentGraphNodeStatus::Running
+        || !node_state
+            .scheduled_effect_ids
+            .iter()
+            .any(|scheduled| scheduled == effect_id)
+    {
+        return Ok(());
+    }
+    let Some(iteration) = active_body_iteration(state, node_id) else {
+        return Ok(());
+    };
+    Err(AgentGraphEffectBridgeError::EffectAlreadyScheduled {
+        node_id: node_id.clone(),
+        effect_id: effect_id.clone(),
+        iteration_index: iteration.iteration_index,
+    })
 }
 
 /// A `Running` node schedules; a `Waiting` node admits only the id it
