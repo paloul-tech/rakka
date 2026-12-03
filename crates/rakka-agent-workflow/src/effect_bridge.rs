@@ -254,6 +254,25 @@ pub enum AgentGraphEffectBridgeError {
         /// Human checkpoint failure.
         error: AgentHumanCheckpointError,
     },
+    /// An effect-keyed command names the active iteration of an iterator
+    /// with an effect body at a generation above the iteration's own.
+    ///
+    /// The node already lists the effect, so the iteration once reached that
+    /// generation and has since lost it: the re-encode of a build that does
+    /// not know an iteration's generation leaves this state (issue #234).
+    /// The command is refused before the inbox accepts it.
+    EffectGenerationAhead {
+        /// The iterator node.
+        node_id: AgentCompiledNodeId,
+        /// The effect the command names.
+        effect_id: AgentEffectId,
+        /// The active iteration's index.
+        iteration_index: u32,
+        /// The generation the effect id carries.
+        generation: u32,
+        /// The generation the active iteration is on.
+        current: u32,
+    },
 }
 
 impl AgentGraphEffectBridgeError {
@@ -283,6 +302,7 @@ impl AgentGraphEffectBridgeError {
             Self::InvalidFailureDisposition { .. } => "invalid-effect-failure-disposition",
             Self::Timer { error } => error.code(),
             Self::HumanCheckpoint { error } => error.code(),
+            Self::EffectGenerationAhead { .. } => "effect-generation-ahead",
         }
     }
 }
@@ -372,6 +392,16 @@ impl Display for AgentGraphEffectBridgeError {
             Self::HumanCheckpoint { error } => {
                 write!(f, "graph human checkpoint operation failed: {error}")
             }
+            Self::EffectGenerationAhead {
+                node_id,
+                effect_id,
+                iteration_index,
+                generation,
+                current,
+            } => write!(
+                f,
+                "effect `{effect_id}` names generation {generation} of iteration {iteration_index} of iterator `{node_id}`, which is on generation {current}: the iteration's generation is behind an effect the node already lists"
+            ),
         }
     }
 }
@@ -399,7 +429,8 @@ impl Error for AgentGraphEffectBridgeError {
             | Self::UnknownEffect { .. }
             | Self::UnknownTimer { .. }
             | Self::UnknownCheckpoint { .. }
-            | Self::InvalidFailureDisposition { .. } => None,
+            | Self::InvalidFailureDisposition { .. }
+            | Self::EffectGenerationAhead { .. } => None,
         }
     }
 }
@@ -1425,6 +1456,7 @@ impl AgentGraphEffectBridge {
     {
         ensure_command_kind(&command, "EffectCompleted")?;
         validate_command_inbox_matches_run(&command, inbox)?;
+        ensure_generation_not_ahead(plan, &state, &command)?;
         let acceptance = inbox.accept_command(command.clone()).await?;
         let transition = apply_effect_completed_command(plan, state, &command)?;
         Ok(AgentGraphEffectCommandOutcome {
@@ -1475,6 +1507,7 @@ impl AgentGraphEffectBridge {
         ) {
             ensure_effect_entry_terminal(&command, inbox)?;
         }
+        ensure_generation_not_ahead(plan, &state, &command)?;
         let acceptance = inbox.accept_command(command.clone()).await?;
         let transition = apply_effect_failed_command(plan, state, &command)?;
         let settled_entries = self.settle_cancelled_nodes(inbox, &transition).await?;
@@ -1518,6 +1551,7 @@ impl AgentGraphEffectBridge {
         ensure_command_kind(&command, "GraphReconciliationDecided")?;
         validate_command_inbox_matches_run(&command, inbox)?;
         ensure_decision_has_a_cause(&state, &command)?;
+        ensure_generation_not_ahead(plan, &state, &command)?;
         let acceptance = inbox.accept_command(command.clone()).await?;
         let transition = apply_reconciliation_decision_command(plan, state, &command)?;
         let settled_entries = self.settle_cancelled_nodes(inbox, &transition).await?;
@@ -1970,6 +2004,69 @@ fn apply_reconciliation_decision_command(
                 received_at,
             )?),
     }
+}
+
+/// Refuses an effect-keyed command that names the active iteration of an
+/// iterator with an effect body at a generation above the iteration's own
+/// (issue #234).
+///
+/// Only that state is refused, and before the inbox accepts the command, so
+/// the refusal writes nothing. The node must already list the effect: an
+/// iteration reaches a generation only by re-offering it, so a listed id
+/// ahead of the iteration means the iteration lost the generation, which the
+/// re-encode of a build that does not know it leaves. Every other command,
+/// and every case a step here cannot settle (a plan that does not match the
+/// state, an id no node lists, a plain node, no active iteration, an
+/// earlier generation, another iteration's id), passes through to be
+/// answered after acceptance as before.
+fn ensure_generation_not_ahead(
+    plan: &AgentCompiledExecutionPlan,
+    state: &AgentGraphRunState,
+    command: &AgentCommand,
+) -> AgentGraphEffectBridgeResult<()> {
+    let effect_id = match &command.kind {
+        AgentCommandKind::EffectCompleted { effect_id }
+        | AgentCommandKind::EffectFailed { effect_id, .. }
+        | AgentCommandKind::GraphReconciliationDecided { effect_id, .. } => effect_id,
+        _ => return Ok(()),
+    };
+    if validate_plan_state_for_command(plan, state).is_err() {
+        return Ok(());
+    }
+    let Ok(node_id) = node_id_for_effect(state, effect_id) else {
+        return Ok(());
+    };
+    let Ok(node) = ensure_known_node(plan, &node_id) else {
+        return Ok(());
+    };
+    if body_kind(node).is_none() {
+        return Ok(());
+    }
+    let Some(iteration) = active_body_iteration(state, &node_id) else {
+        return Ok(());
+    };
+    let generation = effect_generation_of(effect_id);
+    if generation <= iteration.effect_generation {
+        return Ok(());
+    }
+    let loop_key = iteration_loop_key(&node_id, iteration.iteration_index);
+    let Ok(minted) = mint_effect(plan, node, &command.metadata.run_id, &loop_key, None) else {
+        return Ok(());
+    };
+    let ahead = effect_id_for(&effect_identity_for_generation(
+        &minted.generation_zero_identity,
+        generation,
+    ));
+    if ahead != *effect_id {
+        return Ok(());
+    }
+    Err(AgentGraphEffectBridgeError::EffectGenerationAhead {
+        node_id,
+        effect_id: effect_id.clone(),
+        iteration_index: iteration.iteration_index,
+        generation,
+        current: iteration.effect_generation,
+    })
 }
 
 /// What an effect-keyed command acts on, read from the effect id it names.
