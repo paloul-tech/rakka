@@ -6230,6 +6230,11 @@ fn drop_reconciliation_checkpoint(
 /// needs a fresh decision
 /// ([specification 12.3](../../../docs/plans/rakka-agent/spec.md)).
 ///
+/// A re-send is refused, with nothing written, where the run cannot afford its
+/// attempts (`run-redispatch-unaffordable`), and where the run's deadline has
+/// passed for a call a turn committed (`run-redispatch-past-deadline`, issue
+/// #253).
+///
 /// `ConfirmedExecuted` is refused `OutcomeMismatch` (`effect-outcome-mismatch`)
 /// unless its outcome settles the parked effect: the effect's own success
 /// variant, naming its own call, cell or generation, `Failed`, or
@@ -6393,12 +6398,22 @@ fn apply_indeterminate_resolution(
                 // effect parked `Indeterminate` and refuses the resolution —
                 // the operator's remaining decision is to cancel the run, whose
                 // wind-down settles the generation without invocation.
+                //
+                // A call a turn committed is also held to the run's deadline,
+                // as its first send was (issue #253): no turn commits a call
+                // after it. The deadline is checked before the attempts, as a
+                // turn's charge checks it.
                 let max_attempts = effect.max_attempts;
+                let committed_by_a_turn = effect.kind().committed_by_a_turn();
                 {
                     let run = state.run_mut()?;
-                    if let Err(exhaustion) =
-                        run.loop_state.budget_mut().reserve_attempts(max_attempts)
-                    {
+                    let budget = run.loop_state.budget_mut();
+                    if committed_by_a_turn {
+                        if let Err(exhaustion) = budget.check_deadline(now) {
+                            return Err(AgentRunError::RedispatchPastDeadline { exhaustion });
+                        }
+                    }
+                    if let Err(exhaustion) = budget.reserve_attempts(max_attempts) {
                         return Err(AgentRunError::RedispatchUnaffordable { exhaustion });
                     }
                 }
@@ -12223,6 +12238,19 @@ pub enum AgentRunError {
         /// The ceiling the reservation would cross.
         exhaustion: AgentBudgetExhaustion,
     },
+    /// A reconciliation authorized a re-invocation after the run's deadline,
+    /// of a call whose first send the deadline bounds: a model call, a tool
+    /// call, an A2A send or a workflow start (issue #253).
+    ///
+    /// The resolution is refused and the effect stays parked `Indeterminate`
+    /// behind its checkpoint. The operator can still record what happened to
+    /// the call. To settle it without sending it, they cancel the run and then
+    /// answer again. The deadline never moves, so until then the same answer
+    /// is refused again.
+    RedispatchPastDeadline {
+        /// The wall-clock ceiling, and the time the run has been going.
+        exhaustion: AgentBudgetExhaustion,
+    },
     /// The materialized run record would exceed its bound.
     MaterializedStateTooLarge {
         /// The size of the rejected record, in bytes.
@@ -12380,6 +12408,7 @@ impl AgentRunError {
             Self::StaleEffectResult { .. } => "run-stale-effect-result",
             Self::StaleEffectGeneration { .. } => "run-stale-effect-generation",
             Self::RedispatchUnaffordable { .. } => "run-redispatch-unaffordable",
+            Self::RedispatchPastDeadline { .. } => "run-redispatch-past-deadline",
             Self::MaterializedStateTooLarge { .. } => "run-state-too-large",
             Self::Memory(error) => error.code(),
             Self::SessionMemoryUnwired => "run-session-memory-unwired",
@@ -12464,6 +12493,11 @@ impl Display for AgentRunError {
                 f,
                 "the authorized re-invocation cannot reserve its attempt bound ({exhaustion}); \
                  cancel the run to settle the generation without invocation"
+            ),
+            Self::RedispatchPastDeadline { exhaustion } => write!(
+                f,
+                "the run's deadline has passed ({exhaustion}), so the call is not sent again; \
+                 to settle it without sending it, cancel the run and then answer again"
             ),
             Self::MaterializedStateTooLarge { bytes, maximum } => write!(
                 f,
