@@ -6400,7 +6400,7 @@ fn apply_indeterminate_resolution(
                 // wind-down settles the generation without invocation.
                 //
                 // A call a turn committed is also held to the run's deadline,
-                // as its first send was (issue #253): a run starts no new call
+                // as its first send was (issue #253): no turn commits a call
                 // after it. The deadline is checked before the attempts, as a
                 // turn's charge checks it.
                 let max_attempts = effect.max_attempts;
@@ -12244,9 +12244,9 @@ pub enum AgentRunError {
     ///
     /// The resolution is refused and the effect stays parked `Indeterminate`
     /// behind its checkpoint. The operator can still record what happened to
-    /// the call, or cancel the run, whose wind-down settles the generation
-    /// without invocation. The deadline never moves, so the same answer is
-    /// refused again.
+    /// the call. To settle it without sending it, they cancel the run and then
+    /// answer again. The deadline never moves, so until then the same answer
+    /// is refused again.
     RedispatchPastDeadline {
         /// The wall-clock ceiling, and the time the run has been going.
         exhaustion: AgentBudgetExhaustion,
@@ -12497,7 +12497,7 @@ impl Display for AgentRunError {
             Self::RedispatchPastDeadline { exhaustion } => write!(
                 f,
                 "the run's deadline has passed ({exhaustion}), so the call is not sent again; \
-                 cancel the run to settle the generation without invocation"
+                 to settle it without sending it, cancel the run and then answer again"
             ),
             Self::MaterializedStateTooLarge { bytes, maximum } => write!(
                 f,

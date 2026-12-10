@@ -4,13 +4,13 @@
 //! `ConfirmedNotExecuted` re-sends a call under a new generation. The call's
 //! first send was committed by a turn, which checks the run's deadline
 //! first. The re-send checked only the attempts budget, so an answer given
-//! after the deadline sent the call again. For a tool call that was for
-//! nothing: the run ends `BudgetExhausted` at its next turn.
+//! after the deadline sent the call again. For a tool call that was usually
+//! for nothing: a run that needs another turn ends `BudgetExhausted` there.
 //!
 //! The re-send now takes the check its first send took. A model call, a tool
 //! call, an A2A send and a workflow start are refused
 //! `run-redispatch-past-deadline`, and the refusal writes nothing. The other
-//! kinds are committed by a command or by a wind-down, which never checked
+//! kinds are not committed by a turn, and nothing that commits them checks
 //! the deadline, so their re-sends still go out.
 
 mod common;
@@ -316,6 +316,10 @@ async fn not_executed_at_the_deadline_is_refused_and_writes_nothing() {
             .await
             .expect_err("a re-send past the deadline is refused");
             assert_eq!(refusal.code(), PAST_DEADLINE, "{door:?}: {attempt}");
+            let AgentRunError::RedispatchPastDeadline { exhaustion } = refusal else {
+                panic!("{door:?}: {attempt}: {refusal:?}");
+            };
+            assert_eq!(exhaustion.dimension, AgentBudgetDimension::WallClock);
             assert_eq!(
                 (stored_json(&fx.fx).await, outbox(&fx).await),
                 before,
@@ -362,6 +366,46 @@ async fn not_executed_before_the_deadline_re_sends_the_call() {
 
         fx.pump().await;
         assert_eq!(fx.tools.invocation_count(TOOL), 2, "{door:?}");
+    }
+}
+
+/// An answer taken before the deadline stays taken. A caller that lost the
+/// reply and sends the same answer again after the deadline is told it was
+/// already applied, not that it is refused.
+#[tokio::test]
+async fn an_answer_taken_before_the_deadline_is_a_duplicate_after_it() {
+    for door in [Door::Checkpoint, Door::Effect] {
+        let fx = parked_tool_call(None).await;
+        let (effect, checkpoint) = parked(&fx.fx).await;
+        let deadline = deadline(&fx.fx).await;
+        let not_executed = || {
+            answer(
+                "not-executed",
+                door,
+                &effect,
+                &checkpoint,
+                AgentEffectResolution::ConfirmedNotExecuted,
+            )
+        };
+        let first = apply_at(&fx.fx, deadline - 1, not_executed())
+            .await
+            .expect("a re-send before the deadline applies");
+        assert!(
+            matches!(first, AgentRunEntityReply::Applied { .. }),
+            "{door:?}: {first:?}"
+        );
+        let again = apply_at(&fx.fx, deadline, not_executed())
+            .await
+            .expect("the operation is already applied");
+        assert!(
+            matches!(again, AgentRunEntityReply::Duplicate { .. }),
+            "{door:?}: {again:?}"
+        );
+        assert_eq!(
+            record_of(&fx.fx, &effect).await.generation,
+            effect.generation.next(),
+            "{door:?}: one re-send"
+        );
     }
 }
 

@@ -1213,11 +1213,12 @@ impl AgentRunEffectKind {
     /// the run's deadline before its first send.
     ///
     /// A re-send takes the check its first send took (issue #253). The
-    /// turn's four kinds are refused past the deadline, after which a run
-    /// starts no new call. The other five are committed by a command or by a
-    /// wind-down, which reserve attempts and never read the deadline. They
-    /// must still go out after it: a workflow cancel stops work, and a memory
-    /// write copies what the run already recorded.
+    /// turn's four kinds are refused past the deadline, after which no turn
+    /// commits a call. The other five are committed by a command, by a
+    /// wind-down, or by the settle pass that cancels a straggling workflow.
+    /// Those reserve attempts and never read the deadline, and must still go
+    /// out after it: a workflow cancel stops work, and a memory write copies
+    /// what the run already recorded.
     ///
     /// A match over every kind, so that a new one has to choose.
     #[must_use]

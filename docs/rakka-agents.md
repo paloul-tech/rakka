@@ -276,6 +276,23 @@ leaves behind is the same either way.
      park comes a lease after the entry was last written.
    - **A run fenced at the fleet without being cancelled** parks its call
      `ticket-row-settled` once a lease has passed.
+   A reconciliation checkpoint never expires. `ConfirmedNotExecuted` sends the
+   call again under a new generation. On a run that is not winding down, two
+   things refuse that. Each writes nothing, so the call stays parked behind the
+   same checkpoint.
+   - **`run-redispatch-unaffordable`:** the run cannot reserve the call's
+     attempts.
+   - **`run-redispatch-past-deadline`** (issue #253): the run's wall-clock
+     deadline has passed, and the call is a model call, a tool call, an A2A
+     send or a workflow start. A turn commits those, and commits none after the
+     deadline. A goal evaluation, a workflow cancel, a memory promotion and a
+     claim append are still sent again: their first send never checked it.
+   On a run that is winding down, a cancelled one included,
+   `ConfirmedNotExecuted` settles the call `Cancelled` and sends nothing. So a
+   refused call can be settled by cancelling the run and then answering. A run
+   that has ended still sends its memory promotion or claim append again. No
+   timer ends a run at its deadline, so a run parked on a call nobody answers
+   waits for a person.
    Parked runs consume no live task, thread, or timer. When the last
    ambiguous outcome is answered, a run that is still live and not winding
    down leaves `WaitingForReconciliation` for the status of what it rests on
@@ -646,23 +663,6 @@ lost its row, which nothing else reaches. An ordinary pass reads nothing more
 for this. The repair runs only in a pass: a deployment that pumps a run only
 when something happens to it should also pump the runs that are waiting on an
 effect. [`rakka-compatibility.md`](rakka-compatibility.md) has the tables.
-
-**Answering a parked call.** A reconciliation checkpoint never expires, so a
-person may answer it at any time. `ConfirmedNotExecuted` sends the call again
-under a new generation. Two things refuse that and write nothing, so the call
-stays parked behind the same checkpoint:
-
-- `run-redispatch-unaffordable`: the run cannot reserve the call's attempts.
-- `run-redispatch-past-deadline`: the run's wall-clock deadline has passed
-  (issue #253), after which a run starts no new call. This holds for a model
-  call, a tool call, an A2A send and a workflow start, whose first send
-  checked the deadline too. A goal evaluation, a workflow cancel, a memory
-  promotion and a claim append never checked it, and are re-sent.
-
-Any other answer is still taken, and so is a cancel. On a cancelled run
-`ConfirmedNotExecuted` settles the call `Cancelled` and sends nothing. No
-timer ends a run at its deadline: it ends when it next takes a turn, so a run
-parked on a call nobody answers waits for a person.
 
 **What is not bounded.** The record is still one record, written whole. A
 prune bounds it to the live entries plus the finished ones inside the
