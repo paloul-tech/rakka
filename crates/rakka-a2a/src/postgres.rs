@@ -64,14 +64,22 @@ CREATE TABLE IF NOT EXISTS rakka_a2a_tasks (
     PRIMARY KEY (tenant, task_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_a2a_tasks_status_idx
-    ON rakka_a2a_tasks (tenant, status, status_timestamp_millis);
-
-CREATE INDEX IF NOT EXISTS rakka_a2a_tasks_context_idx
-    ON rakka_a2a_tasks (tenant, context_id, updated_at);
-
-CREATE INDEX IF NOT EXISTS rakka_a2a_tasks_workflow_idx
-    ON rakka_a2a_tasks (tenant, workflow_id, updated_at);
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_a2a_tasks_status_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_a2a_tasks_status_idx
+            ON rakka_a2a_tasks (tenant, status, status_timestamp_millis);
+    END IF;
+    IF to_regclass(format('%I.rakka_a2a_tasks_context_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_a2a_tasks_context_idx
+            ON rakka_a2a_tasks (tenant, context_id, updated_at);
+    END IF;
+    IF to_regclass(format('%I.rakka_a2a_tasks_workflow_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_a2a_tasks_workflow_idx
+            ON rakka_a2a_tasks (tenant, workflow_id, updated_at);
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_a2a_task_events (
     tenant TEXT NOT NULL,

@@ -80,6 +80,10 @@ name = "postgres_projection"
 required-features = ["postgres"]
 
 [[test]]
+name = "postgres_migration_rerun_locks"
+required-features = ["postgres"]
+
+[[test]]
 name = "cluster"
 required-features = ["testkit", "sharding"]
 

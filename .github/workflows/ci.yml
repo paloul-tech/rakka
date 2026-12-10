@@ -139,6 +139,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Protobuf compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -156,6 +161,10 @@ jobs:
           cargo test -p rakka-sharding-postgres
           cargo test -p rakka-agent-postgres
           cargo test -p rakka-agent-knowledge-graph-postgres
+          # These two crates keep their PostgreSQL stores behind a feature, and
+          # only these suites of theirs need the database.
+          cargo test -p rakka-a2a --features postgres --test postgres_projection --test postgres_migration_rerun_locks
+          cargo test -p rakka-agent-workflow --features postgres --test postgres_query_index --test postgres_migration_rerun_locks
 
   kubernetes-dry-run:
     name: Kubernetes Scenario Dry Run

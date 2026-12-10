@@ -302,9 +302,9 @@ pub const SEARCH_TRIGGER_NAME: &str = "rakka_agent_knowledge_claim_clear_search"
 ///   [`MIGRATION_VALIDATE_SQL`], which [`PostgresKnowledgeGraphStore::migrate`]
 ///   runs as a statement of its own, under a lock a writer does not conflict
 ///   with.
-/// - A repeat run alters nothing and takes no `ACCESS EXCLUSIVE` lock. It
-///   still takes the brief `SHARE` lock `CREATE INDEX IF NOT EXISTS` always
-///   takes on a table whose index already exists.
+/// - A repeat run alters nothing and takes no lock a writer waits for.
+///   `CREATE INDEX IF NOT EXISTS` locks its table before it looks for the
+///   index, so the batch looks first (issue #252).
 /// - The batch sets no `lock_timeout`. A session holding a conflicting lock on
 ///   either table (a long `pg_dump`, say) makes the upgrade wait, and
 ///   statements arriving behind it wait too. A deployment that would rather
@@ -373,12 +373,19 @@ CREATE TABLE IF NOT EXISTS rakka_agent_knowledge_claim (
     PRIMARY KEY (tenant, space, claim_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_agent_knowledge_claim_subject
-    ON rakka_agent_knowledge_claim (tenant, space, subject);
-
-CREATE INDEX IF NOT EXISTS rakka_agent_knowledge_claim_object
-    ON rakka_agent_knowledge_claim (tenant, space, object_node)
-    WHERE object_node IS NOT NULL;
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_knowledge_claim_subject', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_knowledge_claim_subject
+            ON rakka_agent_knowledge_claim (tenant, space, subject);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_knowledge_claim_object', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_knowledge_claim_object
+            ON rakka_agent_knowledge_claim (tenant, space, object_node)
+            WHERE object_node IS NOT NULL;
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_knowledge_claim_transition (
     tenant TEXT NOT NULL,
@@ -520,9 +527,14 @@ const MIGRATION_LOCK_HOLDER_SQL: &str = "\
       AND l.objsubid = 1 \
     LIMIT 1";
 
-/// Whether one index exists and is valid; no row when it does not exist.
+/// Whether one index of the claim table exists and is valid; no row when it
+/// does not exist.
+///
+/// The index is found through its table, not by name along the search path,
+/// where another schema's index of the same name would pass for it.
 const INDEX_VALID_SQL: &str = "
-SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)
+SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE i.indrelid = 'rakka_agent_knowledge_claim'::regclass AND c.relname = $1
 ";
 
 /// Validates the ledger's widened `kind` check, when [`MIGRATION_SQL`] left

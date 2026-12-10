@@ -58,8 +58,18 @@ CREATE TABLE IF NOT EXISTS rakka_shard_coordinator_state (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (namespace, entity_type)
 );
-ALTER TABLE rakka_shard_coordinator_state
-    ADD COLUMN IF NOT EXISTS fencing_token BIGINT NOT NULL DEFAULT 0;
+DO $migrate$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'rakka_shard_coordinator_state'::regclass
+          AND attname = 'fencing_token' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE rakka_shard_coordinator_state
+            ADD COLUMN IF NOT EXISTS fencing_token BIGINT NOT NULL DEFAULT 0;
+    END IF;
+END
+$migrate$;
 "#;
 
 /// SQL migration for the default shard coordinator lease table.

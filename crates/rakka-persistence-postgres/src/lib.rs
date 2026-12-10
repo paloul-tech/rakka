@@ -74,8 +74,14 @@ CREATE TABLE IF NOT EXISTS rakka_events (
     PRIMARY KEY (persistence_id, sequence_nr)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_events_tag_idx
-    ON rakka_events USING GIN (tags);
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_events_tag_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_events_tag_idx
+            ON rakka_events USING GIN (tags);
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_snapshots (
     persistence_id TEXT NOT NULL,

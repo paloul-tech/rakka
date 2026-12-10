@@ -1664,7 +1664,30 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 
   **Mixed builds and rollback.** Nothing durable changes. An older build still waits silently in both states. Rolled back, nothing this build wrote needs undoing.
 
-Run the default compatibility matrix:
+- Issue #252 ("`migrate()` takes blocking table locks on every boot", the rakka.host boot-migration-locks brief): **a migration that finds its schema already there no longer waits for, or holds up, a write.** No table, column or index changes, and no durable record changes shape. The `MIGRATION_SQL` constants change text.
+
+  **What was wrong.** `CREATE INDEX IF NOT EXISTS` and `ALTER TABLE … ADD COLUMN IF NOT EXISTS` lock the table before they look for the index or the column. A node that migrates when it starts therefore queued behind any open write to those tables, and every later write queued behind the node, until that first transaction ended. The batch holds its locks until it commits, so this happened table by table, on every boot, with nothing to create.
+
+  **What changes.** Each migration reads the catalog first, inside a `DO` block, and sends the statement only when the index or the column is missing.
+
+  | Crate | Constant | Guarded |
+  |---|---|---|
+  | `rakka-persistence-postgres` | `MIGRATION_SQL` | 1 index |
+  | `rakka-sharding-postgres` | `MIGRATION_SQL` | 1 column |
+  | `rakka-agent-postgres` | `MIGRATION_SQL` | 1 index |
+  | `rakka-agent-knowledge-graph-postgres` | `MIGRATION_SQL` | 2 indexes |
+  | `rakka-a2a` (`postgres`) | `MIGRATION_SQL` | 3 indexes |
+  | `rakka-agent-workflow` (`postgres`) | `AGENT_WORKFLOW_QUERY_MIGRATION_SQL` | 26 indexes, 10 columns |
+
+  - **The check looks where the statement looks:** in the schema the table is created in. An index of the same name in another schema on the `search_path` does not count as this table's.
+  - **The knowledge graph's two search indexes had that second fault.** `PostgresKnowledgeGraphStore::migrate` looked for them by name along the whole `search_path`, so with the graph's tables in two schemas on one path, the first schema's indexes were never built and its searches scanned. It now looks on the claim table itself, and the next `migrate` builds them.
+
+  **Not changed.** A run that does have something to create takes the same locks as before, for as long as before: the first run, and the first run of a build that adds an index or a column. A deployment that would rather fail than wait there still sets `lock_timeout` on the session it migrates from. Two migrators of one crate still take turns under its advisory lock.
+
+  **What a host meets.** Nothing to do. A tool that applies a constant itself must send it whole: it now contains `DO` blocks with semicolons inside, so splitting it on `;` breaks it. The knowledge graph's constant already did. `DO` needs PL/pgSQL, which PostgreSQL installs in every new database.
+
+  **Mixed builds and rollback.** The schema is the same, so builds mix freely. An older node still takes the locks each time it starts.
+
 
 ```sh
 cargo test -p rakka-testkit --test compatibility_matrix -- --nocapture

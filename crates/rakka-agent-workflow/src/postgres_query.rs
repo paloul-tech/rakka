@@ -79,43 +79,74 @@ CREATE TABLE IF NOT EXISTS rakka_agent_workflow_run_index (
     PRIMARY KEY (store_namespace, run_id)
 );
 
-ALTER TABLE rakka_agent_workflow_run_index
-    ADD COLUMN IF NOT EXISTS graph_plan_id TEXT NULL;
-ALTER TABLE rakka_agent_workflow_run_index
-    ADD COLUMN IF NOT EXISTS graph_plan_fingerprint TEXT NULL;
-ALTER TABLE rakka_agent_workflow_run_index
-    ADD COLUMN IF NOT EXISTS graph_scheduler_revision BIGINT NULL CHECK (graph_scheduler_revision >= 0);
-ALTER TABLE rakka_agent_workflow_run_index
-    ADD COLUMN IF NOT EXISTS graph_last_event_sequence BIGINT NULL CHECK (graph_last_event_sequence >= 0);
-ALTER TABLE rakka_agent_workflow_run_index
-    ADD COLUMN IF NOT EXISTS graph_terminal_status TEXT NULL;
-ALTER TABLE rakka_agent_workflow_run_index
-    ADD COLUMN IF NOT EXISTS graph_projection_json TEXT NULL;
+DO $migrate$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM unnest(ARRAY[
+            'graph_plan_id', 'graph_plan_fingerprint', 'graph_scheduler_revision',
+            'graph_last_event_sequence', 'graph_terminal_status', 'graph_projection_json'
+        ]) AS wanted (name)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = 'rakka_agent_workflow_run_index'::regclass
+              AND attname = wanted.name AND NOT attisdropped
+        )
+    ) THEN
+        ALTER TABLE rakka_agent_workflow_run_index
+            ADD COLUMN IF NOT EXISTS graph_plan_id TEXT NULL,
+            ADD COLUMN IF NOT EXISTS graph_plan_fingerprint TEXT NULL,
+            ADD COLUMN IF NOT EXISTS graph_scheduler_revision BIGINT NULL CHECK (graph_scheduler_revision >= 0),
+            ADD COLUMN IF NOT EXISTS graph_last_event_sequence BIGINT NULL CHECK (graph_last_event_sequence >= 0),
+            ADD COLUMN IF NOT EXISTS graph_terminal_status TEXT NULL,
+            ADD COLUMN IF NOT EXISTS graph_projection_json TEXT NULL;
+    END IF;
+END
+$migrate$;
 
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_status_idx
-    ON rakka_agent_workflow_run_index (store_namespace, status, updated_at_millis, run_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_waiting_idx
-    ON rakka_agent_workflow_run_index (store_namespace, waiting_reason, updated_at_millis, run_id)
-    WHERE waiting_reason IS NOT NULL;
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_workflow_idx
-    ON rakka_agent_workflow_run_index
-    (store_namespace, workflow_type, definition_version, updated_at_millis, run_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_tenant_idx
-    ON rakka_agent_workflow_run_index
-    (store_namespace, tenant, workflow_namespace, updated_at_millis, run_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_failed_step_idx
-    ON rakka_agent_workflow_run_index (store_namespace, failed_step_id, updated_at_millis, run_id)
-    WHERE failed_step_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_checkpoint_age_idx
-    ON rakka_agent_workflow_run_index
-    (store_namespace, open_checkpoint_created_at_millis, run_id)
-    WHERE open_checkpoint_created_at_millis IS NOT NULL;
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_shard_owner_idx
-    ON rakka_agent_workflow_run_index (store_namespace, shard_owner_node_id, shard_id, run_id)
-    WHERE shard_owner_node_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_graph_plan_idx
-    ON rakka_agent_workflow_run_index (store_namespace, graph_plan_fingerprint, updated_at_millis, run_id)
-    WHERE graph_plan_fingerprint IS NOT NULL;
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_workflow_run_status_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_status_idx
+            ON rakka_agent_workflow_run_index (store_namespace, status, updated_at_millis, run_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_run_waiting_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_waiting_idx
+            ON rakka_agent_workflow_run_index (store_namespace, waiting_reason, updated_at_millis, run_id)
+            WHERE waiting_reason IS NOT NULL;
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_run_workflow_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_workflow_idx
+            ON rakka_agent_workflow_run_index
+            (store_namespace, workflow_type, definition_version, updated_at_millis, run_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_run_tenant_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_tenant_idx
+            ON rakka_agent_workflow_run_index
+            (store_namespace, tenant, workflow_namespace, updated_at_millis, run_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_run_failed_step_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_failed_step_idx
+            ON rakka_agent_workflow_run_index (store_namespace, failed_step_id, updated_at_millis, run_id)
+            WHERE failed_step_id IS NOT NULL;
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_run_checkpoint_age_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_checkpoint_age_idx
+            ON rakka_agent_workflow_run_index
+            (store_namespace, open_checkpoint_created_at_millis, run_id)
+            WHERE open_checkpoint_created_at_millis IS NOT NULL;
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_run_shard_owner_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_shard_owner_idx
+            ON rakka_agent_workflow_run_index (store_namespace, shard_owner_node_id, shard_id, run_id)
+            WHERE shard_owner_node_id IS NOT NULL;
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_run_graph_plan_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_run_graph_plan_idx
+            ON rakka_agent_workflow_run_index (store_namespace, graph_plan_fingerprint, updated_at_millis, run_id)
+            WHERE graph_plan_fingerprint IS NOT NULL;
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_workflow_graph_node_index (
     store_namespace TEXT NOT NULL,
@@ -132,20 +163,32 @@ CREATE TABLE IF NOT EXISTS rakka_agent_workflow_graph_node_index (
     PRIMARY KEY (store_namespace, run_id, node_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_plan_idx
-    ON rakka_agent_workflow_graph_node_index
-    (store_namespace, graph_plan_fingerprint, run_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_status_kind_idx
-    ON rakka_agent_workflow_graph_node_index
-    (store_namespace, node_status, node_kind, run_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_wait_idx
-    ON rakka_agent_workflow_graph_node_index
-    (store_namespace, wait_reason, run_id)
-    WHERE wait_reason IS NOT NULL;
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_error_idx
-    ON rakka_agent_workflow_graph_node_index
-    (store_namespace, error_code, run_id)
-    WHERE error_code IS NOT NULL;
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_workflow_graph_node_plan_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_plan_idx
+            ON rakka_agent_workflow_graph_node_index
+            (store_namespace, graph_plan_fingerprint, run_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_graph_node_status_kind_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_status_kind_idx
+            ON rakka_agent_workflow_graph_node_index
+            (store_namespace, node_status, node_kind, run_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_graph_node_wait_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_wait_idx
+            ON rakka_agent_workflow_graph_node_index
+            (store_namespace, wait_reason, run_id)
+            WHERE wait_reason IS NOT NULL;
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_graph_node_error_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_graph_node_error_idx
+            ON rakka_agent_workflow_graph_node_index
+            (store_namespace, error_code, run_id)
+            WHERE error_code IS NOT NULL;
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_workflow_timer_index (
     store_namespace TEXT NOT NULL,
@@ -162,12 +205,22 @@ CREATE TABLE IF NOT EXISTS rakka_agent_workflow_timer_index (
     PRIMARY KEY (store_namespace, timer_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_timer_due_idx
-    ON rakka_agent_workflow_timer_index (store_namespace, status, due_at_millis, timer_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_timer_run_idx
-    ON rakka_agent_workflow_timer_index (store_namespace, run_id, due_at_millis, timer_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_timer_tenant_idx
-    ON rakka_agent_workflow_timer_index (store_namespace, tenant, workflow_namespace, due_at_millis);
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_workflow_timer_due_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_timer_due_idx
+            ON rakka_agent_workflow_timer_index (store_namespace, status, due_at_millis, timer_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_timer_run_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_timer_run_idx
+            ON rakka_agent_workflow_timer_index (store_namespace, run_id, due_at_millis, timer_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_timer_tenant_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_timer_tenant_idx
+            ON rakka_agent_workflow_timer_index (store_namespace, tenant, workflow_namespace, due_at_millis);
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_workflow_checkpoint_index (
     store_namespace TEXT NOT NULL,
@@ -184,11 +237,19 @@ CREATE TABLE IF NOT EXISTS rakka_agent_workflow_checkpoint_index (
     PRIMARY KEY (store_namespace, checkpoint_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_checkpoint_run_idx
-    ON rakka_agent_workflow_checkpoint_index (store_namespace, run_id, status, checkpoint_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_checkpoint_age_idx
-    ON rakka_agent_workflow_checkpoint_index
-    (store_namespace, status, created_at_millis, checkpoint_id);
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_workflow_checkpoint_run_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_checkpoint_run_idx
+            ON rakka_agent_workflow_checkpoint_index (store_namespace, run_id, status, checkpoint_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_checkpoint_age_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_checkpoint_age_idx
+            ON rakka_agent_workflow_checkpoint_index
+            (store_namespace, status, created_at_millis, checkpoint_id);
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_workflow_dispatch_index (
     store_namespace TEXT NOT NULL,
@@ -214,34 +275,63 @@ CREATE TABLE IF NOT EXISTS rakka_agent_workflow_dispatch_index (
     PRIMARY KEY (store_namespace, dispatch_id)
 );
 
-ALTER TABLE rakka_agent_workflow_dispatch_index
-    ADD COLUMN IF NOT EXISTS graph_plan_fingerprint TEXT NULL;
-ALTER TABLE rakka_agent_workflow_dispatch_index
-    ADD COLUMN IF NOT EXISTS graph_node_id TEXT NULL;
-ALTER TABLE rakka_agent_workflow_dispatch_index
-    ADD COLUMN IF NOT EXISTS graph_node_kind TEXT NULL;
-ALTER TABLE rakka_agent_workflow_dispatch_index
-    ADD COLUMN IF NOT EXISTS graph_loop_instance_id TEXT NULL;
+DO $migrate$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM unnest(ARRAY[
+            'graph_plan_fingerprint', 'graph_node_id', 'graph_node_kind',
+            'graph_loop_instance_id'
+        ]) AS wanted (name)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = 'rakka_agent_workflow_dispatch_index'::regclass
+              AND attname = wanted.name AND NOT attisdropped
+        )
+    ) THEN
+        ALTER TABLE rakka_agent_workflow_dispatch_index
+            ADD COLUMN IF NOT EXISTS graph_plan_fingerprint TEXT NULL,
+            ADD COLUMN IF NOT EXISTS graph_node_id TEXT NULL,
+            ADD COLUMN IF NOT EXISTS graph_node_kind TEXT NULL,
+            ADD COLUMN IF NOT EXISTS graph_loop_instance_id TEXT NULL;
+    END IF;
+END
+$migrate$;
 
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_due_idx
-    ON rakka_agent_workflow_dispatch_index (store_namespace, status, due_at_millis, dispatch_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_stuck_idx
-    ON rakka_agent_workflow_dispatch_index
-    (store_namespace, status, lease_expires_at_millis, dispatch_id)
-    WHERE lease_expires_at_millis IS NOT NULL;
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_run_idx
-    ON rakka_agent_workflow_dispatch_index (store_namespace, run_id, status, dispatch_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_target_idx
-    ON rakka_agent_workflow_dispatch_index
-    (store_namespace, target_class, status, due_at_millis, dispatch_id);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_graph_node_idx
-    ON rakka_agent_workflow_dispatch_index
-    (store_namespace, graph_node_kind, status, due_at_millis, dispatch_id)
-    WHERE graph_node_kind IS NOT NULL;
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_graph_plan_idx
-    ON rakka_agent_workflow_dispatch_index
-    (store_namespace, graph_plan_fingerprint, status, due_at_millis, dispatch_id)
-    WHERE graph_plan_fingerprint IS NOT NULL;
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_workflow_dispatch_due_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_due_idx
+            ON rakka_agent_workflow_dispatch_index (store_namespace, status, due_at_millis, dispatch_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_dispatch_stuck_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_stuck_idx
+            ON rakka_agent_workflow_dispatch_index
+            (store_namespace, status, lease_expires_at_millis, dispatch_id)
+            WHERE lease_expires_at_millis IS NOT NULL;
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_dispatch_run_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_run_idx
+            ON rakka_agent_workflow_dispatch_index (store_namespace, run_id, status, dispatch_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_dispatch_target_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_target_idx
+            ON rakka_agent_workflow_dispatch_index
+            (store_namespace, target_class, status, due_at_millis, dispatch_id);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_dispatch_graph_node_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_graph_node_idx
+            ON rakka_agent_workflow_dispatch_index
+            (store_namespace, graph_node_kind, status, due_at_millis, dispatch_id)
+            WHERE graph_node_kind IS NOT NULL;
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_dispatch_graph_plan_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_dispatch_graph_plan_idx
+            ON rakka_agent_workflow_dispatch_index
+            (store_namespace, graph_plan_fingerprint, status, due_at_millis, dispatch_id)
+            WHERE graph_plan_fingerprint IS NOT NULL;
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_workflow_audit_index (
     store_namespace TEXT NOT NULL,
@@ -259,10 +349,18 @@ CREATE TABLE IF NOT EXISTS rakka_agent_workflow_audit_index (
     PRIMARY KEY (store_namespace, audit_event_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_audit_run_idx
-    ON rakka_agent_workflow_audit_index (store_namespace, run_id, occurred_at_millis);
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_audit_correlation_idx
-    ON rakka_agent_workflow_audit_index (store_namespace, correlation_id, occurred_at_millis);
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_workflow_audit_run_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_audit_run_idx
+            ON rakka_agent_workflow_audit_index (store_namespace, run_id, occurred_at_millis);
+    END IF;
+    IF to_regclass(format('%I.rakka_agent_workflow_audit_correlation_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_audit_correlation_idx
+            ON rakka_agent_workflow_audit_index (store_namespace, correlation_id, occurred_at_millis);
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_workflow_runtime_event_projection (
     store_namespace TEXT NOT NULL,
@@ -286,9 +384,15 @@ CREATE TABLE IF NOT EXISTS rakka_agent_workflow_runtime_event_projection (
     PRIMARY KEY (store_namespace, run_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_agent_workflow_runtime_event_projection_plan_idx
-    ON rakka_agent_workflow_runtime_event_projection
-    (store_namespace, graph_plan_fingerprint, last_event_sequence, run_id);
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_workflow_runtime_event_projection_plan_idx', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_workflow_runtime_event_projection_plan_idx
+            ON rakka_agent_workflow_runtime_event_projection
+            (store_namespace, graph_plan_fingerprint, last_event_sequence, run_id);
+    END IF;
+END
+$migrate$;
 "#;
 
 /// Builder for [`PostgresAgentWorkflowQueryIndex`].
