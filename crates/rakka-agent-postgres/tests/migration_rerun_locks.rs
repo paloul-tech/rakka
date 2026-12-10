@@ -21,7 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rakka_agent_postgres::{PostgresSessionMemoryStore, MIGRATION_SQL, VECTOR_MIGRATION_SQL};
 use tokio_postgres::{error::SqlState, Client, NoTls};
 
-/// Serialises this file's `CREATE EXTENSION`, as the crate's other suites do.
+/// Serialises this file's `CREATE EXTENSION`. Unrelated to the store's own
+/// migration lock.
 const EXTENSION_LOCK_KEY: i64 = 982_451_929;
 
 /// Whether the database can provide the `vector` extension, which is created
@@ -90,6 +91,9 @@ async fn connect(dsn: &str) -> Client {
 
 /// A session on `path` that gives up a lock wait after five seconds, so a
 /// migration that waits for a writer fails instead of hanging.
+///
+/// The limit covers the wait for the migration's advisory lock too, so a
+/// migration stuck behind a writer can fail the tests running beside it.
 async fn session(dsn: &str, path: &str) -> Client {
     let client = connect(dsn).await;
     client

@@ -458,7 +458,7 @@ struct Session {
 /// sessions and one for looking.
 ///
 /// Every other proof in this file migrates the shared schema when it starts,
-/// and a repeat migration takes a brief `SHARE` lock on the claim table. Such
+/// and one that finds something to create locks the claim table. Such
 /// a request, queued ahead of a writer, could let two writers reach a row
 /// together once it is released, or keep a proof waiting on a migrator that
 /// waits on the proof. No other proof migrates or writes this schema, so the

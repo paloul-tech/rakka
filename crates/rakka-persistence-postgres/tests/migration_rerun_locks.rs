@@ -53,6 +53,9 @@ async fn connect(dsn: &str) -> Client {
 
 /// A session on `path` that gives up a lock wait after five seconds, so a
 /// migration that waits for a writer fails instead of hanging.
+///
+/// The limit covers the wait for the migration's advisory lock too, so a
+/// migration stuck behind a writer can fail the tests running beside it.
 async fn session(dsn: &str, path: &str) -> Client {
     let client = connect(dsn).await;
     client
