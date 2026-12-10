@@ -1208,6 +1208,30 @@ impl AgentRunEffectKind {
                 | Self::WorkflowCancelCall
         )
     }
+
+    /// Whether the run's turn commits an effect of this kind, and so checks
+    /// the run's deadline before its first send.
+    ///
+    /// A re-send takes the check its first send took (issue #253). The
+    /// turn's four kinds are refused past the deadline, after which no turn
+    /// commits a call. The other five are committed by a command, by a
+    /// wind-down, or by the settle pass that cancels a straggling workflow.
+    /// Those reserve attempts and never read the deadline, and must still go
+    /// out after it: a workflow cancel stops work, and a memory write copies
+    /// what the run already recorded.
+    ///
+    /// A match over every kind, so that a new one has to choose.
+    #[must_use]
+    pub(crate) const fn committed_by_a_turn(self) -> bool {
+        match self {
+            Self::ModelCall | Self::ToolCall | Self::A2aSendCall | Self::WorkflowStartCall => true,
+            Self::CompensationCall
+            | Self::MemoryPromotionCall
+            | Self::GoalEvaluationCall
+            | Self::WorkflowCancelCall
+            | Self::ClaimAppendCall => false,
+        }
+    }
 }
 
 impl Display for AgentRunEffectKind {

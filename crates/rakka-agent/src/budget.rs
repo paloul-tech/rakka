@@ -1513,7 +1513,12 @@ impl AgentRunBudget {
         Ok(())
     }
 
-    fn check_deadline(&self, now: AgentTimestampMillis) -> Result<(), AgentBudgetExhaustion> {
+    /// Reports the wall-clock ceiling once `now` is at or past the run's
+    /// deadline. A run with no deadline never reaches it.
+    pub(crate) fn check_deadline(
+        &self,
+        now: AgentTimestampMillis,
+    ) -> Result<(), AgentBudgetExhaustion> {
         let Some(deadline) = self.deadline else {
             return Ok(());
         };

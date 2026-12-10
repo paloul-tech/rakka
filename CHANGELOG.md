@@ -83,6 +83,10 @@ The format follows Keep a Changelog style sections, and versioning is expected t
 
 ### Fixed
 
+- **Behaviour change, `rakka-agent`** (issue #253): **after a run's deadline, a person's "not executed" no longer sends again a call that a turn committed.** A turn checks the deadline before it commits a call; the re-send checked only the attempts budget. So a tool call could be made a second time for a run that its next turn then ended on the deadline.
+  - **The refusal** is `run-redispatch-past-deadline` (`AgentRunError::RedispatchPastDeadline`), for a model call, a tool call, an A2A send and a workflow start. It writes nothing, and the call stays parked behind its checkpoint. To settle it without sending it, cancel the run and then answer again.
+  - **Unchanged:** a goal evaluation, a workflow cancel, a memory promotion and a claim append are still re-sent past the deadline, since their first send never checked it.
+  - Nothing durable changes. Compatibility notes in `docs/rakka-compatibility.md`.
 - **Behaviour change, `rakka-agent-workflow`** (issue #234): **an iterator with an effect body refuses the states a lost iteration generation leaves, instead of waiting silently.** Only a build from before issue #71 item 2, rolled back after plans with a body were registered, drops that generation; this build reaches neither state on its own.
   - **`effect-generation-ahead`** (`AgentGraphEffectBridgeError::EffectGenerationAhead`): an `EffectCompleted`, `EffectFailed` or reconciliation decision naming the active iteration's listed effect at a generation above the iteration's is refused before the inbox accepts it. It was ignored, and the iteration waited for a result that had arrived.
   - **`effect-already-scheduled`** (`AgentGraphEffectBridgeError::EffectAlreadyScheduled`): a schedule while the iterator is `Running` that would mint an effect it already lists is refused before the outbox write. It deduplicated onto the `Exhausted` entry and waited on it, or, where an application had compacted that entry away (`WorkflowState::compact`, which no Rakka path calls), wrote a new one and sent the generation-0 call again.
