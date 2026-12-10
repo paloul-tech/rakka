@@ -1664,6 +1664,28 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 
   **Mixed builds and rollback.** Nothing durable changes. An older build still waits silently in both states. Rolled back, nothing this build wrote needs undoing.
 
+- Issue #253 ("a person's 'not executed' re-sends a call after the run's deadline", the rakka.host re-send deadline brief): **`ConfirmedNotExecuted` no longer sends a call again once its run's deadline has passed.** This is behaviour-breaking for that answer only. **No durable field, status or schema version is added, and no record changes shape.**
+
+  **What was wrong.** A turn checks the run's wall-clock deadline before it commits a call. The re-send that follows a "not executed" checked only the attempts budget. A reconciliation checkpoint never expires, so an answer given after the deadline sent the call again. A tool call's result was then no use: the run's next turn ended it `BudgetExhausted` on `wall-clock`. If the call was not idempotent and its first attempt had landed after all, that was a second external write for nothing.
+
+  **What changes** (`rakka-agent`). The answer is refused under the new code `run-redispatch-past-deadline` (`AgentRunError::RedispatchPastDeadline`), through `ResolveCheckpoint` and `ResolveIndeterminateEffect` alike, when the run has a deadline and the command's `now` is at or past it.
+
+  | The parked call | Past the deadline |
+  |---|---|
+  | A model call, a tool call, an A2A send (a delegation or a handoff), a workflow start | Refused. Its first send checked the deadline |
+  | A goal evaluation, a workflow cancel, a memory promotion, a claim append | Re-sent, as before, on a live run and, for the last two, on an ended one. Its first send never checked the deadline |
+
+  - **The refusal writes nothing.** The same generation stays `Indeterminate` behind the same open checkpoint, no attempt is reserved and nothing reaches the outbox. The deadline never moves, so the same answer is refused again.
+  - **The deadline is checked before the attempts,** as a turn checks it. A run that can afford no attempt and is past its deadline answers the new code where it answered `run-redispatch-unaffordable`.
+
+  **Not changed.** `ConfirmedCompleted`, `Compensate`, `Escalate` and `AbandonAndFail`. A run with no deadline. A run that is winding down, where "not executed" settles the call `Cancelled` and sends nothing. A retry inside a generation, a reconciler's own finding of "not executed", and a first attempt that starts late are not held to the deadline either, as before.
+
+  **What is given up.** Two re-sends could still have ended well past the deadline, because nothing checks it when their result arrives: a model call that came back with the run's final result, and a handoff its target accepted. Both are refused now, as their first send would have been.
+
+  **What a host meets.** A person can no longer clear this park with "not executed" alone: cancel the run, then answer. A host that lists the refusals it treats as final needs the new code beside `run-redispatch-unaffordable`.
+
+  **Mixed builds and rollback.** Nothing durable changes. An older owner still re-sends the call, so during a rolling upgrade the refusal holds only where the run's owner is this build.
+
 Run the default compatibility matrix:
 
 ```sh
