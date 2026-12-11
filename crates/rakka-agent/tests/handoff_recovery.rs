@@ -15,10 +15,11 @@
 
 mod common;
 
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use common::{
-    goal_spec_draft, goal_spec_with_handoff, goal_task_creation_command, handoff_config,
+    calling, goal_spec_draft, goal_spec_with_handoff, goal_task_creation_command, handoff_config,
     handoff_target_scope, handoff_tool_id, task_definition, ApplyingHandoffExecutor, Fixture,
     HANDOFF_SKILL, HANDOFF_TARGET,
 };
@@ -26,11 +27,14 @@ use rakka_agent::testkit::{
     CrashPoint, DeterministicModelAdapter, ExchangeFault, ScriptedDispatcher,
 };
 use rakka_agent::{
-    AgentAssignmentGeneration, AgentAssignmentStatus, AgentModelTurn, AgentRunStatus,
-    AgentTaskHandoffStatus, AgentToolCallId, AgentToolCallRequest,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentAssignmentGeneration, AgentAssignmentStatus, AgentEffectPolicies, AgentEffectSpec,
+    AgentModelTurn, AgentRunStatus, AgentTaskHandoffStatus, AgentToolCallId, AgentToolCallRequest,
+    AgentToolId, InMemoryAgentRunEffectSink, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use serde_json::json;
+
+/// A tool whose every call waits for a person's approval.
+const GATED_TOOL: &str = "charge-card";
 
 fn handoff_turn() -> AgentModelTurn {
     AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
@@ -63,10 +67,27 @@ fn handoff_task_definition() -> rakka_agent::AgentTaskDefinition {
 /// A world one turn away from committing the transfer: both agents
 /// instantiated, the goal task created, and the applying executor wired so
 /// the send reaches the task entity exactly as the A2A ingress would.
+///
+/// A source that keeps its task goes on to a call that waits for approval, so
+/// its run is live when a sweep looks at who owns the task. With nothing left
+/// in its script it would spend its budget on empty turns, and a goal parked
+/// for budget lets its ended run go (issue #254).
 async fn transferring_world() -> (Fixture, Arc<ApplyingHandoffExecutor>) {
-    let fixture = Fixture::new(ScriptedDispatcher::with_adapter(
-        DeterministicModelAdapter::new().with_turn(handoff_turn()),
-    ))
+    let fixture = Fixture::with_sink(
+        ScriptedDispatcher::with_adapter(
+            DeterministicModelAdapter::new()
+                .with_turn(handoff_turn())
+                .with_turn(calling(GATED_TOOL, json!({ "amount": 42 }))),
+        ),
+        InMemoryAgentRunEffectSink::new(),
+        AgentEffectPolicies::new()
+            .with_tool_spec(
+                AgentToolId::new(GATED_TOOL).expect("the tool id is valid"),
+                AgentEffectSpec::read_only().with_checkpoint_required(),
+            )
+            .expect("the tool spec is valid"),
+        Arc::new(AtomicU64::new(1)),
+    )
     .with_delegation(handoff_config());
     let executor = ApplyingHandoffExecutor::over(&fixture);
     let _ = fixture
@@ -190,6 +211,10 @@ async fn assert_converged(fixture: &Fixture, context: &str) -> Resolution {
         source_status,
         Some(AgentRunStatus::HandedOff),
         "{context}: a source that kept the task never reports having handed it off"
+    );
+    assert!(
+        source_status.is_some_and(|status| !status.is_terminal()),
+        "{context}: and it is still at work on it, got {source_status:?}"
     );
     if let Some(provenance) = task.handoff.as_deref() {
         assert_ne!(

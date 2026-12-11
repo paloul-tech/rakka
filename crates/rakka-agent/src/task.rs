@@ -2900,7 +2900,10 @@ pub enum AgentTaskHistoryKind {
     AssignmentRefused,
     /// The assigned run durably accepted.
     AssignmentAccepted,
-    /// The assigned run refused its assignment, retiring the generation.
+    /// The task let its assigned run go and stayed open, retiring the
+    /// generation: the run refused the assignment, or it ended while the
+    /// task's goal waits for budget (issue #254). The detail carries the
+    /// code.
     AssignmentReleased,
     /// A handoff was recorded: the source assignment was stashed and a
     /// generation offered toward the target
@@ -15097,8 +15100,9 @@ where
         Ok(())
     }
 
-    /// Ends the task for what its ended run answered ([`settle_ended_run`],
-    /// issue #254).
+    /// Acts on what the task's ended run answered: ends the task, or lets the
+    /// run go while its goal waits for budget ([`settle_ended_run`], issue
+    /// #254).
     ///
     /// It runs after the reply drive, the only path that settles an answer,
     /// and reads the journal, so an answer settled by an earlier pass and not

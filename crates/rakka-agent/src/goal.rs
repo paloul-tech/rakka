@@ -1151,6 +1151,18 @@ impl AgentGoalState {
         }
     }
 
+    /// Whether the goal is active because a person resumed it (issue #254).
+    ///
+    /// The record answers without a clock: a park clears
+    /// [`Self::changed_by`] and a resume sets it. Activating a goal sets it
+    /// too, but an activation is always the second status revision, and a
+    /// resume is always a later one, because the park before it took one.
+    pub(crate) fn resumed_by_a_person(&self) -> bool {
+        self.status == AgentGoalStatus::Active
+            && self.changed_by.is_some()
+            && self.status_revision > AgentRevisionNumber::INITIAL.next()
+    }
+
     /// Why the goal is waiting, while it is.
     #[must_use]
     pub const fn wait(&self) -> Option<&AgentGoalWaitReason> {
@@ -1942,6 +1954,57 @@ mod tests {
             .reactivate(resumed, provenance(701), LATER)
             .expect_err("an active goal cannot be reactivated");
         assert_eq!(error.code(), "goal-not-waiting");
+    }
+
+    /// Issue #254: only a resume counts. Each of the other ways a goal can
+    /// name a person, or be active, or stand at a late revision, is refused.
+    #[test]
+    fn only_a_resume_reads_as_resumed_by_a_person() {
+        fn parked(mut state: AgentGoalState) -> AgentGoalState {
+            let reason = AgentGoalWaitReason::BudgetExhausted {
+                exhaustion: exhaustion(),
+            };
+            state.park(reason, LATER).expect("an active goal parks");
+            state
+        }
+        fn resumed(mut state: AgentGoalState) -> AgentGoalState {
+            state
+                .reactivate(state.status_revision(), provenance(700), LATER)
+                .expect("a waiting goal resumes");
+            state
+        }
+        let mut activated = proposed_state();
+        activated
+            .activate(AgentRevisionNumber::INITIAL, provenance(600), LATER)
+            .expect("a proposed goal activates");
+
+        for state in [active_state(), activated.clone()] {
+            assert!(!state.resumed_by_a_person(), "active, never resumed");
+            let state = parked(state);
+            assert!(!state.resumed_by_a_person(), "parked by its policy");
+            let state = resumed(state);
+            assert!(state.resumed_by_a_person(), "resumed by a person");
+
+            let mut unnamed = state.clone();
+            unnamed.changed_by = None;
+            assert!(!unnamed.resumed_by_a_person(), "nobody is named");
+
+            let mut decided = state.clone();
+            decided
+                .decide(
+                    decision(
+                        AgentGoalTerminalReason::CriteriaSatisfied,
+                        Some(evaluation()),
+                        state.status_revision(),
+                    ),
+                    LATER,
+                )
+                .expect("an active goal can be decided");
+            assert!(decided.changed_by().is_some());
+            assert!(!decided.resumed_by_a_person(), "decided by a person");
+
+            assert!(!parked(state).resumed_by_a_person(), "parked again");
+        }
     }
 
     #[test]

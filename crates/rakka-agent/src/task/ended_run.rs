@@ -5,21 +5,25 @@
 //! the run how it ended and then ends for that reason. The ask is the cancel
 //! message the task already sends its runs, so it must never reach a live
 //! one: [`ended_run`] is the only thing that permits it.
+//!
+//! One task does not end: the root of a goal set to wait for a person when
+//! its budget runs out. It lets the ended run go and waits with its goal, and
+//! a top-up starts a new run ([`waits_for_budget`]).
 
 use rakka_agent_workflow::{AgentCorrelationId, AgentTimestampMillis};
 
 use super::{
     bounded_detail, owed_child_reports, request_task_cancellation, run_outcome_operation_id,
     terminate, AgentAssignmentGeneration, AgentAssignmentStatus, AgentRunCancelReceipt,
-    AgentRunCancelRequest, AgentRunEndReport, AgentTask, AgentTaskAssignment, AgentTaskResult,
-    AgentTaskState, AgentTaskTerminalReason, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
-    AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+    AgentRunCancelRequest, AgentRunEndReport, AgentTask, AgentTaskAssignment,
+    AgentTaskHistoryEntry, AgentTaskHistoryKind, AgentTaskResult, AgentTaskState, AgentTaskStatus,
+    AgentTaskTerminalReason, AGENT_RUN_CANCEL_PAYLOAD_TYPE, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
 };
 use crate::choreography::{
     AgentEntityAddress, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
 };
-use crate::goal::AgentGoalWaitReason;
-use crate::identity::AgentRunScope;
+use crate::goal::{AgentGoalExhaustionAction, AgentGoalWaitReason};
+use crate::identity::{AgentOperationId, AgentRunScope};
 use crate::run::AgentRunStatus;
 
 /// The reason a task records when it is cancelled because its run was
@@ -33,6 +37,12 @@ pub const AGENT_RUN_END_UNREPORTED_CODE: &str = "unreported";
 /// The reason the ask carries. An ended run only answers, so no run records
 /// it.
 const RUN_ENDED_REASON: &str = "run-ended";
+
+/// The code a run that spent its budget reports:
+/// [`AgentRunTerminalReason::BudgetExhausted`]'s.
+///
+/// [`AgentRunTerminalReason::BudgetExhausted`]: crate::run::AgentRunTerminalReason::BudgetExhausted
+const RUN_BUDGET_EXHAUSTED_CODE: &str = "budget-exhausted";
 
 /// The task's assignment, when the run serving it is over (issue #254).
 ///
@@ -166,30 +176,80 @@ pub(super) fn ended_run_answer(state: &AgentTaskState) -> Option<EndedRunAnswer>
     })
 }
 
-/// Whether the goal the task holds waits for a person to grant it budget
-/// (issue #254). Its task does not end while it does: that would end a goal
-/// whose owner can still top it up.
-pub(super) fn goal_waits_for_budget(task: &AgentTask) -> bool {
-    task.goal_state
-        .as_deref()
-        .and_then(|goal| goal.wait())
-        .is_some_and(|wait| {
-            matches!(
-                wait,
-                AgentGoalWaitReason::BudgetExhausted { .. } | AgentGoalWaitReason::Escalated { .. }
-            )
+/// Whether the task lets its ended run go and stays open, because its goal
+/// waits for a person to grant it budget or was just granted some (issue
+/// #254). `end` is the run's report. `None` is an answer without one, from a
+/// run replica that predates it; a refused ask is never asked about here.
+///
+/// It does in two cases:
+///
+/// - the goal is parked for its budget now, and the run ended on its budget or
+///   did not say how it ended. An older replica's silence must not end a
+///   parked goal;
+/// - the run spent a budget that can be granted, the goal's policy for it is
+///   to wait, and a person has resumed the goal: they topped it up before the
+///   task heard that its run had ended. Without the resume the goal never
+///   parked, and a new run would be one nobody asked for.
+///
+/// With no assignment left a top-up could start nothing, so the task ends.
+fn waits_for_budget(task: &AgentTask, end: Option<&AgentRunEndReport>) -> bool {
+    let Some(goal) = task.goal_state.as_deref() else {
+        return false;
+    };
+    if task.assignments >= task.definition.limits.max_assignments {
+        return false;
+    }
+    let spent = end.filter(|end| end.code == RUN_BUDGET_EXHAUSTED_CODE);
+    if goal
+        .wait()
+        .and_then(AgentGoalWaitReason::exhaustion)
+        .is_some()
+    {
+        return end.is_none() || spent.is_some();
+    }
+    spent
+        .and_then(|end| end.exhausted)
+        .is_some_and(|dimension| {
+            dimension.is_conserved()
+                && matches!(
+                    goal.spec().spec().exhaustion.action_for(dimension),
+                    AgentGoalExhaustionAction::Park | AgentGoalExhaustionAction::Escalate
+                )
+                && goal.resumed_by_a_person()
         })
 }
 
-/// The generation whose run ended and the reason the task ends for, when its
-/// answer ends the task now. The one place that decides it, so the facade's
+/// What an ended run's answer does to its task.
+enum EndedRunOutcome {
+    /// The run was cancelled: the task requests its own cancellation.
+    Cancel,
+    /// The goal waits for budget: the task lets the run go and stays open.
+    Release {
+        /// The code the run ended with.
+        code: String,
+    },
+    /// The task ends for this reason.
+    End(AgentTaskTerminalReason),
+}
+
+/// The generation whose run ended and what its answer does to the task, when
+/// the task can act on one now. The one place that decides it, so the facade's
 /// check before the write and the transition itself can't disagree.
 fn ended_run_outcome(
     state: &AgentTaskState,
-) -> Option<(AgentAssignmentGeneration, AgentTaskTerminalReason)> {
+) -> Option<(AgentAssignmentGeneration, EndedRunOutcome)> {
     let task = state.task.as_ref()?;
     let assignment = ended_run(task)?;
-    let (code, cause, reason) = match ended_run_answer(state)? {
+    let failed = |code: String, cause: Option<String>, reason| {
+        EndedRunOutcome::End(AgentTaskTerminalReason::RunFailed {
+            agent: assignment.agent.clone(),
+            run: assignment.run.clone(),
+            code: bounded_detail(code),
+            cause: cause.map(bounded_detail),
+            reason,
+        })
+    };
+    let outcome = match ended_run_answer(state)? {
         // A cancelled run is not a failed one. A run that answers that it is
         // still winding down says the same: what it ends in is a cancel.
         EndedRunAnswer::Ended {
@@ -198,31 +258,21 @@ fn ended_run_outcome(
                 | AgentRunStatus::Cancelling
                 | AgentRunStatus::WaitingForReconciliation,
             ..
-        } => {
-            return Some((
-                assignment.generation,
-                AgentTaskTerminalReason::CancellationRequested {
-                    reason: AGENT_RUN_CANCELLED_REASON.to_string(),
-                },
-            ));
+        } => EndedRunOutcome::Cancel,
+        EndedRunAnswer::Ended { end, .. } if waits_for_budget(task, end.as_ref()) => {
+            EndedRunOutcome::Release {
+                code: bounded_detail(
+                    end.map_or_else(|| AGENT_RUN_END_UNREPORTED_CODE.to_string(), |end| end.code),
+                ),
+            }
         }
-        _ if goal_waits_for_budget(task) => return None,
-        EndedRunAnswer::Ended { end: Some(end), .. } => (end.code, end.cause, end.reason),
+        EndedRunAnswer::Ended { end: Some(end), .. } => failed(end.code, end.cause, end.reason),
         EndedRunAnswer::Ended { end: None, .. } => {
-            (AGENT_RUN_END_UNREPORTED_CODE.to_string(), None, None)
+            failed(AGENT_RUN_END_UNREPORTED_CODE.to_string(), None, None)
         }
-        EndedRunAnswer::Refused { code } => (code, None, None),
+        EndedRunAnswer::Refused { code } => failed(code, None, None),
     };
-    Some((
-        assignment.generation,
-        AgentTaskTerminalReason::RunFailed {
-            agent: assignment.agent.clone(),
-            run: assignment.run.clone(),
-            code: bounded_detail(code),
-            cause: cause.map(bounded_detail),
-            reason,
-        },
-    ))
+    Some((assignment.generation, outcome))
 }
 
 /// Whether [`settle_ended_run`] would change the record. Asked before the
@@ -231,29 +281,77 @@ pub(super) fn owes_run_end(state: &AgentTaskState) -> bool {
     ended_run_outcome(state).is_some()
 }
 
-/// Ends the task for what its ended run answered, and returns what the end
-/// owes: the reports upward, and for a cancelled run the cancel every
-/// cancelled task sends, which an ended run only answers.
+/// Does what its ended run's answer asks of the task: ends it, or lets the run
+/// go while its goal waits for budget. Returns what that owes: the reports
+/// upward, and for a cancelled run the cancel every cancelled task sends,
+/// which an ended run only answers. A task that stays open owes nothing.
 ///
 /// The ledger is closed, so a cancellation finalizes in the same commit.
-/// Changes nothing when the run is not over, has not answered, or its goal
-/// waits for budget.
+/// Changes nothing when the run is not over or has not answered.
 pub(super) fn settle_ended_run(
     state: &mut AgentTaskState,
     now: AgentTimestampMillis,
 ) -> AgentTaskResult<Vec<AgentExchangeEnvelope>> {
-    let Some((generation, reason)) = ended_run_outcome(state) else {
+    let Some((generation, outcome)) = ended_run_outcome(state) else {
         return Ok(Vec::new());
     };
     let operation_id = run_outcome_operation_id(&state.scope, generation)?;
-    if matches!(
-        reason,
-        AgentTaskTerminalReason::CancellationRequested { .. }
-    ) {
-        return request_task_cancellation(state, &operation_id, reason, now);
+    match outcome {
+        EndedRunOutcome::Cancel => request_task_cancellation(
+            state,
+            &operation_id,
+            AgentTaskTerminalReason::CancellationRequested {
+                reason: AGENT_RUN_CANCELLED_REASON.to_string(),
+            },
+            now,
+        ),
+        EndedRunOutcome::Release { code } => {
+            release_ended_run(state, &operation_id, &code, now)?;
+            Ok(Vec::new())
+        }
+        EndedRunOutcome::End(reason) => {
+            terminate(state, &operation_id, reason, now)?;
+            owed_child_reports(state, now, 0)
+        }
     }
-    terminate(state, &operation_id, reason, now)?;
-    owed_child_reports(state, now, 0)
+}
+
+/// Lets the task's ended run go and leaves the task open, as a refused
+/// assignment does (issue #254): it is assignable again, or blocked if a
+/// dependency declared since is still open. `code` is what the run ended with.
+///
+/// The assignee is kept, so a new run goes to the same agent, and the next
+/// generation gives it a new id. The run refused nothing, so no refusal is
+/// recorded. What the run's children still do is theirs: none is cancelled.
+fn release_ended_run(
+    state: &mut AgentTaskState,
+    operation_id: &AgentOperationId,
+    code: &str,
+    now: AgentTimestampMillis,
+) -> AgentTaskResult<()> {
+    let task = state.task_mut()?;
+    let Some(assignment) = task.assignment.take() else {
+        return Ok(());
+    };
+    task.status = if task.dependencies_satisfied() {
+        AgentTaskStatus::Created
+    } else {
+        AgentTaskStatus::Blocked
+    };
+    let status = task.status;
+    state.updated_at = now;
+    state.record_history(|sequence| {
+        AgentTaskHistoryEntry::new(
+            sequence,
+            AgentTaskHistoryKind::AssignmentReleased,
+            operation_id.clone(),
+            status,
+            now,
+        )
+        .with_assignment(&assignment)
+        .with_detail(code)
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -263,9 +361,7 @@ mod tests {
     //! is taken away here from a record that meets the other three.
 
     use super::super::lifecycle_agent_tests::{assigned_to_support, continuous_mode};
-    use super::super::{
-        assignment_operation_id, run_id_for_assignment, AgentTaskCancellation, AgentTaskStatus,
-    };
+    use super::super::{assignment_operation_id, run_id_for_assignment, AgentTaskCancellation};
     use super::*;
     use crate::budget::{AgentBudgetAllocation, AgentEscrowChildId};
     use crate::definition::AgentRevisionNumber;

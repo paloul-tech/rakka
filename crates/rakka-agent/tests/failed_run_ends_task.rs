@@ -30,17 +30,17 @@ use rakka_agent::{
     AgentCheckpointDecision, AgentCompensationRef, AgentDispatchError, AgentDispatchFuture,
     AgentEffectPolicies, AgentEffectSpec, AgentEntityClass, AgentExchangeDeliveryFuture,
     AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeReply,
-    AgentExchangeResult, AgentExchangeTransport, AgentFailureReason, AgentGoalExhaustionAction,
-    AgentGoalStatus, AgentGoalWaitReason, AgentHandoffRecord, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentReconciliationDecision, AgentRunCancelReceipt, AgentRunEffect,
-    AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
-    AgentRunTerminalReason, AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskCreation,
-    AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskError,
-    AgentTaskHandoffStatus, AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture,
-    AgentTaskHistoryKind, AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskResultCheck,
-    AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentTaskStatus,
-    AgentTaskTerminalReason, AgentToolId, InMemoryAgentRunEffectSink,
-    InMemoryAgentTaskHistoryStore, AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE, AGENT_RUN_CANCELLED_REASON,
+    AgentExchangeResult, AgentExchangeTransport, AgentFailureReason, AgentGoalStatus,
+    AgentHandoffRecord, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentReconciliationDecision, AgentRunCancelReceipt, AgentRunEffect, AgentRunEffectOutcome,
+    AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentRunTerminalReason,
+    AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskCreation, AgentTaskDefinition,
+    AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
+    AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryKind,
+    AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskResultCheck, AgentTaskResultRule,
+    AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason,
+    AgentToolId, InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore,
+    AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE, AGENT_RUN_CANCELLED_REASON,
     AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE, AGENT_RUN_END_UNREPORTED_CODE,
     AGENT_TASK_DETAIL_MAX_LENGTH, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
@@ -1716,68 +1716,5 @@ async fn a_continuous_root_whose_own_run_failed_keeps_admitting_epochs() {
             0,
             "the epoch came home"
         );
-    }
-}
-
-/// A goal parked for budget waits for a person, so its task stays open when
-/// the run that spent the budget ends. The task may ask; it does nothing with
-/// the answer, and later passes write nothing.
-#[tokio::test]
-async fn a_task_whose_goal_waits_for_budget_stays_open() {
-    for action in [
-        AgentGoalExhaustionAction::Park,
-        AgentGoalExhaustionAction::Escalate,
-    ] {
-        let fx = Fixture::new(ScriptedDispatcher::new());
-        fx.instantiate_agent().await;
-        let mut spec = goal_spec();
-        spec.allocation = AgentBudgetAllocation {
-            loop_iterations: Some(3),
-            ..AgentBudgetAllocation::unbounded()
-        };
-        spec.exhaustion.default = action;
-        spec.escalation = Some(
-            rakka_agent::AgentPolicyRef::new("page-the-owner").expect("the policy ref is valid"),
-        );
-        fx.apply_task_command(goal_task_creation_command(
-            task_definition().with_budgets(AgentBudgetCeilings {
-                max_loop_iterations: Some(10),
-                ..AgentBudgetCeilings::unbounded()
-            }),
-            goal_spec_draft(spec, true),
-        ))
-        .await
-        .expect("the goal task is created");
-        end_the_run(&fx).await;
-        converge(&fx).await;
-
-        let task = task_of(&fx).await;
-        let goal = task.goal_state.as_deref().expect("the goal is on record");
-        assert_eq!(goal.status(), AgentGoalStatus::Waiting);
-        assert!(
-            matches!(
-                goal.wait(),
-                Some(
-                    AgentGoalWaitReason::BudgetExhausted { .. }
-                        | AgentGoalWaitReason::Escalated { .. }
-                )
-            ),
-            "{action:?}: the goal waits for budget, got {:?}",
-            goal.wait()
-        );
-        assert_eq!(task.status, AgentTaskStatus::InProgress);
-        assert!(task.terminal_reason.is_none() && task.cancellation.is_none());
-        assert_eq!(
-            task.assignment.map(|assignment| assignment.generation),
-            Some(generation(1))
-        );
-
-        fx.tasks.reset_writes();
-        for _pass in 0..3 {
-            fx.settle_task_at(&task_scope())
-                .await
-                .expect("the task settles");
-        }
-        assert_eq!(fx.tasks.writes(), 0, "{action:?}: nothing more is written");
     }
 }
