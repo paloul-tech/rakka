@@ -384,8 +384,10 @@ leaves behind is the same either way.
      sends none of the calls it took and ends `BudgetExhausted` on
      `wall-clock`: its unsent calls are cancelled and their gates closed, and
      calls already out are waited for. A call whose grant was issued at or
-     after the deadline is not checked, and is sent as before, until part 3
-     of issue #257 decides how a person's time counts. One approved in time
+     after the deadline is not checked itself, until part 3 of issue #257
+     decides how a person's time counts. Taken with no checked call beside
+     it, it is sent as before. Taken in the same step as a checked call past
+     the deadline, neither is sent and the run ends. One approved in time
      that then waited is checked. This also reaches a limited run that never
      waited: one that committed a call and crashed before sending it, and
      recovers after its deadline, now ends instead of sending it. A run with

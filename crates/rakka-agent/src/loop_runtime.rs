@@ -974,8 +974,9 @@ impl AgentLoopState {
     /// it took is checked, it sends none of them: `ready` holds step 1's
     /// effects alone, and `past_deadline` carries the exhaustion the run ends
     /// under. A call is checked unless its grant was issued at or after the
-    /// deadline. One approved that late is sent, as it is today, until part 3
-    /// of issue #257 decides how a person's time counts. One approved in time
+    /// deadline. One approved that late is sent when step 3 takes no checked
+    /// call beside it, as it is today, until part 3 of issue #257 decides how
+    /// a person's time counts. One approved in time
     /// that then waited is checked like any other. A run with no limit never
     /// waits, so it sends what its turn committed as it always did, even when
     /// a crash left a call unsent past the deadline.
