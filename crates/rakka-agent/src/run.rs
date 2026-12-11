@@ -1952,6 +1952,17 @@ fn end_when_settled(
     settle_run_disposition(state, now)
 }
 
+/// Whether the send step may make only the kinds exempt from the wind-down
+/// fence `Ready`: the run has ended, has an end decided, or is cancelling.
+///
+/// One definition, read by `dispatch_effects` both before its transition and
+/// inside it, so the two cannot disagree.
+fn sends_only_exempt_kinds(state: &AgentRunState) -> bool {
+    state.status().is_none_or(AgentRunStatus::is_terminal)
+        || state.run().is_some_and(|run| run.terminal_reason.is_some())
+        || state.status() == Some(AgentRunStatus::Cancelling)
+}
+
 /// Responds to a budget exhaustion: park to ask the parent for more when the
 /// dimension is a conserved quantity, or stop when nothing can grant it.
 ///
@@ -1959,7 +1970,9 @@ fn end_when_settled(
 /// can hand over — the first is elapsed time, the second a level — so a run that
 /// hits one stops with the structured reason rather than asking for more and
 /// re-parking on a ceiling that would never move
-/// ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)).
+/// ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)). A
+/// concurrency ceiling reaches here only at zero: any other limit on calls at
+/// once is kept by the send step, where a call with no free slot waits.
 fn park_or_terminate(
     state: &mut AgentRunState,
     exhaustion: AgentBudgetExhaustion,
@@ -3485,14 +3498,15 @@ fn prepare_context(
     // attempt bound up front is what stops a run from starting work it could not
     // afford to finish retrying ([specification 9.7]). A conserved-dimension
     // exhaustion parks the run — nothing charged — to ask its parent for more; a
-    // deadline stops it.
+    // deadline stops it, and so does a limit of zero calls at once. Any other
+    // limit on calls at once is kept by the send step, which holds the call
+    // back until a slot is free.
     {
         let run = state.run_mut()?;
-        let outstanding = run.loop_state.outstanding_effects().count();
-        if let Err(exhaustion) =
-            run.loop_state
-                .budget_mut()
-                .reserve_model_turn(spec.max_attempts, outstanding, now)
+        if let Err(exhaustion) = run
+            .loop_state
+            .budget_mut()
+            .reserve_model_turn(spec.max_attempts, now)
         {
             return park_or_terminate(state, exhaustion, now);
         }
@@ -4565,12 +4579,13 @@ fn evaluate_model_output(
     }
 
     // The whole fan-out is reserved before any effect is recorded, all-or-nothing:
-    // one tool call and one effect per tool, plus the sum of their attempt bounds,
-    // checked against the concurrency ceiling. A turn either fits its budget or
-    // commits none of it, so the record never holds a partial fan-out; a run that
-    // cannot afford it parks with nothing charged and re-attempts this exact
-    // fan-out once its parent tops it up ([specification 9.7]). Refused calls
-    // commit no effect and reserve nothing.
+    // one tool call and one effect per tool, plus the sum of their attempt bounds.
+    // A turn either fits its budget or commits none of it, so the record never
+    // holds a partial fan-out; a run that cannot afford it parks with nothing
+    // charged and re-attempts this exact fan-out once its parent tops it up
+    // ([specification 9.7]). Refused calls commit no effect and reserve nothing.
+    // The limit on calls at once is not checked here: a fan-out over it is
+    // committed whole, and the send step sends its calls as slots free up.
     {
         let effects = planned
             .iter()
@@ -4586,13 +4601,11 @@ fn evaluate_model_output(
             .fold(0, u64::saturating_add);
         if count > 0 {
             let run = state.run_mut()?;
-            let outstanding = run.loop_state.outstanding_effects().count();
-            if let Err(exhaustion) = run.loop_state.budget_mut().reserve_tool_turn(
-                count,
-                total_attempts,
-                outstanding,
-                now,
-            ) {
+            if let Err(exhaustion) =
+                run.loop_state
+                    .budget_mut()
+                    .reserve_tool_turn(count, total_attempts, now)
+            {
                 return park_or_terminate(state, exhaustion, now);
             }
         }
@@ -10651,6 +10664,14 @@ where
     /// Makes the loop's committed effects dispatchable, then hands every
     /// dispatchable, unresolved effect to the sink.
     ///
+    /// Which effects the first half marks `Ready` is decided inside its own
+    /// transition, from the state that transition commits
+    /// ([`AgentLoopState::send_plan`]). The kinds a turn commits wait for a
+    /// slot under the run's limit on calls at once, and go out in the order
+    /// the run recorded them as earlier calls come back. Every other kind goes
+    /// out at once. Nothing is written when nothing can be sent. The second
+    /// half is the same for every effect `Ready`, whenever it was marked.
+    ///
     /// The ordering is the fence's foundation: the transition that marks an
     /// effect `Ready` commits **before** any sink write for it starts, so a
     /// `Pending` effect has provably never reached the outbox and a
@@ -10673,13 +10694,6 @@ where
     /// accepted inside the post-terminal window rides this path — and nothing
     /// else, since everything else was fenced at the terminal transition.
     async fn dispatch_effects(&mut self, now: AgentTimestampMillis) -> AgentRunResult<usize> {
-        let winding_down = {
-            let state = self.state()?;
-            state.status().is_none_or(AgentRunStatus::is_terminal)
-                || state.run().is_some_and(|run| run.terminal_reason.is_some())
-                || state.status() == Some(AgentRunStatus::Cancelling)
-        };
-
         // Only a *dispatchable* pending effect is made ready: a checkpoint-gated
         // effect with no grant stays `Pending`, parked behind its approval
         // checkpoint, and never reaches the sink until a resolution stores the
@@ -10692,31 +10706,30 @@ where
         // authorized after the fence
         // ([specification 12.5](../../../docs/plans/rakka-agent/spec.md)) and
         // a promotion or claim append is a copy of work already recorded.
-        let dispatchable: Vec<AgentEffectId> = self
-            .state()?
-            .loop_state()
-            .map(|loop_state| {
-                loop_state
-                    .undispatched_effects()
-                    .into_iter()
-                    .filter(|effect| {
-                        loop_state.is_dispatchable(effect)
-                            && (!winding_down || effect.kind().exempt_from_wind_down_fence())
-                    })
-                    .map(|effect| effect.effect_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+        //
+        // The plan read here only decides whether to write. The transition
+        // decides again from the state it commits, so the effects it marks
+        // are exactly those that state has room for.
+        let (winding_down, sendable) = {
+            let state = self.state()?;
+            let winding_down = sends_only_exempt_kinds(state);
+            let sendable = state
+                .loop_state()
+                .is_some_and(|loop_state| !loop_state.send_plan(winding_down).ready.is_empty());
+            (winding_down, sendable)
+        };
 
-        if !dispatchable.is_empty() {
+        let mut marked = 0_usize;
+        if sendable {
             self.host
                 .initiate(now, |state| {
+                    let winding_down = sends_only_exempt_kinds(state);
                     if let Some(run) = state.run.as_mut() {
-                        for effect_id in &dispatchable {
+                        let plan = run.loop_state.send_plan(winding_down);
+                        for effect_id in &plan.ready {
                             if let Some(effect) = run.loop_state.effect_mut(effect_id) {
-                                if effect.is_pending() {
-                                    effect.mark_ready(now);
-                                }
+                                effect.mark_ready(now);
+                                marked += 1;
                             }
                         }
                     }
@@ -10742,7 +10755,7 @@ where
             })
             .unzip();
         if records.is_empty() {
-            return Ok(dispatchable.len());
+            return Ok(marked);
         }
 
         // One call hands the round's effects over, so a sink that can accept
@@ -10791,7 +10804,7 @@ where
         }
         dispatched?;
 
-        Ok(dispatchable.len())
+        Ok(marked)
     }
 
     /// The [`AgentRunEntityReply::Unchanged`] answer of a timer command whose

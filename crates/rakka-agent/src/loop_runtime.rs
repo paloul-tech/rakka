@@ -340,6 +340,14 @@ pub struct AgentPendingTopUp {
     pub exhaustion: AgentBudgetExhaustion,
 }
 
+/// What the send step makes `Ready` in one transition
+/// ([`AgentLoopState::send_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentSendPlan {
+    /// Effects to make `Ready`, in the order they are marked.
+    pub(crate) ready: Vec<AgentEffectId>,
+}
+
 /// The durable, versioned loop state of one run
 /// ([specification 9.4](../../../docs/plans/rakka-agent/spec.md)).
 ///
@@ -894,6 +902,90 @@ impl AgentLoopState {
     /// Every effect the run is still waiting on.
     pub fn outstanding_effects(&self) -> impl Iterator<Item = &AgentRunEffect> {
         self.effects.iter().filter(|effect| effect.is_outstanding())
+    }
+
+    /// How many calls the run has out against its limit on calls at once:
+    /// every `Ready` effect whose kind is not
+    /// [`outside_the_turn`](crate::AgentRunEffectKind::outside_the_turn).
+    ///
+    /// This is the one count of slots taken. The send step reads it to decide
+    /// how many waiting calls it may send, and nothing else counts the level.
+    ///
+    /// A `Pending` effect holds no slot, whether it waits behind its gate or
+    /// for a slot. A memory promotion and a claim append hold none either:
+    /// each copies work the run already recorded, and the run never waits
+    /// for one. Every other kind holds a slot while it is `Ready`. For a
+    /// delegation or a workflow start, that is only while it is handed over:
+    /// its effect settles then, and the child's own work is bound by limits
+    /// of its own. A call whose outcome is unknown gives its slot up.
+    #[must_use]
+    pub fn calls_at_once(&self) -> usize {
+        self.effects
+            .iter()
+            .filter(|effect| {
+                effect.status == crate::effect::AgentRunEffectStatus::Ready
+                    && !effect.kind().outside_the_turn()
+            })
+            .count()
+    }
+
+    /// Which `Pending` effects the send step makes `Ready` now, decided from
+    /// this state alone.
+    ///
+    /// 1. Every dispatchable `Pending` effect of a kind a turn does not commit
+    ///    ([`committed_by_a_turn`](crate::AgentRunEffectKind::committed_by_a_turn)):
+    ///    a compensation, a memory write, a goal evaluation and a workflow
+    ///    cancel go out at once, as they always did. When `winding_down`, only
+    ///    the kinds exempt from the fence go
+    ///    ([`exempt_from_wind_down_fence`](crate::AgentRunEffectKind::exempt_from_wind_down_fence)),
+    ///    and the plan stops there.
+    /// 2. The free slots: the limit on calls at once, less the calls out
+    ///    ([`Self::calls_at_once`]), less the effects step 1 takes that will
+    ///    hold one. With no limit, every slot is free.
+    /// 3. The dispatchable `Pending` effects a turn commits — model calls,
+    ///    tool calls, A2A sends and workflow starts — in the order the run
+    ///    recorded them, up to the free slots.
+    ///
+    /// The effects of step 1 can take the level past the limit. The turn's
+    /// calls then wait until it is below the limit again. A call behind its
+    /// gate is not dispatchable, so it is skipped and holds nobody up.
+    pub(crate) fn send_plan(&self, winding_down: bool) -> AgentSendPlan {
+        let unsent = || {
+            self.effects
+                .iter()
+                .filter(|effect| effect.is_pending() && self.is_dispatchable(effect))
+        };
+        let mut ready = Vec::new();
+        let mut taking = 0_usize;
+        for effect in unsent().filter(|effect| !effect.kind().committed_by_a_turn()) {
+            if winding_down && !effect.kind().exempt_from_wind_down_fence() {
+                continue;
+            }
+            if !effect.kind().outside_the_turn() {
+                taking += 1;
+            }
+            ready.push(effect.effect_id.clone());
+        }
+        if winding_down {
+            return AgentSendPlan { ready };
+        }
+        let free = self
+            .budget
+            .limits()
+            .max_concurrent_effects
+            .map_or(usize::MAX, |limit| {
+                usize::try_from(limit)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(self.calls_at_once())
+                    .saturating_sub(taking)
+            });
+        ready.extend(
+            unsent()
+                .filter(|effect| effect.kind().committed_by_a_turn())
+                .take(free)
+                .map(|effect| effect.effect_id.clone()),
+        );
+        AgentSendPlan { ready }
     }
 
     /// Every effect committed by a transition but not yet made dispatchable.
