@@ -2797,7 +2797,10 @@ where
             // A standing refusal proves the opposite: deciding a generation
             // clears `last_refusal`, so one on record means the highest
             // generation was refused and no accepted run record exists to
-            // re-derive — a between-assignments task, not an anomaly.
+            // re-derive — a between-assignments task, not an anomaly. One
+            // case is not told apart: a task that let its ended run go (issue
+            // #254) and whose next assignment was then refused. Its highest
+            // generation did run, and the view names no run for it.
             // Generations before the highest stay an explicit gap — beyond
             // the latest handoff, whose materialized provenance carries the
             // source pair the task record itself no longer names.

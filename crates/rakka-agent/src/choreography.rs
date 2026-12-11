@@ -512,6 +512,10 @@ pub enum AgentExchangeKind {
     /// `WaitingForReconciliation` is an accepted receipt, never proof that a
     /// started effect stopped.
     ///
+    /// A task that is not being cancelled also sends it to a run that has
+    /// ended without a result, to ask how it ended (issue #254). Such a run
+    /// changes nothing, and its receipt says how it ended.
+    ///
     /// Failure windows ([specification 9.8](../../../docs/plans/rakka-agent/spec.md)),
     /// each converging under replay:
     ///

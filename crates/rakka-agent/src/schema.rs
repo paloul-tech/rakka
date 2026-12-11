@@ -47,11 +47,12 @@ pub const INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSch
 /// nothing would write them back. Under the N/N+1 policy a version-1 binary
 /// fails closed on a version-2 record instead of rewriting it.
 ///
-/// A record is stamped by its content, not on creation, exactly as the run
-/// state is: the participant raises the version in the write that first gives
-/// the record any of that content, and never lowers it. A task that holds none
-/// of it stays at version 1, encodes byte for byte as before, and both
-/// generations keep reading and writing it.
+/// A record is stamped by what it holds: the participant raises the version in
+/// the write that first gives the record any of that content, and never lowers
+/// it. A task that holds none of it stays at version 1, encodes byte for byte
+/// as before, and both generations keep reading and writing it. The run state
+/// differs: a new one is created at its current version, and only a record
+/// older than its bump is raised later.
 pub const CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(2);
 
 /// Current schema version of a persisted [`crate::task::AgentTaskDefinition`].

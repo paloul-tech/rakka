@@ -527,8 +527,8 @@ async fn an_exhausted_iteration_budget_stops_the_run_with_a_structured_reason() 
     assert_eq!(fx.dispatcher.model_calls(), 3);
     assert_eq!(run.budget.loop_iterations(), 3);
 
-    // The run failed; the *task* did not, because the run never proposed a result
-    // and a run is not the task.
+    // The run failed, and its task has not heard yet: it ends on a later settle
+    // pass, once it has asked the run how it ended (issue #254).
     let task = fx.task_snapshot().await;
     assert_eq!(task.status, AgentTaskStatus::InProgress);
 }
@@ -585,7 +585,7 @@ async fn tool_budget_exhaustion_mid_turn_commits_no_partial_fan_out() {
     );
     assert_eq!(fx.dispatcher.tool_calls(), 0);
 
-    // The run failed; the task did not, because the run never proposed a result.
+    // The run failed, and its task has not heard yet (issue #254).
     assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::InProgress);
 }
 

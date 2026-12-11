@@ -359,6 +359,48 @@ leaves behind is the same either way.
    costs bounded iterations. The terminal transition stamps the run's
    `terminal_at`, the clock retention is measured from.
 
+   **A run that ends without a result ends its task** (issue #254): a call
+   failed, a budget ran out, or somebody cancelled the run. Once no run of the
+   task holds budget any more, the task asks its run how it ended and acts on
+   the answer on a settle pass. Whatever waits on the task (a delegating run,
+   a goal, a team board, dependent tasks) hears on the pass after that.
+   - **A failed run fails its task.** The terminal reason, `run-failed`, names
+     the agent, the run and the code the run ended with, such as
+     `effect-failed` or `budget-exhausted`. Where the run recorded them, it
+     also carries the cause behind that code and who decided it. The code is
+     `unreported` when the run's answer did not say how it ended.
+   - **A cancelled run cancels its task,** with the reason `run-cancelled`.
+   - **An earlier reason is kept:** a cancel, a passed goal deadline or a
+     terminated agent.
+   - **Three kinds of task stay open:** one that may retry, described next,
+     and, under [Goals](#goals-finite-and-continuous), the root of a goal that
+     waits for budget and the root of a continuous goal.
+
+   **A task can replace its failed run, if its definition allows it.**
+   `AgentTaskLimits::max_run_retries` is how many times. It is 0 by default,
+   because a retry does the work again and nobody looks first. The new run
+   goes to the agent whose run failed and starts from the beginning. It spends
+   one of the task's `max_assignments`, so the retry limit must be the lower
+   of the two. A run is replaced only when all of this holds:
+   - It ended because a call failed, and trying again could help. A failure
+     marked definitive, a person's denial, an expired approval and an
+     abandoned reconciliation are never retried.
+   - Nobody cancelled it, not even while it was already failing.
+   - It made only model calls, goal evaluations and calls to tools declared
+     `ReadOnly`. A tool the deployment has not classified does not count as
+     safe, and neither does an `Idempotent` one: its key comes from the run,
+     so a new run sends a new key and the target does the work again.
+   - The task has an assignment left and can pay for another run, and its
+     goal, if it holds one, is not decided or waiting.
+
+   Otherwise the task ends `run-failed`, naming its last run. A retry that
+   cannot start yet, because its agent is suspended, waits as any assignment
+   does.
+
+   **Keep settling a task until it has ended.** The pass that lets a run go
+   can report nothing outstanding, but it assigns no new run. The next pass
+   does.
+
 Every step above is a durable write, and each is a boundary the fault-injection
 suites kill the owner at; the [fault-injection
 matrix](rakka-agent-fault-injection-matrix.md) records, per boundary, which
@@ -729,6 +771,31 @@ with or without a checkpoint, else an `Approval`. A human review always opens
 one, and takes its verdict from that gate's grant. The command moves neither
 the run's status nor its phase.
 
+**When a finite goal's budget runs out,** its exhaustion policy decides.
+`Terminate` ends the goal and its root. Under `Park` or `Escalate` the goal
+waits for a person, and its root lets the spent run go and stays open (issue
+#254). A `ResumeGoal` with a top-up then starts a new run, which does the work
+from the beginning.
+
+- **Each new run spends an assignment.** When `max_assignments` is used up, a
+  top-up could start nothing, so the root ends `run-failed` at once.
+- **No top-up grants time.** A run that passes its wall-clock deadline ends
+  its root.
+- **Work can be done twice.** Child tasks the old run left open carry on under
+  their own budgets. The new run neither waits for them nor cancels them, and
+  it may delegate the same work again. To avoid that, cancel them before the
+  top-up.
+
+**A decided goal ends a root that has no run** (issue #254). A decided goal is
+assigned no new run, so an agent-owned finite root that holds no assignment
+ends `Cancelled` on its next settle pass, whatever the decision was. Its reason
+is `goal-<code>`, such as `goal-criteria-not-met`, and the goal keeps its own
+decision. This covers a goal decided instead of topped up, and a root that
+never had a run. It also covers a root handed off after its goal was decided:
+the target can never be assigned, so the source run winds down. A root with a
+run is left to that run, and a human-owned one to the person who submits its
+result, unless the goal was cancelled or expired, which ends any root.
+
 A continuous goal executes as bounded **epochs**. The wake controller derives
 one `AgentWakeId` per logical occurrence — from a schedule, an event, a
 callback, or an A2A trigger — and admits at most one child epoch task and run
@@ -746,6 +813,12 @@ over the durable timer index for a scheduled occurrence, an `AdmitWake` command
 at the task for an event, callback, command, or A2A-trigger occurrence, and the
 courier re-driving an owed exchange at its receiver — a restart by itself never
 does.
+
+An epoch is a finite task, so it ends with its run (issue #254). One whose run
+failed, with no retry left, reports `Failed`: its place frees, and the failure
+counts toward the backoff and the escalation. One whose run was cancelled only
+frees its place. The goal's root is the exception: if a run of its own fails,
+the root stays open and goes on admitting epochs.
 
 An epoch's definition must be agent-owned (issue #238): an epoch is a child
 task and run, and only an agent-owned definition has a run. Creation refuses

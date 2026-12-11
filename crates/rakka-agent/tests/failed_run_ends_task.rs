@@ -6,9 +6,10 @@
 //! run's budget return proves. The ask is the cancel message the task already
 //! sends its runs, so it must never reach a live one.
 //!
-//! Every test drives real task and run entities over durable stores, and each
-//! asserts that the run really ended, with its budget returned, before it
-//! looks at what the task did.
+//! Every test drives real task and run entities over durable stores. Most
+//! reach the end of the run through `end_the_run`, which asserts that the run
+//! really ended, with its budget returned, before the test looks at what the
+//! task did.
 
 mod common;
 

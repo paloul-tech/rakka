@@ -494,3 +494,22 @@ Added while building, from a review (2026-12-10):
     live and is wound down. Today both wait for good. The other choice for the
     handoff is to refuse it, so that the source can still finish the task.
 17. A run somebody cancels while it is already failing is not retried (5.4).
+
+## 11. As built
+
+Only where the build differs from the design above.
+
+- **A continuous root's epoch definition is checked at creation.** A root whose
+  epoch definition is invalid is refused `invalid-task-definition`. Nothing
+  checked it before, so such a root was stored in a form that could not be read
+  back. A bad retry limit (5.4) was one more way to get there.
+- **A definitive failure the run survives leaves it repeatable.** 5.4 clears
+  the flag in the commit that applies a definitive failure. A goal evaluation
+  that fails definitively does not end its run, so it does not clear the flag.
+  One that would fail the run clears it, even when it arrives after the run had
+  already begun to fail.
+- **`unreported` covers two more answers than 5.2 names:** a receipt that
+  cannot be decoded, which is treated as an answer with no `end`, and a refusal
+  that carries no code.
+- **Three public structs gain a field, not two** (section 8). The third is
+  `AgentTask`, with `run_retries`.

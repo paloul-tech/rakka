@@ -38,7 +38,8 @@ use crate::run::AgentRunStatus;
 pub const AGENT_RUN_CANCELLED_REASON: &str = "run-cancelled";
 
 /// The code a task records when its run ended and the answer did not say how
-/// (issue #254): a run replica that predates the report gave it.
+/// (issue #254): a run replica that predates the report gave it, the receipt
+/// could not be decoded, or the run refused the ask without a code.
 pub const AGENT_RUN_END_UNREPORTED_CODE: &str = "unreported";
 
 /// The reason the ask carries. An ended run only answers, so no run records

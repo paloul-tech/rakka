@@ -1376,6 +1376,12 @@ pub struct AgentTaskLimits {
     /// nobody asked, is replaced ([`AgentRunEndReport::repeatable`] says when).
     /// Each retry spends an assignment, so the limit must be lower than
     /// [`Self::max_assignments`].
+    ///
+    /// A host that sends memory promotions or claim appends to runs that have
+    /// ended needs care here. One that reaches the run before it has answered
+    /// its task counts as the run's work, so the run is not replaced. One that
+    /// comes later stops nothing: the old run and the one that replaces it can
+    /// then both record the same thing.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_run_retries: u32,
 }
@@ -2060,7 +2066,9 @@ pub enum AgentTaskTerminalReason {
         /// Its outcome.
         outcome: AgentTaskDependencyOutcome,
     },
-    /// The task was cancelled by an authorized command.
+    /// The task was cancelled, by an authorized command or by the task itself:
+    /// its agent was terminated, say, or its run was cancelled without it
+    /// ([`AGENT_RUN_CANCELLED_REASON`]).
     CancellationRequested {
         /// Bounded, stable reason.
         reason: String,
@@ -2081,16 +2089,19 @@ pub enum AgentTaskTerminalReason {
         /// The streak length at the trip.
         epochs: u32,
     },
-    /// The task's run failed and the task did not start another (issue #254).
+    /// The task's run ended without a result and was not cancelled, and the
+    /// task did not start another (issue #254).
     ///
-    /// Written only by a build that holds the retry fields, which is why a
-    /// task holding it is stored at schema version 2.
+    /// A build from before this variant cannot decode it, so a task holding it
+    /// is stored at schema version 2.
     RunFailed {
         /// The agent whose run failed.
         agent: AgentId,
         /// The run that failed last.
         run: AgentRunId,
-        /// Bounded, stable code of how the run ended.
+        /// Bounded, stable code of how the run ended. It is
+        /// [`AGENT_RUN_END_UNREPORTED_CODE`] when the run's answer did not
+        /// say, and the refusal's own code when the run refused the ask.
         code: String,
         /// The bounded cause the run recorded, when it recorded one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2359,7 +2370,8 @@ impl Display for AgentAssignmentStatus {
 /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
 ///
 /// Set by a direct cancel command, a parent run's delegation-cancel exchange,
-/// or the settle pass observing a terminal goal decision that ends the root.
+/// or the task itself: when its goal's terminal decision ends the root, for
+/// example, or its run was cancelled without it (issue #254).
 /// Absorbing: the first request fixes the reason finalization terminates
 /// under, and every later request answers from it. The marker — never a
 /// terminal status — is what keeps the task nonterminal while its assigned run
@@ -3622,12 +3634,20 @@ pub struct AgentRunAcceptance {
 
 /// The command an [`AgentExchangeKind::RunCancel`] exchange carries to the run
 /// entity: wind down the run serving one assignment generation
-/// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
+/// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)). A run that
+/// has already ended changes nothing and answers how it ended.
 ///
-/// The request is owed by the task whose nonterminal cancellation marker is
-/// set, and only for a generation whose run durably accepted — a cancellation
-/// can therefore never outrun an in-flight assignment and refuse definitively
-/// against a run that does not exist yet.
+/// A task sends it in two cases:
+///
+/// - its nonterminal cancellation marker is set, and its run must wind down;
+/// - the marker is not set and its run has ended without a result, and the
+///   task asks how it ended (issue #254). The task sends this only once its
+///   own record proves that the run is over, because it would cancel a live
+///   one.
+///
+/// Either goes only to a generation whose run durably accepted, so it can
+/// never outrun an in-flight assignment and be refused definitively by a run
+/// that does not exist yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRunCancelRequest {
     /// The task requesting the wind-down.
@@ -3635,7 +3655,8 @@ pub struct AgentRunCancelRequest {
     /// The assignment generation the request fences against: a run serving a
     /// different generation refuses rather than winding down on a stale push.
     pub generation: AgentAssignmentGeneration,
-    /// The bounded reason recorded on the run's terminal record.
+    /// The bounded reason a live run records on its terminal record. A run
+    /// that has ended records nothing.
     pub reason: String,
 }
 
@@ -5080,7 +5101,8 @@ pub fn assignment_operation_id(
 }
 
 /// Derives the stable operation id of the one run-cancel exchange a task ever
-/// owes one assignment generation.
+/// owes one assignment generation to wind its run down. Asking an ended run
+/// how it ended has its own id, [`run_outcome_operation_id`].
 ///
 /// Pure over `(scope, generation)`: the cancellation marker is absorbing and
 /// a generation is assigned at most one run, so one logical request exists
@@ -15675,6 +15697,12 @@ where
 }
 
 /// What one pass of the task entity's settlement did.
+///
+/// A pass with no assignment and nothing outstanding does not mean that an
+/// open task has nothing left to do. A pass that lets an ended run go, to
+/// replace it or because its goal was already topped up, reports exactly that,
+/// and the next pass assigns the new run (issue #254). So a host settles an
+/// open task again, whatever its last pass reported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskProgress {
     /// Whether the pass decided an assignment.
