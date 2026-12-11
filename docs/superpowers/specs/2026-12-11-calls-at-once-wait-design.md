@@ -191,17 +191,20 @@ the host's own case, three memory writes out and a turn of six calls, it would
 turn a clean end into an error on every pass. So a turn that doesn't fit waits:
 
 - **The rule.** The loop takes no step from `PreparingContext` while the run
-  holds eight `Pending` or `Ready` effects. It takes none from
+  holds eight or more `Pending` or `Ready` effects. It takes none from
   `EvaluatingModelOutput` while what it holds, plus the tool calls the model
   asked for, is more than eight. `loop_would_step` (`run.rs:821`) is the one
-  place that decides this.
+  place that decides a step. `has_resumed` (`run.rs:796`) asks separately
+  whether a run went on, and takes the same condition, or a `run-resume`
+  segment would close for a run that only waits for room.
 - **It counts the calls asked for,** not the ones that will become effects. A
   turn with a call that is going to be refused may wait a little longer than it
   needs to, and never too little.
 - **The pass goes on.** Nothing is written, and the send step still runs. So a
   memory write that was never sent goes out, its result starts another pass,
   and the turn is committed once it fits. Its deadline and budget are checked
-  then.
+  then. Commands sent meanwhile are still taken while they fit, so a steady
+  stream of them can make a large turn wait longer.
 - **The checkpoint cap needs no rule of its own.** On a live run that isn't
   parked, each checkpoint belongs to a `Pending` effect behind its gate, which
   the count already holds.
@@ -225,6 +228,10 @@ spare, and a record that outgrows it can never be written again.
 
 - **Status.** The run rests as it does for any call: `WaitingForEffect`, or the
   approval wait if a gate is open.
+- **A turn that waits for room** (5.6) rests `Running`, as a run that waits for
+  a top-up or its children does. The effects that fill the cap are in the
+  snapshot, with any open gate among them. The gate of a memory write or a goal
+  evaluation never sets the run's status here, and this doesn't change that.
 - **The call.** `AgentPendingEffectView` already says enough. On a live run, a
   `pending` effect that needs no grant, or holds one, is waiting for a slot.
   `dispatched_at` is set when it goes out.
@@ -290,8 +297,9 @@ the end.
     stays within the limit.
 12. Three memory writes out and a turn of six calls, under a limit of one and
     with no limit: the pass succeeds and commits none of the turn, and the turn
-    commits once one write settles. A second write commanded meanwhile is sent.
-    The same with the cap full before a model call.
+    commits once one write settles. A fourth write commanded meanwhile is sent.
+    No `run-resume` segment closes until the run goes on. With eight writes out
+    before a model call, the call waits and then goes.
 
 `a_run_out_of_budget_waits_for_the_evaluation_it_sent`
 (`tests/run_end_waits.rs:1041`) uses this limit to end a run. It moves to the
