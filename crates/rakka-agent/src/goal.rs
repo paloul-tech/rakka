@@ -370,7 +370,8 @@ impl AgentGoalTerminalReason {
         matches!(self, Self::CriteriaSatisfied | Self::CriteriaNotMet)
     }
 
-    /// Whether this terminal decision requests the root task's cancellation
+    /// Whether this terminal decision requests the root task's cancellation,
+    /// whatever the root is doing
     /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)): the
     /// cancel family — an authorized cancellation, a root already cancelled,
     /// a retirement — and the expiry family — a passed deadline or an
@@ -379,7 +380,9 @@ impl AgentGoalTerminalReason {
     /// The failure families deliberately answer `false`: budget exhaustion
     /// and stagnation terminate the root task in the same transition that
     /// decided them, and a criteria decision ends the goal without unmaking
-    /// the coordinator's own completion path.
+    /// the coordinator's own completion path. A root with no such path left,
+    /// an agent-owned finite one that holds no assignment, is cancelled by its
+    /// settle pass after any decision (issue #254).
     #[must_use]
     pub const fn requests_root_cancellation(&self) -> bool {
         matches!(

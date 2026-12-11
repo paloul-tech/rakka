@@ -2352,12 +2352,12 @@ impl Display for AgentAssignmentStatus {
 /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
 ///
 /// Set by a direct cancel command, a parent run's delegation-cancel exchange,
-/// or the settle pass observing a terminal goal decision in the cancel or
-/// expiry family. Absorbing: the first request fixes the reason finalization
-/// terminates under, and every later request answers from it. The marker —
-/// never a terminal status — is what keeps the task nonterminal while its
-/// assigned run and delegated children quiesce, so terminal `Cancelled` is
-/// never projected while a started consequential effect's outcome is unknown.
+/// or the settle pass observing a terminal goal decision that ends the root.
+/// Absorbing: the first request fixes the reason finalization terminates
+/// under, and every later request answers from it. The marker — never a
+/// terminal status — is what keeps the task nonterminal while its assigned run
+/// and delegated children quiesce, so terminal `Cancelled` is never projected
+/// while a started consequential effect's outcome is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTaskCancellation {
     /// The terminal reason finalization will record.
@@ -6702,6 +6702,34 @@ fn task_unclaimed_expired(
         return false;
     };
     now.as_millis() >= updated_at.as_millis().saturating_add(horizon)
+}
+
+/// The code of the goal decision that ends the root `task`, when there is
+/// one. [`AgentTaskEntityStore::settle_requested_cancellation`] asks it of a
+/// task that is open and carries no cancellation marker, before its write and
+/// again inside it, so the two can't disagree.
+///
+/// A decided goal ends its root in two cases:
+///
+/// - the decision asks for it, whatever the root is doing
+///   ([`AgentGoalTerminalReason::requests_root_cancellation`]);
+/// - the root is agent-owned and finite and holds no assignment, whatever its
+///   goal was decided for (issue #254). A decided goal permits no new
+///   assignment, so nothing else would end the task: its run was let go, it
+///   never had one, or its run was handing it to an agent that can no longer
+///   be assigned. That last run is live, and the cancellation winds it down.
+///
+/// A root that holds an assignment ends the way its run does. A human-owned
+/// one never holds one, and a person can still submit its result. A
+/// continuous one works through its epochs, not through an assignment of its
+/// own.
+fn goal_decision_ending_root(task: &AgentTask) -> Option<&'static str> {
+    let decision = task.goal_state.as_deref()?.terminal()?;
+    let nothing_else_ends_it = task.definition.is_agent_owned()
+        && !task.goal_mode.is_continuous()
+        && task.assignment.is_none();
+    (nothing_else_ends_it || decision.reason.requests_root_cancellation())
+        .then(|| decision.reason.code())
 }
 
 /// The agent whose lifecycle the settle pass reads for `task`, if it reads
@@ -14817,12 +14845,18 @@ where
     /// Advances a requested cancellation from the settle pass
     /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)): the
     /// settle pass is the goal entry point that always commits, so a terminal
-    /// goal decision in the cancel or expiry family lands on the root task
-    /// here even when no command arrives, the run-cancel a crash may have
-    /// raced is re-owed under its derived operation id, and a closed ledger
-    /// finalizes the marker. One chokepoint, so every goal-decision ingress —
-    /// the operator command, the evaluation door, the deadline observation
-    /// above — propagates identically without owning any of it.
+    /// goal decision that ends the root task lands on it here even when no
+    /// command arrives, the run-cancel a crash may have raced is re-owed under
+    /// its derived operation id, and a closed ledger finalizes the marker. One
+    /// chokepoint, so every goal-decision ingress — the operator command, the
+    /// evaluation door, the deadline observation above — propagates
+    /// identically without owning any of it.
+    ///
+    /// A decision in the cancel or expiry family always ends the root. Any
+    /// other decision ends an agent-owned finite root that holds no
+    /// assignment, because nothing else would (issue #254):
+    /// [`goal_decision_ending_root`] decides both. The marker's reason is
+    /// `goal-<code>` either way, and the goal keeps its own decision.
     ///
     /// The write is skipped entirely while nothing would advance, so a sweep
     /// over a healthy task burns no revision.
@@ -14836,10 +14870,7 @@ where
                 None => false,
                 Some(task) if task.status.is_terminal() => false,
                 Some(task) => match task.cancellation.as_deref() {
-                    None => task.goal_state.as_deref().is_some_and(|goal| {
-                        goal.terminal()
-                            .is_some_and(|decision| decision.reason.requests_root_cancellation())
-                    }),
+                    None => goal_decision_ending_root(task).is_some(),
                     Some(_) => {
                         let owes_run_cancel = task.assignment.as_ref().is_some_and(|assignment| {
                             assignment.status == AgentAssignmentStatus::Accepted
@@ -14874,13 +14905,7 @@ where
                             return Ok(Vec::new());
                         }
                         if task.cancellation.is_none() {
-                            let Some(code) = task
-                                .goal_state
-                                .as_deref()
-                                .and_then(AgentGoalState::terminal)
-                                .filter(|decision| decision.reason.requests_root_cancellation())
-                                .map(|decision| decision.reason.code())
-                            else {
+                            let Some(code) = goal_decision_ending_root(task) else {
                                 return Ok(Vec::new());
                             };
                             return request_task_cancellation(

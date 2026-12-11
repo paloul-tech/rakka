@@ -23,10 +23,11 @@ use common::{
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     AgentA2aHandoffFinding, AgentA2aHandoffSendExecutor, AgentDispatchFuture, AgentExchangeRouter,
-    AgentHandoffRecord, AgentHandoffStatus, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentRunEffect, AgentRunEffectKind, AgentRunScope, AgentRunStatus, AgentTaskEntityCommand,
-    AgentTaskEntityStore, AgentTaskHandoffRequest, AgentTaskHandoffStatus, AgentTaskScope,
-    AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentGoalTerminalReason, AgentHandoffRecord, AgentHandoffStatus, AgentModelTurn,
+    AgentOperationId, AgentOperationKind, AgentRunEffect, AgentRunEffectKind, AgentRunScope,
+    AgentRunStatus, AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskHandoffRequest,
+    AgentTaskHandoffStatus, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason,
+    AgentToolCallId, AgentToolCallRequest, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, AgentTimestampMillis};
 use serde_json::json;
@@ -428,4 +429,71 @@ async fn an_unresolved_transfer_holds_the_source_disposition_open() {
         cell.status
     );
     assert!(source.loop_state.awaits_children());
+}
+
+/// A goal is decided while its root's run is at work, and the run then hands
+/// the task off. The decided goal permits no assignment, so the target is
+/// never offered the task, and the source would wait, fenced, for an answer
+/// that can't come. The decision ends the task instead (issue #254): the
+/// transfer resolves refused and the source winds down.
+#[tokio::test]
+async fn a_task_handed_off_after_its_goal_was_decided_ends_with_the_goal() {
+    let fixture = Fixture::new(ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new().with_turn(handoff_turn()),
+    ))
+    .with_delegation(handoff_config());
+    let executor = ApplyingHandoffExecutor::over(&fixture);
+    let _ = fixture
+        .dispatcher
+        .clone()
+        .with_a2a_handoff_executor(executor);
+    create_goal_task(&fixture).await;
+    fixture.instantiate_agent_at(handoff_target_scope()).await;
+    fixture
+        .apply_task_command(AgentTaskEntityCommand::RecordGoalDecision {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Command,
+                [common::TENANT, common::TASK, "decide"],
+            )
+            .expect("the operation id derives"),
+            decision: Box::new(rakka_agent::AgentGoalDecision {
+                reason: AgentGoalTerminalReason::CriteriaNotMet,
+                evaluation: Some(Box::new(common::goal_evaluation())),
+                provenance: Some(Box::new(common::provenance(30))),
+                expected_status_revision: rakka_agent::AgentRevisionNumber::INITIAL,
+            }),
+        })
+        .await
+        .expect("the decision applies");
+    let task = fixture.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::InProgress);
+    assert!(task.cancellation.is_none(), "the live run holds the task");
+    assert!(task.handoff.is_none(), "nothing is handed off yet");
+
+    fixture.pump().await.expect("the loop should converge");
+    for _pass in 0..3 {
+        fixture
+            .settle_task_at(&common::task_scope())
+            .await
+            .expect("the task should settle");
+    }
+
+    let task = fixture.task_snapshot().await;
+    let handoff = task.handoff.as_deref().expect("the transfer is recorded");
+    assert_eq!(handoff.target_generation, None, "no target was assigned");
+    assert!(
+        matches!(handoff.status, AgentTaskHandoffStatus::Refused { .. }),
+        "{:?}",
+        handoff.status
+    );
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "goal-criteria-not-met".to_string()
+        })
+    );
+    assert_eq!(task.outstanding_escrow, 0, "the ledger closed");
+    let source = fixture.run_snapshot().await.expect("the source exists");
+    assert_eq!(source.status, AgentRunStatus::Cancelled);
 }

@@ -421,6 +421,61 @@ async fn assert_ended_with_its_run(fx: &Fixture, number: u64, code: &str) {
     );
 }
 
+/// The owner decides the goal for `reason` instead of topping it up.
+async fn decide_the_goal(fx: &Fixture, reason: AgentGoalTerminalReason) {
+    let goal = goal_record(fx).await;
+    let status = reason.status();
+    let outcome = applied(
+        fx.apply_task_command(AgentTaskEntityCommand::RecordGoalDecision {
+            operation_id: operation("decide"),
+            decision: Box::new(AgentGoalDecision {
+                reason,
+                evaluation: Some(Box::new(goal_evaluation())),
+                provenance: Some(Box::new(provenance(90))),
+                expected_status_revision: goal.status_revision(),
+            }),
+        })
+        .await,
+    );
+    assert_eq!(outcome.goal.expect("the goal outcome rides").status, status);
+}
+
+/// The task was cancelled because its goal was decided for `reason` while no
+/// run held it. The goal keeps its own decision, no further run was assigned,
+/// and a further pass writes nothing.
+async fn assert_ended_with_its_goal(
+    fx: &Fixture,
+    assignments: u32,
+    reason: AgentGoalTerminalReason,
+) {
+    let task = stored_task(fx).await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: format!("goal-{}", reason.code())
+        })
+    );
+    assert_eq!(task.assignments, assignments, "no run was added");
+    let goal = goal_of(&task);
+    assert_eq!(goal.status(), reason.status());
+    assert_eq!(
+        goal.terminal().map(|decision| decision.reason.clone()),
+        Some(reason),
+        "the goal's own decision stands"
+    );
+
+    let before = task_revision(fx).await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the ended task settles");
+    assert_eq!(
+        task_revision(fx).await,
+        before,
+        "an ended task writes nothing"
+    );
+}
+
 /// Drives the run `number` until the task has completed with its result.
 async fn complete_with_run(fx: &Fixture, number: u64) {
     let _ = fx.dispatcher.clone().with_turn(proposing_turn());
@@ -1309,6 +1364,97 @@ async fn a_release_with_an_open_dependency_is_blocked() {
             .map(|assignment| assignment.generation),
         Some(generation(2))
     );
+}
+
+/// The owner decides a waiting goal instead of topping it up. Its run is
+/// gone, and a decided goal gets no new one, so nothing but the decision is
+/// left to end the task. It ends cancelled, whichever way the goal went.
+#[tokio::test]
+async fn a_goal_decided_after_its_run_was_let_go_ends_its_task() {
+    for reason in [
+        AgentGoalTerminalReason::CriteriaNotMet,
+        AgentGoalTerminalReason::CriteriaSatisfied,
+    ] {
+        let fx = fixture();
+        create_goal_task(
+            &fx,
+            roomy_definition(),
+            exhausted_goal(AgentGoalExhaustionAction::Park),
+        )
+        .await;
+        park_the_goal(&fx, 1).await;
+        settle_the_task(&fx).await;
+        assert_let_go(&fx, 1, "budget-exhausted").await;
+
+        decide_the_goal(&fx, reason.clone()).await;
+        settle_the_task(&fx).await;
+        assert_ended_with_its_goal(&fx, 1, reason).await;
+    }
+}
+
+/// The same decision one step earlier: the run has answered, and the task has
+/// not acted on it. The task still holds the run, so it ends for the run's
+/// reason, not for the goal's.
+#[tokio::test]
+async fn a_goal_decided_before_its_run_was_let_go_leaves_the_task_to_its_run() {
+    let fx = fixture();
+    create_goal_task(
+        &fx,
+        roomy_definition(),
+        exhausted_goal(AgentGoalExhaustionAction::Park),
+    )
+    .await;
+    park_the_goal(&fx, 1).await;
+    answer_without_acting(&fx, 1).await;
+
+    decide_the_goal(&fx, AgentGoalTerminalReason::CriteriaNotMet).await;
+    settle_the_task(&fx).await;
+    let task = stored_task(&fx).await;
+    assert_eq!(task.status, AgentTaskStatus::Failed);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::RunFailed {
+            agent: agent_id(),
+            run: run_of(1).run().clone(),
+            code: "budget-exhausted".to_string(),
+            cause: None,
+            reason: None,
+        })
+    );
+    assert!(task.cancellation.is_none(), "{:?}", task.cancellation);
+    assert!(releases(&fx).await.is_empty(), "the run was never let go");
+    assert_eq!(goal_of(&task).status(), AgentGoalStatus::Unsatisfied);
+}
+
+/// A released task that a dependency blocks ends with its goal too. The
+/// dependency is not waited for: it would start nothing.
+#[tokio::test]
+async fn a_decided_goal_ends_a_released_task_that_is_blocked() {
+    let fx = fixture();
+    create_goal_task(
+        &fx,
+        roomy_definition(),
+        exhausted_goal(AgentGoalExhaustionAction::Park),
+    )
+    .await;
+    applied(
+        fx.apply_task_command(AgentTaskEntityCommand::DeclareDependency {
+            operation_id: operation("declare"),
+            declaration: Box::new(AgentTaskDependencyDeclaration::new(
+                AgentTaskId::new("upstream").expect("the task id is valid"),
+            )),
+        })
+        .await,
+    );
+    park_the_goal(&fx, 1).await;
+    settle_the_task(&fx).await;
+    let parked = stored_task(&fx).await;
+    assert_eq!(parked.status, AgentTaskStatus::Blocked);
+    assert!(parked.assignment.is_none(), "the ended run is let go");
+
+    decide_the_goal(&fx, AgentGoalTerminalReason::CriteriaNotMet).await;
+    settle_the_task(&fx).await;
+    assert_ended_with_its_goal(&fx, 1, AgentGoalTerminalReason::CriteriaNotMet).await;
 }
 
 /// The run delegated part of its work and then spent its budget. The child
