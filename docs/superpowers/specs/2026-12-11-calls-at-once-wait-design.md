@@ -50,7 +50,7 @@ References are to `crates/rakka-agent/src/` and may shift by a few lines.
   a command, a wind-down or the settle pass.
 - **The cap of eight.** A run may hold eight `Pending` or `Ready` effects of
   any kind (`AGENT_RUN_MAX_PENDING_EFFECTS`, `record_effect`,
-  `loop_runtime.rs:1655`), and eight open checkpoints (`record_checkpoint`,
+  `loop_runtime.rs:1655`), and eight checkpoints (`record_checkpoint`,
   `:1443`). A turn that doesn't fit beside what is out fails the whole settle
   pass, before its send step, on every pass until it fits. An unsent memory
   write then holds its place for good. Today a limit on calls at once below
@@ -65,8 +65,8 @@ References are to `crates/rakka-agent/src/` and may shift by a few lines.
 2. A turn over the limit commits all its calls, sends as many as fit, and
    sends the rest in order as slots free up. A model call waits the same way.
 3. A call that had to wait is not sent past the run's deadline.
-4. A turn's calls always fit on the record, whatever memory writes, evaluations
-   and cancels are out.
+4. A turn that doesn't fit under the cap of eight waits for room instead of
+   failing every pass.
 5. A run with no limit on calls at once otherwise behaves as it does today.
 
 **Not goals:** firing a deadline on a run that is only waiting, or stopping the
@@ -186,23 +186,40 @@ of sending the call. A run without a limit still sends it.
 
 ### 5.6 The cap of eight
 
-The cap is counted separately for two groups: the four kinds a turn commits,
-and the five other kinds. Each may hold eight, for `Pending` and `Ready`
-effects and for open checkpoints, where a checkpoint belongs to the group of
-the effect it is bound to. This is my call, for three reasons:
-- **A turn always fits.** It asks for at most eight calls
-  (`AGENT_MODEL_MAX_TOOL_CALLS`) and commits them only once the calls before
-  them have settled. Without this, the host's own case, three memory writes out
-  and a turn of six calls, would turn a clean end into an error on every pass.
-- **Waiting calls don't turn commands away.** Eight calls under a limit of one
-  would otherwise refuse every memory write and evaluation until one settled.
-- **A workflow cancel doesn't wait behind waiting calls.** The settle pass
-  holds it back at the same cap (`run.rs:10569`), which reads the second group.
+With memory writes no longer counted, a limited run can now meet the cap. In
+the host's own case, three memory writes out and a turn of six calls, it would
+turn a clean end into an error on every pass. So a turn that doesn't fit waits:
 
-It applies to every run, so a run with no limit that met this error no longer
-does. The refusal, `effect-pending-overflow`, stays for a command whose own
-group is full. A run can hold up to eight more effects than before, and its
-record's size is still checked on every commit.
+- **The rule.** The loop takes no step from `PreparingContext` while the run
+  holds eight `Pending` or `Ready` effects. It takes none from
+  `EvaluatingModelOutput` while what it holds, plus the tool calls the model
+  asked for, is more than eight. `loop_would_step` (`run.rs:821`) is the one
+  place that decides this.
+- **It counts the calls asked for,** not the ones that will become effects. A
+  turn with a call that is going to be refused may wait a little longer than it
+  needs to, and never too little.
+- **The pass goes on.** Nothing is written, and the send step still runs. So a
+  memory write that was never sent goes out, its result starts another pass,
+  and the turn is committed once it fits. Its deadline and budget are checked
+  then.
+- **The checkpoint cap needs no rule of its own.** On a live run that isn't
+  parked, each checkpoint belongs to a `Pending` effect behind its gate, which
+  the count already holds.
+
+It applies to every run, so a run with no limit that met this error now waits
+too. The cap itself stays eight, and a command past it is still refused
+`effect-pending-overflow`.
+
+**What it costs.** Both need more than eight effects in all:
+- A large turn can wait for a person, when a memory write behind a gate or a
+  human review of a goal is what fills the cap.
+- While eight calls wait for slots, memory writes and evaluations are refused,
+  and a straggler's workflow cancel is held back. That is so today whenever
+  eight calls are out, but under a low limit it lasts longer.
+
+**Why not a separate cap for a turn's calls.** A run could then hold sixteen
+effects. The space reserved on its record is proved for eight with 443 bytes to
+spare, and a record that outgrows it can never be written again.
 
 ### 5.7 What a reader sees
 
@@ -235,9 +252,8 @@ record's size is still checked on every commit.
   A live run that already has more calls out than its limit sends no more until
   it is below it.
 - **Mixed builds.** The stored shape is the same. An older replica that settles
-  a run sends all its waiting calls at once, ends a run whose next turn is over
-  the limit, and refuses any new effect on a run that holds eight or more, all
-  as it does today. No call is lost or sent twice.
+  a run sends all its waiting calls at once, and ends a run whose next turn is
+  over the limit, as it does today. No call is lost or sent twice.
 - **Rollback.** The same: the older build sends what was waiting.
 
 ## 8. Tests
@@ -272,10 +288,10 @@ the end.
 11. A crash after a result is stored but before the next call is made `Ready`,
     and one between `Ready` and the sink: recovery sends each call once and
     stays within the limit.
-12. A turn of eight calls, under a limit of one and with no limit, commits while
-    eight memory writes are out, and again with eight gates on each side. While
-    its calls wait, a memory write and an evaluation are accepted and a
-    workflow cancel goes out. A ninth memory write is still refused.
+12. Three memory writes out and a turn of six calls, under a limit of one and
+    with no limit: the pass succeeds and commits none of the turn, and the turn
+    commits once one write settles. A second write commanded meanwhile is sent.
+    The same with the cap full before a model call.
 
 `a_run_out_of_budget_waits_for_the_evaluation_it_sent`
 (`tests/run_end_waits.rs:1041`) uses this limit to end a run. It moves to the
@@ -287,7 +303,8 @@ level in `budget.rs` is replaced.
 ## 9. Documents
 
 - `docs/rakka-agents.md`: what counts as a call at once, what waits, an
-  approval that runs out meanwhile, and a limit of zero, under Budgets. Its line on top-ups says a run over this limit
+  approval that runs out meanwhile, the cap of eight, and a limit of zero,
+  under Budgets. Its line on top-ups says a run over this limit
   "ends its root"; that is now true only of a limit of zero.
 - `docs/rakka-compatibility.md`: an entry for this change, with section 7 and
   the two method signatures.
