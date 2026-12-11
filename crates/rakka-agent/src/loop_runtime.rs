@@ -349,6 +349,12 @@ pub(crate) struct AgentSendPlan {
     /// Set when step 3 would take a call checked against a deadline that has
     /// passed. `ready` then holds step 1's effects alone, and the run ends
     /// for time instead of sending the calls step 3 took.
+    ///
+    /// A caller that finds it set must end the run, then plan again as a
+    /// run that is winding down, and mark only that plan's `ready`. It must
+    /// never mark this plan's: step 1 took its effects for a live run, and a
+    /// kind the wind-down fence forbids, made `Ready` beside the end, would
+    /// never be sent.
     pub(crate) past_deadline: Option<AgentBudgetExhaustion>,
 }
 

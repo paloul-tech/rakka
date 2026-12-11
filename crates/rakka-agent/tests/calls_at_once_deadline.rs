@@ -228,7 +228,7 @@ async fn statuses_of(fx: &Fixture, tools: &[&str]) -> Vec<AgentRunEffectStatus> 
 }
 
 /// Whether any generation of `effect` has reached the sink.
-fn sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
+fn ever_sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
     let prefix = format!("{}#", effect.effect_id.as_str());
     fx.effects
         .dispatched(&run_scope())
@@ -304,7 +304,7 @@ async fn assert_never_sent(fx: &Fixture, unsent: &[AgentRunEffect], at: &str) {
     let state = loop_state(fx).await;
     for effect in unsent {
         assert!(
-            !sent(fx, effect),
+            !ever_sent(fx, effect),
             "{at}: the {} {} never reached the sink",
             effect.kind(),
             effect.effect_id.as_str()
@@ -613,7 +613,7 @@ async fn a_call_approved_after_the_deadline_is_still_sent() {
         vec![Succeeded, Ready],
         "c went out"
     );
-    assert!(sent(&fx, &c), "c reached the sink");
+    assert!(ever_sent(&fx, &c), "c reached the sink");
     assert_live(&fx, "with c out").await;
     assert_within(&fx, 1, "with c out").await;
 }
@@ -765,7 +765,7 @@ async fn recovered_after_the_deadline(limit: Option<u32>) -> Fixture {
         AgentRunEffectStatus::Pending,
         "the turn committed its call, and the send step was lost"
     );
-    assert!(!sent(&fx, &a), "a has not reached the sink");
+    assert!(!ever_sent(&fx, &a), "a has not reached the sink");
 
     Box::pin(pass_the_deadline(&fx)).await;
     settle(&fx).await;
@@ -790,6 +790,6 @@ async fn an_unlimited_run_that_recovers_after_its_deadline_still_sends() {
     let fx = Box::pin(recovered_after_the_deadline(None)).await;
     let a = call_to(&fx, "a").await;
     assert_eq!(a.status, AgentRunEffectStatus::Ready, "a went out");
-    assert!(sent(&fx, &a), "a reached the sink");
+    assert!(ever_sent(&fx, &a), "a reached the sink");
     assert_live(&fx, "after recovery").await;
 }
