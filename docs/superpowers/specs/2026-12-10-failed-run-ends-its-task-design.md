@@ -192,15 +192,16 @@ A finite goal root is released instead of ended when either holds:
   the run ended `budget-exhausted` or gave no reason (`unreported`);
 - the run ended `budget-exhausted` in a dimension a top-up can restore, the
   goal's policy for it is `Park` or `Escalate`, and the goal is `Active`
-  because a person resumed it after this run was assigned.
+  because a person resumed it.
 
 The first needs nothing from the run but that it failed, so an older run
 replica's answer can't end a parked goal. The second covers a person who
-topped up before the task heard that the run had ended. The goal's
-`changed_by` shows it: a park clears it and a resume sets it. Activating a goal
-sets it too, but always before any run is assigned, so the rule compares its
-time with the assignment's. Without that last part, a top-up that was refused
-rather than granted nothing would start a new run nobody asked for.
+topped up before the task heard that the run had ended. The goal's record
+shows it without a clock: a park clears `changed_by` and a resume sets it.
+Activating a goal sets it too, but that is always status revision 2, and a
+resume is always 3 or later. (The time on the resume is no use: the caller
+supplies it.) Without that last part, a top-up that was refused rather than
+granted nothing would start a new run nobody asked for.
 
 While the goal waits, nothing is assigned (`awaits_assignment` already asks
 the goal). A top-up makes it `Active`, and a new run is assigned, which is
@@ -230,6 +231,8 @@ A failed run is replaced only when all of these hold:
 - the task's ledger can still pay for a run (`task_budget_refusal` is none).
   The ledger is closed by then, so a "no" is final, and a retry never leaves
   the task waiting for budget that can't come back;
+- the goal the task holds, if it holds one, still permits work. A goal that is
+  already satisfied would leave the retry unassigned for good;
 - the run's answer says `repeatable`.
 
 Otherwise the task ends `RunFailed`, naming the last run. A retry that is then
@@ -339,6 +342,10 @@ epoch.
 - The step that ends a terminated agent's tasks skips a pass when it can't read
   the agent. If the run's answer is acted on in that same pass, the task ends
   `run-cancelled` instead of `agent-terminated`.
+- A goal resumed under an earlier run still reads as resumed under the next
+  one. If that next run's top-up is then refused, which only an internal error
+  can do, the task starts another run instead of ending. `max_assignments`
+  bounds it.
 
 ## 6. Approaches considered
 
@@ -385,7 +392,7 @@ better.
 - **Parked goals.** `Park` and `Escalate` wait and a top-up starts generation
   2; a top-up that lands before the answer does the same; `Terminate` is
   unchanged; a wall-clock exhaustion ends the task; no assignments left ends
-  it; a refused top-up on a goal a person activated but never resumed ends it;
+  it; a budget end on a goal a person activated but never resumed ends it;
   children the old run left open are not cancelled.
 - **Retries.** Off by default; retried up to the limit and then ended; and one
   test for each condition in 5.4 that refuses a retry. An opted-in task whose
@@ -449,3 +456,9 @@ Made after the builder check:
 12. A task acts only when its whole ledger is closed (5.1).
 13. During a rollout, a task whose run is still on an older replica may end with
     the reason `unreported` (5.8).
+
+Corrected while planning, after the owner approved the design (2026-12-10):
+
+14. A resumed goal is recognised by its status revision, not by the resume's
+    time, which the caller supplies (5.3).
+15. A task whose goal no longer permits work is not retried (5.4).
