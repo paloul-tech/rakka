@@ -32,8 +32,10 @@ pub const CURRENT_AGENT_SETTINGS_SCHEMA_VERSION: StateSchemaVersion = StateSchem
 /// Current schema version of a persisted [`crate::definition::AgentSetupRevision`].
 pub const CURRENT_AGENT_SETUP_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
 
-/// The schema version a new [`crate::task::AgentTaskState`] is created at, and
-/// the version of a task record that holds none of what version 2 added.
+/// The schema version of an [`crate::task::AgentTaskState`] that holds none of
+/// what version 2 added. A new task is stored at it, unless its definition, or
+/// its continuous goal's epoch definition, allows retries: that one is stamped
+/// version 2 in its first write.
 pub const INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
 
 /// Current schema version of the durable [`crate::task::AgentTaskState`].

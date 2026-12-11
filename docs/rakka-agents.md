@@ -368,7 +368,9 @@ leaves behind is the same either way.
      the agent, the run and the code the run ended with, such as
      `effect-failed` or `budget-exhausted`. Where the run recorded them, it
      also carries the cause behind that code and who decided it. The code is
-     `unreported` when the run's answer did not say how it ended.
+     `unreported` when the run's answer did not say how it ended. When the run
+     refused to answer, it is the refusal's own, such as
+     `run-cancel-unassigned` for a run whose record is gone.
    - **A cancelled run cancels its task,** with the reason `run-cancelled`.
    - **An earlier reason is kept:** a cancel, a passed goal deadline or a
      terminated agent.
@@ -778,9 +780,11 @@ waits for a person, and its root lets the spent run go and stays open (issue
 from the beginning.
 
 - **Each new run spends an assignment.** When `max_assignments` is used up, a
-  top-up could start nothing, so the root ends `run-failed` at once.
-- **No top-up grants time.** A run that passes its wall-clock deadline ends
-  its root.
+  top-up could start nothing, so the root ends `run-failed` at once, and its
+  goal with it.
+- **No top-up grants time, or more calls at once.** A run that passes its
+  wall-clock deadline, or asks for more calls at once than its limit allows,
+  ends its root.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the
@@ -788,13 +792,14 @@ from the beginning.
 
 **A decided goal ends a root that has no run** (issue #254). A decided goal is
 assigned no new run, so an agent-owned finite root that holds no assignment
-ends `Cancelled` on its next settle pass, whatever the decision was. Its reason
-is `goal-<code>`, such as `goal-criteria-not-met`, and the goal keeps its own
-decision. This covers a goal decided instead of topped up, and a root that
-never had a run. It also covers a root handed off after its goal was decided:
-the target can never be assigned, so the source run winds down. A root with a
-run is left to that run, and a human-owned one to the person who submits its
-result, unless the goal was cancelled or expired, which ends any root.
+ends `Cancelled`, whatever the decision was. Its reason is `goal-<code>`, such
+as `goal-criteria-not-met`, and the goal keeps its own decision. A root that
+never had a run, or whose spent run was let go, ends on its next settle pass. A
+root handed off after its goal was decided ends too, since its target can never
+be assigned, but only once its source run has wound down and returned its
+budget. A root with a run is left to that run, and a human-owned one to the
+person who submits its result, unless the goal was cancelled or expired, which
+ends any root.
 
 A continuous goal executes as bounded **epochs**. The wake controller derives
 one `AgentWakeId` per logical occurrence — from a schedule, an event, a
