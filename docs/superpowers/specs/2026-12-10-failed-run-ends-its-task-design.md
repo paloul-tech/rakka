@@ -229,6 +229,11 @@ had a run, which today waits for good in the same way. A root with an
 assignment is left alone: its run is the way it ends. So is a human-owned one:
 a person can still submit its result.
 
+One such root has a live run. Recording a handoff takes the assignment off the
+task while the source run still works. If the goal is already decided, the
+target can never be assigned, so the source would wait for an answer for good.
+The rule ends that task too, and the source winds down.
+
 ### 5.4 Retries
 
 `AgentTaskLimits` gains `max_run_retries: u32`, default 0, written only when
@@ -311,6 +316,9 @@ epoch.
   which is the default.
 - **A parked goal that was already topped up starts a new run.** The top-up
   asked for that; until now it did nothing.
+- **An open root whose goal is already decided and that has no run is
+  cancelled** on its first pass, and its dependents with it where their policy
+  says so (5.3).
 - **A new failure takes one more pass than the shortest path.** One pass ends
   the task, the next delivers its reports.
 - **An embedder that cancels such tasks itself** can stop. If both act, the
@@ -478,4 +486,7 @@ Added while building, from a review (2026-12-10):
 
 16. A goal decided while its root has no run ends the root (5.3). Without this,
     releasing the run would strand the task if the owner then decided the goal
-    instead of topping it up. It also ends roots that never had a run.
+    instead of topping it up. It also ends roots that never had a run, and a
+    root that is handed off after its goal was decided, whose source run is
+    live and is wound down. Today both wait for good. The other choice for the
+    handoff is to refuse it, so that the source can still finish the task.
