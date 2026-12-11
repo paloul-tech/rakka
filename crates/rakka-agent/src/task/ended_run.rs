@@ -6,18 +6,25 @@
 //! message the task already sends its runs, so it must never reach a live
 //! one: [`ended_run`] is the only thing that permits it.
 //!
-//! One task does not end: the root of a goal set to wait for a person when
-//! its budget runs out. It lets the ended run go and waits with its goal, and
-//! a top-up starts a new run ([`waits_for_budget`]).
+//! Two kinds of task do not end. Each lets the ended run go and stays open for
+//! another:
+//!
+//! - the root of a goal set to wait for a person when its budget runs out. It
+//!   waits with its goal, and a top-up starts the new run
+//!   ([`waits_for_budget`]);
+//! - a task whose definition allows retries, when the run's work can safely be
+//!   done again. The next settle pass starts the new run, with nobody asked
+//!   ([`may_retry`]).
 
 use rakka_agent_workflow::{AgentCorrelationId, AgentTimestampMillis};
 
 use super::{
     bounded_detail, owed_child_reports, request_task_cancellation, run_outcome_operation_id,
-    terminate, AgentAssignmentGeneration, AgentAssignmentStatus, AgentRunCancelReceipt,
-    AgentRunCancelRequest, AgentRunEndReport, AgentTask, AgentTaskAssignment,
-    AgentTaskHistoryEntry, AgentTaskHistoryKind, AgentTaskResult, AgentTaskState, AgentTaskStatus,
-    AgentTaskTerminalReason, AGENT_RUN_CANCEL_PAYLOAD_TYPE, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+    task_budget_refusal, terminate, AgentAssignmentGeneration, AgentAssignmentStatus,
+    AgentRunCancelReceipt, AgentRunCancelRequest, AgentRunEndReport, AgentTask,
+    AgentTaskAssignment, AgentTaskHistoryEntry, AgentTaskHistoryKind, AgentTaskResult,
+    AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
+    AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
 };
 use crate::choreography::{
     AgentEntityAddress, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
@@ -219,12 +226,43 @@ fn waits_for_budget(task: &AgentTask, end: Option<&AgentRunEndReport>) -> bool {
         })
 }
 
+/// Whether the task replaces its ended run with a new one by itself (issue
+/// #254). `end` is the run's report. Nobody looks before the work is done
+/// again, so every condition must hold, and a missing report means no:
+///
+/// - the run says its work can be repeated. Only the run knows what it called,
+///   so the task never works this out itself;
+/// - a retry is left. A definition that does not opt in allows none;
+/// - an assignment is left for the new run;
+/// - the ledger can pay for it. The ledger is closed, so headroom that is
+///   missing now never comes back;
+/// - the goal the task holds, if it holds one, still permits work. A decided
+///   goal would leave the retry unassigned.
+///
+/// The last three would otherwise let the run go and then start nothing.
+fn may_retry(task: &AgentTask, end: Option<&AgentRunEndReport>) -> bool {
+    let limits = &task.definition.limits;
+    end.is_some_and(|end| end.repeatable)
+        && task.run_retries < limits.max_run_retries
+        && task.assignments < limits.max_assignments
+        && task_budget_refusal(task).is_none()
+        && task
+            .goal_state
+            .as_deref()
+            .is_none_or(|goal| goal.status().permits_work())
+}
+
 /// What an ended run's answer does to its task.
 enum EndedRunOutcome {
     /// The run was cancelled: the task requests its own cancellation.
     Cancel,
     /// The goal waits for budget: the task lets the run go and stays open.
     Release {
+        /// The code the run ended with.
+        code: String,
+    },
+    /// The run is replaced: the task lets it go and counts one retry.
+    Retry {
         /// The code the run ended with.
         code: String,
     },
@@ -249,6 +287,11 @@ fn ended_run_outcome(
             reason,
         })
     };
+    let released_code = |end: Option<AgentRunEndReport>| {
+        bounded_detail(
+            end.map_or_else(|| AGENT_RUN_END_UNREPORTED_CODE.to_string(), |end| end.code),
+        )
+    };
     let outcome = match ended_run_answer(state)? {
         // A cancelled run is not a failed one. A run that answers that it is
         // still winding down says the same: what it ends in is a cancel.
@@ -261,9 +304,12 @@ fn ended_run_outcome(
         } => EndedRunOutcome::Cancel,
         EndedRunAnswer::Ended { end, .. } if waits_for_budget(task, end.as_ref()) => {
             EndedRunOutcome::Release {
-                code: bounded_detail(
-                    end.map_or_else(|| AGENT_RUN_END_UNREPORTED_CODE.to_string(), |end| end.code),
-                ),
+                code: released_code(end),
+            }
+        }
+        EndedRunAnswer::Ended { end, .. } if may_retry(task, end.as_ref()) => {
+            EndedRunOutcome::Retry {
+                code: released_code(end),
             }
         }
         EndedRunAnswer::Ended { end: Some(end), .. } => failed(end.code, end.cause, end.reason),
@@ -282,9 +328,13 @@ pub(super) fn owes_run_end(state: &AgentTaskState) -> bool {
 }
 
 /// Does what its ended run's answer asks of the task: ends it, or lets the run
-/// go while its goal waits for budget. Returns what that owes: the reports
-/// upward, and for a cancelled run the cancel every cancelled task sends,
-/// which an ended run only answers. A task that stays open owes nothing.
+/// go and leaves the task open, to wait with its goal for budget or to retry.
+/// Returns what that owes: the reports upward, and for a cancelled run the
+/// cancel every cancelled task sends, which an ended run only answers. A task
+/// that stays open owes nothing.
+///
+/// A retry is counted in the commit that lets the run go, and nowhere else.
+/// The next settle pass assigns the new run, as after any released assignment.
 ///
 /// The ledger is closed, so a cancellation finalizes in the same commit.
 /// Changes nothing when the run is not over or has not answered.
@@ -309,6 +359,11 @@ pub(super) fn settle_ended_run(
             release_ended_run(state, &operation_id, &code, now)?;
             Ok(Vec::new())
         }
+        EndedRunOutcome::Retry { code } => {
+            release_ended_run(state, &operation_id, &code, now)?;
+            state.task_mut()?.run_retries += 1;
+            Ok(Vec::new())
+        }
         EndedRunOutcome::End(reason) => {
             terminate(state, &operation_id, reason, now)?;
             owed_child_reports(state, now, 0)
@@ -323,6 +378,7 @@ pub(super) fn settle_ended_run(
 /// The assignee is kept, so a new run goes to the same agent, and the next
 /// generation gives it a new id. The run refused nothing, so no refusal is
 /// recorded. What the run's children still do is theirs: none is cancelled.
+/// This counts no retry: the caller does, when the release is one.
 fn release_ended_run(
     state: &mut AgentTaskState,
     operation_id: &AgentOperationId,

@@ -14,38 +14,34 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use common::ended_run::*;
 use common::*;
 use rakka_agent::testkit::{
     sweep_crash_points, CrashPoint, InProcessRunEntityTransport, InProcessTaskEntityTransport,
     ScriptedDispatcher,
 };
 use rakka_agent::{
-    load_agent_task_state, run_outcome_operation_id, wake_admission_command,
-    AgentA2aHandoffFinding, AgentA2aHandoffSendExecutor, AgentAssignmentGeneration,
-    AgentAssignmentStatus, AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension,
-    AgentCheckpointDecision, AgentCompensationRef, AgentDispatchError, AgentDispatchFuture,
-    AgentEffectPolicies, AgentEffectSpec, AgentEntityClass, AgentExchangeDeliveryFuture,
-    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeReply,
-    AgentExchangeResult, AgentExchangeTransport, AgentFailureReason, AgentGoalStatus,
-    AgentHandoffRecord, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentReconciliationDecision, AgentRunCancelReceipt, AgentRunEffect, AgentRunEffectOutcome,
-    AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentRunTerminalReason,
-    AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskCreation, AgentTaskDefinition,
+    run_outcome_operation_id, wake_admission_command, AgentA2aHandoffFinding,
+    AgentA2aHandoffSendExecutor, AgentAssignmentGeneration, AgentAssignmentStatus,
+    AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension, AgentCheckpointDecision,
+    AgentCompensationRef, AgentDispatchError, AgentDispatchFuture, AgentEffectPolicies,
+    AgentEffectSpec, AgentEntityClass, AgentFailureReason, AgentGoalStatus, AgentHandoffRecord,
+    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentReconciliationDecision,
+    AgentRunEffect, AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
+    AgentRunTerminalReason, AgentTaskContent, AgentTaskCreation, AgentTaskDefinition,
     AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
     AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryKind,
     AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskResultCheck, AgentTaskResultRule,
     AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason,
     AgentToolId, InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore,
-    AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE, AGENT_RUN_CANCELLED_REASON,
-    AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE, AGENT_RUN_END_UNREPORTED_CODE,
-    AGENT_TASK_DETAIL_MAX_LENGTH, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AGENT_RUN_CANCELLED_REASON, AGENT_RUN_END_UNREPORTED_CODE, AGENT_TASK_DETAIL_MAX_LENGTH,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, AgentTimestampMillis, PrincipalRef};
-use rakka_persistence::{DurableError, DurableStateStore, Revision};
+use rakka_persistence::{DurableError, DurableStateStore};
 use serde_json::{json, Value};
 
 const TOOL: &str = "lookup";
@@ -86,45 +82,9 @@ fn operator() -> PrincipalRef {
 
 // --- reading durable state -------------------------------------------------
 
-fn generation(number: u64) -> AgentAssignmentGeneration {
-    AgentAssignmentGeneration::new(number)
-}
-
-async fn state_of(fx: &Fixture) -> AgentTaskState {
-    load_agent_task_state(&fx.tasks, &task_scope(), &AgentSchemaPolicy::default())
-        .await
-        .expect("the task state loads")
-        .expect("the task state exists")
-}
-
-async fn task_of(fx: &Fixture) -> AgentTask {
-    state_of(fx).await.task().expect("the task exists").clone()
-}
-
-/// The record's revision, or `None` before the task has one.
-async fn revision_of(fx: &Fixture) -> Option<Revision> {
-    fx.tasks
-        .load(&task_scope().persistence_id())
-        .await
-        .expect("the store loads")
-        .map(|record| record.revision)
-}
-
-/// How many entries of the journal's `list` are the ask for `generation`.
-fn asks_in(state: &AgentTaskState, list: &str, generation: AgentAssignmentGeneration) -> usize {
-    let operation = run_outcome_operation_id(&task_scope(), generation).expect("derives");
-    let encoded = serde_json::to_value(state).expect("the state encodes");
-    encoded["journal"][list]
-        .as_array()
-        .expect("the journal holds the list")
-        .iter()
-        .filter(|entry| entry.to_string().contains(operation.as_str()))
-        .count()
-}
-
 /// How many times the journal holds the ask for `generation`, answered or not.
-fn asks(state: &AgentTaskState, generation: AgentAssignmentGeneration) -> usize {
-    asks_in(state, "pending", generation) + asks_in(state, "settled", generation)
+fn times_asked(state: &AgentTaskState, generation: AgentAssignmentGeneration) -> usize {
+    asks_in(state, "pending", generation).len() + asks_in(state, "settled", generation).len()
 }
 
 /// The task has sent none of its runs the ask.
@@ -132,57 +92,19 @@ fn asks(state: &AgentTaskState, generation: AgentAssignmentGeneration) -> usize 
 fn assert_never_asked(state: &AgentTaskState, when: &str) {
     for number in 1..=4 {
         assert_eq!(
-            asks(state, generation(number)),
+            times_asked(state, generation(number)),
             0,
             "generation {number} was asked {when}"
         );
     }
 }
 
-async fn history_of(fx: &Fixture) -> Vec<AgentTaskHistoryEntry> {
-    let mut entries = Vec::new();
-    let mut cursor = Some(AgentTaskHistoryCursor::start());
-    while let Some(position) = cursor {
-        let page = fx
-            .history
-            .read(&task_scope(), position)
-            .await
-            .expect("the history reads");
-        entries.extend(page.entries);
-        cursor = page.next;
-    }
-    entries
-}
-
 async fn history_count(fx: &Fixture, kind: AgentTaskHistoryKind) -> usize {
-    history_of(fx)
+    task_history(fx)
         .await
         .iter()
         .filter(|entry| entry.kind == kind)
         .count()
-}
-
-/// The record with every timestamp blanked, so two worlds whose clocks ticked
-/// differently compare equal when nothing else differs.
-fn without_times(task: &AgentTask) -> Value {
-    fn blank(value: &mut Value) {
-        match value {
-            Value::Object(fields) => {
-                for (name, field) in fields.iter_mut() {
-                    if name.ends_with("_at") {
-                        *field = Value::Null;
-                    } else {
-                        blank(field);
-                    }
-                }
-            }
-            Value::Array(items) => items.iter_mut().for_each(blank),
-            _ => {}
-        }
-    }
-    let mut encoded = serde_json::to_value(task).expect("the task encodes");
-    blank(&mut encoded);
-    encoded
 }
 
 // --- driving ---------------------------------------------------------------
@@ -207,10 +129,10 @@ async fn settle_run(fx: &Fixture, scope: &AgentRunScope) -> Result<usize, String
 /// task's record stops moving.
 async fn converge_with(fx: &Fixture, run: &AgentRunScope) -> Result<(), String> {
     for _round in 0..16 {
-        let before = revision_of(fx).await;
+        let before = task_revision(fx).await;
         let run_owes = settle_run(fx, run).await?;
         let task_owes = fx.settle_task_at(&task_scope()).await?.outstanding;
-        if run_owes == 0 && task_owes == 0 && revision_of(fx).await == before {
+        if run_owes == 0 && task_owes == 0 && task_revision(fx).await == before {
             return Ok(());
         }
     }
@@ -249,13 +171,13 @@ async fn end_the_run(fx: &Fixture) {
 /// [`end_the_run`], and the ask is owed and not answered yet.
 async fn end_the_run_and_owe_the_ask(fx: &Fixture) {
     end_the_run(fx).await;
-    let state = state_of(fx).await;
+    let state = stored_state(fx).await;
     assert_eq!(
-        asks_in(&state, "pending", generation(1)),
+        asks_in(&state, "pending", generation(1)).len(),
         1,
         "the budget return that closed the ledger owed the ask"
     );
-    assert_eq!(asks_in(&state, "settled", generation(1)), 0);
+    assert_eq!(asks_in(&state, "settled", generation(1)).len(), 0);
 }
 
 /// The task ended once, for `reason`, after one ask of `asked`; and a further
@@ -271,19 +193,23 @@ async fn assert_ended_once(
     assert_eq!(task.terminal_reason, Some(reason));
     assert_eq!(task.outstanding_escrow, 0, "the ledger is closed");
     assert!(task.assignment.is_none(), "the assignment is retired");
-    assert_eq!(asks(&state_of(fx).await, asked), 1, "the run is asked once");
+    assert_eq!(
+        times_asked(&stored_state(fx).await, asked),
+        1,
+        "the run is asked once"
+    );
     assert_eq!(
         history_count(fx, AgentTaskHistoryKind::Terminated).await,
         1,
         "the task ends once"
     );
 
-    let before = revision_of(fx).await;
+    let before = task_revision(fx).await;
     fx.settle_task_at(&task_scope())
         .await
         .expect("the ended task settles");
     assert_eq!(
-        revision_of(fx).await,
+        task_revision(fx).await,
         before,
         "a further pass writes nothing"
     );
@@ -331,110 +257,7 @@ fn operator_cancel() -> AgentTaskEntityCommand {
     }
 }
 
-// --- changing what the task's messages meet --------------------------------
-
-type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
-
-/// What a test changes on the way between the task and its runs.
-enum Twist {
-    /// Every receipt is rewritten before the task reads it.
-    Receipt(Box<dyn Fn(&mut AgentRunCancelReceipt) + Send + Sync>),
-    /// Every receipt arrives accepted and empty, so nothing can be read from
-    /// it.
-    EmptyReceipt,
-    /// The ask reaches another run store, where the run has no record.
-    AskTo(Box<InProcessRunEntityTransport<RunStore, InMemoryAgentRunEffectSink>>),
-    /// Something else happens after the run answered and before the task
-    /// reads the answer, once.
-    AfterAnswer(Mutex<Option<Hook>>),
-    /// The named run refuses its assignment.
-    RefuseAssignment(AgentRunScope),
-}
-
-/// The fixture's run route, with one [`Twist`].
-struct TwistedRunRoute {
-    inner: InProcessRunEntityTransport<RunStore, InMemoryAgentRunEffectSink>,
-    twist: Twist,
-}
-
-impl AgentExchangeTransport for TwistedRunRoute {
-    fn deliver<'a>(
-        &'a self,
-        envelope: &'a AgentExchangeEnvelope,
-    ) -> AgentExchangeDeliveryFuture<'a> {
-        Box::pin(async move {
-            let is_cancel = envelope.kind() == AgentExchangeKind::RunCancel;
-            match &self.twist {
-                Twist::Receipt(rewrite) if is_cancel => {
-                    let reply = self.inner.deliver(envelope).await?;
-                    let mut receipt: AgentRunCancelReceipt = reply
-                        .result()
-                        .payload()
-                        .decode(AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE)
-                        .expect("the receipt decodes");
-                    rewrite(&mut receipt);
-                    let payload = AgentExchangePayload::encode(
-                        AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
-                        &receipt,
-                    )
-                    .expect("the receipt encodes");
-                    Ok(AgentExchangeReply::applied(
-                        envelope,
-                        AgentExchangeResult::accepted(payload),
-                        reply.replied_at(),
-                    ))
-                }
-                Twist::EmptyReceipt if is_cancel => {
-                    let reply = self.inner.deliver(envelope).await?;
-                    assert!(reply.result().is_accepted(), "the run took the ask");
-                    Ok(AgentExchangeReply::applied(
-                        envelope,
-                        AgentExchangeResult::accepted(AgentExchangePayload::empty(
-                            AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
-                        )),
-                        reply.replied_at(),
-                    ))
-                }
-                Twist::AskTo(elsewhere) if is_cancel => elsewhere.deliver(envelope).await,
-                Twist::AfterAnswer(hook) if is_cancel => {
-                    let reply = self.inner.deliver(envelope).await?;
-                    let hook = hook.lock().expect("the hook is not poisoned").take();
-                    if let Some(hook) = hook {
-                        hook().await;
-                    }
-                    Ok(reply)
-                }
-                Twist::RefuseAssignment(run)
-                    if envelope.kind() == AgentExchangeKind::Assignment
-                        && envelope.target()
-                            == &rakka_agent::AgentEntityAddress::Run(run.clone()) =>
-                {
-                    Ok(AgentExchangeReply::applied(
-                        envelope,
-                        AgentExchangeResult::rejected(
-                            "run-generation-conflict",
-                            "the run serves another generation",
-                            AgentExchangePayload::empty(AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE),
-                        ),
-                        envelope.created_at(),
-                    ))
-                }
-                _ => self.inner.deliver(envelope).await,
-            }
-        })
-    }
-}
-
-fn twist(fx: &mut Fixture, twist: Twist) {
-    let route = TwistedRunRoute {
-        inner: fx.run_transport.clone(),
-        twist,
-    };
-    fx.router = fx
-        .router
-        .clone()
-        .with_route(AgentEntityClass::Run, Arc::new(route));
-}
+// --- other writers ---------------------------------------------------------
 
 /// A task entity over the fixture's stores, flushing its history to `history`.
 fn task_over<History: AgentTaskHistoryStore>(
@@ -565,7 +388,10 @@ async fn a_compensated_call_ends_its_task() {
         fx.settle_task_at(&task_scope())
             .await
             .expect("the task settles");
-        assert_never_asked(&state_of(&fx).await, "while its run waited for a person");
+        assert_never_asked(
+            &stored_state(&fx).await,
+            "while its run waited for a person",
+        );
     }
     assert_eq!(
         fx.run_snapshot().await.expect("the run exists").status,
@@ -590,7 +416,7 @@ async fn a_compensated_call_ends_its_task() {
             .is_terminal(),
         "the undoing has not run yet"
     );
-    assert_never_asked(&state_of(&fx).await, "while the undoing ran");
+    assert_never_asked(&stored_state(&fx).await, "while the undoing ran");
 
     end_the_run(&fx).await;
     converge(&fx).await;
@@ -866,7 +692,7 @@ async fn a_source_run_that_had_already_stopped_ends_its_task() {
         task.handoff.expect("the transfer is recorded").status,
         AgentTaskHandoffStatus::Initiated
     );
-    assert_never_asked(&state_of(&fx).await, "in the middle of a handoff");
+    assert_never_asked(&stored_state(&fx).await, "in the middle of a handoff");
 
     // The target's run refuses, and the task takes the source's back.
     twist(&mut fx, Twist::RefuseAssignment(handoff_target_run_scope()));
@@ -887,7 +713,7 @@ async fn a_source_run_that_had_already_stopped_ends_its_task() {
     assert_eq!(task.outstanding_escrow, 0);
 
     converge(&fx).await;
-    assert_eq!(asks(&state_of(&fx).await, generation(2)), 0);
+    assert_eq!(times_asked(&stored_state(&fx).await, generation(2)), 0);
     assert_ended_once(
         &fx,
         AgentTaskStatus::Failed,
@@ -901,7 +727,7 @@ async fn a_source_run_that_had_already_stopped_ends_its_task() {
     )
     .await;
     assert_eq!(
-        task_of(&fx)
+        stored_task(&fx)
             .await
             .goal_state
             .expect("the goal is on record")
@@ -947,7 +773,7 @@ async fn a_handed_off_task_asks_only_after_both_runs_return_their_budget() {
             .await
             .expect("the task settles");
         drive_run(&fx, &target).await;
-        assert_never_asked(&state_of(&fx).await, "while the source held its budget");
+        assert_never_asked(&stored_state(&fx).await, "while the source held its budget");
     }
     let mut failed = fx.run_at(&target);
     failed.recover(fx.now()).await.expect("the target recovers");
@@ -969,7 +795,7 @@ async fn a_handed_off_task_asks_only_after_both_runs_return_their_budget() {
 
     // The source returns its budget, and the target is asked.
     converge(&fx).await;
-    assert_eq!(asks(&state_of(&fx).await, generation(1)), 0);
+    assert_eq!(times_asked(&stored_state(&fx).await, generation(1)), 0);
     assert_ended_once(
         &fx,
         AgentTaskStatus::Failed,
@@ -1021,7 +847,7 @@ async fn a_run_cancelled_directly_cancels_its_task() {
         AgentRunStatus::Cancelling,
         "the run still waits for its call"
     );
-    assert_never_asked(&state_of(&fx).await, "while its run wound down");
+    assert_never_asked(&stored_state(&fx).await, "while its run wound down");
 
     end_the_run(&fx).await;
     converge(&fx).await;
@@ -1037,7 +863,7 @@ async fn a_run_cancelled_directly_cancels_its_task() {
         1
     );
     assert_eq!(
-        task_of(&fx)
+        stored_task(&fx)
             .await
             .goal_state
             .expect("the goal is on record")
@@ -1111,7 +937,7 @@ async fn a_task_an_earlier_build_left_stuck_is_repaired() {
     start(&fx).await;
     end_the_run(&fx).await;
     forget_the_ask(&fx).await;
-    assert_never_asked(&state_of(&fx).await, "by the earlier build");
+    assert_never_asked(&stored_state(&fx).await, "by the earlier build");
     assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::InProgress);
 
     converge(&fx).await;
@@ -1197,9 +1023,9 @@ async fn answer_without_acting(fx: &Fixture) {
         .expect_err("the second write is lost");
     fx.tasks.assert_crash_fired(2, CrashPoint::BeforeWrite);
     fx.tasks.survive();
-    let state = state_of(fx).await;
+    let state = stored_state(fx).await;
     assert_eq!(
-        asks_in(&state, "settled", generation(1)),
+        asks_in(&state, "settled", generation(1)).len(),
         1,
         "the answer is on record"
     );
@@ -1240,7 +1066,7 @@ async fn a_missing_run_record_ends_the_task() {
         fx.router.clone(),
         fx.clock.clone(),
     );
-    twist(&mut fx, Twist::AskTo(Box::new(elsewhere.clone())));
+    twist(&mut fx, Twist::AskTo(Arc::new(elsewhere.clone())));
     start(&fx).await;
     end_the_run(&fx).await;
     converge(&fx).await;
@@ -1265,7 +1091,7 @@ async fn a_crash_at_any_task_write_converges() {
     reference.tasks.reset_writes();
     run_the_flow(&reference).await.expect("the flow converges");
     let writes = reference.tasks.writes();
-    let expected = without_times(&task_of(&reference).await);
+    let expected = without_times(&stored_task(&reference).await);
     assert_run_failed(&reference, "effect-failed", Some("tool-unavailable")).await;
 
     let fired = Arc::new(AtomicUsize::new(0));
@@ -1287,12 +1113,12 @@ async fn a_crash_at_any_task_write_converges() {
                 .await
                 .unwrap_or_else(|error| panic!("{point:?} at write {nth}: {error}"));
             assert_eq!(
-                without_times(&task_of(&fx).await),
+                without_times(&stored_task(&fx).await),
                 expected,
                 "{point:?} at write {nth}"
             );
             assert_eq!(
-                asks(&state_of(&fx).await, generation(1)),
+                times_asked(&stored_state(&fx).await, generation(1)),
                 1,
                 "{point:?} at write {nth}: one ask"
             );
@@ -1522,14 +1348,14 @@ async fn a_failing_history_sink_delays_the_end_and_loses_nothing() {
     let (healthy, sink) = world_over_the_sink(0).await;
     assert!(drive_over_the_sink(&healthy, &sink).await.is_empty());
     assert_run_failed(&healthy, "effect-failed", Some("tool-unavailable")).await;
-    let expected = without_times(&task_of(&healthy).await);
+    let expected = without_times(&stored_task(&healthy).await);
     let rows = |entries: Vec<AgentTaskHistoryEntry>| {
         entries
             .into_iter()
             .map(|entry| (entry.sequence, entry.kind, entry.status, entry.detail))
             .collect::<Vec<_>>()
     };
-    let expected_rows = rows(history_of(&healthy).await);
+    let expected_rows = rows(task_history(&healthy).await);
     let ends_at = expected_rows
         .iter()
         .position(|(_, kind, ..)| *kind == AgentTaskHistoryKind::Terminated)
@@ -1548,10 +1374,10 @@ async fn a_failing_history_sink_delays_the_end_and_loses_nothing() {
             "down from append {down_from}: the passes fail with the sink's error, got {failed:?}"
         );
         // Whole either way: still open, or ended with its history still owed.
-        let state = state_of(&fx).await;
+        let state = stored_state(&fx).await;
         let task = state.task().expect("the task exists");
         let owed = rows(state.pending_history().to_vec());
-        let flushed = rows(history_of(&fx).await);
+        let flushed = rows(task_history(&fx).await);
         assert_eq!(flushed.len(), down_from - 1);
         if down_from < ends_at {
             assert!(
@@ -1573,12 +1399,12 @@ async fn a_failing_history_sink_delays_the_end_and_loses_nothing() {
         sink.fail_from.store(0, Ordering::SeqCst);
         assert!(drive_over_the_sink(&fx, &sink).await.is_empty());
         assert_eq!(
-            without_times(&task_of(&fx).await),
+            without_times(&stored_task(&fx).await),
             expected,
             "down from append {down_from}"
         );
         assert_eq!(
-            rows(history_of(&fx).await),
+            rows(task_history(&fx).await),
             expected_rows,
             "down from append {down_from}"
         );
@@ -1650,7 +1476,7 @@ async fn a_live_run_is_never_asked() {
         fx.settle_task_at(&task_scope())
             .await
             .expect("the task settles");
-        assert_never_asked(&state_of(&fx).await, "on a settle pass");
+        assert_never_asked(&stored_state(&fx).await, "on a settle pass");
         let task = fx.task_snapshot().await;
         if task.status.is_terminal() {
             break;
@@ -1658,11 +1484,11 @@ async fn a_live_run_is_never_asked() {
         assert_eq!(task.outstanding_escrow, 1, "the run holds its budget");
         live_passes += 1;
         drive_run(&fx, &run_scope()).await;
-        assert_never_asked(&state_of(&fx).await, "after the run moved");
+        assert_never_asked(&stored_state(&fx).await, "after the run moved");
     }
     assert!(live_passes >= 3, "the task settled beside a live run");
     converge(&fx).await;
-    assert_never_asked(&state_of(&fx).await, "after the task completed");
+    assert_never_asked(&stored_state(&fx).await, "after the task completed");
     assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::Completed);
     assert_eq!(
         fx.run_snapshot().await.expect("the run exists").status,
@@ -1693,7 +1519,7 @@ async fn a_continuous_root_whose_own_run_failed_keeps_admitting_epochs() {
 
     for due in [5, 65_000] {
         converge(&fx).await;
-        assert_never_asked(&state_of(&fx).await, "on a continuous root");
+        assert_never_asked(&stored_state(&fx).await, "on a continuous root");
         let root = fx.task_snapshot().await;
         assert_eq!(root.status, AgentTaskStatus::InProgress);
         assert_eq!(root.outstanding_escrow, 0, "no epoch is out");

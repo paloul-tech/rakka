@@ -1371,6 +1371,12 @@ pub struct AgentTaskLimits {
     /// both the opt-in and the limit, and it is written only when it is not
     /// zero, so a definition that does not opt in keeps the bytes it had.
     /// Definitions persisted before this field load with zero.
+    ///
+    /// Only a run whose work can safely be done again is replaced: it ended on
+    /// a failed call, and called nothing but models, goal evaluations and
+    /// read-only tools ([`AgentRunEndReport::repeatable`]). Each retry spends
+    /// an assignment, so the limit must be lower than
+    /// [`Self::max_assignments`].
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_run_retries: u32,
 }
@@ -1442,7 +1448,9 @@ impl AgentTaskLimits {
         self
     }
 
-    /// Sets how many times the task may start another run after one fails.
+    /// Sets how many times the task may start another run after one fails
+    /// ([`Self::max_run_retries`]). It must be lower than
+    /// [`Self::max_assignments`].
     #[must_use]
     pub const fn with_max_run_retries(mut self, maximum: u32) -> Self {
         self.max_run_retries = maximum;
@@ -2901,9 +2909,9 @@ pub enum AgentTaskHistoryKind {
     /// The assigned run durably accepted.
     AssignmentAccepted,
     /// The task let its assigned run go and stayed open, retiring the
-    /// generation: the run refused the assignment, or it ended while the
-    /// task's goal waits for budget (issue #254). The detail carries the
-    /// code.
+    /// generation: the run refused the assignment, or it ended and the task
+    /// either waits with its goal for budget or starts another run in its
+    /// place (issue #254). The detail carries the code.
     AssignmentReleased,
     /// A handoff was recorded: the source assignment was stashed and a
     /// generation offered toward the target
@@ -15126,8 +15134,9 @@ where
     }
 
     /// Acts on what the task's ended run answered: ends the task, or lets the
-    /// run go while its goal waits for budget ([`settle_ended_run`], issue
-    /// #254).
+    /// run go, because the goal waits for budget or because another run is to
+    /// replace it ([`settle_ended_run`], issue #254). This pass assigns no new
+    /// run; a later one does.
     ///
     /// It runs after the reply drive, the only path that settles an answer,
     /// and reads the journal, so an answer settled by an earlier pass and not

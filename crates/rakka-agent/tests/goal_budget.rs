@@ -17,28 +17,23 @@ use std::sync::Arc;
 
 use rakka_agent::testkit::{CrashPoint, InProcessRunEntityTransport, ScriptedDispatcher};
 use rakka_agent::{
-    load_agent_run_state, load_agent_task_state, run_id_for_assignment, run_outcome_operation_id,
-    AgentAssignmentGeneration, AgentAssignmentStatus, AgentBudgetAllocation, AgentBudgetCeilings,
-    AgentBudgetDimension, AgentEntityClass, AgentExchangeDeliveryError,
-    AgentExchangeDeliveryFuture, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
-    AgentExchangeReply, AgentExchangeResult, AgentExchangeTransport, AgentGoalDecision,
+    load_agent_run_state, load_agent_task_state, AgentAssignmentGeneration, AgentAssignmentStatus,
+    AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension, AgentGoalDecision,
     AgentGoalExhaustionAction, AgentGoalLifecycleStatus, AgentGoalState, AgentGoalStatus,
     AgentGoalTerminalReason, AgentGoalWaitReason, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentRunCancelReceipt, AgentRunScope, AgentRunStatus,
-    AgentRunTerminalReason, AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskCreation,
-    AgentTaskDefinition, AgentTaskDependencyDeclaration, AgentTaskDependencyOutcome,
-    AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError, AgentTaskHistoryCursor,
-    AgentTaskHistoryEntry, AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskId,
-    AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskState,
+    AgentRevisionNumber, AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy, AgentTask,
+    AgentTaskContent, AgentTaskCreation, AgentTaskDefinition, AgentTaskDependencyDeclaration,
+    AgentTaskDependencyOutcome, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError,
+    AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId,
     AgentTaskStatus, AgentTaskTerminalReason, InMemoryAgentRunEffectSink,
-    AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
     AGENT_RUN_END_UNREPORTED_CODE,
 };
-use rakka_persistence::{DurableStateStore, Revision};
+
 use serde_json::json;
 
 mod common;
 
+use common::ended_run::*;
 use common::{
     agent_id, calling, committed_children, continuous_goal_mode, create_real_child,
     delegation_config, goal_evaluation, goal_id, goal_spec, goal_spec_draft,
@@ -120,99 +115,8 @@ async fn goal_record(fx: &Fixture) -> rakka_agent::AgentGoalState {
 
 // --- the run that spent the budget (issue #254) ----------------------------
 
-fn generation(number: u64) -> AgentAssignmentGeneration {
-    AgentAssignmentGeneration::new(number)
-}
-
-/// The run that serves assignment generation `number` of the fixture task.
-fn run_of(number: u64) -> AgentRunScope {
-    let run =
-        run_id_for_assignment(task_scope().task(), generation(number)).expect("the run id derives");
-    AgentRunScope::new(tenant(), agent_id(), run).expect("the run scope is valid")
-}
-
-async fn stored_state(fx: &Fixture) -> AgentTaskState {
-    load_agent_task_state(&fx.tasks, &task_scope(), &AgentSchemaPolicy::default())
-        .await
-        .expect("the state loads")
-        .expect("the state exists")
-}
-
-async fn stored_task(fx: &Fixture) -> AgentTask {
-    stored_state(fx)
-        .await
-        .task()
-        .expect("the task is created")
-        .clone()
-}
-
 fn goal_of(task: &AgentTask) -> &AgentGoalState {
     task.goal_state.as_deref().expect("the goal record exists")
-}
-
-async fn task_revision(fx: &Fixture) -> Option<Revision> {
-    fx.tasks
-        .load(&task_scope().persistence_id())
-        .await
-        .expect("the store loads")
-        .map(|record| record.revision)
-}
-
-async fn run_status(fx: &Fixture, number: u64) -> Option<AgentRunStatus> {
-    load_agent_run_state(&fx.runs, &run_of(number), &AgentSchemaPolicy::default())
-        .await
-        .expect("the run state loads")
-        .and_then(|state| state.status())
-}
-
-/// Where the task's ask to its run `number` stands: how many times the
-/// journal holds it unanswered, and how many times answered.
-async fn asks(fx: &Fixture, number: u64) -> (usize, usize) {
-    let operation =
-        run_outcome_operation_id(&task_scope(), generation(number)).expect("the id derives");
-    let encoded = serde_json::to_value(stored_state(fx).await).expect("the state encodes");
-    let held = |list: &str| {
-        encoded["journal"][list]
-            .as_array()
-            .expect("the journal holds the list")
-            .iter()
-            .filter(|entry| entry.to_string().contains(operation.as_str()))
-            .count()
-    };
-    (held("pending"), held("settled"))
-}
-
-/// The run and the code of every assignment the task let go, in order.
-async fn releases(fx: &Fixture) -> Vec<(AgentTaskStatus, AgentRunScope, String)> {
-    history(fx)
-        .await
-        .into_iter()
-        .filter(|entry| entry.kind == AgentTaskHistoryKind::AssignmentReleased)
-        .map(|entry| {
-            let agent = entry.agent.expect("the entry names the agent");
-            let run = entry.run.expect("the entry names the run");
-            (
-                entry.status,
-                AgentRunScope::new(tenant(), agent, run).expect("the run scope is valid"),
-                entry.detail,
-            )
-        })
-        .collect()
-}
-
-async fn history(fx: &Fixture) -> Vec<AgentTaskHistoryEntry> {
-    let mut entries = Vec::new();
-    let mut cursor = Some(AgentTaskHistoryCursor::start());
-    while let Some(position) = cursor {
-        let page = fx
-            .history
-            .read(&task_scope(), position)
-            .await
-            .expect("the history reads");
-        entries.extend(page.entries);
-        cursor = page.next;
-    }
-    entries
 }
 
 async fn create_goal_task(
@@ -262,7 +166,7 @@ async fn settle_the_task(fx: &Fixture) {
 /// still in progress on it, with its ledger closed and its ask out.
 async fn end_the_run_on_its_budget(fx: &Fixture, number: u64) -> AgentBudgetDimension {
     for _round in 0..64 {
-        if run_status(fx, number)
+        if run_status(fx, &run_of(number))
             .await
             .is_some_and(AgentRunStatus::is_terminal)
         {
@@ -490,103 +394,9 @@ async fn complete_with_run(fx: &Fixture, number: u64) {
     }
     assert_eq!(stored_task(fx).await.status, AgentTaskStatus::Completed);
     assert_eq!(
-        run_status(fx, number).await,
+        run_status(fx, &run_of(number)).await,
         Some(AgentRunStatus::Completed)
     );
-}
-
-/// What a test changes on the way between the task and its run.
-enum Change {
-    /// Every answer to the ask is rewritten before the task reads it.
-    Receipt(fn(&mut AgentRunCancelReceipt)),
-    /// Every top-up request is refused before it reaches the task, so the
-    /// goal never hears that its budget ran out.
-    RefuseTopUps,
-    /// No settlement reaches the task, so an ended run keeps its budget.
-    HoldSettlements,
-    /// The ask reaches another run store, where the run has no record.
-    AskTo(Arc<dyn AgentExchangeTransport>),
-}
-
-/// One of the fixture's routes, with one [`Change`].
-struct ChangedRoute {
-    inner: Arc<dyn AgentExchangeTransport>,
-    change: Change,
-}
-
-impl AgentExchangeTransport for ChangedRoute {
-    fn deliver<'a>(
-        &'a self,
-        envelope: &'a AgentExchangeEnvelope,
-    ) -> AgentExchangeDeliveryFuture<'a> {
-        Box::pin(async move {
-            match &self.change {
-                Change::Receipt(rewrite) if envelope.kind() == AgentExchangeKind::RunCancel => {
-                    let reply = self.inner.deliver(envelope).await?;
-                    let mut receipt: AgentRunCancelReceipt = reply
-                        .result()
-                        .payload()
-                        .decode(AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE)
-                        .expect("the receipt decodes");
-                    rewrite(&mut receipt);
-                    let payload = AgentExchangePayload::encode(
-                        AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
-                        &receipt,
-                    )
-                    .expect("the receipt encodes");
-                    Ok(AgentExchangeReply::applied(
-                        envelope,
-                        AgentExchangeResult::accepted(payload),
-                        reply.replied_at(),
-                    ))
-                }
-                Change::RefuseTopUps if envelope.kind() == AgentExchangeKind::BudgetAllocation => {
-                    Ok(AgentExchangeReply::applied(
-                        envelope,
-                        AgentExchangeResult::rejected(
-                            "task-state-too-large",
-                            "the task could not record the grant",
-                            AgentExchangePayload::empty(AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE),
-                        ),
-                        envelope.created_at(),
-                    ))
-                }
-                Change::HoldSettlements
-                    if envelope.kind() == AgentExchangeKind::BudgetSettlement =>
-                {
-                    Err(AgentExchangeDeliveryError::new(
-                        "held",
-                        "the settlement is held back",
-                    ))
-                }
-                Change::AskTo(elsewhere) if envelope.kind() == AgentExchangeKind::RunCancel => {
-                    elsewhere.deliver(envelope).await
-                }
-                _ => self.inner.deliver(envelope).await,
-            }
-        })
-    }
-}
-
-fn change(fx: &mut Fixture, change: Change) {
-    let (class, inner): (_, Arc<dyn AgentExchangeTransport>) = match &change {
-        Change::Receipt(_) | Change::AskTo(_) => {
-            (AgentEntityClass::Run, Arc::new(fx.run_transport.clone()))
-        }
-        Change::RefuseTopUps | Change::HoldSettlements => {
-            (AgentEntityClass::Task, Arc::new(fx.task_transport.clone()))
-        }
-    };
-    fx.router = fx
-        .router
-        .clone()
-        .with_route(class, Arc::new(ChangedRoute { inner, change }));
-}
-
-/// The answer an earlier build's run gives: it leaves out how it ended.
-fn without_an_end(receipt: &mut AgentRunCancelReceipt) {
-    assert!(receipt.end.is_some(), "there was a report to leave out");
-    receipt.end = None;
 }
 
 #[tokio::test]
@@ -961,9 +771,12 @@ async fn a_top_up_that_lands_before_the_answer_starts_generation_2() {
         create_goal_task(&fx, roomy_definition(), exhausted_goal(action)).await;
         match found {
             TopUpFinds::BudgetHeld => {
-                change(&mut fx, Change::HoldSettlements);
+                twist(&mut fx, Twist::HoldSettlements);
                 fx.pump().await.expect("the run asks, and stops");
-                assert_eq!(run_status(&fx, 1).await, Some(AgentRunStatus::Failed));
+                assert_eq!(
+                    run_status(&fx, &run_of(1)).await,
+                    Some(AgentRunStatus::Failed)
+                );
                 assert_eq!(
                     goal_record(&fx).await.wait().map(AgentGoalWaitReason::code),
                     Some("budget-exhausted")
@@ -1023,7 +836,7 @@ async fn a_top_up_that_lands_before_the_answer_starts_generation_2() {
 #[tokio::test]
 async fn a_parked_goal_survives_an_answer_without_an_end() {
     let mut fx = fixture();
-    change(&mut fx, Change::Receipt(without_an_end));
+    twist(&mut fx, Twist::Receipt(Box::new(without_an_end)));
     create_goal_task(
         &fx,
         roomy_definition(),
@@ -1049,7 +862,7 @@ async fn a_parked_goal_survives_an_answer_without_an_end() {
 #[tokio::test]
 async fn a_topped_up_goal_ends_on_an_answer_without_an_end() {
     let mut fx = fixture();
-    change(&mut fx, Change::Receipt(without_an_end));
+    twist(&mut fx, Twist::Receipt(Box::new(without_an_end)));
     create_goal_task(
         &fx,
         roomy_definition(),
@@ -1068,12 +881,12 @@ async fn a_topped_up_goal_ends_on_an_answer_without_an_end() {
 async fn a_run_that_failed_for_another_reason_ends_its_task() {
     for topped_up in [false, true] {
         let mut fx = fixture();
-        change(
+        twist(
             &mut fx,
-            Change::Receipt(|receipt| {
+            Twist::Receipt(Box::new(|receipt| {
                 let end = receipt.end.as_mut().expect("the run reports its end");
                 end.code = "effect-failed".to_string();
-            }),
+            })),
         );
         create_goal_task(
             &fx,
@@ -1103,7 +916,7 @@ async fn a_refused_ask_ends_the_task_of_a_parked_goal() {
             fx.router.clone(),
             fx.clock.clone(),
         );
-        change(&mut fx, Change::AskTo(Arc::new(elsewhere.clone())));
+        twist(&mut fx, Twist::AskTo(Arc::new(elsewhere.clone())));
         create_goal_task(
             &fx,
             roomy_definition(),
@@ -1124,9 +937,11 @@ async fn a_refused_ask_ends_the_task_of_a_parked_goal() {
 #[tokio::test]
 async fn a_cancelled_run_cancels_the_task_of_a_parked_goal() {
     let mut fx = fixture();
-    change(
+    twist(
         &mut fx,
-        Change::Receipt(|receipt| receipt.status = AgentRunStatus::Cancelled),
+        Twist::Receipt(Box::new(|receipt| {
+            receipt.status = AgentRunStatus::Cancelled;
+        })),
     );
     create_goal_task(
         &fx,
@@ -1181,7 +996,7 @@ async fn a_wall_clock_end_does_not_wait() {
     top_up(&fx, "resume", 5).await;
     settle_the_task(&fx).await;
     assert!(
-        run_status(&fx, 2)
+        run_status(&fx, &run_of(2))
             .await
             .is_some_and(|status| !status.is_terminal()),
         "the new run is at work"
@@ -1202,7 +1017,7 @@ async fn a_wall_clock_end_does_not_wait() {
 #[tokio::test]
 async fn a_budget_end_on_a_goal_only_ever_activated_ends_it() {
     let mut fx = fixture();
-    change(&mut fx, Change::RefuseTopUps);
+    twist(&mut fx, Twist::RefuseTopUps);
     fx.instantiate_agent().await;
     fx.apply_task_command(goal_task_creation_command(
         roomy_definition(),
@@ -1250,7 +1065,7 @@ async fn a_resumed_goal_does_not_wait_for_what_its_policy_terminates_on() {
     assert_let_go(&fx, 1, "budget-exhausted").await;
     top_up(&fx, "resume", 5).await;
 
-    change(&mut fx, Change::RefuseTopUps);
+    twist(&mut fx, Twist::RefuseTopUps);
     assert_eq!(
         end_the_run_on_its_budget(&fx, 2).await,
         AgentBudgetDimension::ModelCalls
@@ -1485,7 +1300,7 @@ async fn children_the_old_run_left_open_are_not_cancelled() {
     let [(delegation, child)] = children.as_slice() else {
         panic!("the run delegated once, got {children:?}");
     };
-    assert!(!run_status(&fx, 1)
+    assert!(!run_status(&fx, &run_of(1))
         .await
         .expect("the run exists")
         .is_terminal());
