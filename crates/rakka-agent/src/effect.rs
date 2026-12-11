@@ -2005,6 +2005,23 @@ pub struct AgentRunEffect {
 }
 
 impl AgentRunEffect {
+    /// Whether a new run could do this again without doing anything twice
+    /// (issue #254): a model call or goal evaluation, whatever its safety
+    /// class, since a completion changes nothing outside the run; or a tool
+    /// call declared read-only. Every other kind may have changed the world.
+    pub(crate) fn is_repeatable(&self) -> bool {
+        match self.kind() {
+            AgentRunEffectKind::ModelCall | AgentRunEffectKind::GoalEvaluationCall => true,
+            AgentRunEffectKind::ToolCall => self.safety.class() == AgentEffectSafetyClass::ReadOnly,
+            AgentRunEffectKind::CompensationCall
+            | AgentRunEffectKind::MemoryPromotionCall
+            | AgentRunEffectKind::A2aSendCall
+            | AgentRunEffectKind::WorkflowStartCall
+            | AgentRunEffectKind::WorkflowCancelCall
+            | AgentRunEffectKind::ClaimAppendCall => false,
+        }
+    }
+
     /// Whether `outcome`, offered by `source`, belongs to this effect.
     ///
     /// A success outcome must be the variant its request kind produces and,

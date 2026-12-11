@@ -3596,6 +3596,32 @@ pub struct AgentRunCancelReceipt {
     /// terminalization, or a terminal status when the request found the run
     /// already settled.
     pub status: crate::run::AgentRunStatus,
+    /// How the run ended, when it had (issue #254). Omitted while the run is
+    /// live, and by a replica that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<AgentRunEndReport>,
+}
+
+/// How an ended run ended, as its [`AgentRunCancelReceipt`] reports it
+/// (issue #254). Only bounded codes: no message, no id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRunEndReport {
+    /// The run's terminal reason code.
+    pub code: String,
+    /// The stable code behind the end, when the reason carries one: the failed
+    /// effect's, the task's refusal, or the decoding error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// Which decision failed the effect, when one party decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::failure::AgentFailureReason>,
+    /// The budget dimension that was spent, when the run ended on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<crate::budget::AgentBudgetDimension>,
+    /// Whether a new run could do everything this one did again without doing
+    /// anything twice. Set only for a run that ended on a failed effect.
+    #[serde(default)]
+    pub repeatable: bool,
 }
 
 /// The notice an [`AgentExchangeKind::HandoffResult`] exchange carries to the
@@ -5006,6 +5032,26 @@ pub fn run_cancel_operation_id(
             scope.tenant().as_str(),
             scope.task().as_str(),
             "run-cancel",
+            &generation.to_string(),
+        ],
+    )
+}
+
+/// Derives the stable operation id of the one exchange a task sends its ended
+/// run to ask how it ended (issue #254).
+///
+/// Pure over `(scope, generation)`, and distinct from
+/// [`run_cancel_operation_id`]: the two asks are different logical requests.
+pub fn run_outcome_operation_id(
+    scope: &AgentTaskScope,
+    generation: AgentAssignmentGeneration,
+) -> Result<AgentOperationId, AgentIdentityError> {
+    AgentOperationId::new(
+        AgentOperationKind::Cancellation,
+        [
+            scope.tenant().as_str(),
+            scope.task().as_str(),
+            "run-outcome",
             &generation.to_string(),
         ],
     )

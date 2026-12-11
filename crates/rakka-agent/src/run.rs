@@ -585,6 +585,27 @@ impl AgentRunTerminalReason {
         )
     }
 
+    /// How the run ended, as its answer to the task reports it (issue #254).
+    /// `repeatable` counts only for a failed effect: no other end is a failure
+    /// a new run could fix.
+    pub(crate) fn end_report(&self, repeatable: bool) -> crate::task::AgentRunEndReport {
+        let (cause, reason, exhausted) = match self {
+            Self::EffectFailed { code, reason, .. } => (Some(code.clone()), reason.clone(), None),
+            Self::TaskRefusedProposal { code, .. } | Self::UndecodableDecision { code } => {
+                (Some(code.clone()), None, None)
+            }
+            Self::BudgetExhausted { exhaustion } => (None, None, Some(exhaustion.dimension)),
+            _ => (None, None, None),
+        };
+        crate::task::AgentRunEndReport {
+            code: self.code().to_string(),
+            cause,
+            reason,
+            exhausted,
+            repeatable: repeatable && matches!(self, Self::EffectFailed { .. }),
+        }
+    }
+
     /// The status this reason puts the run in.
     #[must_use]
     pub fn status(&self) -> AgentRunStatus {
@@ -2394,9 +2415,16 @@ fn accept_run_cancel(
         }
     }
     let run = state.run.as_ref().expect("the run exists on this path");
+    // A run that has ended says how (issue #254).
+    let end = run.status.is_terminal().then(|| {
+        run.terminal_reason
+            .as_ref()
+            .map(|reason| reason.end_report(run.loop_state.is_repeatable()))
+    });
     let receipt = crate::task::AgentRunCancelReceipt {
         run: state.scope.clone(),
         status: run.status,
+        end: end.flatten(),
     };
     AgentExchangeResult::accepted(
         AgentExchangePayload::encode(crate::task::AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE, &receipt)
@@ -5857,6 +5885,14 @@ fn apply_effect_outcome(
                 let run = state.run_mut()?;
                 fence_unsent(run, &scope, false, now);
                 if run.terminal_reason.is_none() {
+                    // A failure nothing can change is no failure to retry
+                    // (issue #254).
+                    if outcome
+                        .failure_reason()
+                        .is_some_and(crate::failure::AgentFailureReason::is_definitive)
+                    {
+                        run.loop_state.clear_repeatable();
+                    }
                     run.terminal_reason = Some(AgentRunTerminalReason::EffectFailed {
                         effect_id: effect_id.clone(),
                         code: bounded_detail(code),
@@ -7066,6 +7102,7 @@ fn resolve_checkpoint(
             // A denied consequential effect fails its generation: the run winds
             // down under a truthful code, exactly as a failed effect would.
             let denial = AgentRunEffectOutcome::failed("checkpoint-denied".to_string(), reason);
+            state.run_mut()?.loop_state.clear_repeatable();
             apply_effect_outcome(state, &bound_effect_id, &denial, now)?;
         }
         AgentCheckpointOutcome::EffectResolution(resolution) => {
@@ -7118,6 +7155,7 @@ fn resolve_checkpoint(
                 "reconciliation-abandoned".to_string(),
                 "the operator abandoned the ambiguous effect".to_string(),
             );
+            state.run_mut()?.loop_state.clear_repeatable();
             apply_effect_outcome(state, &bound_effect_id, &abandonment, now)?;
         }
         AgentCheckpointOutcome::Escalated => {
@@ -7723,6 +7761,7 @@ fn fire_checkpoint_timers(
                     "checkpoint-expired".to_string(),
                     format!("the {kind} checkpoint expired without a decision"),
                 );
+                state.run_mut()?.loop_state.clear_repeatable();
                 apply_effect_outcome(state, bound_effect_id, &expiry, now)?;
             }
             AgentCheckpointTimerOutcome::Escalated => {
