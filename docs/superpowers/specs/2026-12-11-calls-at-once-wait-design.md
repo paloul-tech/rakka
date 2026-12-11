@@ -20,8 +20,9 @@ run that did nothing wrong:
 
 Since #254 the task ends with its run, so the work is lost.
 
-Success: no run with a limit of one or more ends because of this limit, and no
-turn's call is sent past it.
+Success: no run with a limit of one or more ends, or gets stuck, because a turn
+asked for too many calls or a memory write was out, and no turn's call is sent
+past the limit.
 
 ## 2. What exists (main `7fedfc11`)
 
@@ -47,6 +48,16 @@ References are to `crates/rakka-agent/src/` and may shift by a few lines.
   delegation or a handoff) and workflow start
   (`AgentRunEffectKind::committed_by_a_turn`). The other five are committed by
   a command, a wind-down or the settle pass.
+- **The cap of eight.** A run may hold eight `Pending` or `Ready` effects of
+  any kind (`AGENT_RUN_MAX_PENDING_EFFECTS`, `record_effect`,
+  `loop_runtime.rs:1655`), and eight open checkpoints (`record_checkpoint`,
+  `:1443`). A turn that doesn't fit beside what is out fails the whole settle
+  pass, before its send step, on every pass until it fits. An unsent memory
+  write then holds its place for good. Today a limit on calls at once below
+  nine ends a run before it can get there.
+- **An approval runs out.** The run doesn't look at a grant's expiry. The
+  dispatcher refuses the call, which fails it and ends the run
+  (`checkpoints.rs:404`).
 
 ## 3. Goals
 
@@ -54,12 +65,14 @@ References are to `crates/rakka-agent/src/` and may shift by a few lines.
 2. A turn over the limit commits all its calls, sends as many as fit, and
    sends the rest in order as slots free up. A model call waits the same way.
 3. A call that had to wait is not sent past the run's deadline.
-4. A run with no limit on calls at once behaves exactly as it does today.
+4. A turn's calls always fit on the record, whatever memory writes, evaluations
+   and cancels are out.
+5. A run with no limit on calls at once otherwise behaves as it does today.
 
 **Not goals:** firing a deadline on a run that is only waiting, or stopping the
 clock while a person decides (part 3); the limit on attempts (part 2); binding
 an agent's budgets to its tasks (part 4); telling the model about the limit;
-the cap of eight unsettled effects a run may hold.
+how many bytes a run's record may hold, which is checked as today.
 
 **Must not happen:** a call sent twice; a call sent past the limit because two
 places count differently; a run that holds a waiting call which nothing will
@@ -85,29 +98,24 @@ The issue prefers A over B, and the owner was shown A with that comparison.
 
 ### 5.1 What holds a slot
 
-A call holds a slot from the moment it is made `Ready` until its outcome is
-known. Every kind holds one except the two kinds outside the turn
-(`outside_the_turn`: memory promotion and claim append).
+A `Ready` effect holds a slot, whatever its kind, except the two kinds outside
+the turn (`outside_the_turn`: memory promotion and claim append). Nothing else
+holds one.
 
-| Effect | Holds a slot |
-|---|---|
-| `Pending`: behind its gate, or waiting for a slot | No |
-| `Ready` | Yes |
-| `Indeterminate`: its outcome is unknown | Yes, until it is answered |
-| Settled any other way | No |
-| A memory promotion or a claim append, in any status | No |
-
-- **An unknown call keeps its slot.** This is my call: the issue says "counted
-  over `Ready` alone". An unknown call may still be running, so sending another
-  in its place could exceed the limit. It can't strand the run, because the run
-  is already parked until somebody answers.
+- **A call behind its gate, or waiting for a slot, is `Pending`** and holds
+  none.
+- **A call whose outcome is unknown gives its slot up,** as the issue asks. It
+  may still be running at the other end, so the limit can be passed by it.
+  Keeping the slot would hold the turn's other calls until a person answers,
+  and an approval one of them has could run out meanwhile.
 - **A delegation or a workflow start holds its slot only while it is being
   handed over,** not while the child works. Limits on children are separate.
 
 ### 5.2 What waits
 
 Only the four kinds a turn commits wait for a slot. That includes one sent
-again after "never executed", which takes its old place in the order.
+again after "never executed", which takes its old place in the order and waits
+like any other.
 
 A compensation, a workflow cancel and a goal evaluation go out at once, as
 today, and hold a slot while they are out. So the number out can exceed the
@@ -123,11 +131,18 @@ The transition in `dispatch_effects` decides from the state it commits:
    kinds exempt from the fence are, also as today, and the step stops here.
 2. The free slots are the limit less the effects that hold one, counting those
    step 1 just sent. With no limit, every slot is free.
-3. The dispatchable `Pending` effects that wait are taken in the order the run
-   recorded them, up to the free slots, and made `Ready`.
+3. The dispatchable `Pending` effects that wait are taken up to the free slots,
+   and made `Ready`: those that hold a grant first, then the rest, each in the
+   order the run recorded them.
 
-A call still behind its gate is skipped, so it holds nobody up. Once approved,
-it takes its place in that order. Nothing is written when nothing can be sent.
+A call still behind its gate is skipped, so it holds nobody up. Nothing is
+written when nothing can be sent.
+
+**Approved calls go first, because an approval can run out.** This is my call.
+It shortens the wait and can't rule the case out: an approval that runs out
+while its call waits behind a longer one is refused by the dispatcher and ends
+the run, as a late one does today. The gate is not opened again. The documents
+say so.
 
 The second half of the step is unchanged: it hands every `Ready` effect to the
 sink again, which deduplicates. So a crash between the two halves sends nothing
@@ -158,22 +173,46 @@ none of the calls it took. The run ends `BudgetExhausted { WallClock }` through
 - calls already out are waited for, then the run ends;
 - its children are treated as at any other budget end.
 
-**A call that has a gate is not checked.** Approved after the deadline, it is
-sent today, and that stays until part 3 decides how a person's time counts. If
-a gated and an ungated call are taken in the same step and the deadline has
-passed, the ungated one ends the run and neither is sent.
+**A call approved after the deadline is not checked.** It is sent today, and
+that stays until part 3 decides how a person's time counts. The grant's
+`issued_at` tells it from one approved in time that then waited, which is
+checked like any other. If a checked and an unchecked call are taken in the
+same step and the deadline has passed, the run ends and neither is sent.
 
-**One effect on runs that never wait.** A run with a limit that commits a call,
-crashes before sending it, and recovers after its deadline now ends instead of
-sending the call. A run without a limit still sends it.
+**One effect on runs that never wait.** A run with a limit can commit a call
+and not send it in the same pass, because it crashed or a store failed. If the
+next pass that gets through comes after its deadline, the run now ends instead
+of sending the call. A run without a limit still sends it.
 
-### 5.6 What a reader sees
+### 5.6 The cap of eight
+
+The cap is counted separately for two groups: the four kinds a turn commits,
+and the five other kinds. Each may hold eight, for `Pending` and `Ready`
+effects and for open checkpoints, where a checkpoint belongs to the group of
+the effect it is bound to. This is my call, for three reasons:
+- **A turn always fits.** It asks for at most eight calls
+  (`AGENT_MODEL_MAX_TOOL_CALLS`) and commits them only once the calls before
+  them have settled. Without this, the host's own case, three memory writes out
+  and a turn of six calls, would turn a clean end into an error on every pass.
+- **Waiting calls don't turn commands away.** Eight calls under a limit of one
+  would otherwise refuse every memory write and evaluation until one settled.
+- **A workflow cancel doesn't wait behind waiting calls.** The settle pass
+  holds it back at the same cap (`run.rs:10569`), which reads the second group.
+
+It applies to every run, so a run with no limit that met this error no longer
+does. The refusal, `effect-pending-overflow`, stays for a command whose own
+group is full. A run can hold up to eight more effects than before, and its
+record's size is still checked on every commit.
+
+### 5.7 What a reader sees
 
 - **Status.** The run rests as it does for any call: `WaitingForEffect`, or the
   approval wait if a gate is open.
 - **The call.** `AgentPendingEffectView` already says enough. On a live run, a
   `pending` effect that needs no grant, or holds one, is waiting for a slot.
   `dispatched_at` is set when it goes out.
+- **Counts.** `outstanding_effects`, on an outcome and in a snapshot, still
+  counts waiting calls.
 - **No new** durable field, status, error code, decision kind or metric.
 
 ## 6. Cases to hold to
@@ -196,8 +235,9 @@ sending the call. A run without a limit still sends it.
   A live run that already has more calls out than its limit sends no more until
   it is below it.
 - **Mixed builds.** The stored shape is the same. An older replica that settles
-  a run sends all its waiting calls at once, and ends a run whose next turn is
-  over the limit, as it does today. No call is lost or sent twice.
+  a run sends all its waiting calls at once, ends a run whose next turn is over
+  the limit, and refuses any new effect on a run that holds eight or more, all
+  as it does today. No call is lost or sent twice.
 - **Rollback.** The same: the older build sends what was waiting.
 
 ## 8. Tests
@@ -215,19 +255,27 @@ the end.
 4. A model call waits while a goal evaluation is out, then goes.
 5. A goal evaluation and a workflow cancel go out with the level full, and a
    turn's call waits for them.
-6. A call behind a gate neither holds a slot nor holds others up. Approved, it
-   takes its place in the order, and waits if the level is full.
-7. A call with an unknown outcome keeps its slot. Answered "executed", the next
-   call goes. Answered "never executed", that call goes again first.
+6. A call behind a gate neither holds a slot nor holds others up. Approved
+   while the level is full, it waits, and then goes before an earlier call that
+   needs no approval. Its approval runs out while it waits: the run ends, as
+   for a late approval.
+7. A call whose outcome is unknown gives its slot to the next one. Answered
+   "never executed", it goes again in its old place, and only when a slot is
+   free.
 8. A cancel, and a failed call, each with calls waiting: none reaches the sink,
    and nothing stays reserved. Once with a delegation waiting.
 9. The deadline passes while a call waits: nothing more is sent, and the run
-   ends on time, at once or after a call still out. A gated call approved late
-   is still sent. A run without a limit still sends after a late recovery.
+   ends for time, at once or after a call still out. A call approved in time
+   that then waited is held to it, and one approved late is still sent. A run
+   without a limit still sends after a late recovery.
 10. A limit of zero ends the run as today.
 11. A crash after a result is stored but before the next call is made `Ready`,
     and one between `Ready` and the sink: recovery sends each call once and
     stays within the limit.
+12. A turn of eight calls, under a limit of one and with no limit, commits while
+    eight memory writes are out, and again with eight gates on each side. While
+    its calls wait, a memory write and an evaluation are accepted and a
+    workflow cancel goes out. A ninth memory write is still refused.
 
 `a_run_out_of_budget_waits_for_the_evaluation_it_sent`
 (`tests/run_end_waits.rs:1041`) uses this limit to end a run. It moves to the
@@ -238,8 +286,8 @@ level in `budget.rs` is replaced.
 
 ## 9. Documents
 
-- `docs/rakka-agents.md`: what counts as a call at once, what waits, and a
-  limit of zero, under Budgets. Its line on top-ups says a run over this limit
+- `docs/rakka-agents.md`: what counts as a call at once, what waits, an
+  approval that runs out meanwhile, and a limit of zero, under Budgets. Its line on top-ups says a run over this limit
   "ends its root"; that is now true only of a limit of zero.
 - `docs/rakka-compatibility.md`: an entry for this change, with section 7 and
   the two method signatures.
@@ -247,7 +295,8 @@ level in `budget.rs` is replaced.
   not the run end. `implementation-plan.md:785` says such a run ends.
 - `CHANGELOG.md`, and the doc comments that describe the old rule, among them
   `max_concurrent_effects`, `park_or_terminate`, the two reservations,
-  `dispatch_effects` and `AgentRunEffectStatus::Pending`.
+  `dispatch_effects`, `AgentRunEffectStatus::Pending` and
+  `AGENT_RUN_MAX_PENDING_EFFECTS`.
 
 ## 10. Left to the builder
 
