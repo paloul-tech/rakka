@@ -218,6 +218,17 @@ doesn't change that. So the old children and the new run can be at work at the
 same time, the new run may delegate the same work again, and the old children
 report to a run that has ended.
 
+**A goal decided while no run holds its task.** The owner may decide a waiting
+goal instead of topping it up. A decided goal gets no new run, and the old one
+is gone, so nothing would be left to end the task. The settle step that
+already ends the root of a cancelled or expired goal therefore also ends an
+agent-owned finite root that has no assignment, whatever its goal was decided
+for. The task ends `Cancelled`, reason `goal-<code>`, as that step does today.
+It covers a run released for budget or for a retry (5.4) and a task that never
+had a run, which today waits for good in the same way. A root with an
+assignment is left alone: its run is the way it ends. So is a human-owned one:
+a person can still submit its result.
+
 ### 5.4 Retries
 
 `AgentTaskLimits` gains `max_run_retries: u32`, default 0, written only when
@@ -462,3 +473,9 @@ Corrected while planning, after the owner approved the design (2026-12-10):
 14. A resumed goal is recognised by its status revision, not by the resume's
     time, which the caller supplies (5.3).
 15. A task whose goal no longer permits work is not retried (5.4).
+
+Added while building, from a review (2026-12-10):
+
+16. A goal decided while its root has no run ends the root (5.3). Without this,
+    releasing the run would strand the task if the owner then decided the goal
+    instead of topping it up. It also ends roots that never had a run.
