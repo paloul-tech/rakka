@@ -6,6 +6,10 @@
 //! run's budget return proves. The ask is the cancel message the task already
 //! sends its runs, so it must never reach a live one.
 //!
+//! Two kinds of task let the run go and stay open instead: the root of a goal
+//! that waits for a person when its budget runs out (`goal_budget.rs`), and a
+//! task that allows retries (`failed_run_retries.rs`).
+//!
 //! Every test drives real task and run entities over durable stores. Most
 //! reach the end of the run through `end_the_run`, which asserts that the run
 //! really ended, with its budget returned, before the test looks at what the

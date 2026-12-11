@@ -8,7 +8,8 @@
 //! Every test opts in unless it says otherwise, and drives real task and run
 //! entities over durable stores. A test of a refusal reads back from the
 //! stored records what stood in the way, and asserts that it is exactly the
-//! one thing the test is named for: see [`Barrier`].
+//! one thing the test is named for: see [`Barrier`]. A cancelled run is turned
+//! away by its status before any of those is looked at, so its test finds none.
 
 mod common;
 

@@ -5,11 +5,12 @@
 //! board entry, and a continuous goal's slot, for good. The task now ends
 //! itself, and its owed reports reach each of them.
 //!
-//! Every test makes a real run fail on a real tool call. None injects a
-//! result or edits a stored record. Each asserts the waiting state first, so
-//! the later assertion shows a change rather than a world where nothing ever
-//! started. A new failure takes one more settle pass to reach a waiter: one
-//! pass ends the task, the next delivers its reports.
+//! Every test makes a real run fail on a real tool call, except the last,
+//! which cancels the run. None injects a result or edits a stored record. Each
+//! asserts the waiting state first, so the later assertion shows a change
+//! rather than a world where nothing ever started. A new failure takes one more
+//! settle pass to reach a waiter: one pass ends the task, the next delivers its
+//! reports.
 
 mod common;
 

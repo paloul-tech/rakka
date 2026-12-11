@@ -5,9 +5,13 @@
 //! whether a new run may repeat this one. The flag is one durable fact on the
 //! run's loop state, set when the run starts and cleared by a call that is not
 //! safe to repeat, a definitive failure that fails the run, a checkpoint that
-//! is denied or expires, an abandoned reconciliation, or a cancel. Nothing here
-//! sends the ask in production; each test delivers it through the run entity's
-//! `accept`.
+//! is denied or expires, an abandoned reconciliation, or a cancel. It counts
+//! only for a run that a failed call ended: the report of any other end says
+//! no.
+//!
+//! The task sends the ask, and `failed_run_ends_task.rs` covers that side. Here
+//! the tests deliver it to the run themselves, through the run entity's
+//! `accept`, and read the answer.
 
 mod common;
 
