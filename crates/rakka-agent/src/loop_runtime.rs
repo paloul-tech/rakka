@@ -957,9 +957,10 @@ impl AgentLoopState {
     ///    those that hold a grant first, then the rest, each in the order the
     ///    run recorded them.
     ///
-    /// The effects of step 1 can take the level past the limit. The turn's
-    /// calls then wait until it is below the limit again. A call behind its
-    /// gate is not dispatchable, so it is skipped and holds nobody up.
+    /// A goal evaluation or a workflow cancel that goes out at once in step 1
+    /// can take the level past the limit. The turn's calls then wait until it
+    /// is below the limit again. A call behind its gate is not dispatchable,
+    /// so it is skipped and holds nobody up.
     ///
     /// Approved calls go first because an approval can run out. Going first
     /// shortens the wait, and cannot rule the case out: an approval that runs

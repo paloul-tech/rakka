@@ -11032,7 +11032,8 @@ where
 pub struct AgentRunProgress {
     /// How many bounded loop transitions it committed.
     pub transitions: usize,
-    /// How many effects it handed to the sink.
+    /// How many effects it made `Ready` for the sink. One handed to the sink
+    /// again, on a later round or pass, is not counted again.
     pub effects_dispatched: usize,
     /// How many session-memory entries it flushed to the session store.
     pub session_entries_flushed: usize,

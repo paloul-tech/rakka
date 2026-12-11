@@ -371,17 +371,17 @@ leaves behind is the same either way.
    - **What waits.** Only the four kinds a turn commits: a model call, a tool
      call, an A2A send and a workflow start. A call sent again after "not
      executed" keeps its place among them and waits like any other. A
-     compensation, a workflow cancel and a goal evaluation go out at once
-     and hold a slot while they are out, so they can take the count over the
-     limit. The turn's calls then wait until it is below the limit again.
+     workflow cancel and a goal evaluation go out at once and hold a slot
+     while they are out, so they can take the count over the limit. The
+     turn's calls then wait until it is below the limit again.
    - **The order.** Waiting calls that hold a grant go first, then the rest,
      each in the order the run recorded them. That shortens an approval's
      wait, and cannot rule out that it runs out: an approval that runs out
      while its call waits is refused at dispatch and ends the run, as a late
      approval does. The gate is not opened again.
    - **The deadline.** In a run with a limit, the send step checks the run's
-     wall-clock deadline before it sends a waiting call. Past it, the run
-     sends none of the calls it took and ends `BudgetExhausted` on
+     wall-clock deadline before it sends a waiting call. At or past it, the
+     run sends none of the calls it took and ends `BudgetExhausted` on
      `wall-clock`: its unsent calls are cancelled and their gates closed, and
      calls already out are waited for. A call whose grant was issued at or
      after the deadline is not checked itself, until part 3 of issue #257
@@ -391,13 +391,14 @@ leaves behind is the same either way.
      that then waited is checked. This also reaches a limited run that never
      waited: one that committed a call and crashed before sending it, and
      recovers after its deadline, now ends instead of sending it. A run with
-     no limit still sends it.
+     no limit still sends it. A call the send step had already made `Ready`
+     is sent again as before.
    - **What a reader sees.** A run whose calls wait rests as it does for any
      call out: `WaitingForEffect`, or the approval wait while a gate is open.
-     On a live run, a `pending` effect among the snapshot's `pending_effects`
-     that needs no grant, or holds one, waits for a slot. Its `dispatched_at`
-     is set when it goes out. `outstanding_effects` still counts waiting
-     calls.
+     On a live run, a `pending` model call, tool call, A2A send or workflow
+     start among the snapshot's `pending_effects` that needs no grant, or
+     holds one, waits for a slot. Its `dispatched_at` is set when it goes
+     out. `outstanding_effects` still counts waiting calls.
    - **Room under the cap of eight.** A run holds at most eight `Pending` or
      `Ready` effects of every kind (`AGENT_RUN_MAX_PENDING_EFFECTS`). A turn
      that does not fit beside what the run holds waits for room instead of

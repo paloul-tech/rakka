@@ -735,6 +735,80 @@ async fn a_goal_evaluation_in_the_step_that_ends_the_run_is_cancelled_with_its_c
     assert_ended_for_time(&fx, "past the deadline").await;
 }
 
+/// The pass whose send step ends the run reads the run after that step, so
+/// it hands a call already `Ready` to the sink no more: a run whose end is
+/// decided sends only the kinds exempt from the fence.
+///
+/// Under a limit of two, the turn's send step makes `a` and `b` `Ready`, and
+/// its facade is lost before either reaches the sink, while `c` waits. `a`'s
+/// result is stored by a facade lost before its own send step, so one slot
+/// is free. Past the deadline, the next send step takes `c` and ends the
+/// run, which then waits for `b`. Read before that step, the run was live,
+/// and the pass would hand `b` to the sink after the run had decided its
+/// end.
+#[tokio::test]
+async fn the_pass_that_ends_the_run_does_not_hand_over_a_call_already_ready() {
+    use AgentRunEffectStatus::{Pending, Ready, Succeeded};
+    /// The send step's write, counted from the result's: the result, then
+    /// the turn's commit.
+    const SEND_STEP: usize = 3;
+    const ABC: [&str; 3] = ["a", "b", "c"];
+    let fx = fixture(&ABC, &[]);
+    fx.instantiate_agent().await;
+    fx.create_task_with(bounded(Some(2))).await;
+    settle(&fx).await;
+    let model = the_model_call(&fx).await;
+    let outcome = fx.dispatcher.answer(&model).await;
+
+    fx.runs.crash_at(SEND_STEP, CrashPoint::AfterWrite);
+    let lost = apply_over(&fx, &fx.router, result_of(&model, outcome)).await;
+    fx.runs
+        .assert_crash_fired(SEND_STEP, CrashPoint::AfterWrite);
+    fx.runs.survive();
+    assert!(
+        lost.is_err(),
+        "the facade was lost after the send step's write"
+    );
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Ready, Ready, Pending],
+        "the send step made a and b Ready, and c waits"
+    );
+    let a = call_to(&fx, "a").await;
+    let b = call_to(&fx, "b").await;
+    let c = call_to(&fx, "c").await;
+    assert!(
+        !ever_sent(&fx, &a) && !ever_sent(&fx, &b),
+        "neither a nor b has reached the sink"
+    );
+
+    Box::pin(store_a_result_alone(&fx, &a)).await;
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Succeeded, Ready, Pending],
+        "one slot is free, and c still waits"
+    );
+
+    Box::pin(pass_the_deadline(&fx)).await;
+    settle(&fx).await;
+
+    assert!(
+        !ever_sent(&fx, &b),
+        "the pass that ended the run did not hand b to the sink"
+    );
+    assert_eq!(call_to(&fx, "b").await.status, Ready, "b is still Ready");
+    assert_eq!(
+        standing(&fx).await,
+        (
+            AgentRunStatus::Cancelling,
+            Some("budget-exhausted".to_string())
+        ),
+        "the run waits for b, its end decided"
+    );
+    assert_never_sent(&fx, &[c], "past the deadline").await;
+    assert_within(&fx, 2, "once the end was decided").await;
+}
+
 // ---------------------------------------------------------------------------
 // A run recovered after its deadline
 // ---------------------------------------------------------------------------
