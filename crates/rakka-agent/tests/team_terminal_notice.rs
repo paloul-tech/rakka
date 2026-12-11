@@ -11,14 +11,18 @@
 mod common;
 
 use common::{task_scope, tenant, Fixture, TENANT};
-use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
+use rakka_agent::testkit::{CrashPoint, ScriptedDispatcher};
 use rakka_agent::{
-    AgentGoalId, AgentId, AgentOperationId, AgentOperationKind, AgentRevisionNumber, AgentScope,
-    AgentTaskContent, AgentTaskCreation, AgentTaskEntityCommand, AgentTaskStatus,
-    AgentTeamBoardEntryStatus, AgentTeamCreation, AgentTeamEntityCommand, AgentTeamHistoryKind,
-    AgentTeamId, AgentTeamPolicy, AgentTeamScope,
+    AgentEffectPolicies, AgentEffectSpec, AgentGoalId, AgentId, AgentModelTurn, AgentOperationId,
+    AgentOperationKind, AgentRevisionNumber, AgentScope, AgentTaskContent, AgentTaskCreation,
+    AgentTaskEntityCommand, AgentTaskStatus, AgentTeamBoardEntryStatus, AgentTeamCreation,
+    AgentTeamEntityCommand, AgentTeamHistoryKind, AgentTeamId, AgentTeamPolicy, AgentTeamScope,
+    AgentToolCallId, AgentToolCallRequest, AgentToolId, InMemoryAgentRunEffectSink,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 const TEAM: &str = "support-team";
 const MEMBER: &str = "worker-a";
@@ -60,12 +64,39 @@ fn cancel_command() -> AgentTaskEntityCommand {
     }
 }
 
+/// A fixture whose member, once it owns the task, calls one tool and waits for
+/// a person to approve the call. Its run stays live until something outside
+/// ends it: a run that ended on its own would end its task too (issue #254),
+/// and these flows need the task's end to be the cancel they send.
+fn waiting_member_fixture() -> Fixture {
+    let tool = AgentToolId::new("charge-card").expect("the tool id is valid");
+    let call = AgentToolCallRequest::new(
+        AgentToolCallId::new("call-1").expect("the call id is valid"),
+        tool.clone(),
+        serde_json::json!({ "amount": 42 }),
+    )
+    .expect("the tool call is bounded");
+    Fixture::with_sink(
+        ScriptedDispatcher::new().with_turn(
+            AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+                .with_text("This needs approval.")
+                .with_tool_call(call),
+        ),
+        InMemoryAgentRunEffectSink::new(),
+        AgentEffectPolicies::new()
+            .with_tool_spec(
+                tool,
+                AgentEffectSpec::read_only().with_checkpoint_required(),
+            )
+            .expect("the tool spec is valid"),
+        Arc::new(AtomicU64::new(1)),
+    )
+}
+
 /// Builds the world: an instantiated member, a created team, and a created
 /// board task — posted onto the board unless the test wants it unposted.
 async fn world(post: bool) -> Fixture {
-    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
-        DeterministicModelAdapter::new(),
-    ));
+    let fx = waiting_member_fixture();
     fx.instantiate_team_member_at(
         AgentScope::new(tenant(), member()).expect("the member scope is valid"),
     )

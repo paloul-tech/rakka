@@ -1266,7 +1266,7 @@ async fn a_task_whose_run_already_failed_ends_cancelled() {
     assert_eq!(
         task.status,
         AgentTaskStatus::InProgress,
-        "a failed run leaves its task open"
+        "the task waits for its ledger"
     );
     assert_eq!(task.outstanding_escrow, 1, "the escrow is still open");
 

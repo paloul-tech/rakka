@@ -985,9 +985,10 @@ async fn cancelling_a_run_with_an_effect_in_flight_waits_for_it_and_does_not_res
     let run = fx.run_snapshot().await.expect("the run exists");
     assert_eq!(run.status, AgentRunStatus::Cancelled);
     assert_eq!(run.phase, AgentLoopPhase::Complete);
-    // It never proposed anything, so the task is still in progress: cancelling a
-    // run is not completing its task.
-    assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::InProgress);
+    // It never proposed anything, and cancelling a run is not completing its
+    // task: the task asks how its run ended, and is cancelled with it
+    // (issue #254).
+    assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::Cancelled);
 }
 
 #[tokio::test]

@@ -163,6 +163,11 @@ use crate::wake::{
 };
 use crate::wake_timers::{AgentWakeRewakeParker, AgentWakeTimerError};
 
+mod ended_run;
+
+use ended_run::{owed_run_outcome_ask, owes_run_end, settle_ended_run};
+pub use ended_run::{AGENT_RUN_CANCELLED_REASON, AGENT_RUN_END_UNREPORTED_CODE};
+
 /// Default sharded entity type of the typed-task entity.
 pub const DEFAULT_AGENT_TASK_ENTITY_TYPE: &str = "RakkaAgentTask";
 
@@ -14089,6 +14094,7 @@ where
         self.settle_team_terminal_notice(now).await?;
         self.settle_dependency_registrations(now).await?;
         self.settle_dependent_notifications(now).await?;
+        self.ask_ended_run(now).await?;
         self.decide_assignment(now).await?;
         self.flush_history(now).await?;
         self.park_owed_rewakes(now).await?;
@@ -14970,6 +14976,9 @@ where
         self.settle_team_terminal_notice(now).await?;
         self.settle_dependency_registrations(now).await?;
         self.settle_dependent_notifications(now).await?;
+        // After the steps that read a requested cancellation and a terminated
+        // agent, so each of those keeps its own reason (issue #254).
+        self.ask_ended_run(now).await?;
         let assigned = self.decide_assignment(now).await?;
         let flushed = self.flush_history(now).await?;
         let mut rewakes_parked = self.park_owed_rewakes(now).await?;
@@ -14987,6 +14996,8 @@ where
         // After the drive, which settles the replies (issues #246, #248).
         let (_settled, parked) = self.settle_owed_epoch_ends(now).await?;
         rewakes_parked += parked;
+        // After the drive too, so an answer it fetched is acted on at once.
+        self.act_on_ended_run(now).await?;
         Ok(AgentTaskProgress {
             assigned,
             history_flushed: flushed,
@@ -15053,6 +15064,69 @@ where
             self.park_owed_rewakes(now).await?
         };
         Ok((settled.len(), parked))
+    }
+
+    /// Asks the task's run how it ended, once the task's own record proves it
+    /// has ([`ended_run`]), and only once per run (issue #254).
+    ///
+    /// It runs on the settle pass and in the local progress of a delivered
+    /// exchange, because the exchange that closes the ledger, the run's
+    /// budget return, is delivered. A task whose run is live, or that asked
+    /// already, writes nothing.
+    ///
+    /// [`ended_run`]: ended_run::ended_run
+    async fn ask_ended_run(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<()> {
+        if owed_run_outcome_ask(self.state()?, now)?.is_none() {
+            return Ok(());
+        }
+        let mut rejection = None;
+        let committed = self
+            .initiate_observing_wait(now, |state| match owed_run_outcome_ask(state, now) {
+                Ok(owed) => Ok(owed.into_iter().collect()),
+                Err(error) => {
+                    let carried = AgentChoreographyError::from(error.clone());
+                    rejection = Some(error);
+                    Err(carried)
+                }
+            })
+            .await;
+        if let Some(rejection) = rejection {
+            return Err(rejection);
+        }
+        committed?;
+        Ok(())
+    }
+
+    /// Ends the task for what its ended run answered ([`settle_ended_run`],
+    /// issue #254).
+    ///
+    /// It runs after the reply drive, the only path that settles an answer,
+    /// and reads the journal, so an answer settled by an earlier pass and not
+    /// acted on is found too. A task with nothing to act on writes nothing.
+    async fn act_on_ended_run(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<()> {
+        if !owes_run_end(self.state()?) {
+            return Ok(());
+        }
+        // The drive may have recorded history since the pass checked.
+        self.require_history_headroom(now).await?;
+        let goal_before = self.goal_contract_status();
+        let mut rejection = None;
+        let committed = self
+            .initiate_observing_wait(now, |state| match settle_ended_run(state, now) {
+                Ok(owed) => Ok(owed),
+                Err(error) => {
+                    let carried = AgentChoreographyError::from(error.clone());
+                    rejection = Some(error);
+                    Err(carried)
+                }
+            })
+            .await;
+        if let Some(rejection) = rejection {
+            return Err(rejection);
+        }
+        committed?;
+        self.record_goal_status_transition(goal_before);
+        Ok(())
     }
 
     /// Parks the controller-originated re-wakes the controller owes, when a
@@ -17882,7 +17956,7 @@ mod lifecycle_agent_tests {
     }
 
     /// An agent-owned task created for `support`, with no assignment yet.
-    fn assigned_to_support() -> (AgentTaskScope, AgentTask) {
+    pub(super) fn assigned_to_support() -> (AgentTaskScope, AgentTask) {
         let scope = AgentTaskScope::new(
             TenantId::new("acme"),
             AgentTaskId::new("lifecycle-task").expect("the task id is valid"),
@@ -18071,7 +18145,7 @@ mod lifecycle_agent_tests {
 
     /// A continuous goal mode whose epochs go to `epoch_agent`, or with no
     /// epoch spec at all.
-    fn continuous_mode(epoch_agent: Option<&str>) -> AgentGoalMode {
+    pub(super) fn continuous_mode(epoch_agent: Option<&str>) -> AgentGoalMode {
         let provenance = AgentRevisionProvenance {
             principal: PrincipalRef {
                 principal_type: "service".to_string(),
