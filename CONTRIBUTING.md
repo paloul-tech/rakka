@@ -92,6 +92,8 @@ cargo test -p rakka-persistence-postgres
 cargo test -p rakka-sharding-postgres
 cargo test -p rakka-agent-postgres
 cargo test -p rakka-agent-knowledge-graph-postgres
+cargo test -p rakka-a2a --features postgres --test postgres_projection --test postgres_migration_rerun_locks
+cargo test -p rakka-agent-workflow --features postgres --test postgres_query_index --test postgres_migration_rerun_locks
 ```
 
 Without the `vector` extension, the `rakka-agent-postgres` retrieval tests report

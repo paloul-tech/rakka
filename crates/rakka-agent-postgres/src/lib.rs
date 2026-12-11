@@ -139,9 +139,15 @@ CREATE TABLE IF NOT EXISTS rakka_agent_private_memory (
     PRIMARY KEY (tenant, agent, memory_id)
 );
 
-CREATE INDEX IF NOT EXISTS rakka_agent_private_memory_expiry
-    ON rakka_agent_private_memory (tenant, agent, expires_at)
-    WHERE expires_at IS NOT NULL;
+DO $migrate$
+BEGIN
+    IF to_regclass(format('%I.rakka_agent_private_memory_expiry', current_schema())) IS NULL THEN
+        CREATE INDEX IF NOT EXISTS rakka_agent_private_memory_expiry
+            ON rakka_agent_private_memory (tenant, agent, expires_at)
+            WHERE expires_at IS NOT NULL;
+    END IF;
+END
+$migrate$;
 
 CREATE TABLE IF NOT EXISTS rakka_agent_private_memory_op (
     tenant TEXT NOT NULL,

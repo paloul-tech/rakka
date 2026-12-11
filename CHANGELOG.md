@@ -83,6 +83,10 @@ The format follows Keep a Changelog style sections, and versioning is expected t
 
 ### Fixed
 
+- **The PostgreSQL migrations** (issue #252): **starting a node no longer holds up writes to tables that are already migrated.** `CREATE INDEX IF NOT EXISTS` and `ADD COLUMN IF NOT EXISTS` lock the table before they look, so each boot's migration queued behind any open write, and every later write queued behind it.
+  - **The fix:** the migrations of `rakka-persistence-postgres`, `rakka-sharding-postgres`, `rakka-agent-postgres`, `rakka-agent-knowledge-graph-postgres`, `rakka-a2a` and `rakka-agent-workflow` look in the catalog first, and send only what is missing. The schema they build is the same. A run that has something to create still locks the table it creates it on.
+  - **`rakka-agent-knowledge-graph-postgres` also builds its two search indexes** where another schema on the `search_path` already has indexes of those names. It took them for its own.
+  - **The constants now contain `DO` blocks.** The role that migrates needs `USAGE` on PL/pgSQL, which every role has unless it was revoked. A tool that applies a constant itself must send it whole, since splitting it on `;` breaks it. Compatibility in `docs/rakka-compatibility.md`.
 - **Behaviour change, `rakka-agent`** (issue #253): **after a run's deadline, a person's "not executed" no longer sends again a call that a turn committed.** A turn checks the deadline before it commits a call; the re-send checked only the attempts budget. So a tool call could be made a second time for a run that its next turn then ended on the deadline.
   - **The refusal** is `run-redispatch-past-deadline` (`AgentRunError::RedispatchPastDeadline`), for a model call, a tool call, an A2A send and a workflow start. It writes nothing, and the call stays parked behind its checkpoint. To settle it without sending it, cancel the run and then answer again.
   - **Unchanged:** a goal evaluation, a workflow cancel, a memory promotion and a claim append are still re-sent past the deadline, since their first send never checked it.

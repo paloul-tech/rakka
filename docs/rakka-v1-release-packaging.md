@@ -40,7 +40,7 @@ Required CI jobs are safe for normal pull requests and pushes:
 
 Optional jobs are gated by `workflow_dispatch` inputs because they need external services or a mutable cluster:
 
-- `PostgreSQL Integration`: runs `cargo test -p rakka-persistence-postgres` and `cargo test -p rakka-sharding-postgres` with `RAKKA_POSTGRES_TEST_DSN`.
+- `PostgreSQL Integration`: runs the suites of `rakka-persistence-postgres`, `rakka-sharding-postgres`, `rakka-agent-postgres` and `rakka-agent-knowledge-graph-postgres`, and the PostgreSQL suites of `rakka-a2a` and `rakka-agent-workflow`, with `RAKKA_POSTGRES_TEST_DSN`. It also runs on every pull request and push.
 - `Local Kubernetes Cluster`: runs the gated local-cluster contract test with `RAKKA_K8S_RUN_LOCAL_CLUSTER=1` and image variables supplied by the repository or operator.
 
 ## Publishable Crates

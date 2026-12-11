@@ -1686,6 +1686,34 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 
   **Mixed builds and rollback.** Nothing durable changes. An older owner still re-sends the call, so during a rolling upgrade the refusal holds only where the run's owner is this build.
 
+- Issue #252 ("a migration run at every boot locks its table before it checks", the rakka.host boot-migration brief): **a migration that finds its schema already there no longer waits for, or holds up, a write.** No table, column or index changes, and no durable record changes shape. The `MIGRATION_SQL` constants change text.
+
+  **What was wrong.** `CREATE INDEX IF NOT EXISTS` and `ALTER TABLE … ADD COLUMN IF NOT EXISTS` lock the table before they look for the index or the column. A node that migrates when it starts therefore queued behind any open write to those tables, and every later write queued behind the node, until that first transaction ended. The batch holds its locks until it commits, so this happened table by table, on every boot, with nothing to create.
+
+  **What changes.** Each migration reads the catalog first, inside a `DO` block, and sends the statement only when the index or the column is missing.
+
+  | Crate | Constant | Guarded |
+  |---|---|---|
+  | `rakka-persistence-postgres` | `MIGRATION_SQL` | 1 index |
+  | `rakka-sharding-postgres` | `MIGRATION_SQL` | 1 column |
+  | `rakka-agent-postgres` | `MIGRATION_SQL` | 1 index |
+  | `rakka-agent-knowledge-graph-postgres` | `MIGRATION_SQL` | 2 indexes |
+  | `rakka-a2a` (`postgres`) | `MIGRATION_SQL` | 3 indexes |
+  | `rakka-agent-workflow` (`postgres`) | `AGENT_WORKFLOW_QUERY_MIGRATION_SQL` | 26 indexes, 10 columns |
+
+  - **The check looks where the statement looks:** in the schema the table is created in. An index of the same name in another schema on the `search_path` does not count as this table's.
+  - **The knowledge graph's two search indexes had that second fault.** `PostgresKnowledgeGraphStore::migrate` looked for them by name along the whole `search_path`, so with the graph's tables in two schemas on one path, the first schema's indexes were never built and its searches scanned. Had the other schema's index been left invalid by a cancelled build, `migrate` would have dropped it there. It now looks on the claim table itself, and the next `migrate` builds what is missing.
+
+  **Not changed.** A run that does have something to create, such as the first run of a build that adds an index or a column, still locks the table it creates it on until the batch commits. It no longer locks the other tables. A deployment that would rather fail than wait there still sets `lock_timeout` on the session it migrates from. Two migrators of one crate still take turns under its advisory lock.
+
+  **What a host meets.** Nothing to do, with two exceptions. The knowledge graph's migration already had both.
+  - **The role that migrates needs `USAGE` on PL/pgSQL,** the language of the `DO` blocks. PostgreSQL installs it in every new database and grants it to every role. Where that grant was revoked, `migrate` now fails with `permission denied for language plpgsql`.
+  - **A tool that applies a constant itself must send it whole.** The blocks have semicolons inside, so splitting it on `;` breaks it.
+
+  A role that does not own the tables can now run a migration that finds nothing to create. It used to be refused `must be owner of table`, and still is when something is missing.
+
+  **Mixed builds and rollback.** The schema is the same, so builds mix freely. An older node still takes the locks each time it starts.
+
 Run the default compatibility matrix:
 
 ```sh
