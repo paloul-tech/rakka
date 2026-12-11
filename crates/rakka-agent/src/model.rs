@@ -68,7 +68,9 @@ pub const AGENT_MODEL_TEXT_MAX_LENGTH: usize = 4 * 1024;
 /// Most tool calls one model turn may request.
 ///
 /// The bound is what keeps the loop's `AwaitingTools` phase finite: a turn
-/// cannot ask for more concurrent effects than the run may hold.
+/// cannot ask for more effects than the run may hold
+/// ([`crate::AGENT_RUN_MAX_PENDING_EFFECTS`]), so a run that holds nothing
+/// always has room for its turn.
 pub const AGENT_MODEL_MAX_TOOL_CALLS: usize = 8;
 
 /// Largest serialized argument value one tool call may carry, in bytes.

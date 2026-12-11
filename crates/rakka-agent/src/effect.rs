@@ -88,12 +88,19 @@ use crate::schema::{
 };
 use crate::task::{AgentContentDigest, AgentTaskContent, AgentTaskError};
 
-/// Most effects one run may have outstanding at once.
+/// Most effects one run may hold `Pending` or `Ready` at once, of every kind.
 ///
 /// It bounds the run's durable state and its `AwaitingTools` fan-out together:
 /// a model turn cannot request more tool calls than this
-/// ([`crate::model::AGENT_MODEL_MAX_TOOL_CALLS`]), so a turn's effects always
-/// fit.
+/// ([`crate::model::AGENT_MODEL_MAX_TOOL_CALLS`]), so a turn's effects fit a
+/// run that holds nothing. A turn that does not fit beside what the run
+/// already holds waits for room, and the run takes it once enough has come
+/// back (issue #257). A command that would hold more is refused
+/// `effect-pending-overflow`.
+///
+/// This is not the limit on calls at once
+/// ([`crate::AgentBudgetLimits::max_concurrent_effects`]): a call that waits
+/// for a slot under that limit is `Pending`, and counts here.
 pub const AGENT_RUN_MAX_PENDING_EFFECTS: usize = 8;
 
 /// Largest inline tool result a run may commit, in bytes.
@@ -1290,6 +1297,9 @@ impl Display for AgentRunEffectKind {
 #[non_exhaustive]
 pub enum AgentRunEffectStatus {
     /// Committed by a run transition and provably not yet handed to the sink.
+    ///
+    /// It waits behind its gate, or for a slot under the run's limit on calls
+    /// at once, or for the next send step. It holds no slot.
     Pending,
     /// Handed to the durable outbox; the dispatch layer owns the attempt.
     Ready,

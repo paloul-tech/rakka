@@ -239,8 +239,9 @@ a resume link back to the operation that parked.
 A `run-resume` segment is closed by a command applied to a run that finds it
 on a wait of its phase, and whose pass leaves it ended or with nothing
 holding it. A live run is held by a phase that is a wait on an effect or on
-its children, by a status that is a wait, by a top-up request, and by a
-wind-down the command found it in. A command that leaves the run on its next
+its children, by a status that is a wait, by a top-up request, by a turn
+that waits for room under the cap of eight on what it holds (issue #257),
+and by a wind-down the command found it in. A command that leaves the run on its next
 wait closes none, so a run closes fewer of these segments than it discharges
 waits: an ordinary run closes one, on the model result whose pass leaves it
 on its proposal or, where its task answers within that pass, ended. A
@@ -250,8 +251,9 @@ run parked on an unknown outcome can stand at a phase from which the loop
 would take a step, and the command that answers the park (it names the
 park's checkpoint and resolves it) and leaves that run ended or held by
 nothing closes the segment, with the two links of the table below. A run
-parked while it stands on its proposal, one that also asks for a top-up, and
-one that is winding down are held by more than the park. A wind-down the
+parked while it stands on its proposal, one that also asks for a top-up, one
+whose turn waits for room under the cap, and one that is winding down are
+held by more than the park. A wind-down the
 command's own transition began holds the run as well, so an answer that
 schedules a compensation closes none. An exchange delivered to the run
 closes none. When a command closes `run-resume` for a run it found parked on

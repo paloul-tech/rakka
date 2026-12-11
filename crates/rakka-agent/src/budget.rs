@@ -196,7 +196,8 @@ pub enum AgentBudgetDimension {
     Cost,
     /// Elapsed wall-clock time against the run's deadline.
     WallClock,
-    /// Concurrently dispatched effects.
+    /// Calls a run has out at once. A run ends on it only under a limit of
+    /// zero: under any other limit a call waits for a slot.
     ConcurrentEffects,
     /// Delegated descendant tasks across the whole subtree below a scope
     /// ([specification 8.4 and 9.7](../../../docs/plans/rakka-agent/spec.md)).
@@ -504,7 +505,12 @@ impl AgentBudgetAllocation {
 pub struct AgentBudgetLimits {
     /// Maximum wall-clock duration, in milliseconds.
     pub max_wall_clock_millis: Option<u64>,
-    /// Maximum concurrently dispatched effects.
+    /// The limit on calls at once: how many calls the run may have out.
+    ///
+    /// The send step keeps it ([`crate::AgentLoopState::calls_at_once`]). A
+    /// call a turn commits with no free slot waits, unsent, until an earlier
+    /// call comes back, and the run goes on. Only a limit of zero ends the
+    /// run, at its first model call, since no slot would ever free.
     pub max_concurrent_effects: Option<u32>,
 }
 
@@ -1344,8 +1350,8 @@ impl AgentRunBudget {
     /// the fan-out's per-tool attempt bounds.
     ///
     /// The limit on calls at once is kept when a call is sent, not here: a
-    /// fan-out over the limit is reserved whole, and its calls go out in the
-    /// order the run recorded them as slots free up
+    /// fan-out over the limit is reserved whole, and its calls go out as
+    /// slots free up, those that hold a grant first
     /// ([`crate::AgentLoopState::calls_at_once`]). The only concurrency this
     /// refuses is a limit of zero, under which no slot ever frees.
     pub fn reserve_tool_turn(

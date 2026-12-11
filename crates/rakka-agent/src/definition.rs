@@ -440,7 +440,10 @@ pub struct AgentBudgetCeilings {
     pub max_cost_micros: Option<u64>,
     /// Maximum wall-clock duration, in milliseconds.
     pub max_wall_clock_millis: Option<u64>,
-    /// Maximum concurrently dispatched effects.
+    /// The limit on calls at once: how many calls a run may have out.
+    ///
+    /// A call over it waits for a slot and does not end the run; only a
+    /// limit of zero ends it ([`crate::AgentBudgetLimits::max_concurrent_effects`]).
     pub max_concurrent_effects: Option<u32>,
 }
 

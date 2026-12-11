@@ -1782,7 +1782,9 @@ impl AgentLoopState {
     /// A run may not hold more outstanding effects than
     /// [`AGENT_RUN_MAX_PENDING_EFFECTS`]: an unbounded pending list is an
     /// unbounded durable record. A transition that would cross the bound fails
-    /// closed rather than persisting a wait the run cannot hold.
+    /// closed rather than persisting a wait the run cannot hold. A turn does
+    /// not reach it: its model call and its tool calls wait for room first
+    /// (issue #257).
     pub(crate) fn record_effect(
         &mut self,
         mut effect: AgentRunEffect,
