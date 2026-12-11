@@ -5884,15 +5884,19 @@ fn apply_effect_outcome(
             {
                 let run = state.run_mut()?;
                 fence_unsent(run, &scope, false, now);
+                // A failure nothing can change is no failure to retry (issue
+                // #254). It counts whenever it lands, even after another
+                // failure began the wind-down, so the answer does not depend
+                // on arrival order. It stays inside this block: a failed
+                // evaluation or append the run survives is not the run's
+                // failure.
+                if outcome
+                    .failure_reason()
+                    .is_some_and(crate::failure::AgentFailureReason::is_definitive)
+                {
+                    run.loop_state.clear_repeatable();
+                }
                 if run.terminal_reason.is_none() {
-                    // A failure nothing can change is no failure to retry
-                    // (issue #254).
-                    if outcome
-                        .failure_reason()
-                        .is_some_and(crate::failure::AgentFailureReason::is_definitive)
-                    {
-                        run.loop_state.clear_repeatable();
-                    }
                     run.terminal_reason = Some(AgentRunTerminalReason::EffectFailed {
                         effect_id: effect_id.clone(),
                         code: bounded_detail(code),

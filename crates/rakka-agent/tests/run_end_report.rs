@@ -19,9 +19,9 @@ use rakka_agent::{
     AgentCheckpointSla, AgentEffectPolicies, AgentEffectSpec, AgentEntityAddress,
     AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentFailureReason,
     AgentModelTurn, AgentOperationId, AgentOperationKind, AgentReconciliationDecision,
-    AgentRunCancelReceipt, AgentRunCancelRequest, AgentRunEffectOutcome, AgentRunEntityCommand,
-    AgentRunStatus, AgentTaskContent, AgentToolCallId, AgentToolCallRequest, AgentToolId,
-    InMemoryAgentRunEffectSink, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
+    AgentRevisionNumber, AgentRunCancelReceipt, AgentRunCancelRequest, AgentRunEffectOutcome,
+    AgentRunEntityCommand, AgentRunStatus, AgentTaskContent, AgentToolCallId, AgentToolCallRequest,
+    AgentToolId, InMemoryAgentRunEffectSink, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
     AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentCorrelationId, PrincipalRef};
@@ -498,4 +498,176 @@ fn a_receipt_from_an_older_replica_decodes() {
     let receipt: AgentRunCancelReceipt = serde_json::from_value(older).expect("decodes");
     assert_eq!(receipt.status, AgentRunStatus::Failed);
     assert!(receipt.end.is_none());
+}
+
+/// Records `outcome` as the result of `effect` on the run.
+async fn land(fx: &Fixture, effect: &rakka_agent::AgentRunEffect, outcome: AgentRunEffectOutcome) {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.apply(
+        AgentRunEntityCommand::RecordEffectResult {
+            operation_id: effect
+                .result_operation_id(&run_scope())
+                .expect("the operation id derives"),
+            effect_id: effect.effect_id.clone(),
+            generation: effect.generation,
+            attempt: 1,
+            fence: 1,
+            outcome: Box::new(outcome),
+        },
+        &fx.router,
+        fx.now(),
+    )
+    .await
+    .expect("the result records");
+}
+
+/// Every effect of `kind` the run holds.
+async fn effects_of(
+    fx: &Fixture,
+    kind: rakka_agent::AgentRunEffectKind,
+) -> Vec<rakka_agent::AgentRunEffect> {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.state()
+        .expect("state reads")
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .iter()
+        .filter(|effect| effect.kind() == kind)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_definitive_failure_arriving_after_the_run_began_to_fail_is_not_repeatable() {
+    // One turn calls two read-only tools. The first fails with no marker, so
+    // the run starts to fail; the second was already in flight and fails
+    // definitively afterwards. The answer must not depend on which landed
+    // first.
+    let turn = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Two lookups.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-a").expect("call id is valid"),
+                tool_id(TOOL),
+                json!({ "n": 1 }),
+            )
+            .expect("the tool call is bounded"),
+        )
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-b").expect("call id is valid"),
+                tool_id(OTHER_TOOL),
+                json!({ "n": 2 }),
+            )
+            .expect("the tool call is bounded"),
+        );
+    let policies = AgentEffectPolicies::new()
+        .with_tool_spec(tool_id(TOOL), AgentEffectSpec::read_only())
+        .expect("the tool spec is valid")
+        .with_tool_spec(tool_id(OTHER_TOOL), AgentEffectSpec::read_only())
+        .expect("the tool spec is valid");
+    let fx = fixture_over(ScriptedDispatcher::new().with_turn(turn), policies);
+    start(&fx).await;
+
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.settle_side_effects(&fx.router, fx.now())
+        .await
+        .expect("the run settles");
+    fx.dispatcher
+        .drive(&mut run, &fx.router, fx.now())
+        .await
+        .expect("the model call is answered");
+    let tools = effects_of(&fx, rakka_agent::AgentRunEffectKind::ToolCall).await;
+    assert_eq!(tools.len(), 2, "the turn committed both calls");
+
+    land(
+        &fx,
+        &tools[0],
+        AgentRunEffectOutcome::failed("tool-unavailable", "down"),
+    )
+    .await;
+    assert_eq!(
+        fx.run_snapshot()
+            .await
+            .expect("the run exists")
+            .outstanding_effects,
+        1,
+        "the second call is still in flight"
+    );
+    land(
+        &fx,
+        &tools[1],
+        AgentRunEffectOutcome::failed("egress-denied", "the host refused")
+            .with_reason(Some(AgentFailureReason::definitive("egress-denied"))),
+    )
+    .await;
+
+    let end = ask(&fx).await.end.expect("an ended run says how");
+    assert_eq!(end.code, "effect-failed");
+    assert!(
+        !end.repeatable,
+        "a definitive failure clears the flag whenever it lands"
+    );
+}
+
+#[tokio::test]
+async fn a_definitive_evaluation_failure_the_run_survives_leaves_it_repeatable() {
+    // A failed goal evaluation never winds the run down, so it is not a
+    // failure of the run: a later, ordinary tool failure ends a run that is
+    // still repeatable.
+    let dispatcher = ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new().with_turn_for(1, calling("call-1", TOOL)),
+    )
+    .with_tool_failure(TOOL, "tool-unavailable", "down");
+    let policies = AgentEffectPolicies::new()
+        .with_tool_spec(tool_id(TOOL), AgentEffectSpec::read_only())
+        .expect("the tool spec is valid");
+    let fx = fixture_over(dispatcher, policies);
+    fx.instantiate_agent().await;
+    fx.apply_task_command(goal_task_creation_command(
+        task_definition(),
+        goal_spec_draft(goal_spec_with_evaluator(), true),
+    ))
+    .await
+    .expect("the goal task creates");
+
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.apply(
+        AgentRunEntityCommand::EvaluateGoal {
+            operation_id: rakka_agent::evaluation_operation_id(&run_scope(), "1")
+                .expect("the operation id derives"),
+            evaluation: Box::new(goal_evaluation_request(AgentRevisionNumber::INITIAL)),
+        },
+        &fx.router,
+        fx.now(),
+    )
+    .await
+    .expect("the evaluation commits");
+    let evaluations = effects_of(&fx, rakka_agent::AgentRunEffectKind::GoalEvaluationCall).await;
+    assert_eq!(evaluations.len(), 1);
+    land(
+        &fx,
+        &evaluations[0],
+        AgentRunEffectOutcome::failed("evaluator-refused", "no")
+            .with_reason(Some(AgentFailureReason::definitive("evaluator-refused"))),
+    )
+    .await;
+    assert!(
+        !fx.run_snapshot()
+            .await
+            .expect("the run exists")
+            .status
+            .is_terminal(),
+        "the run survives the failed evaluation"
+    );
+
+    fx.pump().await.expect("the run ends on its tool");
+    let end = ask(&fx).await.end.expect("an ended run says how");
+    assert_eq!(end.cause.as_deref(), Some("tool-unavailable"));
+    assert!(end.repeatable, "the evaluation did not fail the run");
 }
