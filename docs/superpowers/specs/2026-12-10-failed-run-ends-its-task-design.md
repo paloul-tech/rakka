@@ -1,0 +1,389 @@
+# A failed run ends its task (issue #254)
+
+## 1. Why
+
+When a run ends `Failed`, its task stays `InProgress` and nobody is told.
+Whatever waits on that task waits too:
+- a continuous goal holds its wake slot for good, and its failure backoff
+  never moves;
+- a run that delegated the task waits until its fan-in deadline;
+- tasks that depend on it stay `Blocked`;
+- a person watching sees work in progress, for good.
+
+The host hit this in practice (rakka.host#121): a task's only run failed on a
+tool call and the task never ended.
+
+Success: every task whose run has ended comes to an end itself, with a reason
+a person can read, without anybody cancelling it by hand.
+
+## 2. What exists (main `80e66d95`)
+
+References are to `crates/rakka-agent/src/` and may shift by a few lines.
+
+- **What an ended run tells its task.** `owed_ledger_exchange`
+  (`run.rs:2997`) sends `BudgetSettlement`, then `BudgetReturn`. Neither says
+  how the run ended. The task applies them to its escrow ledger only
+  (`apply_settlement`, `apply_return`, `task.rs:11217`).
+- **The ledger already proves the run is over.** A run settles only after a
+  terminal outcome, so its escrow child leaves the task's ledger only once it
+  has ended. The one other way out, a refused assignment, clears the
+  assignment in the same step (`settle_assignment`).
+  `finalize_task_cancellation` (`task.rs:6026`) already relies on this proof.
+- **What an ended run still holds.** A run does not end while a call it sent
+  is unknown or a compensation is out (`end_when_settled`, `run.rs:1911`;
+  `settle_run_disposition`). Memory promotions and claim appends are the
+  exception: they outlive the run and stay answerable (issue #120), whatever
+  its task does.
+- **Asking a run to cancel.** `AgentExchangeKind::RunCancel` goes task → run.
+  An ended run changes nothing and answers with its status
+  (`accept_run_cancel`, `run.rs:2321`; `AgentRunCancelReceipt`,
+  `task.rs:3591`).
+- **Where an assignment is cleared:** when the task ends, when it is handed
+  off, and when the run refuses it. So a task never moves past a run that
+  accepted and then ended without an accepted result.
+- **Ends that leave the task open today.** `Failed` under `EffectFailed`,
+  `EffectCompensated`, `BudgetExhausted`, `UndecodableDecision`, and
+  `TaskRefusedProposal` (a result too large for the task's record, say). Also
+  `Cancelled`, when somebody cancels the run and not the task, and
+  `Superseded`, when a refused handoff puts back a source run that had
+  already stopped.
+- **Goals that park when their budget runs out.** Under `Park` or `Escalate`,
+  an empty top-up parks the goal, and the run then ends `BudgetExhausted`.
+  `ResumeGoal` with a top-up reactivates the goal, but the task stays bound to
+  the dead run, so nothing starts.
+  `goal_budget.rs` says so: releasing the assignment was left to a later
+  slice.
+- **Who reports a task's end.** `owed_child_reports` (`task.rs:7817`) owes the
+  epoch result, the delegation result, the team notice and the dependents'
+  outcomes, once the task is terminal and its ledger is closed. It needs no
+  change.
+- **The journal keeps answers.** `settled_result` reads the answer to an
+  exchange the entity started, for the last 64. `owed_epoch_ends`
+  (`task.rs:8300`, issues #246 and #248) repairs stuck records by reading
+  settled answers on the settle pass, after the drive. This design has the
+  same shape.
+
+## 3. The owner's decisions (2026-12-10)
+
+1. **A failed run ends its task by default.** Retrying is an opt-in with a
+   limit, because a retry can repeat work that isn't safe to do twice.
+2. **Tasks already stuck are repaired automatically,** the next time Rakka
+   processes each one.
+3. **The task asks its run how it ended** (approach A in section 6).
+
+The four rules in sections 5.3 to 5.6 were shown to the owner with the
+approaches and drew no objection. They are listed as calls in section 10.
+
+## 4. Goals, non-goals, anti-goals
+
+**Goals**
+- A task whose current run has ended, without the task itself ending, ends on
+  its own with a reason naming the run and the cause.
+- The same path covers new failures, records already stuck, and mixed builds.
+- A definition can opt in to a bounded number of retries.
+- A goal parked for budget starts work again when it is topped up.
+
+**Non-goals**
+- A delay or backoff between retries. A call has its own retry policy, and a
+  continuous goal has its own failure backoff.
+- Telling the new run what went wrong in the old one. It starts from the
+  task's input, like any new assignment.
+- Retrying on another agent.
+- Changing what ended runs do with child tasks that are still working.
+- New metrics.
+
+**Anti-goals**
+- Repeating anything that changes the outside world without somebody having
+  asked for it.
+- Stopping a recurring goal on upgrade because of an old failure of its
+  control task's own run.
+- A state an older build could misread without noticing.
+
+## 5. The design
+
+### 5.1 The rule
+
+A task's run is **over** when all of these hold:
+- the task is not terminal and has no cancellation marker;
+- its assignment is `Accepted`;
+- the escrow child of that assignment's run is no longer in the ledger;
+- its goal mode is not continuous (section 5.5).
+
+It is one pure predicate over the task's record. Both steps below ask it.
+
+### 5.2 Two steps on the task
+
+**Ask.** If the run is over and the task has not asked yet, the task owes its
+run a `RunCancel` with the reason `run-ended`. Its operation id is derived
+from the task and the generation, and is distinct from a real cancel's
+(`run_cancel_operation_id`), so the two never collide. The step runs on the
+settle pass and in the local progress a delivered exchange makes, before the
+assignment decision. On the settle pass it runs after the steps that read a
+requested cancellation and a terminated agent, so those keep their own
+reasons.
+
+**Act.** If the run is over and the journal holds the settled answer, the task
+acts on it in one transition. The step runs on the settle pass after the
+drive, as `settle_owed_epoch_ends` does, so an answer the same pass fetched is
+acted on at once. It reads the journal rather than hooking the reply, so a
+crash between the two, or an older replica that settled the answer and did
+nothing with it, is repaired by the next pass. If the answer has aged out of
+the journal, the task has not asked as far as it knows, and asks again.
+
+Both steps are no-ops, with no write, on every task whose run is not over.
+
+**The answer.** `AgentRunCancelReceipt` gains one optional field, `end`,
+written by a run that has ended:
+
+| Field | What it holds |
+|---|---|
+| `code` | the run's terminal reason code (`effect-failed`, `budget-exhausted`, …) |
+| `cause` | the inner stable code, where the reason has one: the failed call's code, the refused proposal's code, the decoding error's code |
+| `exhausted` | the budget dimension, for `budget-exhausted` |
+| `repeatable` | whether the run may be replaced automatically (section 5.4) |
+
+It carries codes only: no messages, arguments or provider text.
+
+**What the task does with it**, first match wins:
+
+| Answer | What the task does |
+|---|---|
+| The run is `Cancelled` (or winding down) | Requests its own cancellation, reason `run-cancelled`. The ledger is closed, so it ends `Cancelled` in the same commit. |
+| The goal waits for budget (section 5.3) | Releases the assignment and waits. |
+| A retry is allowed (section 5.4) | Releases the assignment; the next pass assigns a new run. |
+| Anything else, including a refused ask | Ends `Failed`, reason `RunFailed`. |
+
+**The new reason:** `AgentTaskTerminalReason::RunFailed { agent, run, code,
+cause }`, code `run-failed`, status `Failed`. `agent` is there because a run
+is looked up by agent and run, and the assignment is gone once the task ends.
+An answer with no `end` (an older run replica) records the code `unreported`.
+A refused ask (the run's record is gone, say) records the refusal's code.
+
+A goal the task holds is decided by the projection that exists:
+`ExecutionFailed { code: "run-failed" }`.
+
+**Releasing** does what a refused assignment does: the assignment is cleared,
+the status becomes `Created`, or `Blocked` if a dependency says so, and
+history records `AssignmentReleased` with the run and its code. The assignee
+is kept, so a new run goes to the agent whose run ended. The generation moves
+on, so the new run has a new id.
+
+### 5.3 A goal set to wait for budget keeps waiting
+
+A finite goal root whose run ended `budget-exhausted` is released instead of
+ended when either holds:
+- the goal is waiting for budget now (`BudgetExhausted` or `Escalated`);
+- the exhausted dimension is one a top-up can restore, and the goal's policy
+  for it is `Park` or `Escalate`.
+
+The second covers a person who topped up before the task heard that the run
+had ended. A goal that is already terminal is neither.
+
+While the goal waits, nothing is assigned (`awaits_assignment` already asks
+the goal). A top-up makes it `Active`, and a new run is assigned, which is
+what `ResumeGoal` was meant to do. The new run starts the work over; the
+person who topped it up decided that, so the repeatable rule isn't asked.
+
+It costs an assignment like any other. If the task has none left, a top-up
+could start nothing, so the task ends `RunFailed` at once.
+
+### 5.4 Retries
+
+`AgentTaskLimits` gains `max_run_retries: u32`, default 0, written only when
+it isn't zero, with a `with_max_run_retries` builder. One number is both the
+opt-in and the limit. The task record gains a count of the retries it has
+used, also written only when it isn't zero.
+
+A failed run is replaced only when all of these hold:
+- the retries used are below `max_run_retries`;
+- the task has an assignment left under `max_assignments`;
+- the task's ledger can still pay for a run (`task_budget_refusal` is none),
+  so a retry never parks the task on a budget that can't come back;
+- the run's answer says `repeatable`.
+
+Otherwise the task ends `RunFailed`, naming the last run. A retry that is then
+refused for a reason that can pass, such as a suspended agent, waits as any
+assignment does.
+
+**`repeatable` is true only when** the run ended `effect-failed`, and
+- the failure was not declared definitive (retrying can't change the answer),
+  and was not a person's denial, an expired approval or an abandoned
+  reconciliation; and
+- the run never committed any call except model calls, goal evaluations, and
+  tool calls declared `ReadOnly`.
+
+`Idempotent` tools don't count as safe. Their key is derived from the run, so
+a new run has a new key and the target would do the work again. Delegations,
+workflow starts, compensations, memory promotions and claim appends don't
+count either.
+
+A run's record forgets a resolved call, so the run keeps one durable fact: an
+optional flag on its loop state, set to "repeatable" when it accepts its
+assignment and cleared when it commits any other call. A record without the
+flag (an older build made or rewrote it) is not repeatable.
+
+`max_run_retries` must be lower than `max_assignments`, or the definition is
+refused: the rest could never happen.
+
+### 5.5 A recurring goal's control task is left alone
+
+A continuous root's work is its epochs. If it also has a run of its own and
+that run fails, today the goal goes on admitting epochs. Ending the task would
+retire its wake gate, and repairing old records would stop running goals on
+upgrade. So the rule in 5.1 leaves continuous roots out, and they behave as
+today.
+
+Their epochs are ordinary finite tasks and do follow the rule. A failed epoch
+now reports `Failed`, releases its slot, and moves the failure streak, the
+backoff and the escalation, which until now only a hand-made result could.
+
+### 5.6 A run somebody cancels directly
+
+Its task ends `Cancelled`, reason `run-cancelled`. Today it stays open, and
+`run_entity.rs` pins that: "cancelling a run is not completing its task". It
+still isn't: the task is cancelled, not completed. An epoch that ends this way
+frees its slot and moves neither the streak nor the backoff, as any cancelled
+epoch.
+
+### 5.7 What a deployment sees
+
+- **On the first pass over each stuck task** it asks its run and ends, with
+  the real reason, because the run's record still has it. The waiting epoch,
+  parent run, team or dependents hear on the pass after that.
+- **Goals stuck behind a failed epoch start waking again,** in backoff.
+- **Dependents of a stuck task are cancelled,** where their policy says so,
+  which is the default.
+- **A parked goal that was already topped up starts a new run.** The top-up
+  asked for that; until now it did nothing.
+- **A new failure takes one more pass than the shortest path.** One pass ends
+  the task, the next delivers its reports.
+- **An embedder that cancels such tasks itself** can stop. If both act, the
+  first one to commit decides the reason.
+
+### 5.8 Mixed builds and rollback
+
+- **The stored task.** A build before this change can't read `RunFailed`, and
+  would drop the two retry numbers on its next write. So the task record moves
+  to schema version 2, stamped by content: a record is written as version 2
+  when it holds `RunFailed`, a retry count, or a non-zero `max_run_retries`,
+  and stays at version 1 otherwise. New tasks are still created at version 1.
+  An earlier build fails to load a version 2 task (it can't decode the new
+  reason, or it refuses the version) and writes nothing. A replica of this
+  build picks it up.
+- **So during a rollout** a task that ended this way may be unreadable on an
+  older replica, and its reports wait for a newer one. Set `max_run_retries`
+  only when the rollout is finished.
+- **The messages.** `RunCancel` and its receipt exist already, so both builds
+  can store and answer the ask. An older run replica leaves `end` out: the
+  task then ends `RunFailed` with `unreported`, and is not retried.
+- **The run's flag** is dropped by an older replica that rewrites the run.
+  That reads as "not repeatable".
+- **Rollback.** Tasks this build ended stay unreadable to the older build
+  until it is rolled forward. Stuck tasks it had not reached yet stay stuck,
+  as before.
+
+### 5.9 Known properties, not changed here
+
+- A verdict the run still owes its goal is normally delivered before the
+  budget return that makes the run over. If its delivery keeps failing while
+  the return gets through, the task can end first, and the verdict is refused
+  as it is today for any ended task.
+- A run that ends `budget-exhausted` doesn't wait for its child tasks. They
+  carry on, as after an accepted result.
+
+## 6. Approaches considered
+
+- **A. The task asks its run (the owner's pick).** One path for new failures,
+  old records and mixed builds, using a message every build already has, and
+  old records get their real reason. It costs one extra message per failed run
+  and one more pass before the waiting side hears.
+- **B. The run reports its end with its budget return.** One pass faster. But
+  a stuck run has already returned its budget and won't send that again, so
+  old records need a second path, or end with "reason unknown".
+- **C. A new message type from run to task.** The clearest to read. But an
+  older build can't load a record holding an exchange kind it doesn't know, so
+  it needs a two-step rollout, and it doesn't reach old records unless every
+  ended run is processed again.
+
+## 7. Proof
+
+Each test must fail without the change it covers. A new file,
+`crates/rakka-agent/tests/failed_run_ends_task.rs`, unless a suite fits
+better.
+
+- **The default.** A task whose run fails on a tool call ends `Failed`, with
+  the agent, run, code and cause; its ledger is closed; a second pass writes
+  nothing. One test for each other ending in section 2, `TaskRefusedProposal`
+  included.
+- **Who was waiting.** A delegating parent's fan-in resolves before its
+  deadline; a dependent is cancelled; a team's board entry closes; a
+  continuous goal's slot frees, its streak moves and the next wake runs after
+  the backoff. These drive a real failing run, not an injected result.
+- **Repair.** A record left as today's build leaves it (asked nothing, ledger
+  closed) ends on its next pass with its real reason.
+- **Crashes.** Stop after each of: the ledger closing, the ask committing, the
+  answer settling, the act committing. Each recovers to the same record, with
+  one ask and one end.
+- **Mixed builds.** An answer without `end`; an answer settled and not acted
+  on; a refused ask; a run record without the flag. A version 2 task is
+  refused by a version 1 policy; a task with none of the new content keeps its
+  version 1 bytes.
+- **Other reasons win.** A requested cancellation, a passed goal deadline and
+  a terminated agent each keep their own reason.
+- **Parked goals.** `Park` and `Escalate` wait and a top-up starts generation
+  2; a top-up that lands before the answer does the same; `Terminate` is
+  unchanged; a wall-clock exhaustion ends the task; no assignments left ends
+  it.
+- **Retries.** Off by default; retried up to the limit and then ended; and one
+  test for each condition in 5.4 that refuses a retry. An opted-in task whose
+  ledger can't pay ends rather than waits.
+- **Left alone.** A continuous root whose own run failed keeps admitting
+  epochs. A task mid-handoff or with a live run is never asked.
+
+Tests that pin today's behaviour change with it: `agent_terminate.rs:1269`,
+`run_entity.rs:990` and `goal_budget.rs` after the top-up. Run the whole crate
+before and after, and go through every other change one by one.
+
+## 8. Docs
+
+- `docs/rakka-agents.md`: how a task ends when its run does, the retry limit
+  and what is repeatable, and what a top-up does to a parked goal.
+- `docs/rakka-compatibility.md`: an entry for this change (behaviour, the
+  version 2 stamp, the rollout note, the two source changes: a new public
+  field on `AgentTaskLimits` and on `AgentRunCancelReceipt`). The issue #231
+  entry says a failed run leaves its task open; say what changed.
+- `CHANGELOG.md`: the behaviour change first, then the additions.
+- The rustdoc that says a failed run is the embedder's to notice, wherever the
+  builder finds it.
+
+## 9. Left to the builder
+
+- Names of the steps, the predicate, the operation id's label, the loop-state
+  flag and the retry counter.
+- How the run tells a person's denial from another failure.
+- Whether the ask is also owed in the commit that closes the ledger, to save a
+  write.
+- How the version stamp is kept in step with the record's content.
+- Test file layout.
+
+## 10. Calls made in the design (the owner's to reverse)
+
+Shown with the approaches:
+1. A goal set to wait for budget keeps waiting, and a top-up starts a new run
+   (5.3).
+2. A continuous root's own failed run doesn't end it (5.5).
+3. Retries default to 0 and repeat only model calls, evaluations and
+   read-only tools (5.4).
+4. A run cancelled directly ends its task `Cancelled` (5.6). This changes a
+   behaviour a test pins on purpose.
+
+Made while writing:
+5. The reason also carries the agent and the inner cause. The host asked for
+   the run and the code.
+6. When retries run out, the reason is still `RunFailed` with the last run,
+   not `AssignmentsExhausted` as the host suggested, so a person sees why.
+7. A definitive failure, a denial and an expired approval are never retried.
+8. `max_run_retries` must be below `max_assignments`.
+9. No wait between retries.
+10. The task record moves to schema version 2, only for tasks that hold
+    something new.
