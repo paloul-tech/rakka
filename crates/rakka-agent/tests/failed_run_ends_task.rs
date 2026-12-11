@@ -39,11 +39,10 @@ use rakka_agent::{
     AgentTaskHandoffStatus, AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture,
     AgentTaskHistoryKind, AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskResultCheck,
     AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentTaskStatus,
-    AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId,
-    InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE,
-    AGENT_RUN_CANCELLED_REASON, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
-    AGENT_RUN_END_UNREPORTED_CODE, AGENT_TASK_DETAIL_MAX_LENGTH,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskTerminalReason, AgentToolId, InMemoryAgentRunEffectSink,
+    InMemoryAgentTaskHistoryStore, AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE, AGENT_RUN_CANCELLED_REASON,
+    AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE, AGENT_RUN_END_UNREPORTED_CODE,
+    AGENT_TASK_DETAIL_MAX_LENGTH, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, AgentTimestampMillis, PrincipalRef};
 use rakka_persistence::{DurableError, DurableStateStore, Revision};
@@ -60,19 +59,6 @@ fn tool_id(name: &str) -> AgentToolId {
 
 fn inline(value: Value) -> AgentTaskContent {
     AgentTaskContent::inline(value).expect("the content is inline-bounded")
-}
-
-fn calling(tool: &str, arguments: Value) -> AgentModelTurn {
-    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
-        .with_text("Calling a tool.")
-        .with_tool_call(
-            AgentToolCallRequest::new(
-                AgentToolCallId::new("call-1").expect("the call id is valid"),
-                tool_id(tool),
-                arguments,
-            )
-            .expect("the tool call is bounded"),
-        )
 }
 
 fn proposing() -> AgentModelTurn {

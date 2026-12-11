@@ -734,6 +734,20 @@ pub fn unbounded_task_definition() -> AgentTaskDefinition {
     task_definition().with_budgets(AgentBudgetCeilings::unbounded())
 }
 
+/// A model turn that makes one tool call, `call-1`, with `arguments`.
+pub fn calling(tool: &str, arguments: serde_json::Value) -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Calling a tool.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-1").expect("the call id is valid"),
+                rakka_agent::AgentToolId::new(tool).expect("the tool id is valid"),
+                arguments,
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
 /// A bounded model-visible descriptor for one test tool.
 pub fn tool_descriptor(tool: &str) -> AgentToolDescriptor {
     tool_descriptor_of_kind(tool, AgentToolKind::Function)
@@ -2784,6 +2798,28 @@ pub async fn create_real_child(
     child_task: &AgentTaskId,
     skill: &str,
 ) {
+    create_delegated_child(
+        fixture,
+        delegation,
+        child_task,
+        skill,
+        task_definition().with_ownership(rakka_agent::AgentTaskOwnership::Human),
+        None,
+    )
+    .await;
+}
+
+/// Creates one real delegated child task under `definition`, assigned to
+/// `assignee` when one is given. [`create_real_child`] is the human-owned
+/// form; an agent-owned child gets a run of its own.
+pub async fn create_delegated_child(
+    fixture: &Fixture,
+    delegation: &rakka_agent::AgentDelegationId,
+    child_task: &AgentTaskId,
+    skill: &str,
+    definition: AgentTaskDefinition,
+    assignee: Option<AgentId>,
+) {
     let tenant = TenantId::new(TENANT);
     let scope = AgentTaskScope::new(tenant, child_task.clone()).expect("the scope is valid");
     let provenance = rakka_agent::AgentTaskDelegationProvenance {
@@ -2814,11 +2850,10 @@ pub async fn create_real_child(
                 )
                 .expect("the operation id derives"),
                 creation: Box::new(rakka_agent::AgentTaskCreation {
-                    definition: task_definition()
-                        .with_ownership(rakka_agent::AgentTaskOwnership::Human),
+                    definition,
                     input: AgentTaskContent::inline(serde_json::json!({ "text": "hello" }))
                         .expect("the input is inline-bounded"),
-                    assignee: None,
+                    assignee,
                     team: None,
                     goal: None,
                     goal_mode: Default::default(),
@@ -4327,4 +4362,154 @@ pub async fn forget_exchanges(fixture: &Fixture) {
         .compare_and_set(&id, record.revision, state)
         .await
         .expect("the rewrite lands");
+}
+
+/// The team board world several suites share: a team, its one member, and a
+/// board task, over whichever fixture the suite brings.
+pub mod team_board {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rakka_agent::{
+        AgentTeamCreation, AgentTeamEntityCommand, AgentTeamId, AgentTeamPolicy, AgentTeamScope,
+    };
+
+    pub const TEAM: &str = "support-team";
+    pub const MEMBER: &str = "worker-a";
+
+    pub fn team_scope() -> AgentTeamScope {
+        AgentTeamScope::new(
+            tenant(),
+            AgentTeamId::new(TEAM).expect("the team id is valid"),
+        )
+        .expect("the team scope is valid")
+    }
+
+    pub fn member() -> AgentId {
+        AgentId::new(MEMBER).expect("the member id is valid")
+    }
+
+    pub fn op(discriminator: &str) -> AgentOperationId {
+        AgentOperationId::new(AgentOperationKind::TeamClaim, [TENANT, TEAM, discriminator])
+            .expect("the operation id derives")
+    }
+
+    pub fn claim_command() -> AgentTeamEntityCommand {
+        AgentTeamEntityCommand::Claim {
+            operation_id: op("claim"),
+            task: task_scope().task().clone(),
+            member: member(),
+            expected_epoch: 0,
+        }
+    }
+
+    /// Builds the world over `fx`: an instantiated member, a created team, and a created
+    /// board task — posted onto the board unless the test wants it unposted.
+    pub async fn world_over(fx: Fixture, post: bool) -> Fixture {
+        fx.instantiate_team_member_at(
+            AgentScope::new(tenant(), member()).expect("the member scope is valid"),
+        )
+        .await;
+        let mut members: BTreeMap<AgentId, BTreeSet<rakka_agent::AgentCapabilityId>> =
+            BTreeMap::new();
+        members.insert(member(), BTreeSet::new());
+        fx.apply_team_command_at(
+            &team_scope(),
+            AgentTeamEntityCommand::Create {
+                operation_id: op("create"),
+                creation: Box::new(AgentTeamCreation {
+                    leader: member(),
+                    root_goal: AgentGoalId::new("quarterly-support").expect("the goal id is valid"),
+                    policy: AgentTeamPolicy::new(AgentRevisionNumber::INITIAL),
+                    members,
+                }),
+            },
+        )
+        .await
+        .expect("the team creates");
+        fx.apply_task_command_at(
+            &task_scope(),
+            AgentTaskEntityCommand::Create {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::TaskCreation,
+                    [TENANT, task_scope().task().as_str(), "1"],
+                )
+                .expect("the operation id derives"),
+                creation: Box::new(AgentTaskCreation {
+                    definition: task_definition(),
+                    input: AgentTaskContent::inline(serde_json::json!({ "ticket": 1 }))
+                        .expect("the input is inline-bounded"),
+                    assignee: None,
+                    team: Some(AgentTeamId::new(TEAM).expect("the team id is valid")),
+                    goal: None,
+                    goal_mode: Default::default(),
+                    goal_spec: None,
+                    parent: None,
+                    dependencies: Vec::new(),
+                    escrow: None,
+                    wake: None,
+                    delegation: None,
+                    telemetry: Default::default(),
+                }),
+            },
+        )
+        .await
+        .expect("the board task creates");
+        if post {
+            fx.apply_team_command_at(
+                &team_scope(),
+                AgentTeamEntityCommand::PostTask {
+                    operation_id: op("post"),
+                    task: task_scope().task().clone(),
+                    posted_by: member(),
+                },
+            )
+            .await
+            .expect("the post applies");
+        }
+        fx
+    }
+
+    /// Drives both entities and the claimant's run until the flow at hand
+    /// rests, tolerating injected crashes: a crashed pass is exactly an owner
+    /// death mid-flow.
+    pub async fn drive(fx: &Fixture) {
+        for _round in 0..6 {
+            let _ = fx.settle_task_at(&task_scope()).await;
+            let run_id = rakka_agent::run_id_for_assignment(
+                task_scope().task(),
+                rakka_agent::AgentAssignmentGeneration::new(1),
+            )
+            .expect("the run id derives");
+            if let Ok(scope) = rakka_agent::AgentRunScope::new(tenant(), member(), run_id) {
+                let mut run = fx.run_at(&scope);
+                if run.recover(fx.now()).await.is_ok() {
+                    let _ = run.settle_side_effects(&fx.router, fx.now()).await;
+                    let _ = fx.dispatcher.drive(&mut run, &fx.router, fx.now()).await;
+                    let _ = run.settle_side_effects(&fx.router, fx.now()).await;
+                }
+            }
+            let _ = fx.settle_team_at(&team_scope()).await;
+        }
+    }
+
+    /// Drives the claim round trip to its activated rest state.
+    pub async fn activate_claim(fx: &Fixture) {
+        let _ = fx
+            .apply_team_command_at(&team_scope(), claim_command())
+            .await;
+        drive(fx).await;
+    }
+
+    /// The board entry for the world's one task.
+    pub async fn entry(fx: &Fixture) -> Option<rakka_agent::AgentTeamBoardEntry> {
+        let team = fx
+            .team_snapshot_at(&team_scope())
+            .await
+            .expect("the team snapshots");
+        team.board
+            .iter()
+            .find(|entry| &entry.task == task_scope().task())
+            .cloned()
+    }
 }
