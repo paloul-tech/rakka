@@ -292,3 +292,55 @@ fn bare_run_failed() -> AgentTaskTerminalReason {
         reason: None,
     }
 }
+
+/// A continuous root whose epoch definition allows `retries` retries of
+/// `assignments` assignments, created through the entity.
+async fn create_root_with_epoch_limits(fx: &Fixture, assignments: u32, retries: u32) {
+    let epoch = AgentEpochSpec {
+        definition: task_definition().with_limits(
+            AgentTaskLimits::new()
+                .with_max_assignments(assignments)
+                .with_max_run_retries(retries),
+        ),
+        assignee: agent_id(),
+        observation_scope: None,
+    };
+    fx.create_continuous_task_with_mode(continuous_goal_mode_with_epoch(
+        wake_policy(),
+        Some(epoch),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_root_whose_epoch_definition_is_invalid_is_refused_and_not_created() {
+    let fx = Fixture::new(ScriptedDispatcher::new());
+    fx.instantiate_agent().await;
+    create_root_with_epoch_limits(&fx, 3, 3).await;
+
+    // The record could be written but never read back, so nothing is.
+    assert!(
+        fx.tasks
+            .load(&task_scope().persistence_id())
+            .await
+            .expect("the store loads")
+            .is_none(),
+        "no task record is created"
+    );
+}
+
+#[tokio::test]
+async fn a_root_whose_epoch_definition_is_valid_stores_a_record_that_reads_back() {
+    let fx = Fixture::new(ScriptedDispatcher::new());
+    fx.instantiate_agent().await;
+    create_root_with_epoch_limits(&fx, 3, 2).await;
+
+    let state = stored(&fx).await;
+    assert_eq!(version_of(&state), 2);
+    let bytes = serde_json::to_string(&state).expect("the state serializes");
+    let back: AgentTaskState = serde_json::from_str(&bytes).expect("the record decodes");
+    assert_eq!(
+        serde_json::to_string(&back).expect("the state serializes"),
+        bytes
+    );
+}

@@ -5450,6 +5450,16 @@ fn create_task(
             definition: epoch.definition.definition_id.clone(),
         });
     }
+    // The epoch definition lives inside the root's record, and decoding a
+    // record validates it: one that fails here could be written but never
+    // read back (issue #254).
+    if let Some(epoch) = creation
+        .goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+    {
+        epoch.definition.validate()?;
+    }
 
     let agent_owned = creation.definition.is_agent_owned();
     // A board-governed creation may defer its assignee: the task waits
