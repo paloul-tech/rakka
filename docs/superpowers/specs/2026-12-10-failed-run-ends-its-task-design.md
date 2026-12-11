@@ -259,6 +259,9 @@ assignment does.
 - the failure was not declared definitive (retrying can't change the answer),
   and was not a person's denial, an expired approval or an abandoned
   reconciliation; and
+- nobody cancelled the run while it was winding down. Such a cancel is
+  accepted but keeps the failure as the run's reason, so without this the task
+  would restart work a person had just stopped; and
 - the run never committed any call except model calls, goal evaluations, and
   tool calls declared `ReadOnly`.
 
@@ -274,8 +277,8 @@ count either.
 A run's record forgets a resolved call, so the run keeps one durable fact: an
 optional flag on its loop state, set to "repeatable" when it accepts its
 assignment. It is cleared in the commit that records any other call, and in
-the commit that applies a definitive failure, a denial, an expired approval or
-an abandoned reconciliation. It is never worked out later from stored reasons:
+the commit that applies a definitive failure, a denial, an expired approval, an
+abandoned reconciliation or a cancel. It is never worked out later from stored reasons:
 `failure.rs` says nothing may decide from one, and its list of decisions that
 read a *live* reason gains this one. A failure that arrives without the
 definitive marker counts as retryable, which costs at most a wasted run of
@@ -490,3 +493,4 @@ Added while building, from a review (2026-12-10):
     root that is handed off after its goal was decided, whose source run is
     live and is wound down. Today both wait for good. The other choice for the
     handoff is to refuse it, so that the source can still finish the task.
+17. A run somebody cancels while it is already failing is not retried (5.4).
