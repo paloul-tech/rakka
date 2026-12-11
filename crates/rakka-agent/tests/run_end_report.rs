@@ -197,6 +197,47 @@ async fn an_unsafe_call_in_an_earlier_turn_is_remembered() {
     );
 }
 
+/// The child the run delegated is work outside the run, and a new run would
+/// delegate it again. Nothing else differs between the two runs: both fail on
+/// the same read-only call, and without the delegation that run is repeatable.
+#[tokio::test]
+async fn a_run_that_delegated_is_not_repeatable() {
+    for delegated in [true, false] {
+        let mut dispatcher = ScriptedDispatcher::new();
+        if delegated {
+            dispatcher = dispatcher.with_turn(common::calling(
+                DELEGATION_TOOL,
+                json!({ "skill": SKILL, "input": { "text": "hello" } }),
+            ));
+        }
+        let sends = SkillNamedExecutor::new();
+        let dispatcher = dispatcher
+            .with_turn(calling("call-2", TOOL))
+            .with_tool_failure(TOOL, "tool-unavailable", "down")
+            .with_a2a_send_executor(sends.clone());
+        let policies = AgentEffectPolicies::new()
+            .with_tool_spec(tool_id(TOOL), AgentEffectSpec::read_only())
+            .expect("the tool spec is valid");
+        let fx = fixture_over(dispatcher, policies).with_delegation(delegation_config());
+        fx.instantiate_agent().await;
+        fx.apply_task_command(goal_task_creation_command(
+            task_definition(),
+            goal_spec_draft(goal_spec_with_delegation(), true),
+        ))
+        .await
+        .expect("the goal task creates");
+        fx.pump().await.expect("the run ends");
+        assert_eq!(sends.invocations(), usize::from(delegated));
+
+        let receipt = ask(&fx).await;
+        assert_eq!(receipt.status, AgentRunStatus::Failed);
+        let end = receipt.end.expect("an ended run says how");
+        assert_eq!(end.code, "effect-failed");
+        assert_eq!(end.cause.as_deref(), Some("tool-unavailable"));
+        assert_eq!(end.repeatable, !delegated, "delegated: {delegated}");
+    }
+}
+
 #[tokio::test]
 async fn a_definitive_failure_is_not_repeatable() {
     let fx = fixture_over(

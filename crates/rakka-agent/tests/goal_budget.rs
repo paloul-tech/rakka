@@ -29,6 +29,7 @@ use rakka_agent::{
     AGENT_RUN_END_UNREPORTED_CODE,
 };
 
+use rakka_agent_workflow::AgentTimestampMillis;
 use serde_json::json;
 
 mod common;
@@ -1270,6 +1271,69 @@ async fn a_decided_goal_ends_a_released_task_that_is_blocked() {
     decide_the_goal(&fx, AgentGoalTerminalReason::CriteriaNotMet).await;
     settle_the_task(&fx).await;
     assert_ended_with_its_goal(&fx, 1, AgentGoalTerminalReason::CriteriaNotMet).await;
+}
+
+/// A person cancels a root that waits with its goal. Its run was let go, so
+/// none is left to wind down: the command ends the root at once, for their
+/// reason, and the goal with it.
+#[tokio::test]
+async fn a_cancel_after_the_run_was_let_go_ends_the_task() {
+    let fx = fixture();
+    create_goal_task(
+        &fx,
+        roomy_definition(),
+        exhausted_goal(AgentGoalExhaustionAction::Park),
+    )
+    .await;
+    park_the_goal(&fx, 1).await;
+    settle_the_task(&fx).await;
+    assert_let_go(&fx, 1, "budget-exhausted").await;
+
+    let outcome = applied(
+        fx.apply_task_command(AgentTaskEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Cancellation,
+                [TENANT, TASK, "operator-cancel"],
+            )
+            .expect("the operation id derives"),
+            reason: "operator".to_string(),
+        })
+        .await,
+    );
+    assert_eq!(outcome.status, AgentTaskStatus::Cancelled);
+    settle_the_task(&fx).await;
+    let task = stored_task(&fx).await;
+    assert_eq!(task.status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "operator".to_string()
+        })
+    );
+    assert_eq!(goal_of(&task).status(), AgentGoalStatus::Cancelled);
+    assert_eq!(task.assignments, 1, "no run was added");
+}
+
+/// Nobody answers, and the deadline of the goal passes while it waits. That
+/// ends the goal, and the root with it.
+#[tokio::test]
+async fn a_goal_deadline_that_passes_after_the_run_was_let_go_ends_the_task() {
+    let fx = fixture();
+    let mut spec = exhausted_goal(AgentGoalExhaustionAction::Park);
+    spec.deadline = Some(AgentTimestampMillis::new(5_000));
+    create_goal_task(&fx, roomy_definition(), spec).await;
+    park_the_goal(&fx, 1).await;
+    settle_the_task(&fx).await;
+    assert_let_go(&fx, 1, "budget-exhausted").await;
+    assert!(
+        fx.clock.load(Ordering::SeqCst) < 5_000,
+        "it has not passed yet"
+    );
+
+    fx.clock.store(6_000, Ordering::SeqCst);
+    settle_the_task(&fx).await;
+    assert_eq!(goal_record(&fx).await.status(), AgentGoalStatus::Expired);
+    assert_ended_with_its_goal(&fx, 1, AgentGoalTerminalReason::DeadlineExpired).await;
 }
 
 /// The run delegated part of its work and then spent its budget. The child

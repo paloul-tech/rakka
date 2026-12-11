@@ -10,9 +10,10 @@ use rakka_agent::testkit::ScriptedDispatcher;
 use rakka_agent::{
     load_agent_task_state, AgentEpochSpec, AgentExchangeParticipant, AgentFailureReason, AgentId,
     AgentOperationId, AgentOperationKind, AgentRecordKind, AgentRunId, AgentSchemaCompatibility,
-    AgentSchemaPolicy, AgentTaskEntityCommand, AgentTaskLimits, AgentTaskParticipant,
-    AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason,
-    CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION, INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION,
+    AgentSchemaPolicy, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError,
+    AgentTaskLimits, AgentTaskParticipant, AgentTaskState, AgentTaskStatus,
+    AgentTaskTerminalReason, CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION,
+    INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, StateSchemaVersion};
 use rakka_persistence::DurableStateStore;
@@ -294,8 +295,12 @@ fn bare_run_failed() -> AgentTaskTerminalReason {
 }
 
 /// A continuous root whose epoch definition allows `retries` retries of
-/// `assignments` assignments, created through the entity.
-async fn create_root_with_epoch_limits(fx: &Fixture, assignments: u32, retries: u32) {
+/// `assignments` assignments, created through the entity. Returns the answer.
+async fn create_root_with_epoch_limits(
+    fx: &Fixture,
+    assignments: u32,
+    retries: u32,
+) -> Result<AgentTaskEntityReply, AgentTaskError> {
     let epoch = AgentEpochSpec {
         definition: task_definition().with_limits(
             AgentTaskLimits::new()
@@ -305,18 +310,22 @@ async fn create_root_with_epoch_limits(fx: &Fixture, assignments: u32, retries: 
         assignee: agent_id(),
         observation_scope: None,
     };
-    fx.create_continuous_task_with_mode(continuous_goal_mode_with_epoch(
-        wake_policy(),
-        Some(epoch),
+    fx.apply_task_command(continuous_control_creation_command(
+        continuous_goal_mode_with_epoch(wake_policy(), Some(epoch)),
     ))
-    .await;
+    .await
 }
 
+/// The limits are all that is wrong with it: the next test creates the same
+/// root with one retry fewer.
 #[tokio::test]
 async fn a_root_whose_epoch_definition_is_invalid_is_refused_and_not_created() {
     let fx = Fixture::new(ScriptedDispatcher::new());
     fx.instantiate_agent().await;
-    create_root_with_epoch_limits(&fx, 3, 3).await;
+    let refusal = create_root_with_epoch_limits(&fx, 3, 3)
+        .await
+        .expect_err("three retries of three assignments is refused");
+    assert_eq!(refusal.code(), "invalid-task-definition");
 
     // The record could be written but never read back, so nothing is.
     assert!(
@@ -333,7 +342,10 @@ async fn a_root_whose_epoch_definition_is_invalid_is_refused_and_not_created() {
 async fn a_root_whose_epoch_definition_is_valid_stores_a_record_that_reads_back() {
     let fx = Fixture::new(ScriptedDispatcher::new());
     fx.instantiate_agent().await;
-    create_root_with_epoch_limits(&fx, 3, 2).await;
+    let reply = create_root_with_epoch_limits(&fx, 3, 2)
+        .await
+        .expect("the creation applies");
+    assert!(matches!(reply, AgentTaskEntityReply::Applied { .. }));
 
     let state = stored(&fx).await;
     assert_eq!(version_of(&state), 2);

@@ -914,6 +914,29 @@ async fn an_answer_from_a_cancelled_run_is_never_a_failure() {
     }
 }
 
+/// A superseded run stopped because a newer one took its place. When its task
+/// holds it all the same, no newer one is at work, so the task ends as it does
+/// for any end that is not a cancellation. The answer is made up: the run here
+/// failed on its tool. A real run ends superseded when its task refuses its
+/// proposal as stale.
+#[tokio::test]
+async fn an_answer_from_a_superseded_run_fails_its_task() {
+    let mut fx = failing_fixture();
+    twist(
+        &mut fx,
+        Twist::Receipt(Box::new(|receipt| {
+            receipt.status = AgentRunStatus::Superseded;
+            let end = receipt.end.as_mut().expect("the run reports its end");
+            end.code = AgentRunTerminalReason::Superseded.code().to_string();
+            end.cause = None;
+        })),
+    );
+    start(&fx).await;
+    end_the_run(&fx).await;
+    converge(&fx).await;
+    assert_run_failed(&fx, "superseded", None).await;
+}
+
 /// Takes the ask out of the stored journal, which is the record an earlier
 /// build leaves: the run ended, its budget came back, and nothing was asked.
 async fn forget_the_ask(fx: &Fixture) {

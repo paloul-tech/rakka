@@ -4282,6 +4282,91 @@ pub(crate) mod tests {
         }
     }
 
+    // ----- What a new run may repeat (issue #254) ---------------------------
+
+    /// Every variant of `T`, as its derived decoder names them, so a variant
+    /// added to the enum is in the list without anybody adding it here.
+    fn every_variant<T: serde::de::DeserializeOwned>() -> Vec<T> {
+        // "unknown variant `none`, expected one of `first`, `second`, ..."
+        let refusal = serde_json::from_str::<T>("\"none\"")
+            .err()
+            .expect("no variant is called none")
+            .to_string();
+        let variants: Vec<T> = refusal
+            .split('`')
+            .skip(3)
+            .step_by(2)
+            .map(|label| serde_json::from_value(label.into()).expect("the label decodes"))
+            .collect();
+        assert!(!variants.is_empty(), "no variant is named in: {refusal}");
+        variants
+    }
+
+    /// A retry does a run's work again with nobody watching, so every kind of
+    /// call is judged here by name, and a tool call by each safety class. The
+    /// match has no wildcard: a new kind or class does not compile until
+    /// somebody has said whether a new run may repeat it, and a new kind also
+    /// needs its fixture.
+    #[test]
+    fn only_a_completion_or_a_read_only_tool_call_is_repeatable() {
+        let fixtures = guard_fixtures();
+        for kind in every_variant::<AgentRunEffectKind>() {
+            let effects: Vec<&AgentRunEffect> = fixtures
+                .iter()
+                .map(|(effect, _)| effect)
+                .filter(|effect| effect.kind() == kind)
+                .collect();
+            assert!(!effects.is_empty(), "no fixture: {}", kind.as_label());
+            for class in every_variant::<AgentEffectSafetyClass>() {
+                let spec = match class {
+                    AgentEffectSafetyClass::ReadOnly => AgentEffectSpec::read_only(),
+                    AgentEffectSafetyClass::Idempotent => {
+                        AgentEffectSpec::idempotent(1).expect("the spec is valid")
+                    }
+                    AgentEffectSafetyClass::Reconcileable => AgentEffectSpec::reconcileable(
+                        AgentReconciliationProtocolRef::new("lookup-status")
+                            .expect("the protocol ref is valid"),
+                        1,
+                    )
+                    .expect("the spec is valid"),
+                    AgentEffectSafetyClass::NonIdempotent => AgentEffectSpec::non_idempotent(),
+                };
+                let repeatable = match (kind, class) {
+                    (AgentRunEffectKind::ModelCall | AgentRunEffectKind::GoalEvaluationCall, _) => {
+                        true
+                    }
+                    (AgentRunEffectKind::ToolCall, AgentEffectSafetyClass::ReadOnly) => true,
+                    (
+                        AgentRunEffectKind::ToolCall,
+                        AgentEffectSafetyClass::Idempotent
+                        | AgentEffectSafetyClass::Reconcileable
+                        | AgentEffectSafetyClass::NonIdempotent,
+                    ) => false,
+                    (
+                        AgentRunEffectKind::CompensationCall
+                        | AgentRunEffectKind::MemoryPromotionCall
+                        | AgentRunEffectKind::A2aSendCall
+                        | AgentRunEffectKind::WorkflowStartCall
+                        | AgentRunEffectKind::WorkflowCancelCall
+                        | AgentRunEffectKind::ClaimAppendCall,
+                        _,
+                    ) => false,
+                };
+                for effect in &effects {
+                    let mut effect = (*effect).clone();
+                    effect.safety = model_effect(&spec).safety;
+                    assert_eq!(effect.safety.class(), class);
+                    assert_eq!(
+                        effect.is_repeatable(),
+                        repeatable,
+                        "{} declared {class}",
+                        kind.as_label()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_outcome_mismatch_code_is_stable() {
         let error = AgentEffectError::OutcomeMismatch {

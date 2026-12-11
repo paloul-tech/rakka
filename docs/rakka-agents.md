@@ -788,7 +788,10 @@ from the beginning.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the
-  top-up.
+  top-up. List them before it too: once the new run is assigned, the goal view
+  follows that run and no longer shows the old one or its children. After that,
+  the `AssignmentReleased` row in the task's history still names the old run
+  and its agent, and that run's snapshot lists the children.
 
 **A decided goal ends a root that has no run** (issue #254). A decided goal is
 assigned no new run, so an agent-owned finite root that holds no assignment
