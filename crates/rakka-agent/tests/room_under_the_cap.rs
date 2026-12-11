@@ -38,6 +38,7 @@ use rakka_agent::{
     CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, PrincipalRef};
+use rakka_persistence::DurableStateStore;
 use serde_json::json;
 
 mod common;
@@ -289,6 +290,16 @@ fn sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
         .any(|held| held.effect_id.as_str() == ticket.as_str())
 }
 
+/// The revision of the run's stored record.
+async fn revision(fx: &Fixture) -> rakka_persistence::Revision {
+    fx.runs
+        .load(&run_scope().persistence_id())
+        .await
+        .expect("the run record loads")
+        .expect("the run record exists")
+        .revision
+}
+
 /// The run's status.
 async fn status(fx: &Fixture) -> AgentRunStatus {
     fx.run_snapshot().await.expect("the run exists").status
@@ -444,8 +455,14 @@ async fn assert_the_turn_waits(fx: &Fixture, outstanding: usize, at: &str) {
 async fn waits_for_a_memory_write(limit: Option<u32>) {
     let fx = a_turn_that_does_not_fit(limit, None).await;
     assert_the_turn_waits(&fx, 3, "after the model's result").await;
+    let before = revision(&fx).await;
     settle(&fx).await;
     assert_the_turn_waits(&fx, 3, "after a further settle").await;
+    assert_eq!(
+        revision(&fx).await,
+        before,
+        "a settle that leaves the turn waiting writes nothing"
+    );
 
     apply(&fx, append_claim("append-3")).await;
     let fourth = of_kind(&fx, AgentRunEffectKind::ClaimAppendCall)
@@ -628,6 +645,7 @@ async fn model_call_waits_for_room(limit: Option<u32>) {
             .all(|call| call.turn == 1),
         "no model call of turn two is committed"
     );
+    let before = revision(&fx).await;
     settle(&fx).await;
     assert_waits_for_room(
         &fx,
@@ -636,6 +654,11 @@ async fn model_call_waits_for_room(limit: Option<u32>) {
         "after a further settle",
     )
     .await;
+    assert_eq!(
+        revision(&fx).await,
+        before,
+        "a settle that leaves the model call waiting writes nothing"
+    );
 
     answer(&fx, &writes[0]).await;
     let next = the_one(&fx, AgentRunEffectKind::ModelCall, 2).await;
@@ -673,9 +696,8 @@ fn resumes(sink: &InMemoryAgentSegmentSink) -> usize {
 
 /// The model's result finds the run on its wait for the model, and leaves
 /// it waiting for room: it has not resumed, so no `run-resume` segment
-/// closes. Nor does the write's result that commits the turn, which leaves
-/// the run waiting for its calls. The sink is wired: turn two's model
-/// result, which the run goes on from to its proposal, closes one.
+/// closes. Nor does the write's result that commits the turn. By the time
+/// the run completes, some `run-resume` has closed, so the sink is wired.
 #[tokio::test]
 async fn no_resume_segment_closes_while_a_turn_waits_for_room() {
     let sink = Arc::new(InMemoryAgentSegmentSink::new());
@@ -697,6 +719,9 @@ async fn no_resume_segment_closes_while_a_turn_waits_for_room() {
         "the turn committed"
     );
     assert_eq!(loop_state(&fx).await.phase(), AgentLoopPhase::AwaitingTools);
+    // This holds by the resume timer's rule, not by `has_resumed`: the
+    // write's result finds the run at `EvaluatingModelOutput`, a phase that
+    // is no wait, and no timer starts there.
     assert_eq!(
         resumes(&sink),
         before,

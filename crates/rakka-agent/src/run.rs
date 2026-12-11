@@ -877,6 +877,9 @@ impl AgentRun {
     /// behind a gate a person answers. So a memory write behind its gate can
     /// make a large turn wait for a person.
     fn waits_for_room(&self) -> bool {
+        // "A run that holds nothing never waits" needs a turn to fit the cap.
+        const _: () =
+            assert!(crate::model::AGENT_MODEL_MAX_TOOL_CALLS <= AGENT_RUN_MAX_PENDING_EFFECTS);
         let held = self.loop_state.outstanding_effects().count();
         match self.loop_state.phase() {
             AgentLoopPhase::PreparingContext => held >= AGENT_RUN_MAX_PENDING_EFFECTS,
@@ -15393,8 +15396,9 @@ mod tests {
     /// (issue #193): a reconciliation park that alone holds the run. The
     /// loop would take a step with the park taken away, so the answer sets
     /// the run going. A run on its proposal, one that also asks for a
-    /// top-up, one that is winding down, and one on a wait of its phase are
-    /// each held by more than the park. So is a run under any other status.
+    /// top-up, one that waits for room under the cap of eight, one that is
+    /// winding down, and one on a wait of its phase are each held by more
+    /// than the park. So is a run under any other status.
     #[test]
     fn a_park_alone_holds_a_run_the_loop_would_otherwise_step() {
         let fixture = |phase: AgentLoopPhase, status: AgentRunStatus| {
@@ -15485,6 +15489,42 @@ mod tests {
             assert!(
                 !fixture(phase, parked).run().held_by_its_park_alone(),
                 "{phase:?}, parked: a wait of its phase holds it as well"
+            );
+        }
+
+        // One that waits for room under the cap (issue #257): it holds one
+        // effect, its handoff send, and a turn of eight calls does not fit
+        // beside it. A turn of seven does, and then the park alone holds it.
+        for (calls, alone) in [(8, false), (7, true)] {
+            let mut fx = handoff_send_fixture(
+                parked,
+                AgentHandoffStatus::Pending,
+                AgentRunEffectStatus::Ready,
+            );
+            let run = fx.state.run_mut().expect("the run exists");
+            run.loop_state
+                .set_phase(AgentLoopPhase::EvaluatingModelOutput);
+            run.loop_state.set_pending_turn((0..calls).fold(
+                AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION),
+                |turn, index| {
+                    turn.with_tool_call(
+                        AgentToolCallRequest::new(
+                            AgentToolCallId::new(format!("call-{index}"))
+                                .expect("the call id is valid"),
+                            AgentToolId::new(format!("tool-{index}"))
+                                .expect("the tool id is valid"),
+                            serde_json::json!({}),
+                        )
+                        .expect("the arguments are bounded"),
+                    )
+                },
+            ));
+            let run = fx.run();
+            assert_eq!(run.loop_state.outstanding_effects().count(), 1);
+            assert_eq!(
+                run.held_by_its_park_alone(),
+                alone,
+                "parked at EvaluatingModelOutput, holding one effect, with a turn of {calls} calls"
             );
         }
 

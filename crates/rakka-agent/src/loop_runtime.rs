@@ -1038,7 +1038,9 @@ impl AgentLoopState {
         }
     }
 
-    /// Every effect committed by a transition but not yet made dispatchable.
+    /// Every effect committed by a transition but not yet `Ready`: one behind
+    /// its gate, one waiting for a slot under the run's limit on calls at
+    /// once ([`Self::calls_at_once`]), and one no send step has reached yet.
     #[must_use]
     pub fn undispatched_effects(&self) -> Vec<AgentRunEffect> {
         self.effects
