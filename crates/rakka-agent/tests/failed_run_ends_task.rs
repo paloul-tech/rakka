@@ -204,6 +204,11 @@ async fn assert_ended_once(
         1,
         "the task ends once"
     );
+    assert_eq!(
+        unpublished(&stored_state(fx).await),
+        [],
+        "its whole history is published"
+    );
 
     let before = task_revision(fx).await;
     fx.settle_task_at(&task_scope())
@@ -1014,8 +1019,8 @@ async fn the_runs_codes_are_recorded_bounded() {
     .await;
 }
 
-/// The settle pass that delivers the ask writes twice: the answer, then the
-/// end. Loses the second, so the record is the one an older task replica
+/// The settle pass that delivers the ask writes the answer first and the end
+/// second. Loses the second, so the record is the one an older task replica
 /// leaves: answered, and not acted on.
 async fn answer_without_acting(fx: &Fixture) {
     fx.tasks.crash_at(2, CrashPoint::BeforeWrite);
@@ -1128,10 +1133,116 @@ async fn a_crash_at_any_task_write_converges() {
                 1,
                 "{point:?} at write {nth}: one end"
             );
+            assert_eq!(
+                unpublished(&stored_state(&fx).await),
+                [],
+                "{point:?} at write {nth}: the whole history is published"
+            );
         }
     })
     .await;
     assert_eq!(fired.load(Ordering::SeqCst), writes * 2);
+}
+
+// --- the end is published --------------------------------------------------
+
+/// Nobody has to settle a task again once it has ended, so the pass that ends
+/// it publishes the end too. The first task here has nobody to tell: it has no
+/// parent, goal, board or dependent whose report would bring another pass. The
+/// second one's run was cancelled, which records two rows.
+#[tokio::test]
+async fn the_pass_that_ends_a_task_publishes_its_end() {
+    let fx = failing_fixture();
+    start(&fx).await;
+    end_the_run_and_owe_the_ask(&fx).await;
+    assert_eq!(
+        history_count(&fx, AgentTaskHistoryKind::Terminated).await,
+        0
+    );
+    let progress = settle_and_publish(&fx).await;
+    assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::Failed);
+    assert_eq!(progress.outstanding, 0, "there is nobody to tell");
+    assert_run_failed(&fx, "effect-failed", Some("tool-unavailable")).await;
+
+    let mut fx = failing_fixture();
+    twist(
+        &mut fx,
+        Twist::Receipt(Box::new(|receipt| {
+            receipt.status = AgentRunStatus::Cancelled;
+        })),
+    );
+    start(&fx).await;
+    end_the_run_and_owe_the_ask(&fx).await;
+    settle_and_publish(&fx).await;
+    assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::Cancelled);
+    for kind in [
+        AgentTaskHistoryKind::CancellationRequested,
+        AgentTaskHistoryKind::Terminated,
+    ] {
+        assert_eq!(history_count(&fx, kind).await, 1, "{kind:?}");
+    }
+}
+
+/// The pass that ends a task writes three times: the answer, the end, and
+/// that the end's row is published. Its owner is lost right after the end is
+/// on record, after the row is published but not marked so, and after both. A
+/// later pass publishes what is owed, and the history holds one end.
+#[tokio::test]
+async fn an_end_its_lost_owner_did_not_publish_is_published_later() {
+    for (nth, point, published, owed) in [
+        (2, CrashPoint::AfterWrite, 0, 1),
+        (3, CrashPoint::BeforeWrite, 1, 1),
+        (3, CrashPoint::AfterWrite, 1, 0),
+    ] {
+        let fx = failing_fixture();
+        start(&fx).await;
+        end_the_run_and_owe_the_ask(&fx).await;
+        fx.tasks.crash_at(nth, point);
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect_err("the owner is lost");
+        fx.tasks.assert_crash_fired(nth, point);
+        fx.tasks.survive();
+
+        let state = stored_state(&fx).await;
+        assert_eq!(
+            state.task().expect("the task exists").status,
+            AgentTaskStatus::Failed,
+            "{point:?} at write {nth}: the end is on record"
+        );
+        assert_eq!(
+            history_count(&fx, AgentTaskHistoryKind::Terminated).await,
+            published,
+            "{point:?} at write {nth}: published"
+        );
+        assert_eq!(
+            unpublished(&state),
+            vec![AgentTaskHistoryKind::Terminated; owed],
+            "{point:?} at write {nth}: owed"
+        );
+
+        let progress = fx
+            .settle_task_at(&task_scope())
+            .await
+            .expect("a later pass settles");
+        assert_eq!(progress.history_flushed, owed, "{point:?} at write {nth}");
+        assert_run_failed(&fx, "effect-failed", Some("tool-unavailable")).await;
+    }
+}
+
+/// Only a pass that acts on an ended run publishes a second time. The pass
+/// that delivered this assignment leaves the row of its acceptance to the next
+/// one, so no other pass costs a write more.
+#[tokio::test]
+async fn a_pass_with_no_ended_run_publishes_once() {
+    let fx = failing_fixture();
+    start(&fx).await;
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::InProgress);
+    assert_eq!(
+        unpublished(&stored_state(&fx).await),
+        [AgentTaskHistoryKind::AssignmentAccepted]
+    );
 }
 
 // --- other reasons win -----------------------------------------------------

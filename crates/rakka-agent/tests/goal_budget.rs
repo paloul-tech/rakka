@@ -223,8 +223,8 @@ async fn park_the_goal(fx: &Fixture, number: u64) {
     );
 }
 
-/// The settle pass that delivers the ask writes twice: the answer, then what
-/// the task does about it. Loses the second, so the answer is on record and
+/// The settle pass that delivers the ask writes the answer first, and what the
+/// task does about it second. Loses the second, so the answer is on record and
 /// nothing was done with it.
 async fn answer_without_acting(fx: &Fixture, number: u64) {
     fx.tasks.crash_at(2, CrashPoint::BeforeWrite);
@@ -659,8 +659,8 @@ async fn a_permanent_assignment_refusal_parks_a_continuous_goal_and_suspends_adm
 // --- the task lets its ended run go (issue #254) ---------------------------
 
 /// The goal's policy is to wait for a person, so the run that spent the budget
-/// does not end its task. The task lets the run go and waits, and the top-up
-/// assigns a new one, which does the work.
+/// does not end its task. One pass lets the run go and publishes that, the
+/// task waits, and the top-up assigns a new run, which does the work.
 #[tokio::test]
 async fn a_parked_goal_is_released_and_a_top_up_starts_generation_2() {
     for action in [
@@ -670,7 +670,7 @@ async fn a_parked_goal_is_released_and_a_top_up_starts_generation_2() {
         let fx = fixture();
         create_goal_task(&fx, roomy_definition(), exhausted_goal(action)).await;
         park_the_goal(&fx, 1).await;
-        settle_the_task(&fx).await;
+        settle_and_publish(&fx).await;
         assert_let_go(&fx, 1, "budget-exhausted").await;
 
         let outcome = top_up(&fx, "resume", 5).await;

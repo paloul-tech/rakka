@@ -513,3 +513,12 @@ Only where the build differs from the design above.
   that carries no code.
 - **Three public structs gain a field, not two** (section 8). The third is
   `AgentTask`, with `run_retries`.
+- **The pass that acts on the answer also publishes what it did.** 5.2 does not
+  say what publishes the history the act records. The act runs after the pass
+  has flushed its history, so the row of a task's end would wait for a later
+  pass, and nobody has to settle a task again once it has ended. So the pass
+  flushes once more when the act committed, whether the task ended, waits or is
+  retried, and counts those rows. A pass that acts on nothing flushes once, as
+  before. When the second flush fails, the pass fails with the act on record.
+  The rows stay owed, as they do when the owner is lost in between, and a later
+  pass publishes them once.

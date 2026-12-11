@@ -4539,8 +4539,8 @@ pub mod ended_run {
         AgentExchangeDeliveryFuture, AgentExchangeReply, AgentExchangeResult,
         AgentExchangeTransport, AgentRunCancelReceipt, AgentSchemaPolicy, AgentTask,
         AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryKind, AgentTaskHistoryStore,
-        AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE, AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE,
-        AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+        AgentTaskProgress, AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE,
+        AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
     };
     use rakka_persistence::{DurableStateStore, Revision};
     use serde_json::Value;
@@ -4602,6 +4602,36 @@ pub mod ended_run {
             cursor = page.next;
         }
         entries
+    }
+
+    /// The kinds of the rows the task has recorded and not published yet.
+    pub fn unpublished(state: &AgentTaskState) -> Vec<AgentTaskHistoryKind> {
+        state
+            .pending_history()
+            .iter()
+            .map(|entry| entry.kind)
+            .collect()
+    }
+
+    /// One settle pass of the task, which must publish every row the task has
+    /// recorded by its end, and report as many rows as the history gained.
+    pub async fn settle_and_publish(fx: &Fixture) -> AgentTaskProgress {
+        let published = task_history(fx).await.len();
+        let progress = fx
+            .settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+        assert_eq!(
+            unpublished(&stored_state(fx).await),
+            [],
+            "the pass publishes what it records"
+        );
+        assert_eq!(
+            progress.history_flushed,
+            task_history(fx).await.len() - published,
+            "the pass reports the rows it published"
+        );
+        progress
     }
 
     /// The status, the run and the code of every assignment the task let go,

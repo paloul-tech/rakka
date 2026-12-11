@@ -403,6 +403,27 @@ async fn a_retry_that_succeeds_completes_the_task() {
     assert_eq!(asks(&fx, 2).await, (0, 0), "a completed run is not asked");
 }
 
+/// The pass that lets the failed run go publishes the release. It starts no
+/// new run: the next pass does.
+#[tokio::test]
+async fn the_pass_that_lets_a_failed_run_go_publishes_it() {
+    let fx = the_first_run_fails();
+    start(&fx, opted_in(2, 4)).await;
+    end_run(&fx, 1).await;
+    let progress = settle_and_publish(&fx).await;
+    assert!(!progress.assigned, "the retry starts on the next pass");
+    let task = stored_task(&fx).await;
+    assert_eq!((task.assignments, task.run_retries), (1, 1));
+    assert_eq!(
+        releases(&fx).await,
+        vec![(
+            AgentTaskStatus::Created,
+            run_of(1),
+            "effect-failed".to_string()
+        )]
+    );
+}
+
 /// The retry waits as any assignment does. It was counted when the failed run
 /// was let go, and starting it counts nothing more.
 #[tokio::test]
@@ -1224,6 +1245,14 @@ async fn a_crash_at_any_task_write_counts_each_retry_once() {
                 without_times(&stored_task(&fx).await),
                 expected,
                 "{point:?} at write {nth}"
+            );
+            assert_eq!(
+                (
+                    releases(&fx).await.len(),
+                    unpublished(&stored_state(&fx).await)
+                ),
+                (1, vec![]),
+                "{point:?} at write {nth}: the release is published once"
             );
             assert_eq!(
                 fx.dispatcher.tool_calls(),

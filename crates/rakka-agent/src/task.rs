@@ -15040,7 +15040,7 @@ where
         // agent, so each of those keeps its own reason (issue #254).
         self.ask_ended_run(now).await?;
         let assigned = self.decide_assignment(now).await?;
-        let flushed = self.flush_history(now).await?;
+        let mut flushed = self.flush_history(now).await?;
         let mut rewakes_parked = self.park_owed_rewakes(now).await?;
         let resolved_before = self.dependency_outcome_totals();
         // Settling a reply commits too (issue #225: #223's review found this
@@ -15057,7 +15057,11 @@ where
         let (_settled, parked) = self.settle_owed_epoch_ends(now).await?;
         rewakes_parked += parked;
         // After the drive too, so an answer it fetched is acted on at once.
-        self.act_on_ended_run(now).await?;
+        // The act may end the task, and nobody has to settle an ended task
+        // again, so its history is published here and not left to a later pass.
+        if self.act_on_ended_run(now).await? {
+            flushed += self.flush_history(now).await?;
+        }
         Ok(AgentTaskProgress {
             assigned,
             history_flushed: flushed,
@@ -15165,9 +15169,12 @@ where
     /// It runs after the reply drive, the only path that settles an answer,
     /// and reads the journal, so an answer settled by an earlier pass and not
     /// acted on is found too. A task with nothing to act on writes nothing.
-    async fn act_on_ended_run(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<()> {
+    ///
+    /// Returns whether it committed. The pass has flushed its history by then,
+    /// so the caller flushes what the act recorded.
+    async fn act_on_ended_run(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<bool> {
         if !owes_run_end(self.state()?) {
-            return Ok(());
+            return Ok(false);
         }
         // The drive may have recorded history since the pass checked.
         self.require_history_headroom(now).await?;
@@ -15188,7 +15195,7 @@ where
         }
         committed?;
         self.record_goal_status_transition(goal_before);
-        Ok(())
+        Ok(true)
     }
 
     /// Parks the controller-originated re-wakes the controller owes, when a
