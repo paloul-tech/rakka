@@ -270,7 +270,11 @@ async fn assert_completes(fx: &Fixture) {
 }
 
 /// Asserts no more calls are out than `limit`, naming the step `at`.
-async fn assert_within(fx: &Fixture, limit: usize, at: &str) {
+async fn assert_within<S: AgentRunEffectSink>(
+    fx: &Fixture<DeterministicModelAdapter, S>,
+    limit: usize,
+    at: &str,
+) {
     let state = loop_state(fx).await;
     assert!(
         state.calls_at_once() <= limit,
@@ -1121,6 +1125,16 @@ fn sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
         .any(|held| held.effect_id.as_str() == ticket.as_str())
 }
 
+/// Whether any generation of `effect` has reached the sink: the sink holds
+/// a ticket with its effect id's prefix.
+fn ever_sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
+    let prefix = format!("{}#", effect.effect_id.as_str());
+    fx.effects
+        .dispatched(&run_scope())
+        .iter()
+        .any(|held| held.effect_id.as_str().starts_with(&prefix))
+}
+
 /// Asserts each of `calls` reached the sink once: the sink holds one
 /// ticket for it, that of its first generation.
 fn assert_each_sent_once(fx: &Fixture, calls: &[AgentRunEffect], at: &str) {
@@ -1331,6 +1345,7 @@ async fn an_approval_that_runs_out_while_its_call_waits_ends_the_run_as_a_late_o
         statuses_of(&waited.fx, &ABC).await,
         vec![Ready, Pending, Pending]
     );
+    assert_within(&waited.fx, 1, "after the turn committed its calls").await;
     let expires_at = Box::pin(approve_c_briefly(&waited)).await;
     let state = loop_state(&waited.fx).await;
     let c = call_to(&waited.fx, "c").await;
@@ -1340,9 +1355,11 @@ async fn an_approval_that_runs_out_while_its_call_waits_ends_the_run_as_a_late_o
         vec![Ready, Pending, Pending],
         "c waits for the slot a holds"
     );
+    assert_within(&waited.fx, 1, "after c's approval").await;
     assert_eq!(waited.tools.invocation_count("a"), 0, "a has not run yet");
     waited.fx.clock.store(expires_at + 1_000, Ordering::SeqCst);
     Box::pin(waited.pump()).await;
+    assert_within(&waited.fx, 1, "once the run that waited was pumped").await;
 
     let late = Box::pin(approval_world(None)).await;
     assert_eq!(
@@ -1541,8 +1558,8 @@ async fn assert_never_sent(fx: &Fixture, waiting: &[AgentRunEffect], at: &str) {
             held.kind()
         );
         assert!(
-            !sent(fx, unsent),
-            "{at}: the waiting {} never reached the sink",
+            !ever_sent(fx, unsent),
+            "{at}: no generation of the waiting {} reached the sink",
             held.kind()
         );
         if held.kind() == AgentRunEffectKind::A2aSendCall {
@@ -1742,6 +1759,10 @@ async fn store_a_result_alone(fx: &Fixture) {
 ///
 /// A facade that records a result runs the send step in the same call, so
 /// the result is recorded through one lost as soon as its write commits.
+/// It starts from the same state as the `BeforeWrite` arm of
+/// `a_crash_between_a_result_and_the_next_send_sends_each_call_once`,
+/// reached by losing the facade after the result's write rather than at
+/// the send step's.
 #[tokio::test]
 async fn a_passivated_run_sends_its_next_waiting_call_on_a_bare_settle() {
     use AgentRunEffectStatus::{Pending, Ready, Succeeded};
@@ -1815,8 +1836,11 @@ async fn two_facades_never_send_past_the_limit() {
     );
     assert_within(&fx, 1, "after the first facade sent b").await;
 
-    for (stale, at) in [(&mut second, "with b out"), (&mut third, "with c out")] {
-        if at == "with c out" {
+    for (stale, b_first, at) in [
+        (&mut second, false, "with b out"),
+        (&mut third, true, "with c out"),
+    ] {
+        if b_first {
             let b = call_to(&fx, "b").await;
             let outcome = fx.dispatcher.answer(&b).await;
             Box::pin(first.apply(result_of(&b, outcome), &fx.router, fx.now()))

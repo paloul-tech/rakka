@@ -1963,6 +1963,57 @@ fn sends_only_exempt_kinds(state: &AgentRunState) -> bool {
         || state.status() == Some(AgentRunStatus::Cancelling)
 }
 
+/// The send step's transition: marks `Ready` what this state's plan takes
+/// ([`AgentLoopState::send_plan`]), or ends the run for time when the plan
+/// finds a call it took past the run's deadline.
+///
+/// The end comes first, through [`end_when_settled`]: it cancels what the
+/// run never sent and closes any gate of it, or waits for a call still out.
+/// Then the plan is made again for a run that is winding down, which takes
+/// only the kinds the fence exempts. A goal evaluation made `Ready` before
+/// the end would never be sent, and the end would wait for it for good.
+///
+/// Returns how many effects it marked, whether it ended the run, and the
+/// exchanges an end owes.
+fn send_step(
+    state: &mut AgentRunState,
+    now: AgentTimestampMillis,
+) -> AgentRunResult<(usize, bool, Vec<AgentExchangeEnvelope>)> {
+    state.updated_at = now;
+    let winding_down = sends_only_exempt_kinds(state);
+    let Some(plan) = state
+        .loop_state()
+        .map(|loop_state| loop_state.send_plan(winding_down, now))
+    else {
+        return Ok((0, false, Vec::new()));
+    };
+    let (plan, ended) = match plan.past_deadline {
+        None => (plan, false),
+        Some(exhaustion) => {
+            end_when_settled(
+                state,
+                AgentRunTerminalReason::BudgetExhausted { exhaustion },
+                now,
+            )?;
+            (state.run_mut()?.loop_state.send_plan(true, now), true)
+        }
+    };
+    let run = state.run_mut()?;
+    let mut marked = 0;
+    for effect_id in &plan.ready {
+        if let Some(effect) = run.loop_state.effect_mut(effect_id) {
+            effect.mark_ready(now);
+            marked += 1;
+        }
+    }
+    let owed = if ended {
+        owed_run_exchanges(state, now)?
+    } else {
+        Vec::new()
+    };
+    Ok((marked, ended, owed))
+}
+
 /// Responds to a budget exhaustion: park to ask the parent for more when the
 /// dimension is a conserved quantity, or stop when nothing can grant it.
 ///
@@ -10668,10 +10719,21 @@ where
     /// transition, from the state that transition commits
     /// ([`AgentLoopState::send_plan`]). The kinds a turn commits wait for a
     /// slot under the run's limit on calls at once, and go out as earlier
-    /// calls come back: those that hold an approval first, then the rest,
-    /// each in the order the run recorded them. Every other kind goes
-    /// out at once. Nothing is written when nothing can be sent. The second
-    /// half is the same for every effect `Ready`, whenever it was marked.
+    /// calls come back: those that hold a grant first, then the rest, each
+    /// in the order the run recorded them. Every other kind goes out at
+    /// once. Nothing is written when nothing can be sent. The second half is
+    /// the same for every effect `Ready`, whenever it was marked.
+    ///
+    /// A call that waited is not sent past the run's deadline. When the plan
+    /// finds the deadline passed for a call it took, the same transition
+    /// sends none of them and ends the run
+    /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) for wall
+    /// clock time, through `end_when_settled`: what the run never sent is
+    /// cancelled and any gate of it closed, a call still out is waited for,
+    /// and the transition carries the exchanges the end owes. The end comes
+    /// first, and the plan is made again for a run that is winding down, so
+    /// nothing the fence forbids is made `Ready` beside it. The end counts as
+    /// one more change in what this returns, so the pass runs another round.
     ///
     /// The ordering is the fence's foundation: the transition that marks an
     /// effect `Ready` commits **before** any sink write for it starts, so a
@@ -10708,38 +10770,45 @@ where
         // ([specification 12.5](../../../docs/plans/rakka-agent/spec.md)) and
         // a promotion or claim append is a copy of work already recorded.
         //
-        // The plan read here only decides whether to write. The transition
-        // decides again from the state it commits, so the effects it marks
-        // are exactly those that state has room for.
-        let (winding_down, sendable) = {
+        // The plan read here only decides whether to write: something to
+        // send, or an end for time. The transition decides again from the
+        // state it commits, so the effects it marks are exactly those that
+        // state has room for.
+        let sendable = {
             let state = self.state()?;
             let winding_down = sends_only_exempt_kinds(state);
-            let sendable = state
-                .loop_state()
-                .is_some_and(|loop_state| !loop_state.send_plan(winding_down).ready.is_empty());
-            (winding_down, sendable)
+            state.loop_state().is_some_and(|loop_state| {
+                let plan = loop_state.send_plan(winding_down, now);
+                !plan.ready.is_empty() || plan.past_deadline.is_some()
+            })
         };
 
-        let mut marked = 0_usize;
+        let mut changed = 0_usize;
         if sendable {
-            self.host
-                .initiate(now, |state| {
-                    let winding_down = sends_only_exempt_kinds(state);
-                    if let Some(run) = state.run.as_mut() {
-                        let plan = run.loop_state.send_plan(winding_down);
-                        for effect_id in &plan.ready {
-                            if let Some(effect) = run.loop_state.effect_mut(effect_id) {
-                                effect.mark_ready(now);
-                                marked += 1;
-                            }
-                        }
+            let mut rejection = None;
+            let committed = self
+                .host
+                .initiate(now, |state| match send_step(state, now) {
+                    Ok((marked, ended, owed)) => {
+                        changed = marked + usize::from(ended);
+                        Ok(owed)
                     }
-                    state.updated_at = now;
-                    Ok(Vec::new())
+                    Err(error) => {
+                        let carried = AgentChoreographyError::from(error.clone());
+                        rejection = Some(error);
+                        Err(carried)
+                    }
                 })
-                .await?;
+                .await;
+            if let Some(rejection) = rejection {
+                return Err(rejection);
+            }
+            committed?;
         }
 
+        // Read after the transition: one that ended the run left it winding
+        // down, or ended, and such a run hands only the exempt kinds over.
+        let winding_down = sends_only_exempt_kinds(self.state()?);
         let ready = self
             .state()?
             .loop_state()
@@ -10756,7 +10825,7 @@ where
             })
             .unzip();
         if records.is_empty() {
-            return Ok(marked);
+            return Ok(changed);
         }
 
         // One call hands the round's effects over, so a sink that can accept
@@ -10805,7 +10874,7 @@ where
         }
         dispatched?;
 
-        Ok(marked)
+        Ok(changed)
     }
 
     /// The [`AgentRunEntityReply::Unchanged`] answer of a timer command whose

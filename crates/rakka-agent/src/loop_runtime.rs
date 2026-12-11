@@ -346,6 +346,10 @@ pub struct AgentPendingTopUp {
 pub(crate) struct AgentSendPlan {
     /// Effects to make `Ready`, in the order they are marked.
     pub(crate) ready: Vec<AgentEffectId>,
+    /// Set when step 3 would take a call checked against a deadline that has
+    /// passed. `ready` then holds step 1's effects alone, and the run ends
+    /// for time instead of sending the calls step 3 took.
+    pub(crate) past_deadline: Option<AgentBudgetExhaustion>,
 }
 
 /// The durable, versioned loop state of one run
@@ -956,7 +960,20 @@ impl AgentLoopState {
     /// out while its call waits behind a longer one is refused by the
     /// dispatcher once the call goes out, and that ends the run as a late
     /// approval does. The gate is not opened again.
-    pub(crate) fn send_plan(&self, winding_down: bool) -> AgentSendPlan {
+    ///
+    /// **The deadline.** A turn checks the run's deadline when it commits its
+    /// calls, and a call that waits for a slot could go out long after. So,
+    /// in a run with a limit on calls at once, step 3 checks the deadline at
+    /// `now` before it sends a call. If the deadline has passed and any call
+    /// it took is checked, it sends none of them: `ready` holds step 1's
+    /// effects alone, and `past_deadline` carries the exhaustion the run ends
+    /// under. A call is checked unless its grant was issued at or after the
+    /// deadline. One approved that late is sent, as it is today, until part 3
+    /// of issue #257 decides how a person's time counts. One approved in time
+    /// that then waited is checked like any other. A run with no limit never
+    /// waits, so it sends what its turn committed as it always did, even when
+    /// a crash left a call unsent past the deadline.
+    pub(crate) fn send_plan(&self, winding_down: bool, now: AgentTimestampMillis) -> AgentSendPlan {
         let unsent = || {
             self.effects
                 .iter()
@@ -974,30 +991,45 @@ impl AgentLoopState {
             ready.push(effect.effect_id.clone());
         }
         if winding_down {
-            return AgentSendPlan { ready };
+            return AgentSendPlan {
+                ready,
+                past_deadline: None,
+            };
         }
-        let free = self
-            .budget
-            .limits()
-            .max_concurrent_effects
-            .map_or(usize::MAX, |limit| {
-                usize::try_from(limit)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(self.calls_at_once())
-                    .saturating_sub(taking)
-            });
+        let limit = self.budget.limits().max_concurrent_effects;
+        let free = limit.map_or(usize::MAX, |limit| {
+            usize::try_from(limit)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(self.calls_at_once())
+                .saturating_sub(taking)
+        });
         let mut waiting: Vec<&AgentRunEffect> = unsent()
             .filter(|effect| effect.kind().committed_by_a_turn())
             .collect();
         // Stable, so each group keeps the order the run recorded it in.
         waiting.sort_by_key(|effect| self.grant_for(effect).is_none());
-        ready.extend(
-            waiting
-                .into_iter()
-                .take(free)
-                .map(|effect| effect.effect_id.clone()),
-        );
-        AgentSendPlan { ready }
+        let taken: Vec<&AgentRunEffect> = waiting.into_iter().take(free).collect();
+        if limit.is_some() && !taken.is_empty() {
+            if let (Err(exhaustion), Some(deadline)) =
+                (self.budget.check_deadline(now), self.budget.deadline())
+            {
+                let checked = taken.iter().any(|effect| {
+                    self.grant_for(effect)
+                        .is_none_or(|grant| grant.issued_at.as_millis() < deadline.as_millis())
+                });
+                if checked {
+                    return AgentSendPlan {
+                        ready,
+                        past_deadline: Some(exhaustion),
+                    };
+                }
+            }
+        }
+        ready.extend(taken.into_iter().map(|effect| effect.effect_id.clone()));
+        AgentSendPlan {
+            ready,
+            past_deadline: None,
+        }
     }
 
     /// Every effect committed by a transition but not yet made dispatchable.
