@@ -10667,8 +10667,9 @@ where
     /// Which effects the first half marks `Ready` is decided inside its own
     /// transition, from the state that transition commits
     /// ([`AgentLoopState::send_plan`]). The kinds a turn commits wait for a
-    /// slot under the run's limit on calls at once, and go out in the order
-    /// the run recorded them as earlier calls come back. Every other kind goes
+    /// slot under the run's limit on calls at once, and go out as earlier
+    /// calls come back: those that hold an approval first, then the rest,
+    /// each in the order the run recorded them. Every other kind goes
     /// out at once. Nothing is written when nothing can be sent. The second
     /// half is the same for every effect `Ready`, whenever it was marked.
     ///

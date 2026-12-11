@@ -6,36 +6,46 @@
 //! `BudgetExhausted { ConcurrentEffects }` with none of its calls sent.
 //!
 //! The limit is now kept by the send step. A turn commits all its calls, and
-//! the send step makes them `Ready` in the order the run recorded them, as
-//! slots free up. A `Ready` effect holds a slot unless it is a memory
-//! promotion or a claim append. A compensation, a workflow cancel and a goal
-//! evaluation still go out at once and hold a slot while they are out, so
-//! the level can pass the limit by them. A limit of zero still ends the run
-//! at its first model call.
+//! the send step makes them `Ready` as slots free up: approved calls first,
+//! then the rest, each in the order the run recorded them. A `Ready` effect
+//! holds a slot unless it is a memory promotion or a claim append. A
+//! compensation, a workflow cancel and a goal evaluation still go out at
+//! once and hold a slot while they are out, so the level can pass the limit
+//! by them. A limit of zero still ends the run at its first model call.
+//!
+//! A call whose outcome is unknown gives its slot up. A cancel, or a failed
+//! call that ends the run, sends none of the calls still waiting. A run
+//! recovered after a crash, or settled by a fresh facade, sends each call
+//! once, and a facade that holds an older record cannot send past the limit.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
+use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     child_workflow_run_id, claim_append_operation_id, evaluation_operation_id,
-    promotion_operation_id, AgentBudgetCeilings, AgentBudgetDimension, AgentCheckpointKind,
-    AgentClaimAppendExecutor, AgentClaimAppendFinding, AgentClaimAppendProvenance,
-    AgentClaimAppendRequest, AgentClaimObjectRequest, AgentCommunalClaimId, AgentDispatchFuture,
-    AgentExchangeRouter, AgentFanInPolicy, AgentLoopState, AgentMemoryPromotionRequest,
-    AgentModelTurn, AgentPrivateMemoryKind, AgentRevisionNumber, AgentRunEffect,
-    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand,
-    AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunScope, AgentRunStatus,
-    AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition,
-    AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentWorkflowCancelExecutor,
-    AgentWorkflowCancelFinding, AgentWorkflowInvocationId, AgentWorkflowInvocationRecord,
-    AgentWorkflowStartExecutor, AgentWorkflowStartFinding, AgentWorkflowTerminalStatus,
-    InMemoryAgentPrivateMemoryStore, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
-    KnowledgeSpaceId, MemoryEntryRole, MemorySequence, SessionMemoryCursor,
-    SessionMemoryPromotionExecutor, SessionMemoryStore, TenantId,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    promotion_operation_id, AgentApprovalDecision, AgentBudgetCeilings, AgentBudgetDimension,
+    AgentCheckpointDecision, AgentCheckpointKind, AgentClaimAppendExecutor,
+    AgentClaimAppendFinding, AgentClaimAppendProvenance, AgentClaimAppendRequest,
+    AgentClaimObjectRequest, AgentCommunalClaimId, AgentDelegationStatus, AgentDispatchFuture,
+    AgentEffectPolicies, AgentEffectSpec, AgentExchangeRouter, AgentFanInPolicy, AgentLoopState,
+    AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentPrivateMemoryKind, AgentReconciliationDecision, AgentRevisionNumber, AgentRunEffect,
+    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectSink, AgentRunEffectStatus,
+    AgentRunEntityCommand, AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunScope,
+    AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent,
+    AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentToolRegistry,
+    AgentWorkflowCancelExecutor, AgentWorkflowCancelFinding, AgentWorkflowInvocationId,
+    AgentWorkflowInvocationRecord, AgentWorkflowStartExecutor, AgentWorkflowStartFinding,
+    AgentWorkflowTerminalStatus, InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink,
+    InMemoryContextSnapshotStore, InMemorySessionMemoryStore, KnowledgeSpaceId, MemoryEntryRole,
+    MemorySequence, SessionMemoryCursor, SessionMemoryPromotionExecutor, SessionMemoryStore,
+    TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
-use rakka_agent_workflow::{AgentEphemeralCredential, AgentTimestampMillis, PrincipalRef};
+use rakka_agent_workflow::{
+    AgentEphemeralCredential, AgentTimestampMillis, HumanCheckpointId, PrincipalRef,
+};
+use rakka_persistence::DurableStateStore;
 use serde_json::json;
 
 mod common;
@@ -98,7 +108,9 @@ fn scripted(turns: Vec<AgentModelTurn>) -> ScriptedDispatcher {
 }
 
 /// The run's durable loop state, read exactly as recovery reads it.
-async fn loop_state(fx: &Fixture) -> AgentLoopState {
+async fn loop_state<S: AgentRunEffectSink>(
+    fx: &Fixture<DeterministicModelAdapter, S>,
+) -> AgentLoopState {
     rakka_agent::load_agent_run_state(&fx.runs, &run_scope(), &AgentSchemaPolicy::default())
         .await
         .expect("the run state loads")
@@ -142,6 +154,20 @@ async fn apply(fx: &Fixture, command: AgentRunEntityCommand) {
         .expect("the command applies");
 }
 
+/// The command that records `outcome` as `effect`'s result.
+fn result_of(effect: &AgentRunEffect, outcome: AgentRunEffectOutcome) -> AgentRunEntityCommand {
+    AgentRunEntityCommand::RecordEffectResult {
+        operation_id: effect
+            .result_operation_id(&run_scope())
+            .expect("the result operation id derives"),
+        effect_id: effect.effect_id.clone(),
+        generation: effect.generation,
+        attempt: 1,
+        fence: 1,
+        outcome: Box::new(outcome),
+    }
+}
+
 /// Records `outcome` as `effect`'s result over `router`.
 async fn record_over(
     fx: &Fixture,
@@ -149,22 +175,9 @@ async fn record_over(
     effect: &AgentRunEffect,
     outcome: AgentRunEffectOutcome,
 ) {
-    apply_over(
-        fx,
-        router,
-        AgentRunEntityCommand::RecordEffectResult {
-            operation_id: effect
-                .result_operation_id(&run_scope())
-                .expect("the result operation id derives"),
-            effect_id: effect.effect_id.clone(),
-            generation: effect.generation,
-            attempt: 1,
-            fence: 1,
-            outcome: Box::new(outcome),
-        },
-    )
-    .await
-    .expect("the result applies");
+    apply_over(fx, router, result_of(effect, outcome))
+        .await
+        .expect("the result applies");
 }
 
 /// Records `outcome` as `effect`'s result.
@@ -179,7 +192,10 @@ async fn answer(fx: &Fixture, effect: &AgentRunEffect) {
 }
 
 /// Every effect of `kind` the run holds, in the order it recorded them.
-async fn of_kind(fx: &Fixture, kind: AgentRunEffectKind) -> Vec<AgentRunEffect> {
+async fn of_kind<S: AgentRunEffectSink>(
+    fx: &Fixture<DeterministicModelAdapter, S>,
+    kind: AgentRunEffectKind,
+) -> Vec<AgentRunEffect> {
     loop_state(fx)
         .await
         .effects()
@@ -526,6 +542,7 @@ async fn a_turn_that_cannot_afford_its_tool_calls_parks_with_nothing_sent() {
     }))
     .await;
     settle(&fx).await;
+    assert_within(&fx, 1, "with the model call out").await;
     let model = the_one(&fx, AgentRunEffectKind::ModelCall, 1).await;
     let sent = fx.dispatched_effects();
     // The task cannot be reached, so the top-up request stays unanswered.
@@ -716,8 +733,8 @@ async fn workflow_world(turn: AgentModelTurn) -> Fixture {
     fx
 }
 
-/// The first workflow the run started reports that it completed, which
-/// resolves the `Any` group and leaves the other a straggler.
+/// The workflow whose invocation id sorts first reports that it completed,
+/// which resolves the `Any` group and leaves the other a straggler.
 async fn the_first_workflow_completes(fx: &Fixture) {
     let first: AgentWorkflowInvocationId = loop_state(fx)
         .await
@@ -911,6 +928,7 @@ async fn a_limit_above_the_cap_sends_a_turn_of_eight_at_once() {
     fx.instantiate_agent().await;
     fx.create_task_with(limited(20)).await;
     settle(&fx).await;
+    assert_within(&fx, 20, "with the model call out").await;
     let model = the_one(&fx, AgentRunEffectKind::ModelCall, 1).await;
 
     answer(&fx, &model).await;
@@ -939,6 +957,7 @@ async fn a_delegation_frees_its_slot_once_it_is_handed_over() {
     .await
     .expect("the goal task creates");
     settle(&fx).await;
+    assert_within(&fx, 1, "with the model call out").await;
     let model = the_one(&fx, AgentRunEffectKind::ModelCall, 1).await;
 
     answer(&fx, &model).await;
@@ -984,6 +1003,7 @@ async fn a_gated_goal_evaluation_holds_no_slot() {
     .await
     .expect("the goal task creates");
     settle(&fx).await;
+    assert_within(&fx, 1, "with the model call out").await;
     let model = the_one(&fx, AgentRunEffectKind::ModelCall, 1).await;
 
     evaluate(&fx, rakka_agent::AgentGoalEvaluationMethod::HumanReview).await;
@@ -1016,4 +1036,811 @@ async fn a_gated_goal_evaluation_holds_no_slot() {
         vec![AgentRunEffectStatus::Pending]
     );
     assert_within(&fx, 1, "with the tool call out").await;
+}
+
+// ---------------------------------------------------------------------------
+// A turn of three calls, and where each stands
+// ---------------------------------------------------------------------------
+
+/// The three tools the model calls in one turn, in the order it calls them.
+const ABC: [&str; 3] = ["a", "b", "c"];
+
+fn tool(name: &str) -> AgentToolId {
+    AgentToolId::new(name).expect("the tool id is valid")
+}
+
+/// Effect policies under which each of `tools` is a non-idempotent call,
+/// and `gated` waits behind an approval.
+fn policies(tools: &[&str], gated: Option<&str>) -> AgentEffectPolicies {
+    tools
+        .iter()
+        .fold(AgentEffectPolicies::new(), |policies, name| {
+            let spec = AgentEffectSpec::non_idempotent();
+            let spec = if gated == Some(*name) {
+                spec.with_checkpoint_required()
+            } else {
+                spec
+            };
+            policies
+                .with_tool_spec(tool(name), spec)
+                .expect("the tool spec is valid")
+        })
+}
+
+/// A world limited to one call at once, whose first turn calls `a`, `b` and
+/// `c` under `policies` and whose second proposes. Turn one's calls are
+/// committed, and `a` is out.
+async fn abc_world(policies: AgentEffectPolicies) -> Fixture {
+    let fx = Fixture::with_sink(
+        scripted(vec![calling(&ABC), proposing("resolved")]),
+        InMemoryAgentRunEffectSink::new(),
+        policies,
+        Arc::new(AtomicU64::new(1)),
+    );
+    fx.instantiate_agent().await;
+    fx.create_task_with(limited(1)).await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "with the model call out").await;
+    let model = the_one(&fx, AgentRunEffectKind::ModelCall, 1).await;
+    answer(&fx, &model).await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "after the turn committed its calls").await;
+    fx
+}
+
+/// The effect of turn one's call to `tool`, as the run now holds it.
+async fn call_to<S: AgentRunEffectSink>(
+    fx: &Fixture<DeterministicModelAdapter, S>,
+    tool: &str,
+) -> AgentRunEffect {
+    of_kind(fx, AgentRunEffectKind::ToolCall)
+        .await
+        .into_iter()
+        .find(|effect| effect.turn == 1 && tool_of(effect) == tool)
+        .unwrap_or_else(|| panic!("the run holds a call to {tool}"))
+}
+
+/// The statuses of turn one's calls to `tools`, in that order.
+async fn statuses_of<S: AgentRunEffectSink>(
+    fx: &Fixture<DeterministicModelAdapter, S>,
+    tools: &[&str],
+) -> Vec<AgentRunEffectStatus> {
+    let mut statuses = Vec::with_capacity(tools.len());
+    for tool in tools {
+        statuses.push(call_to(fx, tool).await.status);
+    }
+    statuses
+}
+
+/// Whether `effect`'s current generation has reached the sink.
+fn sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
+    let ticket = effect.dispatch_ticket_id();
+    fx.effects
+        .dispatched(&run_scope())
+        .iter()
+        .any(|held| held.effect_id.as_str() == ticket.as_str())
+}
+
+/// Asserts each of `calls` reached the sink once: the sink holds one
+/// ticket for it, that of its first generation.
+fn assert_each_sent_once(fx: &Fixture, calls: &[AgentRunEffect], at: &str) {
+    let sent = fx.effects.dispatched(&run_scope());
+    for call in calls {
+        let prefix = format!("{}#", call.effect_id.as_str());
+        let tickets: Vec<&str> = sent
+            .iter()
+            .map(|held| held.effect_id.as_str())
+            .filter(|ticket| ticket.starts_with(&prefix))
+            .collect();
+        assert_eq!(
+            tickets,
+            vec![call.dispatch_ticket_id().as_str()],
+            "{at}: the call to {} reached the sink once",
+            tool_of(call)
+        );
+    }
+}
+
+fn decision_key(key: &str) -> AgentOperationId {
+    AgentOperationId::for_agent(
+        AgentOperationKind::CheckpointResolution,
+        &agent_scope(),
+        key,
+    )
+    .expect("the decision key derives")
+}
+
+/// The command that resolves `checkpoint` with `decision`, under `key`.
+fn resolve(
+    checkpoint: &HumanCheckpointId,
+    key: &str,
+    decision: AgentCheckpointDecision,
+) -> AgentRunEntityCommand {
+    AgentRunEntityCommand::ResolveCheckpoint {
+        operation_id: decision_key(key),
+        checkpoint_id: checkpoint.clone(),
+        resolver: PrincipalRef {
+            principal_type: "user".to_string(),
+            principal_id: "operator".to_string(),
+            display_name: None,
+        },
+        decision: Box::new(decision),
+        telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+    }
+}
+
+/// An approval of one use, good through `expires_at`.
+fn approval(expires_at: u64) -> AgentCheckpointDecision {
+    AgentCheckpointDecision::Approval(AgentApprovalDecision::Approve {
+        credential_binding: None,
+        expires_at: AgentTimestampMillis::new(expires_at),
+        allowed_use_count: 1,
+    })
+}
+
+/// The waiting checkpoint of `kind` that gates `effect`.
+fn gate_of(
+    state: &AgentLoopState,
+    effect: &AgentRunEffect,
+    kind: AgentCheckpointKind,
+) -> HumanCheckpointId {
+    state
+        .open_checkpoints()
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.kind == kind
+                && checkpoint.bound_effect.effect_id == effect.effect_id
+                && checkpoint.status.is_waiting()
+        })
+        .map(|checkpoint| checkpoint.checkpoint_id.clone())
+        .unwrap_or_else(|| panic!("a {kind} checkpoint gates {}", effect.effect_id.as_str()))
+}
+
+// ---------------------------------------------------------------------------
+// Approved calls first
+// ---------------------------------------------------------------------------
+
+/// An approved call goes out before an earlier call of its turn that needs
+/// no approval.
+///
+/// Under a limit of one, `a` is out, `b` waits for a slot and `c` waits
+/// behind its approval. `c` is approved while `a` holds the slot: it waits,
+/// and holds no slot. When `a` comes back, `c` goes before `b`, because an
+/// approval can run out while its call waits.
+#[tokio::test]
+async fn an_approved_call_goes_before_an_earlier_one_that_needs_none() {
+    use AgentRunEffectStatus::{Pending, Ready, Succeeded};
+    let fx = Box::pin(abc_world(policies(&ABC, Some("c")))).await;
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Ready, Pending, Pending],
+        "a went out; b waits for a slot and c for its approval"
+    );
+    let c = call_to(&fx, "c").await;
+    let gate = gate_of(&loop_state(&fx).await, &c, AgentCheckpointKind::Approval);
+
+    let expires_at = fx.clock.load(Ordering::SeqCst) + 1_000_000;
+    apply(&fx, resolve(&gate, "approve-c", approval(expires_at))).await;
+
+    let state = loop_state(&fx).await;
+    assert!(
+        state.grant_for(&call_to(&fx, "c").await).is_some(),
+        "c holds its grant"
+    );
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Ready, Pending, Pending],
+        "approved, c waits for the slot a holds"
+    );
+    assert_eq!(state.calls_at_once(), 1, "c holds no slot");
+
+    answer(&fx, &call_to(&fx, "a").await).await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "after a's result").await;
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Succeeded, Pending, Ready],
+        "c, approved, went before b"
+    );
+
+    answer(&fx, &call_to(&fx, "c").await).await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "after c's result").await;
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Succeeded, Ready, Succeeded],
+        "b went once c came back"
+    );
+    answer(&fx, &call_to(&fx, "b").await).await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "after b's result").await;
+    assert_completes(&fx).await;
+}
+
+/// A registry of the tools the approval world calls: `a` and `b` need no
+/// approval, and `c` does.
+fn approval_registry() -> AgentToolRegistry {
+    let spec = AgentEffectSpec::non_idempotent();
+    AgentToolRegistry::new()
+        .register(tool_binding_for_spec("a", &spec))
+        .expect("a registers")
+        .register(tool_binding_for_spec("b", &spec))
+        .expect("b registers")
+        .register(tool_binding_for_spec("c", &spec).with_checkpoint_required())
+        .expect("c registers")
+}
+
+/// The approval world over the real dispatch pipeline, under `limit`. The
+/// model call has gone out and come back, and turn one's calls are
+/// committed: `c` waits behind its approval.
+async fn approval_world(limit: Option<u32>) -> AuthorityFixture {
+    let fx = AuthorityFixture::over(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, calling(&ABC))
+            .with_turn_for(2, proposing("resolved")),
+        approval_registry(),
+        None,
+    );
+    fx.fx
+        .instantiate_agent_with_envelope(fx.envelope.clone())
+        .await;
+    fx.fx
+        .create_task_with(task_definition().with_budgets(AgentBudgetCeilings {
+            max_concurrent_effects: limit,
+            ..AgentBudgetCeilings::unbounded()
+        }))
+        .await;
+    Box::pin(fx.one_pass()).await;
+    assert_eq!(fx.adapter.calls(), 1, "the model was asked once");
+    fx
+}
+
+/// Approves `c` through its gate, good for a short while from now, and
+/// returns when the approval runs out.
+async fn approve_c_briefly(fx: &AuthorityFixture) -> u64 {
+    let c = call_to(&fx.fx, "c").await;
+    let gate = gate_of(&loop_state(&fx.fx).await, &c, AgentCheckpointKind::Approval);
+    let expires_at = fx.fx.clock.load(Ordering::SeqCst) + 50;
+    let now = fx.fx.now();
+    let mut run = fx.fx.run();
+    run.recover(now).await.expect("the run recovers");
+    Box::pin(run.apply(
+        resolve(&gate, "approve-c", approval(expires_at)),
+        &fx.fx.router,
+        now,
+    ))
+    .await
+    .expect("the approval applies");
+    expires_at
+}
+
+/// An approval that runs out while its call waits for a slot is refused by
+/// the dispatcher once the call goes out, and that ends the run as it ends
+/// a run whose approval ran out before its call was sent. The gate is not
+/// opened again.
+///
+/// The limited run approves `c` while `a` holds the slot, and the clock
+/// passes the approval before `a` comes back. The control run has no limit:
+/// `c` is approved the same way and goes out at once, and the clock passes
+/// the approval before the dispatcher reaches it.
+#[tokio::test]
+async fn an_approval_that_runs_out_while_its_call_waits_ends_the_run_as_a_late_one_does() {
+    use AgentRunEffectStatus::{Pending, Ready};
+    let waited = Box::pin(approval_world(Some(1))).await;
+    assert_eq!(
+        statuses_of(&waited.fx, &ABC).await,
+        vec![Ready, Pending, Pending]
+    );
+    let expires_at = Box::pin(approve_c_briefly(&waited)).await;
+    let state = loop_state(&waited.fx).await;
+    let c = call_to(&waited.fx, "c").await;
+    assert!(state.grant_for(&c).is_some(), "c is approved");
+    assert_eq!(
+        statuses_of(&waited.fx, &ABC).await,
+        vec![Ready, Pending, Pending],
+        "c waits for the slot a holds"
+    );
+    assert_eq!(waited.tools.invocation_count("a"), 0, "a has not run yet");
+    waited.fx.clock.store(expires_at + 1_000, Ordering::SeqCst);
+    Box::pin(waited.pump()).await;
+
+    let late = Box::pin(approval_world(None)).await;
+    assert_eq!(
+        statuses_of(&late.fx, &ABC).await,
+        vec![Ready, Ready, Pending]
+    );
+    let expires_at = Box::pin(approve_c_briefly(&late)).await;
+    late.fx.clock.store(expires_at + 1_000, Ordering::SeqCst);
+    Box::pin(late.pump()).await;
+
+    let waited_end = waited.fx.run_snapshot().await.expect("the run exists");
+    let late_end = late.fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(waited_end.status, AgentRunStatus::Failed);
+    assert_eq!(late_end.status, AgentRunStatus::Failed);
+    assert_eq!(
+        waited_end.terminal_reason, late_end.terminal_reason,
+        "the run that waited ends as the late one does"
+    );
+    match &late_end.terminal_reason {
+        Some(AgentRunTerminalReason::EffectFailed {
+            effect_id, code, ..
+        }) => {
+            assert_eq!(effect_id, &c.effect_id, "c's refusal ended the run");
+            assert_eq!(code, "checkpoint-grant-expired");
+        }
+        other => panic!("the run ended on c's refusal, not {other:?}"),
+    }
+    for (fx, run) in [(&waited, "the run that waited"), (&late, "the late run")] {
+        let state = loop_state(&fx.fx).await;
+        assert!(
+            state
+                .open_checkpoints()
+                .iter()
+                .all(|checkpoint| !checkpoint.status.is_waiting()),
+            "{run}: no gate is open again: {:?}",
+            state.open_checkpoints()
+        );
+        assert_eq!(state.pending_checkpoint(), None, "{run}: nothing waits");
+        assert_eq!(fx.tools.invocation_count("c"), 0, "{run}: c never ran");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A call whose outcome is unknown
+// ---------------------------------------------------------------------------
+
+/// A call whose outcome is unknown gives its slot to the next call. Sent
+/// again after "never executed", it takes its old place in the order and
+/// waits for a slot like any other.
+#[tokio::test]
+async fn an_unknown_outcome_gives_its_slot_to_the_next_call() {
+    use AgentRunEffectStatus::{Indeterminate, Pending, Ready, Succeeded};
+    let fx = Box::pin(abc_world(policies(&ABC, None))).await;
+    let a = call_to(&fx, "a").await;
+
+    record(
+        &fx,
+        &a,
+        AgentRunEffectOutcome::indeterminate("connection-lost", "the worker died mid-invocation"),
+    )
+    .await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "after a's outcome was lost").await;
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Indeterminate, Ready, Pending],
+        "a gave its slot to b"
+    );
+
+    let park = gate_of(
+        &loop_state(&fx).await,
+        &a,
+        AgentCheckpointKind::IndeterminateEffectReconciliation,
+    );
+    apply(
+        &fx,
+        resolve(
+            &park,
+            "a-not-executed",
+            AgentCheckpointDecision::Reconciliation(
+                AgentReconciliationDecision::ConfirmedNotExecuted,
+            ),
+        ),
+    )
+    .await;
+    assert_within(&fx, 1, "after a was found never executed").await;
+    assert_ne!(
+        call_to(&fx, "a").await.generation,
+        a.generation,
+        "a is sent again under a new generation"
+    );
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Pending, Ready, Pending],
+        "a's new generation waits for the slot b holds"
+    );
+
+    answer(&fx, &call_to(&fx, "b").await).await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "after b's result").await;
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Ready, Succeeded, Pending],
+        "a went again in its old place, before c"
+    );
+
+    for tool in ["a", "c"] {
+        answer(&fx, &call_to(&fx, tool).await).await;
+        settle(&fx).await;
+        assert_within(&fx, 1, &format!("after {tool}'s result")).await;
+    }
+    assert_completes(&fx).await;
+}
+
+// ---------------------------------------------------------------------------
+// An end with calls waiting
+// ---------------------------------------------------------------------------
+
+/// The model's delegation of `skill`'s work, under `call_id`.
+fn delegate(call_id: &str, skill: &str) -> AgentToolCallRequest {
+    AgentToolCallRequest::new(
+        AgentToolCallId::new(call_id).expect("the call id is valid"),
+        delegation_tool_id(),
+        json!({ "skill": skill, "input": { "text": "hello" } }),
+    )
+    .expect("the tool call is bounded")
+}
+
+/// A goal world limited to one call at once, whose first turn calls `a`,
+/// then `b`, then `last`. Turn one's calls are committed: `a` is out, and
+/// the other two wait for a slot.
+async fn waiting_world(last: AgentToolCallRequest) -> Fixture {
+    let turn = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Two look-ups, and one more call.")
+        .with_tool_call(call("a"))
+        .with_tool_call(call("b"))
+        .with_tool_call(last);
+    let fx = Fixture::new(
+        scripted(vec![turn, proposing("resolved")])
+            .with_a2a_send_executor(SkillNamedExecutor::new()),
+    )
+    .with_delegation(delegation_config());
+    fx.instantiate_agent().await;
+    fx.apply_task_command(goal_task_creation_command(
+        limited(1),
+        goal_spec_draft(goal_spec_with_delegation(), true),
+    ))
+    .await
+    .expect("the goal task creates");
+    settle(&fx).await;
+    assert_within(&fx, 1, "with the model call out").await;
+    let model = the_one(&fx, AgentRunEffectKind::ModelCall, 1).await;
+    answer(&fx, &model).await;
+    settle(&fx).await;
+    assert_within(&fx, 1, "after the turn committed its calls").await;
+    fx
+}
+
+/// Turn one's call that is out, and the two that wait for a slot.
+async fn out_and_waiting(fx: &Fixture) -> (AgentRunEffect, Vec<AgentRunEffect>) {
+    let calls: Vec<AgentRunEffect> = loop_state(fx)
+        .await
+        .effects()
+        .iter()
+        .filter(|effect| effect.turn == 1 && effect.kind() != AgentRunEffectKind::ModelCall)
+        .cloned()
+        .collect();
+    assert_eq!(
+        calls.iter().map(|effect| effect.status).collect::<Vec<_>>(),
+        vec![
+            AgentRunEffectStatus::Ready,
+            AgentRunEffectStatus::Pending,
+            AgentRunEffectStatus::Pending
+        ],
+        "the first call is out, and the other two wait"
+    );
+    let mut calls = calls.into_iter();
+    let out = calls.next().expect("a call is out");
+    (out, calls.collect())
+}
+
+/// Asserts no call of `waiting` was sent: each is cancelled where it stood,
+/// never reached the sink, and a delegation's cell settled failed.
+async fn assert_never_sent(fx: &Fixture, waiting: &[AgentRunEffect], at: &str) {
+    let state = loop_state(fx).await;
+    for unsent in waiting {
+        let held = state
+            .effects()
+            .iter()
+            .find(|effect| effect.effect_id == unsent.effect_id)
+            .expect("the call is held");
+        assert_eq!(
+            held.status,
+            AgentRunEffectStatus::Cancelled,
+            "{at}: the waiting {} was cancelled",
+            held.kind()
+        );
+        assert!(
+            !sent(fx, unsent),
+            "{at}: the waiting {} never reached the sink",
+            held.kind()
+        );
+        if held.kind() == AgentRunEffectKind::A2aSendCall {
+            let cell = state
+                .delegations()
+                .values()
+                .find(|cell| cell.record.effect == held.effect_id)
+                .expect("the delegation's cell is held");
+            assert!(
+                matches!(cell.status, AgentDelegationStatus::Failed { .. }),
+                "{at}: the waiting delegation's cell settled failed: {:?}",
+                cell.status
+            );
+        }
+    }
+}
+
+/// The attempts the run holds reserved.
+async fn reserved(fx: &Fixture) -> u64 {
+    loop_state(fx).await.budget().reserved_attempts()
+}
+
+fn cancel() -> AgentRunEntityCommand {
+    AgentRunEntityCommand::Cancel {
+        operation_id: AgentOperationId::new(
+            AgentOperationKind::Cancellation,
+            [TENANT, AGENT, "cancel-1"],
+        )
+        .expect("the operation id derives"),
+        reason: "operator stopped the work".to_string(),
+    }
+}
+
+/// A cancel with calls waiting for a slot sends none of them. They are
+/// cancelled where they stand, and the attempts they reserved are released:
+/// only the call that is out keeps its own. A waiting delegation's cell
+/// settles failed, as any unsent one's does.
+#[tokio::test]
+async fn a_cancel_with_calls_waiting_sends_none_of_them() {
+    for last in [call("c"), delegate("delegate-1", SKILL)] {
+        let fx = Box::pin(waiting_world(last)).await;
+        let (out, waiting) = out_and_waiting(&fx).await;
+
+        apply(&fx, cancel()).await;
+
+        assert_eq!(
+            standing(&fx).await.0,
+            AgentRunStatus::Cancelling,
+            "the run waits for the call that is out"
+        );
+        assert_never_sent(&fx, &waiting, "after the cancel").await;
+        assert_eq!(
+            reserved(&fx).await,
+            u64::from(out.max_attempts),
+            "only the call that is out holds attempts"
+        );
+        assert_within(&fx, 1, "after the cancel").await;
+
+        answer(&fx, &out).await;
+        settle(&fx).await;
+
+        assert_eq!(standing(&fx).await.0, AgentRunStatus::Cancelled);
+        assert_never_sent(&fx, &waiting, "after the run ended").await;
+        assert_eq!(reserved(&fx).await, 0, "nothing holds attempts");
+    }
+}
+
+/// A call that fails and ends the run, with calls waiting for a slot, sends
+/// none of them, as a cancel does.
+#[tokio::test]
+async fn a_failed_call_with_calls_waiting_sends_none_of_them() {
+    for last in [call("c"), delegate("delegate-1", SKILL)] {
+        let fx = Box::pin(waiting_world(last)).await;
+        let (out, waiting) = out_and_waiting(&fx).await;
+
+        record(
+            &fx,
+            &out,
+            AgentRunEffectOutcome::failed("tool-unavailable", "the tool is down"),
+        )
+        .await;
+        settle(&fx).await;
+
+        assert_eq!(
+            standing(&fx).await,
+            (AgentRunStatus::Failed, Some("effect-failed".to_string())),
+            "the failed call ended the run"
+        );
+        assert_never_sent(&fx, &waiting, "after the run ended").await;
+        assert_eq!(reserved(&fx).await, 0, "nothing holds attempts");
+        assert_within(&fx, 1, "after the run ended").await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recovery
+// ---------------------------------------------------------------------------
+
+/// A crash in the send step that follows a stored result, before or after
+/// it makes the next call `Ready`: recovery sends each call once, and never
+/// more than the limit.
+///
+/// The result is the command's first write, and the send step's transition
+/// its second. Lost before that write, the next call is still `Pending`. Lost
+/// after it, the call is `Ready` and the sink has not seen it, and the next
+/// settle hands it over.
+#[tokio::test]
+async fn a_crash_between_a_result_and_the_next_send_sends_each_call_once() {
+    use AgentRunEffectStatus::{Pending, Ready, Succeeded};
+    for point in [CrashPoint::BeforeWrite, CrashPoint::AfterWrite] {
+        let fx = Box::pin(abc_world(AgentEffectPolicies::default())).await;
+        // Read now: once the turn is recorded, the run drops its settled
+        // calls.
+        let calls = vec![
+            call_to(&fx, "a").await,
+            call_to(&fx, "b").await,
+            call_to(&fx, "c").await,
+        ];
+        let a = calls[0].clone();
+        let outcome = fx.dispatcher.answer(&a).await;
+
+        fx.runs.crash_at(2, point);
+        let lost = apply_over(&fx, &fx.router, result_of(&a, outcome)).await;
+        fx.runs.assert_crash_fired(2, point);
+        fx.runs.survive();
+
+        assert!(
+            lost.is_err(),
+            "{point:?}: the owner was lost in the send step"
+        );
+        let b_stood = if point == CrashPoint::AfterWrite {
+            Ready
+        } else {
+            Pending
+        };
+        assert_eq!(
+            statuses_of(&fx, &ABC).await,
+            vec![Succeeded, b_stood, Pending],
+            "{point:?}: a's result is stored"
+        );
+        assert!(
+            !sent(&fx, &call_to(&fx, "b").await),
+            "{point:?}: b has not reached the sink"
+        );
+        assert_within(&fx, 1, &format!("{point:?}: after the crash")).await;
+
+        settle(&fx).await;
+        assert_within(&fx, 1, &format!("{point:?}: after recovery")).await;
+        assert_eq!(
+            statuses_of(&fx, &ABC).await,
+            vec![Succeeded, Ready, Pending],
+            "{point:?}: b is out"
+        );
+        assert!(
+            sent(&fx, &call_to(&fx, "b").await),
+            "{point:?}: b reached the sink"
+        );
+
+        for tool in ["b", "c"] {
+            answer(&fx, &call_to(&fx, tool).await).await;
+            settle(&fx).await;
+            assert_within(&fx, 1, &format!("{point:?}: after {tool}'s result")).await;
+        }
+        assert_each_sent_once(&fx, &calls, &format!("{point:?}: once the turn is over"));
+        assert_completes(&fx).await;
+        assert_each_sent_once(&fx, &calls, &format!("{point:?}: once the run is over"));
+    }
+}
+
+/// Records `a`'s result through a facade lost as soon as the result's write
+/// commits, before its own send step. The record then holds the result, the
+/// slot is free, `b` and `c` wait, and no facade has the record cached.
+async fn store_a_result_alone(fx: &Fixture) {
+    use AgentRunEffectStatus::{Pending, Succeeded};
+    let a = call_to(fx, "a").await;
+    let outcome = fx.dispatcher.answer(&a).await;
+
+    fx.runs.crash_at(1, CrashPoint::AfterWrite);
+    let lost = apply_over(fx, &fx.router, result_of(&a, outcome)).await;
+    fx.runs.assert_crash_fired(1, CrashPoint::AfterWrite);
+    fx.runs.survive();
+
+    assert!(lost.is_err(), "the facade was lost after its write");
+    assert_eq!(
+        statuses_of(fx, &ABC).await,
+        vec![Succeeded, Pending, Pending],
+        "a's result is stored, and nothing more was sent"
+    );
+    assert!(!sent(fx, &call_to(fx, "b").await));
+    assert_within(fx, 1, "with a's result stored alone").await;
+}
+
+/// A run left with a free slot and calls waiting, by a facade that stopped
+/// before its send step, sends the next call when a fresh facade settles it
+/// with no command, as a passivated run is settled when it is next
+/// activated.
+///
+/// A facade that records a result runs the send step in the same call, so
+/// the result is recorded through one lost as soon as its write commits.
+#[tokio::test]
+async fn a_passivated_run_sends_its_next_waiting_call_on_a_bare_settle() {
+    use AgentRunEffectStatus::{Pending, Ready, Succeeded};
+    let fx = Box::pin(abc_world(AgentEffectPolicies::default())).await;
+    Box::pin(store_a_result_alone(&fx)).await;
+
+    let now = fx.now();
+    let mut fresh = fx.run();
+    fresh.recover(now).await.expect("the run recovers");
+    Box::pin(fresh.settle_side_effects(&fx.router, now))
+        .await
+        .expect("the run settles");
+
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Succeeded, Ready, Pending],
+        "the bare settle sent b"
+    );
+    assert!(sent(&fx, &call_to(&fx, "b").await), "b reached the sink");
+    assert_within(&fx, 1, "after the bare settle").await;
+    assert_completes(&fx).await;
+}
+
+/// The run's stored record: its revision, and its state as JSON.
+async fn stored(fx: &Fixture) -> (rakka_persistence::Revision, serde_json::Value) {
+    let record = fx
+        .runs
+        .load(&run_scope().persistence_id())
+        .await
+        .expect("the run record loads")
+        .expect("the run record exists");
+    (
+        record.revision,
+        serde_json::to_value(&record.state).expect("the run state serializes"),
+    )
+}
+
+/// Two facades run the send step on one record, and the one holding the
+/// older record never sends past the limit.
+///
+/// Three facades recover the record left with `a`'s result stored and `b`
+/// and `c` waiting. The first settles and sends `b`. A facade's own settle
+/// reads the record again before it decides, so the others hold the older
+/// record into their send step the way a replayed result does: the replay
+/// is answered from the cached record, and re-drives the settle it owes
+/// there. The second does this once `b` is out, and the third once `b` has
+/// come back and `c` is out. Each one's write conflicts and changes nothing.
+#[tokio::test]
+async fn two_facades_never_send_past_the_limit() {
+    use AgentRunEffectStatus::{Pending, Ready, Succeeded};
+    let fx = Box::pin(abc_world(AgentEffectPolicies::default())).await;
+    Box::pin(store_a_result_alone(&fx)).await;
+    let a = call_to(&fx, "a").await;
+    let replay = result_of(&a, fx.dispatcher.answer(&a).await);
+
+    let now = fx.now();
+    let mut first = fx.run();
+    first.recover(now).await.expect("the run recovers");
+    let mut second = fx.run();
+    second.recover(now).await.expect("the run recovers");
+    let mut third = fx.run();
+    third.recover(now).await.expect("the run recovers");
+
+    Box::pin(first.settle_side_effects(&fx.router, fx.now()))
+        .await
+        .expect("the first facade settles");
+    assert_eq!(
+        statuses_of(&fx, &ABC).await,
+        vec![Succeeded, Ready, Pending],
+        "the first facade sent b"
+    );
+    assert_within(&fx, 1, "after the first facade sent b").await;
+
+    for (stale, at) in [(&mut second, "with b out"), (&mut third, "with c out")] {
+        if at == "with c out" {
+            let b = call_to(&fx, "b").await;
+            let outcome = fx.dispatcher.answer(&b).await;
+            Box::pin(first.apply(result_of(&b, outcome), &fx.router, fx.now()))
+                .await
+                .expect("b's result applies");
+            assert_eq!(
+                statuses_of(&fx, &ABC).await,
+                vec![Succeeded, Succeeded, Ready],
+                "the first facade sent c"
+            );
+            assert_within(&fx, 1, "after the first facade sent c").await;
+        }
+        let before = stored(&fx).await;
+        let error = Box::pin(stale.apply(replay.clone(), &fx.router, fx.now()))
+            .await
+            .expect_err("the stale facade's write conflicts");
+        assert_eq!(error.code(), "revision-conflict", "{at}: {error:?}");
+        assert_within(&fx, 1, &format!("{at}: after the stale send step")).await;
+        assert_eq!(
+            stored(&fx).await,
+            before,
+            "{at}: the stale send step changed nothing"
+        );
+    }
+
+    assert_completes(&fx).await;
 }

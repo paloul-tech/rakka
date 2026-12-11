@@ -924,7 +924,7 @@ impl AgentLoopState {
             .iter()
             .filter(|effect| {
                 effect.status == crate::effect::AgentRunEffectStatus::Ready
-                    && !effect.kind().outside_the_turn()
+                    && effect.kind().holds_a_slot()
             })
             .count()
     }
@@ -943,12 +943,19 @@ impl AgentLoopState {
     ///    ([`Self::calls_at_once`]), less the effects step 1 takes that will
     ///    hold one. With no limit, every slot is free.
     /// 3. The dispatchable `Pending` effects a turn commits — model calls,
-    ///    tool calls, A2A sends and workflow starts — in the order the run
-    ///    recorded them, up to the free slots.
+    ///    tool calls, A2A sends and workflow starts — up to the free slots:
+    ///    those that hold a grant first, then the rest, each in the order the
+    ///    run recorded them.
     ///
     /// The effects of step 1 can take the level past the limit. The turn's
     /// calls then wait until it is below the limit again. A call behind its
     /// gate is not dispatchable, so it is skipped and holds nobody up.
+    ///
+    /// Approved calls go first because an approval can run out. Going first
+    /// shortens the wait, and cannot rule the case out: an approval that runs
+    /// out while its call waits behind a longer one is refused by the
+    /// dispatcher once the call goes out, and that ends the run as a late
+    /// approval does. The gate is not opened again.
     pub(crate) fn send_plan(&self, winding_down: bool) -> AgentSendPlan {
         let unsent = || {
             self.effects
@@ -961,7 +968,7 @@ impl AgentLoopState {
             if winding_down && !effect.kind().exempt_from_wind_down_fence() {
                 continue;
             }
-            if !effect.kind().outside_the_turn() {
+            if effect.kind().holds_a_slot() {
                 taking += 1;
             }
             ready.push(effect.effect_id.clone());
@@ -979,9 +986,14 @@ impl AgentLoopState {
                     .saturating_sub(self.calls_at_once())
                     .saturating_sub(taking)
             });
+        let mut waiting: Vec<&AgentRunEffect> = unsent()
+            .filter(|effect| effect.kind().committed_by_a_turn())
+            .collect();
+        // Stable, so each group keeps the order the run recorded it in.
+        waiting.sort_by_key(|effect| self.grant_for(effect).is_none());
         ready.extend(
-            unsent()
-                .filter(|effect| effect.kind().committed_by_a_turn())
+            waiting
+                .into_iter()
                 .take(free)
                 .map(|effect| effect.effect_id.clone()),
         );

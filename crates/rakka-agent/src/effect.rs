@@ -1172,6 +1172,21 @@ impl AgentRunEffectKind {
         matches!(self, Self::MemoryPromotionCall | Self::ClaimAppendCall)
     }
 
+    /// Whether an effect of this kind holds a slot under the run's limit on
+    /// calls at once while it is `Ready`.
+    ///
+    /// Every kind does but the two [outside the turn](Self::outside_the_turn):
+    /// a memory promotion and a claim append copy work the run already
+    /// recorded, and the run never waits for one. This is the one statement
+    /// of the rule. The count of slots taken,
+    /// [`crate::AgentLoopState::calls_at_once`], reads it, and so does the
+    /// send step when it counts the slots the effects it sends at once will
+    /// take.
+    #[must_use]
+    pub(crate) const fn holds_a_slot(self) -> bool {
+        !self.outside_the_turn()
+    }
+
     /// Whether a live run's status may be read from an effect of this kind:
     /// whether its success moves the run's phase or status.
     ///
