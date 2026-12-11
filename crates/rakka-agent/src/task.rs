@@ -153,7 +153,7 @@ use crate::observability::{
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_TASK_DEFINITION_SCHEMA_VERSION, CURRENT_AGENT_TASK_HISTORY_SCHEMA_VERSION,
-    CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION,
+    CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION, INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION,
 };
 use crate::wake::{
     epoch_admission_operation_id, epoch_result_operation_id, epoch_task_id_for_wake,
@@ -1361,6 +1361,13 @@ pub struct AgentTaskLimits {
     /// field load with the default horizon.
     #[serde(default = "default_max_unclaimed_millis")]
     pub max_unclaimed_millis: Option<u64>,
+    /// How many times the task may start another run after one fails (issue
+    /// #254). Zero, the default, ends the task when its run fails. It is
+    /// both the opt-in and the limit, and it is written only when it is not
+    /// zero, so a definition that does not opt in keeps the bytes it had.
+    /// Definitions persisted before this field load with zero.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_run_retries: u32,
 }
 
 /// The default handoff bound of [`AgentTaskLimits`].
@@ -1390,6 +1397,7 @@ impl AgentTaskLimits {
             max_handoffs: default_max_handoffs(),
             max_team_claims: default_max_team_claims(),
             max_unclaimed_millis: default_max_unclaimed_millis(),
+            max_run_retries: 0,
         }
     }
 
@@ -1429,6 +1437,13 @@ impl AgentTaskLimits {
         self
     }
 
+    /// Sets how many times the task may start another run after one fails.
+    #[must_use]
+    pub const fn with_max_run_retries(mut self, maximum: u32) -> Self {
+        self.max_run_retries = maximum;
+        self
+    }
+
     fn validate(&self) -> AgentTaskResult<()> {
         if self.max_result_rejections == 0 {
             return Err(AgentTaskError::InvalidDefinition {
@@ -1453,6 +1468,13 @@ impl AgentTaskLimits {
         if self.max_assignments == 0 {
             return Err(AgentTaskError::InvalidDefinition {
                 detail: "a task must permit at least one assignment".to_string(),
+            });
+        }
+        if self.max_run_retries >= self.max_assignments {
+            // A retry is another assignment, and the first assignment is not
+            // a retry, so the last retries could never be used (issue #254).
+            return Err(AgentTaskError::InvalidDefinition {
+                detail: "a task's run retries must be fewer than its assignments".to_string(),
             });
         }
         if self.max_dependencies > AGENT_TASK_MAX_DEPENDENCIES {
@@ -2047,6 +2069,24 @@ pub enum AgentTaskTerminalReason {
         /// The streak length at the trip.
         epochs: u32,
     },
+    /// The task's run failed and the task did not start another (issue #254).
+    ///
+    /// Written only by a build that holds the retry fields, which is why a
+    /// task holding it is stored at schema version 2.
+    RunFailed {
+        /// The agent whose run failed.
+        agent: AgentId,
+        /// The run that failed last.
+        run: AgentRunId,
+        /// Bounded, stable code of how the run ended.
+        code: String,
+        /// The bounded cause the run recorded, when it recorded one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
+        /// Which decision failed the run, when the run kept one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::failure::AgentFailureReason>,
+    },
 }
 
 impl AgentTaskTerminalReason {
@@ -2061,6 +2101,7 @@ impl AgentTaskTerminalReason {
             Self::CancellationRequested { .. } => "cancellation-requested",
             Self::GoalBudgetExhausted { .. } => "goal-budget-exhausted",
             Self::GoalStagnant { .. } => "goal-stagnant",
+            Self::RunFailed { .. } => "run-failed",
         }
     }
 
@@ -2076,7 +2117,8 @@ impl AgentTaskTerminalReason {
             Self::ResultRejectionsExhausted { .. }
             | Self::AssignmentsExhausted { .. }
             | Self::GoalBudgetExhausted { .. }
-            | Self::GoalStagnant { .. } => AgentTaskStatus::Failed,
+            | Self::GoalStagnant { .. }
+            | Self::RunFailed { .. } => AgentTaskStatus::Failed,
             Self::DependencyNotSatisfied { .. } | Self::CancellationRequested { .. } => {
                 AgentTaskStatus::Cancelled
             }
@@ -4191,6 +4233,10 @@ pub struct AgentTask {
     pub assignment_generation: AgentAssignmentGeneration,
     /// How many assignment generations the task has consumed.
     pub assignments: u32,
+    /// How many times the task has started another run after one failed
+    /// (issue #254). Records persisted before this field load with zero.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub run_retries: u32,
     /// The latest handoff, when one was recorded
     /// ([specification 8.9](../../../docs/plans/rakka-agent/spec.md)); the
     /// chain is history. Records persisted before this field load without
@@ -4563,7 +4609,7 @@ impl AgentTaskState {
     #[must_use]
     pub fn uncreated(scope: AgentTaskScope, now: AgentTimestampMillis) -> Self {
         Self {
-            schema_version: CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION,
+            schema_version: INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION,
             scope,
             task: None,
             applied_operations: AgentTaskOperationLog::default(),
@@ -5549,6 +5595,7 @@ fn create_task(
         assignment: None,
         assignment_generation: AgentAssignmentGeneration::UNASSIGNED,
         assignments: 0,
+        run_retries: 0,
         handoff: None,
         handoffs: 0,
         team: creation.team,
@@ -12660,6 +12707,35 @@ impl AgentExchangeParticipant for AgentTaskParticipant {
         }
         owed
     }
+
+    /// Stamps the record with the schema version its content needs (issue
+    /// #254): version 2 once it holds a [`AgentTaskTerminalReason::RunFailed`],
+    /// a retry count, or a definition that opts in to retries, its own or its
+    /// continuous goal's epoch definition. It never lowers a version.
+    fn seal(&self, _before: &Self::State, after: &mut Self::State, _now: AgentTimestampMillis) {
+        if after.schema_version < CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION
+            && after.task.as_ref().is_some_and(holds_version_2_content)
+        {
+            after.schema_version = CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION;
+        }
+    }
+}
+
+/// Whether `task` holds anything an earlier build would drop or fail to read:
+/// the run-failed terminal reason, a retry count, or a retry limit in its own
+/// definition or in the epoch definition of its continuous goal (issue #254).
+fn holds_version_2_content(task: &AgentTask) -> bool {
+    let epoch_opts_in = task
+        .goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+        .is_some_and(|epoch| epoch.definition.limits.max_run_retries > 0);
+    matches!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::RunFailed { .. })
+    ) || task.run_retries > 0
+        || task.definition.limits.max_run_retries > 0
+        || epoch_opts_in
 }
 
 fn unroutable_task_id() -> AgentTaskId {
