@@ -14,10 +14,10 @@
 //! - **A code, never text.** The value is whatever the deciding party
 //!   already answers under its own stable-code contract. No message, no
 //!   detail, no evidence reference.
-//! - **Observability, with two guarded exceptions.** Nothing reads a stored
+//! - **Observability, with three guarded exceptions.** Nothing reads a stored
 //!   reason to decide anything, which is why the records that gain one keep
 //!   their schema versions: a record written before the field decodes with
-//!   none, and a record without one serializes exactly as before. Two
+//!   none, and a record without one serializes exactly as before. Three
 //!   decisions read the reason of a *live* outcome, the one being applied,
 //!   never a stored record:
 //!   - a handoff send whose budget a definitive refusal spends on the
@@ -29,7 +29,10 @@
 //!     ([`crate::tools::AGENT_LIFECYCLE_REFUSAL_REASON`]) winds the run down
 //!     as a cancel instead of failing it (issue #231). A missing marker falls
 //!     to the failure handling, which an older build's refusal and a
-//!     delegation whose child was refused under the same code both get.
+//!     delegation whose child was refused under the same code both get;
+//!   - a run whose effect failed definitively is no longer repeatable (issue
+//!     #254). A missing marker reads as retryable, which costs at most a
+//!     wasted run of model calls and reads.
 //! - **Never a metric label.** A deployment's own codes are length-bounded,
 //!   not value-bounded.
 //!

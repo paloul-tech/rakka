@@ -10,44 +10,19 @@
 
 mod common;
 
-use common::{task_scope, tenant, Fixture, TENANT};
-use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
-use rakka_agent::{
-    AgentGoalId, AgentId, AgentOperationId, AgentOperationKind, AgentRevisionNumber, AgentScope,
-    AgentTaskContent, AgentTaskCreation, AgentTaskEntityCommand, AgentTaskStatus,
-    AgentTeamBoardEntryStatus, AgentTeamCreation, AgentTeamEntityCommand, AgentTeamHistoryKind,
-    AgentTeamId, AgentTeamPolicy, AgentTeamScope,
+use common::team_board::{
+    activate_claim, claim_command, drive, entry, member, op, team_scope, world_over,
 };
-use std::collections::{BTreeMap, BTreeSet};
-
-const TEAM: &str = "support-team";
-const MEMBER: &str = "worker-a";
-
-fn team_scope() -> AgentTeamScope {
-    AgentTeamScope::new(
-        tenant(),
-        AgentTeamId::new(TEAM).expect("the team id is valid"),
-    )
-    .expect("the team scope is valid")
-}
-
-fn member() -> AgentId {
-    AgentId::new(MEMBER).expect("the member id is valid")
-}
-
-fn op(discriminator: &str) -> AgentOperationId {
-    AgentOperationId::new(AgentOperationKind::TeamClaim, [TENANT, TEAM, discriminator])
-        .expect("the operation id derives")
-}
-
-fn claim_command() -> AgentTeamEntityCommand {
-    AgentTeamEntityCommand::Claim {
-        operation_id: op("claim"),
-        task: task_scope().task().clone(),
-        member: member(),
-        expected_epoch: 0,
-    }
-}
+use common::{task_scope, tenant, Fixture, TENANT};
+use rakka_agent::testkit::{CrashPoint, ScriptedDispatcher};
+use rakka_agent::{
+    AgentEffectPolicies, AgentEffectSpec, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentTaskEntityCommand, AgentTaskStatus, AgentTeamBoardEntryStatus, AgentTeamEntityCommand,
+    AgentTeamHistoryKind, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    InMemoryAgentRunEffectSink, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 fn cancel_command() -> AgentTaskEntityCommand {
     AgentTaskEntityCommand::Cancel {
@@ -60,116 +35,33 @@ fn cancel_command() -> AgentTaskEntityCommand {
     }
 }
 
-/// Builds the world: an instantiated member, a created team, and a created
-/// board task — posted onto the board unless the test wants it unposted.
-async fn world(post: bool) -> Fixture {
-    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
-        DeterministicModelAdapter::new(),
-    ));
-    fx.instantiate_team_member_at(
-        AgentScope::new(tenant(), member()).expect("the member scope is valid"),
+/// A fixture whose member, once it owns the task, calls one tool and waits for
+/// a person to approve the call. Its run stays live until something outside
+/// ends it: a run that ended on its own would end its task too (issue #254),
+/// and these flows need the task's end to be the cancel they send.
+fn waiting_member_fixture() -> Fixture {
+    let tool = AgentToolId::new("charge-card").expect("the tool id is valid");
+    let call = AgentToolCallRequest::new(
+        AgentToolCallId::new("call-1").expect("the call id is valid"),
+        tool.clone(),
+        serde_json::json!({ "amount": 42 }),
     )
-    .await;
-    let mut members: BTreeMap<AgentId, BTreeSet<rakka_agent::AgentCapabilityId>> = BTreeMap::new();
-    members.insert(member(), BTreeSet::new());
-    fx.apply_team_command_at(
-        &team_scope(),
-        AgentTeamEntityCommand::Create {
-            operation_id: op("create"),
-            creation: Box::new(AgentTeamCreation {
-                leader: member(),
-                root_goal: AgentGoalId::new("quarterly-support").expect("the goal id is valid"),
-                policy: AgentTeamPolicy::new(AgentRevisionNumber::INITIAL),
-                members,
-            }),
-        },
-    )
-    .await
-    .expect("the team creates");
-    fx.apply_task_command_at(
-        &task_scope(),
-        AgentTaskEntityCommand::Create {
-            operation_id: AgentOperationId::new(
-                AgentOperationKind::TaskCreation,
-                [TENANT, task_scope().task().as_str(), "1"],
+    .expect("the tool call is bounded");
+    Fixture::with_sink(
+        ScriptedDispatcher::new().with_turn(
+            AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+                .with_text("This needs approval.")
+                .with_tool_call(call),
+        ),
+        InMemoryAgentRunEffectSink::new(),
+        AgentEffectPolicies::new()
+            .with_tool_spec(
+                tool,
+                AgentEffectSpec::read_only().with_checkpoint_required(),
             )
-            .expect("the operation id derives"),
-            creation: Box::new(AgentTaskCreation {
-                definition: common::task_definition(),
-                input: AgentTaskContent::inline(serde_json::json!({ "ticket": 1 }))
-                    .expect("the input is inline-bounded"),
-                assignee: None,
-                team: Some(AgentTeamId::new(TEAM).expect("the team id is valid")),
-                goal: None,
-                goal_mode: Default::default(),
-                goal_spec: None,
-                parent: None,
-                dependencies: Vec::new(),
-                escrow: None,
-                wake: None,
-                delegation: None,
-                telemetry: Default::default(),
-            }),
-        },
+            .expect("the tool spec is valid"),
+        Arc::new(AtomicU64::new(1)),
     )
-    .await
-    .expect("the board task creates");
-    if post {
-        fx.apply_team_command_at(
-            &team_scope(),
-            AgentTeamEntityCommand::PostTask {
-                operation_id: op("post"),
-                task: task_scope().task().clone(),
-                posted_by: member(),
-            },
-        )
-        .await
-        .expect("the post applies");
-    }
-    fx
-}
-
-/// Drives both entities and the claimant's run until the flow at hand
-/// rests, tolerating injected crashes: a crashed pass is exactly an owner
-/// death mid-flow.
-async fn drive(fx: &Fixture) {
-    for _round in 0..6 {
-        let _ = fx.settle_task_at(&task_scope()).await;
-        let run_id = rakka_agent::run_id_for_assignment(
-            task_scope().task(),
-            rakka_agent::AgentAssignmentGeneration::new(1),
-        )
-        .expect("the run id derives");
-        if let Ok(scope) = rakka_agent::AgentRunScope::new(tenant(), member(), run_id) {
-            let mut run = fx.run_at(&scope);
-            if run.recover(fx.now()).await.is_ok() {
-                let _ = run.settle_side_effects(&fx.router, fx.now()).await;
-                let _ = fx.dispatcher.drive(&mut run, &fx.router, fx.now()).await;
-                let _ = run.settle_side_effects(&fx.router, fx.now()).await;
-            }
-        }
-        let _ = fx.settle_team_at(&team_scope()).await;
-    }
-}
-
-/// Drives the claim round trip to its activated rest state.
-async fn activate_claim(fx: &Fixture) {
-    let _ = fx
-        .apply_team_command_at(&team_scope(), claim_command())
-        .await;
-    drive(fx).await;
-}
-
-/// The board entry for the world's one task.
-async fn entry(fx: &Fixture) -> Option<rakka_agent::AgentTeamBoardEntry> {
-    let team = fx
-        .team_snapshot_at(&team_scope())
-        .await
-        .expect("the team snapshots");
-    team.board
-        .iter()
-        .find(|entry| &entry.task == task_scope().task())
-        .cloned()
 }
 
 /// How many team-history rows of one kind the sink holds.
@@ -189,6 +81,12 @@ async fn team_history_count(fx: &Fixture, kind: AgentTeamHistoryKind) -> usize {
         cursor = page.next;
     }
     count
+}
+
+/// The world over a member whose run waits: the flows here end the task
+/// themselves.
+async fn world(post: bool) -> Fixture {
+    world_over(waiting_member_fixture(), post).await
 }
 
 /// Re-drives after survival until quiescent, then asserts the converged

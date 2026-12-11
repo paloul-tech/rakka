@@ -170,7 +170,7 @@ One row per record kind the agent domain persists, keyed by the record's stable 
 | `agent-definition-revision` | `rakka-agent` | 1 |
 | `agent-settings-revision` | `rakka-agent` | 1 |
 | `agent-setup-revision` | `rakka-agent` | 1 |
-| `agent-task-state` | `rakka-agent` | 1 |
+| `agent-task-state` | `rakka-agent` | 2 |
 | `agent-task-definition` | `rakka-agent` | 1 |
 | `agent-task-history-entry` | `rakka-agent` | 1 |
 | `agent-run-state` | `rakka-agent` | 2 |
@@ -204,6 +204,7 @@ One row per record kind the agent domain persists, keyed by the record's stable 
 
 The records above version 1, and what each bump requires of a rollout:
 
+- The durable task state (`AgentRecordKind::TaskState`) is at schema version **2** (issue #254). Version 2 carries the `run-failed` terminal reason, the count of run retries the task has used (`run_retries`), and the retry limit a definition sets (`max_run_retries`, in the task's own definition or in its continuous goal's epoch definition). The stamp is by content: the participant raises a record to version 2 in the write that first gives it any of that, and never lowers it, so a task that holds none of it stays at version 1 with the bytes it had before. A version-1 binary fails closed on a version-2 task, because it cannot decode the new reason and would drop the two numbers when it re-persisted the record; a version-1 task keeps loading in both generations. **Set `max_run_retries` only once every replica runs this build:** an older one cannot load a task that carries it, and drops it from a task it creates.
 - The durable agent run state (`AgentRecordKind::RunState`) is at schema version **2**. Version 2 carries `AgentRun::terminal_at`, the clock short-term memory retention is measured from. Under the N/N+1 policy a version-1 binary fails closed on a version-2 record rather than loading it — which is the point: serde drops a field it does not know, a terminal run keeps accepting settlement and return commands, and the stamp is written exactly once under an already-terminal guard, so an older peer that loaded such a record would erase the stamp with no way to restore it and the run's session rows and snapshots would never be purged. A record created before the bump keeps saying version 1 and both generations round-trip it losslessly, so no live run is stalled by the bump; it upgrades its own stamp at the terminal transition, which is what gives it the version-2 field. Deploy the version-2 binaries before relying on retention discharge.
 - **Runs that were already terminal when version 2 shipped need a one-time repair.** The stamp is written under the already-terminal guard that makes it once-only, so a run that had already reached a terminal status never re-enters the transition that would give it one: its retention is refused (`terminal-time-unknown`) permanently, and its session rows and context snapshots are never purged. `AgentRunTerminalStampBackfill` (`rakka-agent`) stamps those records from their own `updated_at`, which for a terminal run is never earlier than the true terminal time, so a repaired deadline falls at or after the real one — retained longer than required, never purged early. It is opt-in, idempotent, and compare-and-set against the revision it read, so a raced record reports `conflicted` instead of being clobbered. **Run it once the fleet is fully on version-2 binaries, not during the rolling update:** a repaired record carries version 2, which a version-1 peer fails closed on. A migration is complete when a pass over the same scopes reports `conflicted: 0` and `stamped: 0`.
 - The stored MCP descriptor set (`McpDescriptorSet`) is at schema version **2** (issue #85 ask 3). A build before version 2 refuses a version-2 set, so a deployment upgrades every reader of its stored sets before it publishes from a build that writes version 2; a version-1 set keeps decoding. A set a deployment assembles in code from stored descriptors carries the lowest schema version among its sources: stamped version 2 while it holds a version-1 descriptor, it fails the output-schema check at executor construction.
@@ -1309,7 +1310,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 - Issue #231 ("a terminated agent's runs and tasks have nothing that ends them", the rakka.host terminate brief, with Studio's answers on it): **terminating an agent ends its work.** This is behaviour-breaking for a terminated agent's tasks, runs, wind-down sends, `Create` and continuous goals. It changes one thing for a suspended agent: its workflow cancel is sent. It adds two public constants, one constructor and one `AgentTaskError` variant. **No durable field, status, schema version, terminal-reason variant or decision kind is added, and no record changes shape.**
 
   **Why.** Terminate moved the agent's status and lifecycle revision and nothing else, and no run or task transition read the status.
-  - A run that dispatched was refused `agent-terminated`, and for most kinds failed `effect-failed`. Its task stayed `InProgress`: a failed run owes its task only the ledger exchanges, and a task with no cancellation marker does not end on them.
+  - A run that dispatched was refused `agent-terminated`, and for most kinds failed `effect-failed`. Its task stayed `InProgress`: a failed run owes its task only the ledger exchanges, and a task with no cancellation marker did not end on them. (Since issue #254, which has its own entry below, a task ends when its run does.)
   - A run that dispatched nothing waited for good: one on an approval, an authorization, a reconciliation, a child or a timer.
   - An unassigned task was refused `agent-not-active` on every settle and stayed assignable.
   - The wind-down could not send its workflow cancel or its compensation, which the same lifecycle check refused.
@@ -1713,6 +1714,42 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   A role that does not own the tables can now run a migration that finds nothing to create. It used to be refused `must be owner of table`, and still is when something is missing.
 
   **Mixed builds and rollback.** The schema is the same, so builds mix freely. An older node still takes the locks each time it starts.
+
+- Issue #254 ("A failed run never ends its task, so a goal or parent waiting on it waits too"): **a run that ends without a result ends its task.** This is behaviour-breaking for a task whose run failed or was cancelled, and for an open root whose goal is decided and that has no run. It is source-breaking for three public structs. The stored task moves to schema version 2, only where it holds something new.
+
+  **What was wrong.** An ended run told its task only that its budget was back. The task stayed `InProgress`, and whatever waited on it waited too: a continuous goal's wake slot, a delegating run until its deadline, dependent tasks, a person.
+
+  **What changes** (`rakka-agent`). The task asks its ended run how it ended, and ends for that reason. `docs/rakka-agents.md` says when, and which tasks start another run instead. A creation is also refused `invalid-task-definition` when a continuous root's epoch definition is invalid. Such a root used to be stored in a form nothing could read back.
+
+  **What an upgrade does.** Nothing has to be migrated. Each stuck task is repaired when it is next settled. A host's sweep settles it, and so does any command the task applies. Rakka sweeps no tasks itself, so a host without a sweep has to settle the stuck ones. For a goal stuck behind an epoch, that is the epoch's own task, not the goal's root.
+
+  A task whose run ended needs the run's answer first. If the run cannot be reached on the first pass, its row below happens on a later one.
+
+  | The open task | After its first settle pass |
+  |---|---|
+  | Its run failed | `Failed`, `run-failed`, with the reason its run recorded. Whatever waits on it hears on its next pass, and dependents are cancelled where their policy says so, which is the default. |
+  | Its run was cancelled and the task was not | `Cancelled`, `run-cancelled`. |
+  | An epoch whose run failed | `Failed`. Its next pass frees the goal's slot. The goal can wake again after its failure backoff, or is suspended if this failure reaches its `escalate_after_failures`. |
+  | The root of a goal parked for budget, whose run ended on that budget | With an assignment left: open and waiting, with the spent run let go. A top-up now starts a new run. With none left: `Failed`, as described below. |
+  | The same, but the goal was topped up after its run stopped | With an assignment left: the spent run is let go, and the pass after that starts a new one. Until now the top-up did nothing. With none left: `Failed`, as described below. |
+  | An agent-owned finite root with no run, whose goal is decided | `Cancelled`, `goal-<code>`, and then its dependents where their policy says so. If its run is still handing it to another agent, that run winds down first. |
+  | A continuous goal's root whose own run failed | Unchanged. It goes on admitting epochs. |
+
+  **Before upgrading, look for goals parked for budget, topped up since or not, whose root has no assignment left:** its record's `assignments` has reached its definition's `max_assignments`. Such a root ends `run-failed` on its first settle pass, because a top-up could start nothing, and its goal is decided `failed` for good. No command raises a task's limit, so the work needs a new root with a higher one. To give the goal another outcome than `failed`, decide it before the upgrade: a goal keeps the decision it has.
+
+  **What a host meets.**
+  - **Settle an open task until it has ended.** The pass that lets a run go for a retry, or for a goal that is already active again, can report `outstanding: 0` and `assigned: false`. The next pass assigns the new run.
+  - **A host that cancels such tasks itself can stop.** If both act, the first to commit decides the reason.
+  - **A task that let its run go reads `SUBMITTED` over A2A** until a new run accepts it. A task stuck on a dead run read `WORKING`.
+  - **Compile.** `AgentTaskLimits` gains `max_run_retries`, `AgentTask` gains `run_retries` and `AgentRunCancelReceipt` gains `end`. None of the three is `#[non_exhaustive]`, so a struct literal, or a pattern that names every field, needs the new one. `AgentTaskTerminalReason` is, so `RunFailed` is additive. A new task is stamped version 1 (`INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION`), or 2 if its definition or epoch definition allows retries. So code that expects `CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION`, now 2, on every new task needs a look.
+
+  **Mixed builds.**
+  - **Turn retries on only after the rollout is finished.** An older replica cannot load a task whose definition, or whose epoch definition, sets `max_run_retries`, and it drops the limit from a task it creates.
+  - **A task that ended `run-failed` cannot be loaded by an older replica,** which writes nothing. Its reports wait until a replica of this build settles it.
+  - **A failed run still owned by an older replica answers without saying why.** Its task then ends `run-failed` with the code `unreported`, and is not retried. The run's own record still has the real reason. A goal that waits for budget goes on waiting, if its root has an assignment left; one that was already topped up ends with its task. A cancelled run still cancels its task.
+  - **A run whose record an older replica made or rewrote is never retried.** That replica drops the mark that says the run's work can be repeated.
+
+  **Rollback.** An older build cannot load the tasks this build ended `run-failed`, or any whose definition or epoch definition sets `max_run_retries`, until it is rolled forward again. It leaves the stuck tasks this build had not reached stuck, as before.
 
 Run the default compatibility matrix:
 

@@ -734,6 +734,20 @@ pub fn unbounded_task_definition() -> AgentTaskDefinition {
     task_definition().with_budgets(AgentBudgetCeilings::unbounded())
 }
 
+/// A model turn that makes one tool call, `call-1`, with `arguments`.
+pub fn calling(tool: &str, arguments: serde_json::Value) -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Calling a tool.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-1").expect("the call id is valid"),
+                rakka_agent::AgentToolId::new(tool).expect("the tool id is valid"),
+                arguments,
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
 /// A bounded model-visible descriptor for one test tool.
 pub fn tool_descriptor(tool: &str) -> AgentToolDescriptor {
     tool_descriptor_of_kind(tool, AgentToolKind::Function)
@@ -1405,6 +1419,40 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
     /// Terminates the fixture agent through its lifecycle protocol.
     pub async fn terminate_agent(&self) {
         self.terminate_agent_at(agent_scope()).await;
+    }
+
+    /// Suspends or resumes the fixture agent through its lifecycle protocol.
+    pub async fn set_suspended(&self, suspended: bool, discriminator: &str) {
+        let mut agent = AgentEntityStore::new(agent_scope(), self.agents.clone());
+        agent.recover().await.expect("the agent recovers");
+        let expected_lifecycle_revision = agent
+            .state()
+            .expect("the state reads")
+            .expect("the agent exists")
+            .lifecycle_revision();
+        let operation_id = AgentOperationId::for_agent(
+            AgentOperationKind::LifecycleCommand,
+            &agent_scope(),
+            discriminator,
+        )
+        .expect("operation id should be derivable");
+        let command = if suspended {
+            AgentEntityCommand::Suspend {
+                operation_id,
+                expected_lifecycle_revision,
+                provenance: Box::new(provenance(91)),
+            }
+        } else {
+            AgentEntityCommand::Resume {
+                operation_id,
+                expected_lifecycle_revision,
+                provenance: Box::new(provenance(92)),
+            }
+        };
+        agent
+            .apply(command)
+            .await
+            .expect("the lifecycle command applies");
     }
 
     /// Creates the task. Its assignment decision commits with the creation, and
@@ -2784,6 +2832,28 @@ pub async fn create_real_child(
     child_task: &AgentTaskId,
     skill: &str,
 ) {
+    create_delegated_child(
+        fixture,
+        delegation,
+        child_task,
+        skill,
+        task_definition().with_ownership(rakka_agent::AgentTaskOwnership::Human),
+        None,
+    )
+    .await;
+}
+
+/// Creates one real delegated child task under `definition`, assigned to
+/// `assignee` when one is given. [`create_real_child`] is the human-owned
+/// form; an agent-owned child gets a run of its own.
+pub async fn create_delegated_child(
+    fixture: &Fixture,
+    delegation: &rakka_agent::AgentDelegationId,
+    child_task: &AgentTaskId,
+    skill: &str,
+    definition: AgentTaskDefinition,
+    assignee: Option<AgentId>,
+) {
     let tenant = TenantId::new(TENANT);
     let scope = AgentTaskScope::new(tenant, child_task.clone()).expect("the scope is valid");
     let provenance = rakka_agent::AgentTaskDelegationProvenance {
@@ -2814,11 +2884,10 @@ pub async fn create_real_child(
                 )
                 .expect("the operation id derives"),
                 creation: Box::new(rakka_agent::AgentTaskCreation {
-                    definition: task_definition()
-                        .with_ownership(rakka_agent::AgentTaskOwnership::Human),
+                    definition,
                     input: AgentTaskContent::inline(serde_json::json!({ "text": "hello" }))
                         .expect("the input is inline-bounded"),
-                    assignee: None,
+                    assignee,
                     team: None,
                     goal: None,
                     goal_mode: Default::default(),
@@ -3783,36 +3852,7 @@ impl AuthorityFixture {
 
     /// Suspends or resumes the agent through its lifecycle protocol.
     pub async fn set_suspended(&self, suspended: bool, discriminator: &str) {
-        let mut agent = AgentEntityStore::new(agent_scope(), self.fx.agents.clone());
-        agent.recover().await.expect("the agent recovers");
-        let expected_lifecycle_revision = agent
-            .state()
-            .expect("the state reads")
-            .expect("the agent exists")
-            .lifecycle_revision();
-        let operation_id = AgentOperationId::for_agent(
-            AgentOperationKind::LifecycleCommand,
-            &agent_scope(),
-            discriminator,
-        )
-        .expect("operation id should be derivable");
-        let command = if suspended {
-            AgentEntityCommand::Suspend {
-                operation_id,
-                expected_lifecycle_revision,
-                provenance: Box::new(provenance(91)),
-            }
-        } else {
-            AgentEntityCommand::Resume {
-                operation_id,
-                expected_lifecycle_revision,
-                provenance: Box::new(provenance(92)),
-            }
-        };
-        agent
-            .apply(command)
-            .await
-            .expect("the lifecycle command applies");
+        self.fx.set_suspended(suspended, discriminator).await;
     }
 }
 
@@ -4298,16 +4338,17 @@ pub async fn run_context(fixture: &Fixture) -> rakka_agent_workflow::AgentTeleme
         .clone()
 }
 
-/// Ages the run's exchange journal past its window by record surgery, as
-/// `forget_operations` does for a command log, rather than 64 other
-/// exchanges: a delivery after this one is not answered from the journal,
-/// so its transition runs again.
-pub async fn forget_exchanges(fixture: &Fixture) {
-    use rakka_persistence::DurableStateStore;
-    let id = run_scope().persistence_id();
-    let record = fixture
-        .runs
-        .load(&id)
+/// Ages one entity's exchange journal past its window by record surgery, as
+/// [`forget_operations`] does for a command log, rather than 64 other
+/// exchanges: a delivery after this one is not answered from the journal, so
+/// its transition runs again.
+pub async fn forget_exchanges_in<S, Store>(store: &Store, id: &rakka_persistence::PersistenceId)
+where
+    S: serde::Serialize + serde::de::DeserializeOwned + rakka_persistence::DurableState,
+    Store: rakka_persistence::DurableStateStore<S>,
+{
+    let record = store
+        .load(id)
         .await
         .expect("the store loads")
         .expect("the record exists");
@@ -4315,16 +4356,502 @@ pub async fn forget_exchanges(fixture: &Fixture) {
     let journal = encoded
         .get_mut("journal")
         .and_then(serde_json::Value::as_object_mut)
-        .expect("the run state has an exchange journal");
+        .expect("the state has an exchange journal");
     assert!(
         journal.contains_key("applied"),
         "the journal has a window to forget"
     );
     journal.insert("applied".to_string(), serde_json::json!([]));
-    let state = serde_json::from_value(encoded).expect("the rewritten state decodes");
-    fixture
-        .runs
-        .compare_and_set(&id, record.revision, state)
+    let state: S = serde_json::from_value(encoded).expect("the rewritten state decodes");
+    store
+        .compare_and_set(id, record.revision, state)
         .await
         .expect("the rewrite lands");
+}
+
+/// [`forget_exchanges_in`] for the fixture run.
+pub async fn forget_exchanges(fixture: &Fixture) {
+    forget_exchanges_in(&fixture.runs, &run_scope().persistence_id()).await;
+}
+
+/// The team board world several suites share: a team, its one member, and a
+/// board task, over whichever fixture the suite brings.
+pub mod team_board {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rakka_agent::{
+        AgentTeamCreation, AgentTeamEntityCommand, AgentTeamId, AgentTeamPolicy, AgentTeamScope,
+    };
+
+    pub const TEAM: &str = "support-team";
+    pub const MEMBER: &str = "worker-a";
+
+    pub fn team_scope() -> AgentTeamScope {
+        AgentTeamScope::new(
+            tenant(),
+            AgentTeamId::new(TEAM).expect("the team id is valid"),
+        )
+        .expect("the team scope is valid")
+    }
+
+    pub fn member() -> AgentId {
+        AgentId::new(MEMBER).expect("the member id is valid")
+    }
+
+    pub fn op(discriminator: &str) -> AgentOperationId {
+        AgentOperationId::new(AgentOperationKind::TeamClaim, [TENANT, TEAM, discriminator])
+            .expect("the operation id derives")
+    }
+
+    pub fn claim_command() -> AgentTeamEntityCommand {
+        AgentTeamEntityCommand::Claim {
+            operation_id: op("claim"),
+            task: task_scope().task().clone(),
+            member: member(),
+            expected_epoch: 0,
+        }
+    }
+
+    /// Builds the world over `fx`: an instantiated member, a created team, and a created
+    /// board task — posted onto the board unless the test wants it unposted.
+    pub async fn world_over(fx: Fixture, post: bool) -> Fixture {
+        fx.instantiate_team_member_at(
+            AgentScope::new(tenant(), member()).expect("the member scope is valid"),
+        )
+        .await;
+        let mut members: BTreeMap<AgentId, BTreeSet<rakka_agent::AgentCapabilityId>> =
+            BTreeMap::new();
+        members.insert(member(), BTreeSet::new());
+        fx.apply_team_command_at(
+            &team_scope(),
+            AgentTeamEntityCommand::Create {
+                operation_id: op("create"),
+                creation: Box::new(AgentTeamCreation {
+                    leader: member(),
+                    root_goal: AgentGoalId::new("quarterly-support").expect("the goal id is valid"),
+                    policy: AgentTeamPolicy::new(AgentRevisionNumber::INITIAL),
+                    members,
+                }),
+            },
+        )
+        .await
+        .expect("the team creates");
+        fx.apply_task_command_at(
+            &task_scope(),
+            AgentTaskEntityCommand::Create {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::TaskCreation,
+                    [TENANT, task_scope().task().as_str(), "1"],
+                )
+                .expect("the operation id derives"),
+                creation: Box::new(AgentTaskCreation {
+                    definition: task_definition(),
+                    input: AgentTaskContent::inline(serde_json::json!({ "ticket": 1 }))
+                        .expect("the input is inline-bounded"),
+                    assignee: None,
+                    team: Some(AgentTeamId::new(TEAM).expect("the team id is valid")),
+                    goal: None,
+                    goal_mode: Default::default(),
+                    goal_spec: None,
+                    parent: None,
+                    dependencies: Vec::new(),
+                    escrow: None,
+                    wake: None,
+                    delegation: None,
+                    telemetry: Default::default(),
+                }),
+            },
+        )
+        .await
+        .expect("the board task creates");
+        if post {
+            fx.apply_team_command_at(
+                &team_scope(),
+                AgentTeamEntityCommand::PostTask {
+                    operation_id: op("post"),
+                    task: task_scope().task().clone(),
+                    posted_by: member(),
+                },
+            )
+            .await
+            .expect("the post applies");
+        }
+        fx
+    }
+
+    /// Drives both entities and the claimant's run until the flow at hand
+    /// rests, tolerating injected crashes: a crashed pass is exactly an owner
+    /// death mid-flow.
+    pub async fn drive(fx: &Fixture) {
+        for _round in 0..6 {
+            let _ = fx.settle_task_at(&task_scope()).await;
+            let run_id = rakka_agent::run_id_for_assignment(
+                task_scope().task(),
+                rakka_agent::AgentAssignmentGeneration::new(1),
+            )
+            .expect("the run id derives");
+            if let Ok(scope) = rakka_agent::AgentRunScope::new(tenant(), member(), run_id) {
+                let mut run = fx.run_at(&scope);
+                if run.recover(fx.now()).await.is_ok() {
+                    let _ = run.settle_side_effects(&fx.router, fx.now()).await;
+                    let _ = fx.dispatcher.drive(&mut run, &fx.router, fx.now()).await;
+                    let _ = run.settle_side_effects(&fx.router, fx.now()).await;
+                }
+            }
+            let _ = fx.settle_team_at(&team_scope()).await;
+        }
+    }
+
+    /// Drives the claim round trip to its activated rest state.
+    pub async fn activate_claim(fx: &Fixture) {
+        let _ = fx
+            .apply_team_command_at(&team_scope(), claim_command())
+            .await;
+        drive(fx).await;
+    }
+
+    /// The board entry for the world's one task.
+    pub async fn entry(fx: &Fixture) -> Option<rakka_agent::AgentTeamBoardEntry> {
+        let team = fx
+            .team_snapshot_at(&team_scope())
+            .await
+            .expect("the team snapshots");
+        team.board
+            .iter()
+            .find(|entry| &entry.task == task_scope().task())
+            .cloned()
+    }
+}
+
+/// What the suites about an ended run share (issue #254): the stored record of
+/// the fixture task, the runs that serve it, and a route that changes what the
+/// task's messages meet.
+pub mod ended_run {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use rakka_agent::{
+        load_agent_run_state, load_agent_task_state, run_id_for_assignment,
+        run_outcome_operation_id, AgentAssignmentGeneration, AgentExchangeDeliveryError,
+        AgentExchangeDeliveryFuture, AgentExchangeReply, AgentExchangeResult,
+        AgentExchangeTransport, AgentRunCancelReceipt, AgentSchemaPolicy, AgentTask,
+        AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryKind, AgentTaskHistoryStore,
+        AgentTaskProgress, AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE,
+        AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+    };
+    use rakka_persistence::{DurableStateStore, Revision};
+    use serde_json::Value;
+
+    pub fn generation(number: u64) -> AgentAssignmentGeneration {
+        AgentAssignmentGeneration::new(number)
+    }
+
+    /// The run that serves assignment generation `number` of the fixture task
+    /// for the fixture agent.
+    pub fn run_of(number: u64) -> AgentRunScope {
+        let run = run_id_for_assignment(task_scope().task(), generation(number))
+            .expect("the run id derives");
+        AgentRunScope::new(tenant(), agent_id(), run).expect("the run scope is valid")
+    }
+
+    pub async fn stored_state(fx: &Fixture) -> AgentTaskState {
+        load_agent_task_state(&fx.tasks, &task_scope(), &AgentSchemaPolicy::default())
+            .await
+            .expect("the task state loads")
+            .expect("the task state exists")
+    }
+
+    pub async fn stored_task(fx: &Fixture) -> AgentTask {
+        stored_state(fx)
+            .await
+            .task()
+            .expect("the task is created")
+            .clone()
+    }
+
+    /// The task record's revision, or `None` before the task has one.
+    pub async fn task_revision(fx: &Fixture) -> Option<Revision> {
+        fx.tasks
+            .load(&task_scope().persistence_id())
+            .await
+            .expect("the store loads")
+            .map(|record| record.revision)
+    }
+
+    pub async fn run_status(fx: &Fixture, run: &AgentRunScope) -> Option<AgentRunStatus> {
+        load_agent_run_state(&fx.runs, run, &AgentSchemaPolicy::default())
+            .await
+            .expect("the run state loads")
+            .and_then(|state| state.status())
+    }
+
+    /// The history the task has flushed, in order.
+    pub async fn task_history(fx: &Fixture) -> Vec<AgentTaskHistoryEntry> {
+        let mut entries = Vec::new();
+        let mut cursor = Some(AgentTaskHistoryCursor::start());
+        while let Some(position) = cursor {
+            let page = fx
+                .history
+                .read(&task_scope(), position)
+                .await
+                .expect("the history reads");
+            entries.extend(page.entries);
+            cursor = page.next;
+        }
+        entries
+    }
+
+    /// The kinds of the rows the task has recorded and not published yet.
+    pub fn unpublished(state: &AgentTaskState) -> Vec<AgentTaskHistoryKind> {
+        state
+            .pending_history()
+            .iter()
+            .map(|entry| entry.kind)
+            .collect()
+    }
+
+    /// One settle pass of the task, which must publish every row the task has
+    /// recorded by its end, and report as many rows as the history gained.
+    pub async fn settle_and_publish(fx: &Fixture) -> AgentTaskProgress {
+        let published = task_history(fx).await.len();
+        let progress = fx
+            .settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+        assert_eq!(
+            unpublished(&stored_state(fx).await),
+            [],
+            "the pass publishes what it records"
+        );
+        assert_eq!(
+            progress.history_flushed,
+            task_history(fx).await.len() - published,
+            "the pass reports the rows it published"
+        );
+        progress
+    }
+
+    /// The status, the run and the code of every assignment the task let go,
+    /// in order.
+    pub async fn releases(fx: &Fixture) -> Vec<(AgentTaskStatus, AgentRunScope, String)> {
+        task_history(fx)
+            .await
+            .into_iter()
+            .filter(|entry| entry.kind == AgentTaskHistoryKind::AssignmentReleased)
+            .map(|entry| {
+                let agent = entry.agent.expect("the entry names the agent");
+                let run = entry.run.expect("the entry names the run");
+                (
+                    entry.status,
+                    AgentRunScope::new(tenant(), agent, run).expect("the run scope is valid"),
+                    entry.detail,
+                )
+            })
+            .collect()
+    }
+
+    /// The entries of the journal's `list` that are the task's ask to its run
+    /// of `generation`.
+    pub fn asks_in(
+        state: &AgentTaskState,
+        list: &str,
+        generation: AgentAssignmentGeneration,
+    ) -> Vec<Value> {
+        let operation =
+            run_outcome_operation_id(&task_scope(), generation).expect("the id derives");
+        let encoded = serde_json::to_value(state).expect("the state encodes");
+        encoded["journal"][list]
+            .as_array()
+            .expect("the journal holds the list")
+            .iter()
+            .filter(|entry| entry.to_string().contains(operation.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Where the task's ask to its run `number` stands: how many times the
+    /// journal holds it unanswered, and how many times answered.
+    pub async fn asks(fx: &Fixture, number: u64) -> (usize, usize) {
+        let state = stored_state(fx).await;
+        (
+            asks_in(&state, "pending", generation(number)).len(),
+            asks_in(&state, "settled", generation(number)).len(),
+        )
+    }
+
+    /// The record with every timestamp blanked, so two worlds whose clocks
+    /// ticked differently compare equal when nothing else differs.
+    pub fn without_times(task: &AgentTask) -> Value {
+        fn blank(value: &mut Value) {
+            match value {
+                Value::Object(fields) => {
+                    for (name, field) in fields.iter_mut() {
+                        if name.ends_with("_at") {
+                            *field = Value::Null;
+                        } else {
+                            blank(field);
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter_mut().for_each(blank),
+                _ => {}
+            }
+        }
+        let mut encoded = serde_json::to_value(task).expect("the task encodes");
+        blank(&mut encoded);
+        encoded
+    }
+
+    /// Something that happens once, on the way of a message.
+    pub type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+    /// What a test changes on the way between the task and its runs.
+    pub enum Twist {
+        /// Every answer to the ask is rewritten before the task reads it.
+        Receipt(Box<dyn Fn(&mut AgentRunCancelReceipt) + Send + Sync>),
+        /// Every answer to the ask arrives accepted and empty, so nothing can
+        /// be read from it.
+        EmptyReceipt,
+        /// The ask reaches another run store, where the run has no record.
+        AskTo(Arc<dyn AgentExchangeTransport>),
+        /// Something else happens after the run answered the ask and before
+        /// the task reads the answer, once.
+        AfterAnswer(Mutex<Option<Hook>>),
+        /// The named run refuses its assignment.
+        RefuseAssignment(AgentRunScope),
+        /// Every top-up request is refused before it reaches the task, so the
+        /// goal never hears that its budget ran out.
+        RefuseTopUps,
+        /// No settlement reaches the task, so an ended run keeps its budget.
+        HoldSettlements,
+        /// Every message to the task arrives unchanged, and a copy is kept.
+        KeepCopies(Arc<Mutex<Vec<AgentExchangeEnvelope>>>),
+    }
+
+    /// One of the fixture's routes, with one [`Twist`].
+    struct TwistedRoute {
+        inner: Arc<dyn AgentExchangeTransport>,
+        twist: Twist,
+    }
+
+    impl AgentExchangeTransport for TwistedRoute {
+        fn deliver<'a>(
+            &'a self,
+            envelope: &'a AgentExchangeEnvelope,
+        ) -> AgentExchangeDeliveryFuture<'a> {
+            Box::pin(async move {
+                let kind = envelope.kind();
+                let is_ask = kind == AgentExchangeKind::RunCancel;
+                match &self.twist {
+                    Twist::Receipt(rewrite) if is_ask => {
+                        let reply = self.inner.deliver(envelope).await?;
+                        let mut receipt: AgentRunCancelReceipt = reply
+                            .result()
+                            .payload()
+                            .decode(AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE)
+                            .expect("the receipt decodes");
+                        rewrite(&mut receipt);
+                        let payload = AgentExchangePayload::encode(
+                            AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+                            &receipt,
+                        )
+                        .expect("the receipt encodes");
+                        Ok(AgentExchangeReply::applied(
+                            envelope,
+                            AgentExchangeResult::accepted(payload),
+                            reply.replied_at(),
+                        ))
+                    }
+                    Twist::EmptyReceipt if is_ask => {
+                        let reply = self.inner.deliver(envelope).await?;
+                        assert!(reply.result().is_accepted(), "the run took the ask");
+                        Ok(AgentExchangeReply::applied(
+                            envelope,
+                            AgentExchangeResult::accepted(AgentExchangePayload::empty(
+                                AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+                            )),
+                            reply.replied_at(),
+                        ))
+                    }
+                    Twist::AskTo(elsewhere) if is_ask => elsewhere.deliver(envelope).await,
+                    Twist::AfterAnswer(hook) if is_ask => {
+                        let reply = self.inner.deliver(envelope).await?;
+                        let hook = hook.lock().expect("the hook is not poisoned").take();
+                        if let Some(hook) = hook {
+                            hook().await;
+                        }
+                        Ok(reply)
+                    }
+                    Twist::RefuseAssignment(run)
+                        if kind == AgentExchangeKind::Assignment
+                            && envelope.target() == &AgentEntityAddress::Run(run.clone()) =>
+                    {
+                        Ok(AgentExchangeReply::applied(
+                            envelope,
+                            AgentExchangeResult::rejected(
+                                "run-generation-conflict",
+                                "the run serves another generation",
+                                AgentExchangePayload::empty(AGENT_RUN_ACCEPTANCE_PAYLOAD_TYPE),
+                            ),
+                            envelope.created_at(),
+                        ))
+                    }
+                    Twist::RefuseTopUps if kind == AgentExchangeKind::BudgetAllocation => {
+                        Ok(AgentExchangeReply::applied(
+                            envelope,
+                            AgentExchangeResult::rejected(
+                                "task-state-too-large",
+                                "the task could not record the grant",
+                                AgentExchangePayload::empty(
+                                    AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE,
+                                ),
+                            ),
+                            envelope.created_at(),
+                        ))
+                    }
+                    Twist::HoldSettlements if kind == AgentExchangeKind::BudgetSettlement => Err(
+                        AgentExchangeDeliveryError::new("held", "the settlement is held back"),
+                    ),
+                    Twist::KeepCopies(copies) => {
+                        copies
+                            .lock()
+                            .expect("the copies are not poisoned")
+                            .push(envelope.clone());
+                        self.inner.deliver(envelope).await
+                    }
+                    _ => self.inner.deliver(envelope).await,
+                }
+            })
+        }
+    }
+
+    /// Puts `twist` on the route it changes: the one to the task for a twist
+    /// of what the runs send, the one to the runs for any other.
+    pub fn twist(fx: &mut Fixture, twist: Twist) {
+        let (class, inner): (_, Arc<dyn AgentExchangeTransport>) = match &twist {
+            Twist::RefuseTopUps | Twist::HoldSettlements | Twist::KeepCopies(_) => {
+                (AgentEntityClass::Task, Arc::new(fx.task_transport.clone()))
+            }
+            Twist::Receipt(_)
+            | Twist::EmptyReceipt
+            | Twist::AskTo(_)
+            | Twist::AfterAnswer(_)
+            | Twist::RefuseAssignment(_) => {
+                (AgentEntityClass::Run, Arc::new(fx.run_transport.clone()))
+            }
+        };
+        fx.router = fx
+            .router
+            .clone()
+            .with_route(class, Arc::new(TwistedRoute { inner, twist }));
+    }
+
+    /// The answer an earlier build's run gives: it leaves out how it ended.
+    pub fn without_an_end(receipt: &mut AgentRunCancelReceipt) {
+        assert!(receipt.end.is_some(), "there was a report to leave out");
+        receipt.end = None;
+    }
 }

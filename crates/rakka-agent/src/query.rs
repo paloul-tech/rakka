@@ -1805,7 +1805,9 @@ pub trait AgentGoalClaimSource: Send + Sync {
 /// while generations before the latest handoff are not assembled: their
 /// scopes are not derivable from the task record, the per-node generation
 /// counts and handoff provenance make that gap explicit, and full run
-/// history belongs to the task projection. Teams and moderated
+/// history belongs to the task projection. Nor is a run the task let go
+/// (issue #254), once the task's next assignment is decided or refused, and
+/// the children that run delegated are then not reached. Teams and moderated
 /// conversations join in M5; the non-exhaustive views keep that additive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -2801,6 +2803,14 @@ where
             // Generations before the highest stay an explicit gap — beyond
             // the latest handoff, whose materialized provenance carries the
             // source pair the task record itself no longer names.
+            //
+            // A run the task let go (issue #254) falls into the same gap. The
+            // view names it until the task's next assignment is decided or
+            // refused. A decided one is the highest generation, so the view
+            // follows its run. A refused one stands in `last_refusal`, so the
+            // view names no run, although the highest generation did run.
+            // Either way the view no longer reaches the children the old run
+            // delegated, which may still be at work, and no omission says so.
             let pending_handoff_source = task
                 .handoff
                 .as_deref()

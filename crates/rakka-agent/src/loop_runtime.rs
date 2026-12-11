@@ -378,6 +378,18 @@ pub struct AgentLoopState {
     /// held count as a floor so such a record allocates exactly as before.
     #[serde(default)]
     next_slot: usize,
+    /// Whether a new run may repeat this one (issue #254). Set when the run
+    /// starts, and cleared for good by the first of these:
+    ///
+    /// - a call that is not safe to repeat;
+    /// - a definitive failure that fails the run;
+    /// - a checkpoint that was denied or expired;
+    /// - an abandoned reconciliation;
+    /// - a cancel.
+    ///
+    /// `None` is a record an older build wrote, and reads as not repeatable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeatable: Option<bool>,
     pending_turn: Option<Box<AgentModelTurn>>,
     tool_results: Vec<AgentToolResult>,
     proposal: Option<AgentRunProposal>,
@@ -602,6 +614,7 @@ impl AgentLoopState {
             context_snapshot: None,
             effects: Vec::new(),
             next_slot: 0,
+            repeatable: Some(true),
             pending_turn: None,
             tool_results: Vec::new(),
             proposal: None,
@@ -627,6 +640,20 @@ impl AgentLoopState {
             fan_in: None,
             workflow_invocations: BTreeMap::new(),
             handoff: None,
+        }
+    }
+
+    /// Whether a new run may repeat this one (issue #254). A record without
+    /// the flag says no.
+    pub(crate) fn is_repeatable(&self) -> bool {
+        self.repeatable == Some(true)
+    }
+
+    /// Records that no new run may repeat this one, for any of the reasons the
+    /// `repeatable` field lists. A record without the flag stays without it.
+    pub(crate) fn clear_repeatable(&mut self) {
+        if self.repeatable.is_some() {
+            self.repeatable = Some(false);
         }
     }
 
@@ -1635,6 +1662,9 @@ impl AgentLoopState {
         // first-commit-only and a re-drive cannot re-stamp a newer segment.
         effect.telemetry = self.telemetry.clone();
         self.next_slot = self.next_slot.max(effect.slot.saturating_add(1));
+        if !effect.is_repeatable() {
+            self.clear_repeatable();
+        }
         self.effects.push(effect);
         Ok(())
     }

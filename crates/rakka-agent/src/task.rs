@@ -153,7 +153,7 @@ use crate::observability::{
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_TASK_DEFINITION_SCHEMA_VERSION, CURRENT_AGENT_TASK_HISTORY_SCHEMA_VERSION,
-    CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION,
+    CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION, INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION,
 };
 use crate::wake::{
     epoch_admission_operation_id, epoch_result_operation_id, epoch_task_id_for_wake,
@@ -162,6 +162,11 @@ use crate::wake::{
     AgentWakeStatusView, ScheduleRevision, AGENT_WAKE_ID_PREFIX,
 };
 use crate::wake_timers::{AgentWakeRewakeParker, AgentWakeTimerError};
+
+mod ended_run;
+
+use ended_run::{owed_run_outcome_ask, owes_run_end, settle_ended_run};
+pub use ended_run::{AGENT_RUN_CANCELLED_REASON, AGENT_RUN_END_UNREPORTED_CODE};
 
 /// Default sharded entity type of the typed-task entity.
 pub const DEFAULT_AGENT_TASK_ENTITY_TYPE: &str = "RakkaAgentTask";
@@ -1361,6 +1366,24 @@ pub struct AgentTaskLimits {
     /// field load with the default horizon.
     #[serde(default = "default_max_unclaimed_millis")]
     pub max_unclaimed_millis: Option<u64>,
+    /// How many times the task may start another run after one fails (issue
+    /// #254). Zero, the default, ends the task when its run fails. It is
+    /// both the opt-in and the limit, and it is written only when it is not
+    /// zero, so a definition that does not opt in keeps the bytes it had.
+    /// Definitions persisted before this field load with zero.
+    ///
+    /// Only a run that failed on a call, and whose work may be done again with
+    /// nobody asked, is replaced ([`AgentRunEndReport::repeatable`] says when).
+    /// Each retry spends an assignment, so the limit must be lower than
+    /// [`Self::max_assignments`].
+    ///
+    /// A host that sends memory promotions or claim appends to runs that have
+    /// ended needs care here. One that reaches the run before it has answered
+    /// its task counts as the run's work, so the run is not replaced. One that
+    /// comes later stops nothing: the old run and the one that replaces it can
+    /// then both record the same thing.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_run_retries: u32,
 }
 
 /// The default handoff bound of [`AgentTaskLimits`].
@@ -1390,6 +1413,7 @@ impl AgentTaskLimits {
             max_handoffs: default_max_handoffs(),
             max_team_claims: default_max_team_claims(),
             max_unclaimed_millis: default_max_unclaimed_millis(),
+            max_run_retries: 0,
         }
     }
 
@@ -1429,6 +1453,15 @@ impl AgentTaskLimits {
         self
     }
 
+    /// Sets how many times the task may start another run after one fails
+    /// ([`Self::max_run_retries`]). It must be lower than
+    /// [`Self::max_assignments`].
+    #[must_use]
+    pub const fn with_max_run_retries(mut self, maximum: u32) -> Self {
+        self.max_run_retries = maximum;
+        self
+    }
+
     fn validate(&self) -> AgentTaskResult<()> {
         if self.max_result_rejections == 0 {
             return Err(AgentTaskError::InvalidDefinition {
@@ -1453,6 +1486,13 @@ impl AgentTaskLimits {
         if self.max_assignments == 0 {
             return Err(AgentTaskError::InvalidDefinition {
                 detail: "a task must permit at least one assignment".to_string(),
+            });
+        }
+        if self.max_run_retries >= self.max_assignments {
+            // A retry is another assignment, and the first assignment is not
+            // a retry, so the last retries could never be used (issue #254).
+            return Err(AgentTaskError::InvalidDefinition {
+                detail: "a task's run retries must be fewer than its assignments".to_string(),
             });
         }
         if self.max_dependencies > AGENT_TASK_MAX_DEPENDENCIES {
@@ -2026,7 +2066,9 @@ pub enum AgentTaskTerminalReason {
         /// Its outcome.
         outcome: AgentTaskDependencyOutcome,
     },
-    /// The task was cancelled by an authorized command.
+    /// The task was cancelled, by an authorized command or by the task itself:
+    /// its agent was terminated, say, or its run was cancelled without it
+    /// ([`AGENT_RUN_CANCELLED_REASON`]).
     CancellationRequested {
         /// Bounded, stable reason.
         reason: String,
@@ -2047,6 +2089,27 @@ pub enum AgentTaskTerminalReason {
         /// The streak length at the trip.
         epochs: u32,
     },
+    /// The task's run ended without a result and was not cancelled, and the
+    /// task did not start another (issue #254).
+    ///
+    /// A build from before this variant cannot decode it, so a task holding it
+    /// is stored at schema version 2.
+    RunFailed {
+        /// The agent whose run failed.
+        agent: AgentId,
+        /// The run that failed last.
+        run: AgentRunId,
+        /// Bounded, stable code of how the run ended. It is
+        /// [`AGENT_RUN_END_UNREPORTED_CODE`] when the run's answer did not
+        /// say, and the refusal's own code when the run refused the ask.
+        code: String,
+        /// The bounded cause the run recorded, when it recorded one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
+        /// Which decision failed the run, when the run kept one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::failure::AgentFailureReason>,
+    },
 }
 
 impl AgentTaskTerminalReason {
@@ -2061,6 +2124,7 @@ impl AgentTaskTerminalReason {
             Self::CancellationRequested { .. } => "cancellation-requested",
             Self::GoalBudgetExhausted { .. } => "goal-budget-exhausted",
             Self::GoalStagnant { .. } => "goal-stagnant",
+            Self::RunFailed { .. } => "run-failed",
         }
     }
 
@@ -2076,7 +2140,8 @@ impl AgentTaskTerminalReason {
             Self::ResultRejectionsExhausted { .. }
             | Self::AssignmentsExhausted { .. }
             | Self::GoalBudgetExhausted { .. }
-            | Self::GoalStagnant { .. } => AgentTaskStatus::Failed,
+            | Self::GoalStagnant { .. }
+            | Self::RunFailed { .. } => AgentTaskStatus::Failed,
             Self::DependencyNotSatisfied { .. } | Self::CancellationRequested { .. } => {
                 AgentTaskStatus::Cancelled
             }
@@ -2305,12 +2370,13 @@ impl Display for AgentAssignmentStatus {
 /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
 ///
 /// Set by a direct cancel command, a parent run's delegation-cancel exchange,
-/// or the settle pass observing a terminal goal decision in the cancel or
-/// expiry family. Absorbing: the first request fixes the reason finalization
-/// terminates under, and every later request answers from it. The marker —
-/// never a terminal status — is what keeps the task nonterminal while its
-/// assigned run and delegated children quiesce, so terminal `Cancelled` is
-/// never projected while a started consequential effect's outcome is unknown.
+/// or the task itself: when its goal's terminal decision ends the root, for
+/// example, or its run was cancelled without it (issue #254).
+/// Absorbing: the first request fixes the reason finalization terminates
+/// under, and every later request answers from it. The marker — never a
+/// terminal status — is what keeps the task nonterminal while its assigned run
+/// and delegated children quiesce, so terminal `Cancelled` is never projected
+/// while a started consequential effect's outcome is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTaskCancellation {
     /// The terminal reason finalization will record.
@@ -2853,7 +2919,10 @@ pub enum AgentTaskHistoryKind {
     AssignmentRefused,
     /// The assigned run durably accepted.
     AssignmentAccepted,
-    /// The assigned run refused its assignment, retiring the generation.
+    /// The task let its assigned run go and stayed open, retiring the
+    /// generation: the run refused the assignment, or it ended and the task
+    /// either waits with its goal for budget or starts another run in its
+    /// place (issue #254). The detail carries the code.
     AssignmentReleased,
     /// A handoff was recorded: the source assignment was stashed and a
     /// generation offered toward the target
@@ -3565,12 +3634,20 @@ pub struct AgentRunAcceptance {
 
 /// The command an [`AgentExchangeKind::RunCancel`] exchange carries to the run
 /// entity: wind down the run serving one assignment generation
-/// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
+/// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)). A run that
+/// has already ended changes nothing and answers how it ended.
 ///
-/// The request is owed by the task whose nonterminal cancellation marker is
-/// set, and only for a generation whose run durably accepted — a cancellation
-/// can therefore never outrun an in-flight assignment and refuse definitively
-/// against a run that does not exist yet.
+/// A task sends it in two cases:
+///
+/// - its nonterminal cancellation marker is set, and its run must wind down;
+/// - the marker is not set and its run has ended without a result, and the
+///   task asks how it ended (issue #254). The task sends this only once its
+///   own record proves that the run is over, because it would cancel a live
+///   one.
+///
+/// Either goes only to a generation whose run durably accepted, so it can
+/// never outrun an in-flight assignment and be refused definitively by a run
+/// that does not exist yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRunCancelRequest {
     /// The task requesting the wind-down.
@@ -3578,7 +3655,8 @@ pub struct AgentRunCancelRequest {
     /// The assignment generation the request fences against: a run serving a
     /// different generation refuses rather than winding down on a stale push.
     pub generation: AgentAssignmentGeneration,
-    /// The bounded reason recorded on the run's terminal record.
+    /// The bounded reason a live run records on its terminal record. A run
+    /// that has ended records nothing.
     pub reason: String,
 }
 
@@ -3596,6 +3674,35 @@ pub struct AgentRunCancelReceipt {
     /// terminalization, or a terminal status when the request found the run
     /// already settled.
     pub status: crate::run::AgentRunStatus,
+    /// How the run ended, when it had (issue #254). Omitted while the run is
+    /// live, and by a replica that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<AgentRunEndReport>,
+}
+
+/// How an ended run ended, as its [`AgentRunCancelReceipt`] reports it
+/// (issue #254). Only bounded codes: no message, no id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRunEndReport {
+    /// The run's terminal reason code.
+    pub code: String,
+    /// The stable code behind the end, when the reason carries one: the failed
+    /// effect's, the task's refusal, or the decoding error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// Which decision failed the effect, when one party decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::failure::AgentFailureReason>,
+    /// The budget dimension that was spent, when the run ended on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<crate::budget::AgentBudgetDimension>,
+    /// Whether a new run may do this one's work again with nobody asked. Set
+    /// only for a run that ended on a failed effect, and only if none of these
+    /// happened: a call other than a model call, a goal evaluation or a
+    /// read-only tool; a definitive failure that failed the run; a checkpoint
+    /// that was denied or expired; an abandoned reconciliation; a cancel.
+    #[serde(default)]
+    pub repeatable: bool,
 }
 
 /// The notice an [`AgentExchangeKind::HandoffResult`] exchange carries to the
@@ -4165,6 +4272,10 @@ pub struct AgentTask {
     pub assignment_generation: AgentAssignmentGeneration,
     /// How many assignment generations the task has consumed.
     pub assignments: u32,
+    /// How many times the task has started another run after one failed
+    /// (issue #254). Records persisted before this field load with zero.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub run_retries: u32,
     /// The latest handoff, when one was recorded
     /// ([specification 8.9](../../../docs/plans/rakka-agent/spec.md)); the
     /// chain is history. Records persisted before this field load without
@@ -4537,7 +4648,7 @@ impl AgentTaskState {
     #[must_use]
     pub fn uncreated(scope: AgentTaskScope, now: AgentTimestampMillis) -> Self {
         Self {
-            schema_version: CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION,
+            schema_version: INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION,
             scope,
             task: None,
             applied_operations: AgentTaskOperationLog::default(),
@@ -4990,7 +5101,8 @@ pub fn assignment_operation_id(
 }
 
 /// Derives the stable operation id of the one run-cancel exchange a task ever
-/// owes one assignment generation.
+/// owes one assignment generation to wind its run down. Asking an ended run
+/// how it ended has its own id, [`run_outcome_operation_id`].
 ///
 /// Pure over `(scope, generation)`: the cancellation marker is absorbing and
 /// a generation is assigned at most one run, so one logical request exists
@@ -5006,6 +5118,26 @@ pub fn run_cancel_operation_id(
             scope.tenant().as_str(),
             scope.task().as_str(),
             "run-cancel",
+            &generation.to_string(),
+        ],
+    )
+}
+
+/// Derives the stable operation id of the one exchange a task sends its ended
+/// run to ask how it ended (issue #254).
+///
+/// Pure over `(scope, generation)`, and distinct from
+/// [`run_cancel_operation_id`]: the two asks are different logical requests.
+pub fn run_outcome_operation_id(
+    scope: &AgentTaskScope,
+    generation: AgentAssignmentGeneration,
+) -> Result<AgentOperationId, AgentIdentityError> {
+    AgentOperationId::new(
+        AgentOperationKind::Cancellation,
+        [
+            scope.tenant().as_str(),
+            scope.task().as_str(),
+            "run-outcome",
             &generation.to_string(),
         ],
     )
@@ -5358,6 +5490,16 @@ fn create_task(
             definition: epoch.definition.definition_id.clone(),
         });
     }
+    // The epoch definition lives inside the root's record, and decoding a
+    // record validates it: one that fails here could be written but never
+    // read back (issue #254).
+    if let Some(epoch) = creation
+        .goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+    {
+        epoch.definition.validate()?;
+    }
 
     let agent_owned = creation.definition.is_agent_owned();
     // A board-governed creation may defer its assignee: the task waits
@@ -5503,6 +5645,7 @@ fn create_task(
         assignment: None,
         assignment_generation: AgentAssignmentGeneration::UNASSIGNED,
         assignments: 0,
+        run_retries: 0,
         handoff: None,
         handoffs: 0,
         team: creation.team,
@@ -6591,6 +6734,34 @@ fn task_unclaimed_expired(
         return false;
     };
     now.as_millis() >= updated_at.as_millis().saturating_add(horizon)
+}
+
+/// The code of the goal decision that ends the root `task`, when there is
+/// one. [`AgentTaskEntityStore::settle_requested_cancellation`] asks it of a
+/// task that is open and carries no cancellation marker, before its write and
+/// again inside it, so the two can't disagree.
+///
+/// A decided goal ends its root in two cases:
+///
+/// - the decision asks for it, whatever the root is doing
+///   ([`AgentGoalTerminalReason::requests_root_cancellation`]);
+/// - the root is agent-owned and finite and holds no assignment, whatever its
+///   goal was decided for (issue #254). A decided goal permits no new
+///   assignment, so nothing else would end the task: its run was let go, it
+///   never had one, or its run was handing it to an agent that can no longer
+///   be assigned. That last run is live, and the cancellation winds it down.
+///
+/// A root that holds an assignment ends the way its run does. A human-owned
+/// one never holds one, and a person can still submit its result. A
+/// continuous one works through its epochs, not through an assignment of its
+/// own.
+fn goal_decision_ending_root(task: &AgentTask) -> Option<&'static str> {
+    let decision = task.goal_state.as_deref()?.terminal()?;
+    let nothing_else_ends_it = task.definition.is_agent_owned()
+        && !task.goal_mode.is_continuous()
+        && task.assignment.is_none();
+    (nothing_else_ends_it || decision.reason.requests_root_cancellation())
+        .then(|| decision.reason.code())
 }
 
 /// The agent whose lifecycle the settle pass reads for `task`, if it reads
@@ -12614,6 +12785,35 @@ impl AgentExchangeParticipant for AgentTaskParticipant {
         }
         owed
     }
+
+    /// Stamps the record with the schema version its content needs (issue
+    /// #254): version 2 once it holds a [`AgentTaskTerminalReason::RunFailed`],
+    /// a retry count, or a definition that opts in to retries, its own or its
+    /// continuous goal's epoch definition. It never lowers a version.
+    fn seal(&self, _before: &Self::State, after: &mut Self::State, _now: AgentTimestampMillis) {
+        if after.schema_version < CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION
+            && after.task.as_ref().is_some_and(holds_version_2_content)
+        {
+            after.schema_version = CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION;
+        }
+    }
+}
+
+/// Whether `task` holds anything an earlier build would drop or fail to read:
+/// the run-failed terminal reason, a retry count, or a retry limit in its own
+/// definition or in the epoch definition of its continuous goal (issue #254).
+fn holds_version_2_content(task: &AgentTask) -> bool {
+    let epoch_opts_in = task
+        .goal_mode
+        .continuous()
+        .and_then(|spec| spec.epoch.as_deref())
+        .is_some_and(|epoch| epoch.definition.limits.max_run_retries > 0);
+    matches!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::RunFailed { .. })
+    ) || task.run_retries > 0
+        || task.definition.limits.max_run_retries > 0
+        || epoch_opts_in
 }
 
 fn unroutable_task_id() -> AgentTaskId {
@@ -13957,6 +14157,7 @@ where
         self.settle_team_terminal_notice(now).await?;
         self.settle_dependency_registrations(now).await?;
         self.settle_dependent_notifications(now).await?;
+        self.ask_ended_run(now).await?;
         self.decide_assignment(now).await?;
         self.flush_history(now).await?;
         self.park_owed_rewakes(now).await?;
@@ -14676,12 +14877,18 @@ where
     /// Advances a requested cancellation from the settle pass
     /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)): the
     /// settle pass is the goal entry point that always commits, so a terminal
-    /// goal decision in the cancel or expiry family lands on the root task
-    /// here even when no command arrives, the run-cancel a crash may have
-    /// raced is re-owed under its derived operation id, and a closed ledger
-    /// finalizes the marker. One chokepoint, so every goal-decision ingress —
-    /// the operator command, the evaluation door, the deadline observation
-    /// above — propagates identically without owning any of it.
+    /// goal decision that ends the root task lands on it here even when no
+    /// command arrives, the run-cancel a crash may have raced is re-owed under
+    /// its derived operation id, and a closed ledger finalizes the marker. One
+    /// chokepoint, so every goal-decision ingress — the operator command, the
+    /// evaluation door, the deadline observation above — propagates
+    /// identically without owning any of it.
+    ///
+    /// A decision in the cancel or expiry family always ends the root. Any
+    /// other decision ends an agent-owned finite root that holds no
+    /// assignment, because nothing else would (issue #254):
+    /// [`goal_decision_ending_root`] decides both. The marker's reason is
+    /// `goal-<code>` either way, and the goal keeps its own decision.
     ///
     /// The write is skipped entirely while nothing would advance, so a sweep
     /// over a healthy task burns no revision.
@@ -14695,10 +14902,7 @@ where
                 None => false,
                 Some(task) if task.status.is_terminal() => false,
                 Some(task) => match task.cancellation.as_deref() {
-                    None => task.goal_state.as_deref().is_some_and(|goal| {
-                        goal.terminal()
-                            .is_some_and(|decision| decision.reason.requests_root_cancellation())
-                    }),
+                    None => goal_decision_ending_root(task).is_some(),
                     Some(_) => {
                         let owes_run_cancel = task.assignment.as_ref().is_some_and(|assignment| {
                             assignment.status == AgentAssignmentStatus::Accepted
@@ -14733,13 +14937,7 @@ where
                             return Ok(Vec::new());
                         }
                         if task.cancellation.is_none() {
-                            let Some(code) = task
-                                .goal_state
-                                .as_deref()
-                                .and_then(AgentGoalState::terminal)
-                                .filter(|decision| decision.reason.requests_root_cancellation())
-                                .map(|decision| decision.reason.code())
-                            else {
+                            let Some(code) = goal_decision_ending_root(task) else {
                                 return Ok(Vec::new());
                             };
                             return request_task_cancellation(
@@ -14838,8 +15036,11 @@ where
         self.settle_team_terminal_notice(now).await?;
         self.settle_dependency_registrations(now).await?;
         self.settle_dependent_notifications(now).await?;
+        // After the steps that read a requested cancellation and a terminated
+        // agent, so each of those keeps its own reason (issue #254).
+        self.ask_ended_run(now).await?;
         let assigned = self.decide_assignment(now).await?;
-        let flushed = self.flush_history(now).await?;
+        let mut flushed = self.flush_history(now).await?;
         let mut rewakes_parked = self.park_owed_rewakes(now).await?;
         let resolved_before = self.dependency_outcome_totals();
         // Settling a reply commits too (issue #225: #223's review found this
@@ -14855,6 +15056,12 @@ where
         // After the drive, which settles the replies (issues #246, #248).
         let (_settled, parked) = self.settle_owed_epoch_ends(now).await?;
         rewakes_parked += parked;
+        // After the drive too, so an answer it fetched is acted on at once.
+        // The act may end the task, and nobody has to settle an ended task
+        // again, so its history is published here and not left to a later pass.
+        if self.act_on_ended_run(now).await? {
+            flushed += self.flush_history(now).await?;
+        }
         Ok(AgentTaskProgress {
             assigned,
             history_flushed: flushed,
@@ -14921,6 +15128,74 @@ where
             self.park_owed_rewakes(now).await?
         };
         Ok((settled.len(), parked))
+    }
+
+    /// Asks the task's run how it ended, once the task's own record proves it
+    /// has ([`ended_run`]), and only once per run (issue #254).
+    ///
+    /// It runs on the settle pass and in the local progress of a delivered
+    /// exchange, because the exchange that closes the ledger, the run's
+    /// budget return, is delivered. A task whose run is live, or that asked
+    /// already, writes nothing.
+    ///
+    /// [`ended_run`]: ended_run::ended_run
+    async fn ask_ended_run(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<()> {
+        if owed_run_outcome_ask(self.state()?, now)?.is_none() {
+            return Ok(());
+        }
+        let mut rejection = None;
+        let committed = self
+            .initiate_observing_wait(now, |state| match owed_run_outcome_ask(state, now) {
+                Ok(owed) => Ok(owed.into_iter().collect()),
+                Err(error) => {
+                    let carried = AgentChoreographyError::from(error.clone());
+                    rejection = Some(error);
+                    Err(carried)
+                }
+            })
+            .await;
+        if let Some(rejection) = rejection {
+            return Err(rejection);
+        }
+        committed?;
+        Ok(())
+    }
+
+    /// Acts on what the task's ended run answered: ends the task, or lets the
+    /// run go, because the goal waits for budget or because another run is to
+    /// replace it ([`settle_ended_run`], issue #254). This pass assigns no new
+    /// run; a later one does.
+    ///
+    /// It runs after the reply drive, the only path that settles an answer,
+    /// and reads the journal, so an answer settled by an earlier pass and not
+    /// acted on is found too. A task with nothing to act on writes nothing.
+    ///
+    /// Returns whether it committed. The pass has flushed its history by then,
+    /// so the caller flushes what the act recorded.
+    async fn act_on_ended_run(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<bool> {
+        if !owes_run_end(self.state()?) {
+            return Ok(false);
+        }
+        // The drive may have recorded history since the pass checked.
+        self.require_history_headroom(now).await?;
+        let goal_before = self.goal_contract_status();
+        let mut rejection = None;
+        let committed = self
+            .initiate_observing_wait(now, |state| match settle_ended_run(state, now) {
+                Ok(owed) => Ok(owed),
+                Err(error) => {
+                    let carried = AgentChoreographyError::from(error.clone());
+                    rejection = Some(error);
+                    Err(carried)
+                }
+            })
+            .await;
+        if let Some(rejection) = rejection {
+            return Err(rejection);
+        }
+        committed?;
+        self.record_goal_status_transition(goal_before);
+        Ok(true)
     }
 
     /// Parks the controller-originated re-wakes the controller owes, when a
@@ -15429,6 +15704,12 @@ where
 }
 
 /// What one pass of the task entity's settlement did.
+///
+/// A pass with no assignment and nothing outstanding does not mean that an
+/// open task has nothing left to do. A pass that lets an ended run go, to
+/// replace it or because its goal was already topped up, reports exactly that,
+/// and the next pass assigns the new run (issue #254). So a host settles an
+/// open task again, whatever its last pass reported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskProgress {
     /// Whether the pass decided an assignment.
@@ -17750,7 +18031,7 @@ mod lifecycle_agent_tests {
     }
 
     /// An agent-owned task created for `support`, with no assignment yet.
-    fn assigned_to_support() -> (AgentTaskScope, AgentTask) {
+    pub(super) fn assigned_to_support() -> (AgentTaskScope, AgentTask) {
         let scope = AgentTaskScope::new(
             TenantId::new("acme"),
             AgentTaskId::new("lifecycle-task").expect("the task id is valid"),
@@ -17939,7 +18220,7 @@ mod lifecycle_agent_tests {
 
     /// A continuous goal mode whose epochs go to `epoch_agent`, or with no
     /// epoch spec at all.
-    fn continuous_mode(epoch_agent: Option<&str>) -> AgentGoalMode {
+    pub(super) fn continuous_mode(epoch_agent: Option<&str>) -> AgentGoalMode {
         let provenance = AgentRevisionProvenance {
             principal: PrincipalRef {
                 principal_type: "service".to_string(),

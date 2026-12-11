@@ -804,6 +804,7 @@ impl AgentExchangeParticipant for RunAcceptanceProbe {
                     .expect("the probe scope is well formed"),
                 },
                 status: crate::run::AgentRunStatus::Cancelled,
+                end: None,
             };
             return AgentExchangeTransition::new(AgentExchangeResult::accepted(
                 AgentExchangePayload::encode(

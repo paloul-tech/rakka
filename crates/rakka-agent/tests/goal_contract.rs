@@ -11,18 +11,21 @@ use std::sync::atomic::Ordering;
 
 use rakka_agent::testkit::ScriptedDispatcher;
 use rakka_agent::{
-    load_agent_task_state, AgentGoalDecision, AgentGoalId, AgentGoalStatus,
-    AgentGoalTerminalReason, AgentGoalWaitReason, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentSchemaPolicy, AgentTaskEntityCommand, AgentTaskEntityReply,
-    AgentTaskError, AgentTaskStatus,
+    human_result_operation_id, load_agent_task_state, AgentGoalDecision, AgentGoalId,
+    AgentGoalStatus, AgentGoalTerminalReason, AgentGoalWaitReason, AgentHumanResultSubmission,
+    AgentOperationId, AgentOperationKind, AgentRevisionNumber, AgentSchemaPolicy, AgentTaskContent,
+    AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError, AgentTaskOwnership,
+    AgentTaskStatus, AgentTaskTerminalReason,
 };
+use rakka_agent_workflow::{AgentCausationId, AgentTimestampMillis};
+use rakka_persistence::DurableStateStore;
 
 mod common;
 
 use common::{
     continuous_goal_control_creation_command, continuous_goal_mode, goal_evaluation, goal_spec,
-    goal_spec_draft, goal_task_creation_command, provenance, task_definition, task_scope,
-    wake_policy, Fixture, TASK, TENANT,
+    goal_spec_draft, goal_task_creation_command, proposing_turn, provenance, schema,
+    task_definition, task_definition_id, task_scope, tenant, wake_policy, Fixture, TASK, TENANT,
 };
 
 fn fixture() -> Fixture {
@@ -752,4 +755,187 @@ async fn an_epoch_settlement_projects_an_observed_expiry_onto_the_goal() {
             .is_terminal(),
         "the gate expired in the same transition"
     );
+}
+
+// --- a decided goal whose task no run holds (issue #254) --------------------
+
+/// The goal decision `reason`, against the goal as it stands.
+async fn criteria_decision(
+    fx: &Fixture,
+    reason: AgentGoalTerminalReason,
+) -> AgentTaskEntityCommand {
+    let goal = snapshot(fx).await.goal_state.expect("the goal view exists");
+    AgentTaskEntityCommand::RecordGoalDecision {
+        operation_id: operation("decide"),
+        decision: Box::new(AgentGoalDecision {
+            reason,
+            evaluation: Some(Box::new(goal_evaluation())),
+            provenance: Some(Box::new(provenance(40))),
+            expected_status_revision: goal.status_revision,
+        }),
+    }
+}
+
+/// Settles the task three times and asserts that its goal's decision left it
+/// alone: it is open, unmarked, and its record did not change.
+async fn assert_left_alone(fx: &Fixture) {
+    let revision = || async {
+        fx.tasks
+            .load(&task_scope().persistence_id())
+            .await
+            .expect("the store loads")
+            .expect("the record exists")
+            .revision
+    };
+    let before = revision().await;
+    for _pass in 0..3 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+    }
+    assert_eq!(revision().await, before, "nothing was written");
+    let view = snapshot(fx).await;
+    assert!(!view.status.is_terminal(), "{:?}", view.status);
+    assert!(view.cancellation.is_none(), "{:?}", view.cancellation);
+}
+
+/// No run ever started: the agent does not exist, so every assignment was
+/// refused. The goal is decided all the same, which fences the next
+/// assignment, so the decision ends the task.
+#[tokio::test]
+async fn a_decided_goal_ends_a_root_that_never_had_a_run() {
+    let fx = fixture();
+    applied(
+        fx.apply_task_command(goal_task_creation_command(
+            task_definition(),
+            goal_spec_draft(goal_spec(), true),
+        ))
+        .await,
+    );
+    let view = snapshot(&fx).await;
+    assert_eq!(view.status, AgentTaskStatus::Created);
+    assert!(view.assignment.is_none(), "no run was assigned");
+    assert!(view.last_refusal.is_some(), "the assignment was refused");
+    assert_eq!(
+        view.goal_state.expect("the goal view exists").status,
+        AgentGoalStatus::Active
+    );
+
+    let decision = criteria_decision(&fx, AgentGoalTerminalReason::CriteriaNotMet).await;
+    applied(fx.apply_task_command(decision).await);
+    let view = snapshot(&fx).await;
+    assert_eq!(view.status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        view.terminal_reason,
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "goal-criteria-not-met".to_string()
+        })
+    );
+    let goal = view.goal_state.expect("the goal view exists");
+    assert_eq!(goal.status, AgentGoalStatus::Unsatisfied);
+    assert_eq!(goal.terminal, Some(AgentGoalTerminalReason::CriteriaNotMet));
+}
+
+/// A root whose run is at work is left to it: the goal is decided, and the
+/// run's result still completes the task.
+#[tokio::test]
+async fn a_decided_goal_leaves_a_root_to_its_live_run() {
+    let fx = Fixture::new(ScriptedDispatcher::new().with_turn(proposing_turn()));
+    fx.instantiate_agent().await;
+    applied(
+        fx.apply_task_command(goal_task_creation_command(
+            task_definition(),
+            goal_spec_draft(goal_spec(), true),
+        ))
+        .await,
+    );
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert!(!run.status.is_terminal(), "{:?}", run.status);
+    let decision = criteria_decision(&fx, AgentGoalTerminalReason::CriteriaNotMet).await;
+    applied(fx.apply_task_command(decision).await);
+    assert_eq!(snapshot(&fx).await.status, AgentTaskStatus::InProgress);
+    assert_left_alone(&fx).await;
+
+    fx.pump().await.expect("the run finishes");
+    let view = snapshot(&fx).await;
+    assert_eq!(view.status, AgentTaskStatus::Completed);
+    assert_eq!(
+        view.terminal_reason,
+        Some(AgentTaskTerminalReason::ResultAccepted)
+    );
+    assert_eq!(
+        view.goal_state.expect("the goal view exists").status,
+        AgentGoalStatus::Unsatisfied
+    );
+}
+
+/// A human-owned root never has an assignment, so having none says nothing
+/// about it: a person can still submit its result.
+#[tokio::test]
+async fn a_decided_goal_leaves_a_human_owned_root_open_for_its_person() {
+    let fx = fixture();
+    applied(
+        fx.apply_task_command(goal_task_creation_command(
+            task_definition().with_ownership(AgentTaskOwnership::Human),
+            goal_spec_draft(goal_spec(), true),
+        ))
+        .await,
+    );
+    let view = snapshot(&fx).await;
+    assert_eq!(view.status, AgentTaskStatus::WaitingForInput);
+    assert!(view.assignment.is_none());
+
+    let decision = criteria_decision(&fx, AgentGoalTerminalReason::CriteriaSatisfied).await;
+    applied(fx.apply_task_command(decision).await);
+    assert_left_alone(&fx).await;
+
+    let outcome = applied(
+        fx.apply_task_command(AgentTaskEntityCommand::SubmitHumanResult {
+            operation_id: human_result_operation_id(&tenant(), task_scope().task(), "1")
+                .expect("the operation id derives"),
+            submission: Box::new(AgentHumanResultSubmission {
+                principal: "human:alice".to_string(),
+                definition_id: task_definition_id(),
+                definition_version: AgentRevisionNumber::INITIAL,
+                result_schema: schema("ticket-result"),
+                content: AgentTaskContent::inline(serde_json::json!({ "answer": "resolved" }))
+                    .expect("the content is inline-bounded"),
+                evidence: Vec::new(),
+                causation_id: AgentCausationId::new("cause-1"),
+                submitted_at: AgentTimestampMillis::new(0),
+            }),
+        })
+        .await,
+    );
+    assert_eq!(outcome.status, AgentTaskStatus::Completed);
+}
+
+/// A continuous root's work is its epochs, so a missing assignment of its own
+/// says nothing about it either. This one is agent-owned and its agent does
+/// not exist: it meets every other condition.
+#[tokio::test]
+async fn a_decided_goal_leaves_a_continuous_root_open() {
+    let fx = fixture();
+    let mut command =
+        goal_task_creation_command(task_definition(), goal_spec_draft(goal_spec(), true));
+    let AgentTaskEntityCommand::Create { creation, .. } = &mut command else {
+        panic!("the helper builds a creation");
+    };
+    creation.goal_mode = continuous_goal_mode(wake_policy());
+    applied(fx.apply_task_command(command).await);
+    let view = snapshot(&fx).await;
+    assert_eq!(view.status, AgentTaskStatus::Created);
+    assert!(view.assignment.is_none(), "no run was assigned");
+
+    let decision = criteria_decision(&fx, AgentGoalTerminalReason::CriteriaSatisfied).await;
+    applied(fx.apply_task_command(decision).await);
+    assert_eq!(
+        snapshot(&fx)
+            .await
+            .goal_state
+            .expect("the goal view exists")
+            .status,
+        AgentGoalStatus::Satisfied
+    );
+    assert_left_alone(&fx).await;
 }

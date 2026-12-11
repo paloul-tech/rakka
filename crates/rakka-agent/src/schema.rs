@@ -32,8 +32,30 @@ pub const CURRENT_AGENT_SETTINGS_SCHEMA_VERSION: StateSchemaVersion = StateSchem
 /// Current schema version of a persisted [`crate::definition::AgentSetupRevision`].
 pub const CURRENT_AGENT_SETUP_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
 
+/// The schema version of an [`crate::task::AgentTaskState`] that holds none of
+/// what version 2 added. A new task is stored at it, unless its definition, or
+/// its continuous goal's epoch definition, allows retries: that one is stamped
+/// version 2 in its first write.
+pub const INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
+
 /// Current schema version of the durable [`crate::task::AgentTaskState`].
-pub const CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
+///
+/// Version 2 adds [`crate::task::AgentTaskTerminalReason::RunFailed`], the
+/// count of retries a task has used ([`crate::task::AgentTask::run_retries`]),
+/// and the limit a definition sets
+/// ([`crate::task::AgentTaskLimits::max_run_retries`], issue #254). An older
+/// build cannot decode the new terminal reason, and would drop the two numbers
+/// when it re-persisted the record: a task keeps accepting settlement, and
+/// nothing would write them back. Under the N/N+1 policy a version-1 binary
+/// fails closed on a version-2 record instead of rewriting it.
+///
+/// A record is stamped by what it holds: the participant raises the version in
+/// the write that first gives the record any of that content, and never lowers
+/// it. A task that holds none of it stays at version 1, encodes byte for byte
+/// as before, and both generations keep reading and writing it. The run state
+/// differs: a new one is created at its current version, and only a record
+/// older than its bump is raised later.
+pub const CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(2);
 
 /// Current schema version of a persisted [`crate::task::AgentTaskDefinition`].
 pub const CURRENT_AGENT_TASK_DEFINITION_SCHEMA_VERSION: StateSchemaVersion =
