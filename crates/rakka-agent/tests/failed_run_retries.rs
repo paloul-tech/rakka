@@ -26,12 +26,12 @@ use rakka_agent::{
     AgentCheckpointDecision, AgentEffectPolicies, AgentEffectSpec, AgentEpochSpec,
     AgentExchangeKind, AgentExchangeResult, AgentExchangeTransport, AgentFailureReason,
     AgentGoalDecision, AgentGoalStatus, AgentGoalTerminalReason, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentRunCancelReceipt, AgentRunEffectOutcome, AgentRunEndReport,
-    AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentSchemaPolicy, AgentTask,
-    AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskHistoryKind, AgentTaskLimits,
-    AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason, AgentToolId,
-    AgentWakeControllerState, InMemoryAgentRunEffectSink, ScheduleRevision,
-    AGENT_RUN_CANCELLED_REASON, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+    AgentOperationKind, AgentRunCancelReceipt, AgentRunEffect, AgentRunEffectOutcome,
+    AgentRunEndReport, AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentSchemaPolicy,
+    AgentTask, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskHistoryKind, AgentTaskLimits,
+    AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId,
+    AgentToolCallRequest, AgentToolId, AgentWakeControllerState, InMemoryAgentRunEffectSink,
+    ScheduleRevision, AGENT_RUN_CANCELLED_REASON, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
     AGENT_RUN_END_UNREPORTED_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::PrincipalRef;
@@ -192,6 +192,43 @@ async fn end_run(fx: &Fixture, number: u64) {
     assert_eq!(task.status, AgentTaskStatus::InProgress);
     assert_eq!(held(&task), Some((number, AgentAssignmentStatus::Accepted)));
     assert_eq!(asks(fx, number).await, (1, 0), "the ask is out, unanswered");
+}
+
+/// The tool calls the first run holds.
+async fn tool_calls_of_the_first_run(fx: &Fixture) -> Vec<AgentRunEffect> {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.state()
+        .expect("the state reads")
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .iter()
+        .filter(|effect| effect.request.tool_call().is_some())
+        .cloned()
+        .collect()
+}
+
+/// Records `outcome` as the result of `call` on the first run.
+async fn land(fx: &Fixture, call: &AgentRunEffect, outcome: AgentRunEffectOutcome) {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.apply(
+        AgentRunEntityCommand::RecordEffectResult {
+            operation_id: call
+                .result_operation_id(&run_of(1))
+                .expect("the operation id derives"),
+            effect_id: call.effect_id.clone(),
+            generation: call.generation,
+            attempt: 1,
+            fence: 1,
+            outcome: Box::new(outcome),
+        },
+        &fx.router,
+        fx.now(),
+    )
+    .await
+    .expect("the result records");
 }
 
 /// The generation and the status of the assignment the task holds.
@@ -666,37 +703,15 @@ async fn a_definitive_failure_is_not_retried() {
     // The model answers, and the host refuses the call it asked for.
     drive_run(&fx, &run_of(1)).await.expect("the run is driven");
     let decided = AgentFailureReason::definitive("egress-denied");
-    let mut run = fx.run();
-    run.recover(fx.now()).await.expect("the run recovers");
-    let call = run
-        .state()
-        .expect("the state reads")
-        .loop_state()
-        .expect("the loop exists")
-        .effects()
-        .iter()
-        .find(|effect| effect.request.tool_call().is_some())
-        .expect("the tool call is held")
-        .clone();
-    run.apply(
-        AgentRunEntityCommand::RecordEffectResult {
-            operation_id: call
-                .result_operation_id(&run_of(1))
-                .expect("the operation id derives"),
-            effect_id: call.effect_id.clone(),
-            generation: call.generation,
-            attempt: 1,
-            fence: 1,
-            outcome: Box::new(
-                AgentRunEffectOutcome::failed("egress-denied", "the host refused")
-                    .with_reason(Some(decided.clone())),
-            ),
-        },
-        &fx.router,
-        fx.now(),
+    let calls = tool_calls_of_the_first_run(&fx).await;
+    assert_eq!(calls.len(), 1, "the tool call is held");
+    land(
+        &fx,
+        &calls[0],
+        AgentRunEffectOutcome::failed("egress-denied", "the host refused")
+            .with_reason(Some(decided.clone())),
     )
-    .await
-    .expect("the failure records");
+    .await;
 
     assert_not_retried(
         &fx,
@@ -826,8 +841,84 @@ async fn a_refused_ask_is_not_retried() {
     .await;
 }
 
-/// Somebody cancelled the run, so nobody wants another. That is read before
-/// the report is, whatever the report says.
+/// A read-only call fails while another is still out, so the run winds down
+/// and waits for it. A person cancels the run meanwhile. The run keeps the
+/// failure as its reason, and that failure alone would be retried: the same
+/// world without the cancel is. But a person stopped this work, so the task
+/// does not start it again.
+#[tokio::test]
+async fn a_run_cancelled_while_it_fails_is_not_retried() {
+    for cancelled in [true, false] {
+        let fx = world(
+            ScriptedDispatcher::new()
+                .with_turn(
+                    call().with_tool_call(
+                        AgentToolCallRequest::new(
+                            AgentToolCallId::new("second").expect("the call id is valid"),
+                            AgentToolId::new(TOOL).expect("the tool id is valid"),
+                            json!({ "n": 2 }),
+                        )
+                        .expect("the tool call is bounded"),
+                    ),
+                )
+                .with_turn(proposing_turn()),
+            AgentEffectSpec::read_only(),
+        );
+        start(&fx, opted_in(1, 3)).await;
+        drive_run(&fx, &run_of(1)).await.expect("the run is driven");
+        let calls = tool_calls_of_the_first_run(&fx).await;
+        assert_eq!(calls.len(), 2, "both calls are out");
+        let down = || AgentRunEffectOutcome::failed("tool-unavailable", "the tool is down");
+        land(&fx, &calls[0], down()).await;
+        let failing = fx.run_snapshot().await.expect("the run exists");
+        assert_eq!(failing.status, AgentRunStatus::Cancelling);
+        assert_eq!(failing.outstanding_effects, 1, "the second is still out");
+
+        if cancelled {
+            let mut run = fx.run();
+            run.recover(fx.now()).await.expect("the run recovers");
+            run.apply(
+                AgentRunEntityCommand::Cancel {
+                    operation_id: AgentOperationId::new(
+                        AgentOperationKind::Cancellation,
+                        [TENANT, AGENT, "1"],
+                    )
+                    .expect("the operation id derives"),
+                    reason: "operator stopped the run".to_string(),
+                },
+                &fx.router,
+                fx.now(),
+            )
+            .await
+            .expect("the cancel is accepted");
+        }
+        land(&fx, &calls[1], down()).await;
+        assert_eq!(
+            run_status(&fx, &run_of(1)).await,
+            Some(AgentRunStatus::Failed),
+            "the run ends on its failure, cancelled or not"
+        );
+
+        if cancelled {
+            assert_not_retried(
+                &fx,
+                Barrier::NotRepeatable,
+                run_failed(&run_of(1), "effect-failed", Some("tool-unavailable"), None),
+            )
+            .await;
+        } else {
+            drive_to_rest(&fx).await;
+            let task = stored_task(&fx).await;
+            assert_eq!(task.status, AgentTaskStatus::Completed);
+            assert_eq!((task.assignments, task.run_retries), (2, 1));
+        }
+    }
+}
+
+/// The task reads that a run was cancelled before it reads the run's report.
+/// The answer here is made up to show that order: no real run answers that it
+/// was cancelled and that its work can be repeated. What a real cancel does is
+/// in [`a_run_cancelled_while_it_fails_is_not_retried`].
 #[tokio::test]
 async fn a_cancelled_run_is_not_retried() {
     let mut fx = every_run_fails(AgentEffectSpec::read_only());

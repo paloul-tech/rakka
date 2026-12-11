@@ -2,10 +2,12 @@
 //!
 //! The task asks its ended run over the `RunCancel` exchange, and the receipt
 //! carries an optional end report: the terminal reason's code and cause, and
-//! whether everything the run did is safe to repeat. The flag is one durable
-//! fact on the run's loop state, set when the run starts and cleared by the
-//! first call that is not repeatable. Nothing here sends the ask in
-//! production; each test delivers it through the run entity's `accept`.
+//! whether a new run may repeat this one. The flag is one durable fact on the
+//! run's loop state, set when the run starts and cleared by a call that is not
+//! safe to repeat, a definitive failure that fails the run, a checkpoint that
+//! is denied or expires, an abandoned reconciliation, or a cancel. Nothing here
+//! sends the ask in production; each test delivers it through the run entity's
+//! `accept`.
 
 mod common;
 
@@ -540,12 +542,9 @@ async fn effects_of(
         .collect()
 }
 
-#[tokio::test]
-async fn a_definitive_failure_arriving_after_the_run_began_to_fail_is_not_repeatable() {
-    // One turn calls two read-only tools. The first fails with no marker, so
-    // the run starts to fail; the second was already in flight and fails
-    // definitively afterwards. The answer must not depend on which landed
-    // first.
+/// A run whose one turn called two read-only tools. The first call failed, so
+/// the run winds down; the second, returned here, is still in flight.
+async fn failing_with_a_call_in_flight() -> (Fixture, rakka_agent::AgentRunEffect) {
     let turn = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
         .with_text("Two lookups.")
         .with_tool_call(
@@ -598,9 +597,17 @@ async fn a_definitive_failure_arriving_after_the_run_began_to_fail_is_not_repeat
         1,
         "the second call is still in flight"
     );
+    (fx, tools[1].clone())
+}
+
+#[tokio::test]
+async fn a_definitive_failure_arriving_after_the_run_began_to_fail_is_not_repeatable() {
+    // The first failure carried no marker, and the second is definitive. The
+    // answer must not depend on which landed first.
+    let (fx, in_flight) = failing_with_a_call_in_flight().await;
     land(
         &fx,
-        &tools[1],
+        &in_flight,
         AgentRunEffectOutcome::failed("egress-denied", "the host refused")
             .with_reason(Some(AgentFailureReason::definitive("egress-denied"))),
     )
@@ -612,6 +619,46 @@ async fn a_definitive_failure_arriving_after_the_run_began_to_fail_is_not_repeat
         !end.repeatable,
         "a definitive failure clears the flag whenever it lands"
     );
+}
+
+#[tokio::test]
+async fn a_run_cancelled_while_it_fails_is_not_repeatable() {
+    // The cancel keeps the failure as the run's reason, so the flag is all
+    // that says a person stopped it. Without the cancel the run is repeatable.
+    for cancelled in [true, false] {
+        let (fx, in_flight) = failing_with_a_call_in_flight().await;
+        if cancelled {
+            let mut run = fx.run();
+            run.recover(fx.now()).await.expect("the run recovers");
+            run.apply(
+                AgentRunEntityCommand::Cancel {
+                    operation_id: AgentOperationId::new(
+                        AgentOperationKind::Cancellation,
+                        [TENANT, AGENT, "1"],
+                    )
+                    .expect("the operation id derives"),
+                    reason: "operator stopped the run".to_string(),
+                },
+                &fx.router,
+                fx.now(),
+            )
+            .await
+            .expect("the cancel is accepted");
+        }
+        land(
+            &fx,
+            &in_flight,
+            AgentRunEffectOutcome::failed("tool-unavailable", "down"),
+        )
+        .await;
+
+        let receipt = ask(&fx).await;
+        assert_eq!(receipt.status, AgentRunStatus::Failed);
+        let end = receipt.end.expect("an ended run says how");
+        assert_eq!(end.code, "effect-failed");
+        assert_eq!(end.cause.as_deref(), Some("tool-unavailable"));
+        assert_eq!(end.repeatable, !cancelled, "cancelled: {cancelled}");
+    }
 }
 
 #[tokio::test]

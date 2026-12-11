@@ -378,9 +378,16 @@ pub struct AgentLoopState {
     /// held count as a floor so such a record allocates exactly as before.
     #[serde(default)]
     next_slot: usize,
-    /// Whether everything the run has done is safe to repeat: set when the run
-    /// starts, cleared by the first call that is not (issue #254). `None` is a
-    /// record an older build wrote, and reads as not repeatable.
+    /// Whether a new run may repeat this one (issue #254). Set when the run
+    /// starts, and cleared for good by the first of these:
+    ///
+    /// - a call that is not safe to repeat;
+    /// - a definitive failure that fails the run;
+    /// - a checkpoint that was denied or expired;
+    /// - an abandoned reconciliation;
+    /// - a cancel.
+    ///
+    /// `None` is a record an older build wrote, and reads as not repeatable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repeatable: Option<bool>,
     pending_turn: Option<Box<AgentModelTurn>>,
@@ -636,14 +643,14 @@ impl AgentLoopState {
         }
     }
 
-    /// Whether everything the run did is safe to repeat (issue #254). A record
-    /// without the flag is not.
+    /// Whether a new run may repeat this one (issue #254). A record without
+    /// the flag says no.
     pub(crate) fn is_repeatable(&self) -> bool {
         self.repeatable == Some(true)
     }
 
-    /// Records that the run did something that is not safe to repeat. A record
-    /// without the flag stays without it.
+    /// Records that no new run may repeat this one, for any of the reasons the
+    /// `repeatable` field lists. A record without the flag stays without it.
     pub(crate) fn clear_repeatable(&mut self) {
         if self.repeatable.is_some() {
             self.repeatable = Some(false);

@@ -1372,10 +1372,9 @@ pub struct AgentTaskLimits {
     /// zero, so a definition that does not opt in keeps the bytes it had.
     /// Definitions persisted before this field load with zero.
     ///
-    /// Only a run whose work can safely be done again is replaced: it ended on
-    /// a failed call, and called nothing but models, goal evaluations and
-    /// read-only tools ([`AgentRunEndReport::repeatable`]). Each retry spends
-    /// an assignment, so the limit must be lower than
+    /// Only a run that failed on a call, and whose work may be done again with
+    /// nobody asked, is replaced ([`AgentRunEndReport::repeatable`] says when).
+    /// Each retry spends an assignment, so the limit must be lower than
     /// [`Self::max_assignments`].
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_run_retries: u32,
@@ -3676,8 +3675,11 @@ pub struct AgentRunEndReport {
     /// The budget dimension that was spent, when the run ended on one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exhausted: Option<crate::budget::AgentBudgetDimension>,
-    /// Whether a new run could do everything this one did again without doing
-    /// anything twice. Set only for a run that ended on a failed effect.
+    /// Whether a new run may do this one's work again with nobody asked. Set
+    /// only for a run that ended on a failed effect, and only if none of these
+    /// happened: a call other than a model call, a goal evaluation or a
+    /// read-only tool; a definitive failure that failed the run; a checkpoint
+    /// that was denied or expired; an abandoned reconciliation; a cancel.
     #[serde(default)]
     pub repeatable: bool,
 }

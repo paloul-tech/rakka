@@ -6621,6 +6621,11 @@ fn cancel(
         return Err(AgentRunError::Terminal { status: run.status });
     }
 
+    // A run already failing keeps that failure as its reason below, so this
+    // flag is what says it was stopped: its task must not answer a person's
+    // cancel with a new run (issue #254).
+    run.loop_state.clear_repeatable();
+
     // The fence alone, and not `fence_unsent`: a cancel closes every waiting
     // approval and authorization just below, the gate of a call the fence
     // cancels among them, and records them in the order the run holds them.
