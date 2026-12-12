@@ -804,7 +804,12 @@ Guidance: [Hierarchical Budget Ledger](technical-guidance.md#hierarchical-budget
   (`reserve_attempts`): a run that cannot afford it refuses the resolution
   (`run-redispatch-unaffordable`) rather than dispatching unreserved work, and
   the operator's remaining decision is a cancellation, whose wind-down settles
-  the generation without invocation.
+  the generation without invocation. (Since issue #257, part 2, only a call
+  that counts against the run's attempts is checked so: a compensation, a
+  workflow cancel, a memory promotion and a claim append, and a new
+  generation of one, still reserve and settle their attempts but are never
+  refused for them, and the attempts they make are left out of the run's own
+  spend.)
 - **The `rakka-agent-workflow` autonomy counters are superseded, not extended.**
   The slice text said to "extend the existing `autonomy.rs` counters into the
   ledger dimensions." `rakka-agent-workflow`'s `AgentAutonomyUsage`/
@@ -914,8 +919,9 @@ Guidance: [HITL and Authorization Guidance](technical-guidance.md#hitl-and-autho
   winding-down run still flushes; the ambiguous generation settles as
   `Compensated`, the compensation is budget-reserved like a re-authorized
   generation (an unaffordable one refuses the decision and keeps the effect
-  parked), and the run reaches its terminal `EffectCompensated` status only
-  after the compensation's own outcome settles.
+  parked; since issue #257, part 2, a compensation is never refused for the
+  run's attempts), and the run reaches its terminal `EffectCompensated` status
+  only after the compensation's own outcome settles.
 
 Done when: scenarios 3, 11, 12, and 13 pass, and the reconciliation half of
 scenario 57 passes (terminal cancellation only after outcomes are resolved).
@@ -3044,7 +3050,11 @@ Done when: scenarios 29, 31, and 33 pass.
   parent run → child workflow is the `WorkflowCancelCall` effect
   (generation-free `"{invocation}#cancel-run"`, the start's discipline,
   gated on `supports_cancellation` with durable
-  `Unsupported`/`Unaffordable` cell dispositions when no effect may exist).
+  `Unsupported`/`Unaffordable` cell dispositions when no effect may exist;
+  since issue #257, part 2, a cancel is never refused for the run's
+  attempts, so `Unaffordable` is no longer recorded, and a cell an earlier
+  build marked so is decided again by the next pass that still chases the
+  child).
   The child's `DelegationCancel` arm calls the same request core and owes
   its own `RunCancel` onward — recursion is the machinery re-entering.
 - **The task defers; the ledger is the finalization gate.** The
