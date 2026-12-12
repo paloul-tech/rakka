@@ -1032,6 +1032,10 @@ its attempts as every call does, so the ledger's stored totals stay what an
 earlier build reads, and what it holds and has used MUST be left out of every
 check of the agent's own work against the attempts dimension and of every
 figure that reports the run's spend, its settlement included (issue #257).
+The ledger itself is not such a figure: the stored record, the run
+snapshot's `budget` and the goal view's run nodes keep
+`consumed.effect_attempts` as the raw total, those attempts included, with
+`uncounted_attempts` beside it when it is not zero.
 
 The runtime MUST settle usage from the durable accepted result. An effect that
 reaches durable `Started` consumes an attempt even if it later becomes

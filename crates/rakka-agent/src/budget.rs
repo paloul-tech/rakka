@@ -2263,12 +2263,23 @@ mod tests {
             .expect("the budget is an object")
             .remove("uncounted_attempts");
         assert_eq!(removed, Some(serde_json::json!(3)));
-        let older: AgentRunBudget = serde_json::from_value(value).expect("the record decodes");
+        let mut older: AgentRunBudget = serde_json::from_value(value).expect("the record decodes");
 
         assert_eq!(older.uncounted_attempts(), 0);
         assert_eq!(
             older.consumption().effect_attempts,
             budget.consumption().effect_attempts + 3
+        );
+
+        // Nine more attempts fit beside the agent's one, and not beside the
+        // four it has once the counter is gone.
+        budget
+            .reserve_attempts(9, 0)
+            .expect("one made and nine reserved is ten");
+        assert_eq!(
+            older.reserve_attempts(9, 0),
+            Err(out_of_attempts(10, 4)),
+            "the check counts the dropped counter's attempts again"
         );
     }
 

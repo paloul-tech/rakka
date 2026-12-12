@@ -400,8 +400,10 @@ leaves behind is the same either way.
      decision. The next settle pass of a run that still chases the child
      records its decision in the mark's place: it commits the cancel, or
      records `Unsupported` when the workflow tool's descriptor does not
-     support cancellation. A run that has ended, or whose child has
-     reported, keeps the mark and sends nothing.
+     support cancellation. Like any cancel, it waits for a later pass while
+     the run already holds eight `Pending` or `Ready` calls
+     (`AGENT_RUN_MAX_PENDING_EFFECTS`). A run that has ended, or whose child
+     has reported, keeps the mark and sends nothing.
 
    **A call over the limit on calls at once waits** (issue #257).
    `max_concurrent_effects` bounds how many calls a run has out at once. A
