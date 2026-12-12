@@ -282,7 +282,10 @@ leaves behind is the same either way.
    things refuse that. Each writes nothing, so the call stays parked behind the
    same checkpoint.
    - **`run-redispatch-unaffordable`:** the run cannot reserve the call's
-     attempts.
+     attempts. Only a call that counts against them is refused so: a model
+     call, a tool call, an A2A send, a workflow start or a goal evaluation.
+     A workflow cancel, a memory promotion and a claim append are sent again
+     whatever the run's attempts (issue #257).
    - **`run-redispatch-past-deadline`** (issue #253): the run's wall-clock
      deadline has passed, and the call is a model call, a tool call, an A2A
      send or a workflow start. A turn commits those, and commits none after the
@@ -352,8 +355,53 @@ leaves behind is the same either way.
    `Indeterminate` still consumes the attempt budget it reserved. A call
    cancelled before it was sent consumes none, and what it reserved is
    released in the transition that cancels it; a compensation is reserved
-   after the calls its decision cancels are released, so it can spend what
-   they held.
+   after the calls its decision cancels are released.
+
+   **Calls that are not the agent's own work do not count against its
+   attempts** (issue #257). `max_effect_attempts` bounds the attempts of the
+   agent's own calls: its model calls, tool calls, A2A sends, workflow starts
+   and goal evaluations. A goal evaluation counts because it is a paid model
+   call the run makes to judge its own work. A compensation, a workflow
+   cancel, a memory promotion and a claim append never count, and nor does
+   a new generation of one after "not executed". None of these four is
+   refused, or left unsent, because the run's attempts are spent. Each is
+   bounded only by its own `max_attempts` in the effect policies.
+   - **They still reserve.** Each of the four reserves its `max_attempts`
+     when it is committed, or when a new generation begins, and releases
+     them when it resolves, as every call does. So the ledger holds the
+     figures an older build reads and writes. A model turn, a tool turn, a
+     goal evaluation and a new generation of a counted call are checked
+     against the agent's own attempts: those made, less those the four
+     kinds made, plus those reserved, less what the four kinds still
+     `Pending` or `Ready` hold (`AgentLoopState::attempts_held_uncounted`).
+     A refusal reports that figure as its exhaustion's `consumed`, so a
+     refused turn's top-up request and the run's `budget-exhausted` reason
+     carry the agent's own attempts.
+   - **What reports the run's spend.** `AgentRunBudget::consumption()` is
+     the agent's own spend: its `effect_attempts` leave out the attempts the
+     four kinds made, which `AgentRunBudget::uncounted_attempts` counts. The
+     settlement a terminal run sends its task carries it, so the task's
+     escrow, and whatever the task reports upward from it, holds only the
+     agent's own attempts, and the task gets the rest back. The goal view's
+     live consumption and the struggle signals read it too. There is no
+     branch on the limit: a run with no limit on attempts reports its spend
+     the same way.
+   - **What the record shows.** The run record, its snapshot and the goal
+     view's run nodes hold the ledger as it is stored.
+     `consumed.effect_attempts` counts every attempt made, the four kinds'
+     included, and `uncounted_attempts` beside it, written only when it is
+     not zero, says how many of those were theirs. Subtract it for the
+     agent's own. `reserved_attempts` counts every attempt held. Each call's
+     `attempts`, and each dispatch segment's attempt number, still show
+     every attempt. No metric counts attempts.
+   - **A workflow cancel an earlier build gave up on.** An earlier build
+     marked a workflow cancel it could not afford `Unaffordable` on the
+     invocation cell and never sent it. This build reads the mark as no
+     decision. The next settle pass of a run that still chases the child
+     records its decision in the mark's place: it commits the cancel, or
+     records `Unsupported` when the workflow tool's descriptor does not
+     support cancellation. A run that has ended, or whose child has
+     reported, keeps the mark and sends nothing.
 
    **A call over the limit on calls at once waits** (issue #257).
    `max_concurrent_effects` bounds how many calls a run has out at once. A
@@ -1232,7 +1280,8 @@ incorrectly.
   retriever (pgvector in `rakka-agent-postgres`). A promotion or a communal
   claim append is not new work but a copy of work already recorded: neither
   is fenced by a wind-down, neither holds a slot under the run's limit on
-  calls at once (issue #257), neither is among the effects a turn waits on —
+  calls at once nor counts against its limit on attempts (issue #257),
+  neither is among the effects a turn waits on —
   one committed beside a turn's in-flight tool never holds the turn open,
   and its outcome never rests one — a failure of either stays on the effect
   record rather than ending the run (except that, on a live run, a refusal
