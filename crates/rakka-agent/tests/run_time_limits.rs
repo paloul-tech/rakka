@@ -32,9 +32,9 @@ use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispat
 use rakka_agent::{
     agent_operational_snapshot, promotion_operation_id, run_cancel_operation_id,
     AgentApprovalDecision, AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetExhaustion,
-    AgentCheckpointDecision, AgentCheckpointKind, AgentEffectPolicies, AgentEffectResolution,
-    AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope, AgentExchangeKind,
-    AgentExchangePayload, AgentExchangeRouter, AgentLoopPhase, AgentLoopState,
+    AgentCheckpointDecision, AgentCheckpointKind, AgentCheckpointSla, AgentEffectPolicies,
+    AgentEffectResolution, AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope,
+    AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter, AgentLoopPhase, AgentLoopState,
     AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
     AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRunBudget, AgentRunCancelRequest,
     AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus,
@@ -1373,6 +1373,107 @@ async fn while_a_person_decides_no_active_end_is_reported() {
         "when the call's result lands",
     )
     .await;
+}
+
+/// A world whose first turn calls `a`, gated behind an approval that
+/// expires `expire_after_ms` after it opens and has no due time, under
+/// `definition`'s ceilings. The run is parked on the approval.
+async fn parked_with_expiry(expire_after_ms: u64, definition: AgentTaskDefinition) -> Fixture {
+    let adapter = DeterministicModelAdapter::new()
+        .with_turn_for(1, calling(&["a"]))
+        .with_turn_for(2, proposing());
+    let fx = Fixture::with_sink(
+        ScriptedDispatcher::with_adapter(adapter),
+        InMemoryAgentRunEffectSink::new(),
+        policies(&["a"], &["a"]).with_checkpoint_sla(AgentCheckpointSla {
+            due_after_ms: None,
+            expire_after_ms: Some(expire_after_ms),
+            escalation_target: None,
+        }),
+        Arc::new(AtomicU64::new(1)),
+    );
+    Box::pin(fx.instantiate_agent()).await;
+    Box::pin(fx.create_task_with(definition)).await;
+    Box::pin(commit_the_turn(&fx)).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    fx
+}
+
+/// The expiry of the one approval `snapshot` shows open.
+fn expiry_of(snapshot: &AgentOperationalSnapshot) -> u64 {
+    assert_eq!(snapshot.open_checkpoints.len(), 1, "the approval is open");
+    snapshot.open_checkpoints[0]
+        .expires_at
+        .expect("the approval has an expiry")
+        .as_millis()
+}
+
+/// A run parked on an approval that expires after its elapsed deadline is
+/// woken at the deadline (design case 1): `next_wake` is the earlier of the
+/// approval's expiry and the instant a time limit ends the run.
+#[tokio::test]
+async fn next_wake_is_a_deadline_before_the_expiry() {
+    let fx = Box::pin(parked_with_expiry(2 * LONG_MS, elapsed_definition(LONG_MS))).await;
+    let deadline = deadline_of(&fx).await;
+    let snapshot = snapshot_now(&fx).await;
+    let expiry = expiry_of(&snapshot);
+    assert!(deadline < expiry, "the approval expires after the deadline");
+    assert_eq!(
+        snapshot.time_limit_at,
+        Some(AgentTimestampMillis::new(deadline)),
+        "the instant a time limit ends the run"
+    );
+    assert_eq!(
+        snapshot.next_wake,
+        Some(AgentTimestampMillis::new(deadline)),
+        "the deadline wakes the run before the expiry"
+    );
+}
+
+/// A run parked on an approval that expires before its elapsed deadline is
+/// woken at the expiry (design case 1), and the snapshot still reports the
+/// deadline as the instant a time limit ends it.
+#[tokio::test]
+async fn next_wake_is_an_expiry_before_the_deadline() {
+    let fx = Box::pin(parked_with_expiry(5_000, elapsed_definition(LONG_MS))).await;
+    let deadline = deadline_of(&fx).await;
+    let snapshot = snapshot_now(&fx).await;
+    let expiry = expiry_of(&snapshot);
+    assert!(
+        expiry < deadline,
+        "the approval expires before the deadline"
+    );
+    assert_eq!(
+        snapshot.time_limit_at,
+        Some(AgentTimestampMillis::new(deadline)),
+        "the instant a time limit ends the run"
+    );
+    assert_eq!(
+        snapshot.next_wake,
+        Some(AgentTimestampMillis::new(expiry)),
+        "the expiry wakes the run before the deadline"
+    );
+}
+
+/// A run with neither time limit reports none, and its `next_wake` is the
+/// checkpoint's wake alone: the approval's expiry.
+#[tokio::test]
+async fn a_run_with_neither_limit_wakes_only_for_its_checkpoint() {
+    let fx = Box::pin(parked_with_expiry(5_000, task_definition())).await;
+    let held = budget(&fx).await;
+    assert_eq!(
+        (held.deadline(), held.active_end()),
+        (None, None),
+        "the run has neither limit"
+    );
+    let snapshot = snapshot_now(&fx).await;
+    let expiry = expiry_of(&snapshot);
+    assert_eq!(snapshot.time_limit_at, None, "no time limit ends the run");
+    assert_eq!(
+        snapshot.next_wake,
+        Some(AgentTimestampMillis::new(expiry)),
+        "the checkpoint's wake, unchanged"
+    );
 }
 
 /// A model turn that proposes an answer the task's rule refuses: the answer
