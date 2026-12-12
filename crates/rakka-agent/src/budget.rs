@@ -30,12 +30,13 @@
 //!   effect attempts, tokens, cost, and delegated descendants. Only these can
 //!   be escrowed, because only these can be debited from a parent, held by a
 //!   child, and returned unused. They live in [`AgentBudgetAllocation`].
-//! - **Non-conserved** limits — a wall-clock deadline and a concurrent-effect
-//!   ceiling — are not quantities at all. Two children running under one
-//!   deadline do not each consume half of it, and a concurrency ceiling is a
-//!   level rather than a total. Escrowing them would be a category error, so
-//!   they are inherited and narrowed rather than debited, and live in
-//!   [`AgentBudgetLimits`].
+//! - **Non-conserved** limits — a wall-clock deadline, an active-time limit
+//!   and a concurrent-effect ceiling — are not quantities at all. Two
+//!   children running under one deadline, or one active-time limit, do not
+//!   each consume half of it: each counts its own time against it. A
+//!   concurrency ceiling is a level rather than a total. Escrowing them would
+//!   be a category error, so they are inherited and narrowed rather than
+//!   debited, and live in [`AgentBudgetLimits`].
 //!
 //! [`AgentBudgetDimension::Descendants`] is conserved but not *work*: a run
 //! spends it only by delegating, never by taking a turn, so it is absent from

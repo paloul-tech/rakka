@@ -824,8 +824,8 @@ impl AgentRun {
     /// While the run waits for a person its active clock stands still, so
     /// this is the instant its elapsed limit ends it, or `None` without one.
     /// The one exception is a run whose clock stopped after it crossed its
-    /// active limit: it reports the instant it crossed, which is already
-    /// due.
+    /// active limit: it reports the earlier of the instant it crossed, which
+    /// is already due, and its elapsed deadline.
     pub(crate) fn time_limit_at(&self) -> Option<AgentTimestampMillis> {
         if self.time_limit_acts() {
             self.loop_state.budget().time_limit_at()
@@ -2159,10 +2159,11 @@ fn send_step(
 /// Responds to a budget exhaustion: park to ask the parent for more when the
 /// dimension is a conserved quantity, or stop when nothing can grant it.
 ///
-/// A wall-clock deadline and a concurrency ceiling are not quantities a parent
-/// can hand over — the first is elapsed time, the second a level — so a run that
-/// hits one stops with the structured reason rather than asking for more and
-/// re-parking on a ceiling that would never move
+/// A wall-clock deadline, an active-time limit and a concurrency ceiling are
+/// not quantities a parent can hand over — the first two are time the run has
+/// spent, elapsed or active, the third a level — so a run that hits one stops
+/// with the structured reason rather than asking for more and re-parking on a
+/// ceiling that would never move
 /// ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)). A
 /// concurrency ceiling reaches here only at zero: any other limit on calls at
 /// once is kept by the send step, where a call with no free slot waits.
@@ -13351,7 +13352,7 @@ mod tests {
             walked.push((status, clock));
             next = after;
         }
-        assert_eq!(walked.len(), 15, "the walk reaches every status once");
+        assert_eq!(walked.len(), 15, "the walk reaches the 15 linked statuses");
         let for_a_person: Vec<AgentRunStatus> = walked
             .iter()
             .filter(|(_, clock)| *clock == Clock::Stops)
