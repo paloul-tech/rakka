@@ -346,9 +346,10 @@ pub struct AgentPendingTopUp {
 pub(crate) struct AgentSendPlan {
     /// Effects to make `Ready`, in the order they are marked.
     pub(crate) ready: Vec<AgentEffectId>,
-    /// Set when step 3 would take a call checked against a deadline that has
-    /// passed. `ready` then holds step 1's effects alone, and the run ends
-    /// for time instead of sending the calls step 3 took.
+    /// Set when step 3 would take a call and either of the run's time limits
+    /// is reached: it carries that limit's exhaustion. `ready` then holds
+    /// step 1's effects alone, and the run ends for time instead of sending
+    /// the calls step 3 took.
     ///
     /// A caller that finds it set must end the run, then plan again as a
     /// run that is winding down, and mark only that plan's `ready`. It must
@@ -988,19 +989,15 @@ impl AgentLoopState {
     /// dispatcher once the call goes out, and that ends the run as a late
     /// approval does. The gate is not opened again.
     ///
-    /// **The deadline.** A turn checks the run's deadline when it commits its
-    /// calls, and a call that waits for a slot could go out long after. So,
-    /// in a run with a limit on calls at once, step 3 checks the deadline at
-    /// `now` before it sends a call. If the deadline has passed and any call
-    /// it took is checked, it sends none of them: `ready` holds step 1's
-    /// effects alone, and `past_deadline` carries the exhaustion the run ends
-    /// under. A call is checked unless its grant was issued at or after the
-    /// deadline. One approved that late is sent when step 3 takes no checked
-    /// call beside it, as it is today, until part 3 of issue #257 decides how
-    /// a person's time counts. One approved in time
-    /// that then waited is checked like any other. A run with no limit never
-    /// waits, so it sends what its turn committed as it always did, even when
-    /// a crash left a call unsent past the deadline.
+    /// **The time limits.** A turn checks the run's two time limits when it
+    /// commits its calls, and a call can go out long after: it waits for a
+    /// slot, or behind its gate for a person, or a crash leaves it unsent
+    /// until recovery. So, in every run, step 3 checks both limits at `now`
+    /// before it sends a call it took: the elapsed deadline, then active
+    /// time (`AgentRunBudget::check_time`). If either is reached, it sends
+    /// none of the calls it took, however late a person approved them:
+    /// `ready` holds step 1's effects alone, and `past_deadline` carries the
+    /// exhaustion the run ends under (issue #257).
     pub(crate) fn send_plan(&self, winding_down: bool, now: AgentTimestampMillis) -> AgentSendPlan {
         let unsent = || {
             self.effects
@@ -1037,20 +1034,12 @@ impl AgentLoopState {
         // Stable, so each group keeps the order the run recorded it in.
         waiting.sort_by_key(|effect| self.grant_for(effect).is_none());
         let taken: Vec<&AgentRunEffect> = waiting.into_iter().take(free).collect();
-        if limit.is_some() && !taken.is_empty() {
-            if let (Err(exhaustion), Some(deadline)) =
-                (self.budget.check_time(now), self.budget.deadline())
-            {
-                let checked = taken.iter().any(|effect| {
-                    self.grant_for(effect)
-                        .is_none_or(|grant| grant.issued_at.as_millis() < deadline.as_millis())
-                });
-                if checked {
-                    return AgentSendPlan {
-                        ready,
-                        past_deadline: Some(exhaustion),
-                    };
-                }
+        if !taken.is_empty() {
+            if let Err(exhaustion) = self.budget.check_time(now) {
+                return AgentSendPlan {
+                    ready,
+                    past_deadline: Some(exhaustion),
+                };
             }
         }
         ready.extend(taken.into_iter().map(|effect| effect.effect_id.clone()));

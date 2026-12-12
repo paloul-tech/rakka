@@ -15,7 +15,9 @@
 //! still, and changes nothing.
 //!
 //! The checks the elapsed limit had take both: a turn's charge, and the
-//! re-send after "not executed", which keeps its code.
+//! re-send after "not executed", which keeps its code. So does the send
+//! step, now in every run: no call a turn committed goes out past either
+//! limit, however late a person approved it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,17 +25,18 @@ use std::sync::Arc;
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     promotion_operation_id, run_cancel_operation_id, AgentApprovalDecision, AgentBudgetCeilings,
-    AgentBudgetDimension, AgentCheckpointDecision, AgentCheckpointKind, AgentEffectPolicies,
-    AgentEffectResolution, AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope,
-    AgentExchangeKind, AgentExchangePayload, AgentLoopState, AgentMemoryPromotionRequest,
-    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentPrivateMemoryKind, AgentRunBudget,
-    AgentRunCancelRequest, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
-    AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunError,
-    AgentRunMemory, AgentRunState, AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy,
-    AgentTaskContent, AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId,
-    InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
-    InMemorySessionMemoryStore, MemorySequence, SessionMemoryPromotionExecutor,
-    AGENT_RUN_CANCEL_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentBudgetDimension, AgentBudgetExhaustion, AgentCheckpointDecision, AgentCheckpointKind,
+    AgentEffectPolicies, AgentEffectResolution, AgentEffectSpec, AgentEntityAddress,
+    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentLoopState,
+    AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentPrivateMemoryKind, AgentRunBudget, AgentRunCancelRequest, AgentRunEffect,
+    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand,
+    AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunState, AgentRunStatus,
+    AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition,
+    AgentToolCallId, AgentToolCallRequest, AgentToolId, InMemoryAgentPrivateMemoryStore,
+    InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
+    MemorySequence, SessionMemoryPromotionExecutor, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{
     AgentCorrelationId, AgentTimestampMillis, HumanCheckpointId, PrincipalRef,
@@ -131,13 +134,30 @@ fn fixture(tools: &[&str], gated: &[&str]) -> Fixture {
     )
 }
 
+/// The fixture's task definition, for a run of `elapsed` milliseconds since
+/// it accepted its assignment, with no active limit, no limit on calls at
+/// once and no other ceiling.
+fn elapsed_definition(elapsed: u64) -> AgentTaskDefinition {
+    task_definition().with_budgets(AgentBudgetCeilings {
+        max_wall_clock_millis: Some(elapsed),
+        ..AgentBudgetCeilings::unbounded()
+    })
+}
+
 /// A world whose first turn calls each of `tools`, under `active`
 /// milliseconds of active time and `limit` calls at once, with `gated`
 /// behind an approval. The turn's calls are committed.
 async fn world(tools: &[&str], gated: &[&str], active: u64, limit: Option<u32>) -> Fixture {
+    Box::pin(world_under(tools, gated, active_definition(active, limit))).await
+}
+
+/// A world whose first turn calls each of `tools`, under `definition`'s
+/// ceilings, with `gated` behind an approval. The turn's calls are
+/// committed.
+async fn world_under(tools: &[&str], gated: &[&str], definition: AgentTaskDefinition) -> Fixture {
     let fx = fixture(tools, gated);
     fx.instantiate_agent().await;
-    fx.create_task_with(active_definition(active, limit)).await;
+    fx.create_task_with(definition).await;
     Box::pin(commit_the_turn(&fx)).await;
     fx
 }
@@ -444,6 +464,98 @@ async fn assert_live(fx: &Fixture, at: &str) {
     );
 }
 
+/// Asserts the run has ended out of time on `dimension`, and handed its
+/// budget back to its task: the exchange its end owes went out. Returns the
+/// exhaustion it ended under.
+async fn assert_ended_out_of(
+    fx: &Fixture,
+    dimension: AgentBudgetDimension,
+    at: &str,
+) -> AgentBudgetExhaustion {
+    let state = stored(fx).await;
+    let run = state.run().expect("the run accepted");
+    assert_eq!(run.status, AgentRunStatus::Failed, "{at}: the run ended");
+    let exhaustion = match &run.terminal_reason {
+        Some(AgentRunTerminalReason::BudgetExhausted { exhaustion }) => *exhaustion,
+        other => panic!("{at}: the run ended out of time, not {other:?}"),
+    };
+    assert_eq!(
+        exhaustion.dimension, dimension,
+        "{at}: the run ended on the limit it crossed"
+    );
+    assert_eq!(
+        fx.task_snapshot().await.outstanding_escrow,
+        0,
+        "{at}: the run handed its budget back"
+    );
+    exhaustion
+}
+
+/// Whether any generation of `effect` has reached the sink.
+fn ever_sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
+    let prefix = format!("{}#", effect.effect_id.as_str());
+    fx.effects
+        .dispatched(&run_scope())
+        .iter()
+        .any(|held| held.effect_id.as_str().starts_with(&prefix))
+}
+
+/// Asserts each of `unsent` was cancelled where it stood and never reached
+/// the sink.
+async fn assert_never_sent(fx: &Fixture, unsent: &[AgentRunEffect], at: &str) {
+    let state = loop_state(fx).await;
+    for effect in unsent {
+        assert!(
+            !ever_sent(fx, effect),
+            "{at}: the {} {} never reached the sink",
+            effect.kind(),
+            effect.effect_id.as_str()
+        );
+        let held = state
+            .effects()
+            .iter()
+            .find(|held| held.effect_id == effect.effect_id)
+            .expect("the effect is held");
+        assert_eq!(
+            held.status,
+            AgentRunEffectStatus::Cancelled,
+            "{at}: the {} {} was cancelled",
+            held.kind(),
+            held.effect_id.as_str()
+        );
+    }
+}
+
+/// A world under `definition`'s ceilings whose turn of one call to `a` was
+/// committed by a pass that lost its send step: the call is committed, and
+/// nothing has sent it. The clock is left where the lost pass took it.
+async fn committed_and_unsent(definition: AgentTaskDefinition) -> Fixture {
+    /// The send step's write, counted from the result's: the result, then
+    /// the turn's commit.
+    const SEND_STEP: usize = 3;
+    let fx = fixture(&["a"], &[]);
+    fx.instantiate_agent().await;
+    fx.create_task_with(definition).await;
+    settle(&fx).await;
+    let model = model_call(&fx, 1).await;
+    let outcome = fx.dispatcher.answer(&model).await;
+
+    fx.runs.crash_at(SEND_STEP, CrashPoint::BeforeWrite);
+    let lost = try_apply(&fx, result_of(&model, outcome)).await;
+    fx.runs
+        .assert_crash_fired(SEND_STEP, CrashPoint::BeforeWrite);
+    fx.runs.survive();
+    assert!(lost.is_err(), "the store failed the send step");
+    let a = call_to(&fx, "a").await;
+    assert_eq!(
+        a.status,
+        AgentRunEffectStatus::Pending,
+        "the turn committed its call, and the send step was lost"
+    );
+    assert!(!ever_sent(&fx, &a), "a has not reached the sink");
+    fx
+}
+
 // ---------------------------------------------------------------------------
 // The waits for a person stop the clock
 // ---------------------------------------------------------------------------
@@ -695,6 +807,90 @@ async fn a_re_send_past_the_active_limit_is_refused() {
     let held = call_to(&fx, "a").await;
     assert_eq!(held.generation, a.generation.next(), "the call is re-sent");
     assert!(held.is_outstanding(), "{:?}", held.status);
+}
+
+// ---------------------------------------------------------------------------
+// The send step
+// ---------------------------------------------------------------------------
+
+/// A call whose gate is still open at the run's elapsed limit, and is
+/// approved after it, is not sent: the send step that would send it ends the
+/// run instead, in the approval's own pass. The person's approval does not
+/// buy the call time the run no longer has, and with no limit on calls at
+/// once there is no slot it could have waited for either.
+#[tokio::test]
+async fn a_call_approved_after_the_elapsed_limit_is_not_sent() {
+    /// How far past the deadline the approval comes.
+    const LATE_MS: u64 = 200;
+
+    let fx = Box::pin(world_under(&["a"], &["a"], elapsed_definition(LONG_MS))).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    let a = call_to(&fx, "a").await;
+    let deadline = budget(&fx)
+        .await
+        .deadline()
+        .expect("the run has a deadline")
+        .as_millis();
+    assert!(clock_now(&fx) < deadline, "the deadline is still ahead");
+
+    move_clock(&fx, deadline + LATE_MS);
+    approve(&fx, &a, "approve-a").await;
+
+    assert_never_sent(&fx, std::slice::from_ref(&a), "after the late approval").await;
+    let exhaustion = assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::WallClock,
+        "after the late approval",
+    )
+    .await;
+    assert_eq!(exhaustion.limit, LONG_MS);
+    assert_eq!(
+        exhaustion.consumed,
+        LONG_MS + LATE_MS,
+        "the time elapsed at the approval's pass"
+    );
+}
+
+/// A run with an active limit and no limit on calls at once, whose crash
+/// left a call its turn committed unsent, is past its active limit at its
+/// next pass. That pass's send step sends nothing and ends the run out of
+/// active time: no call waits for a slot in such a run, but a call a turn
+/// committed is held to both limits all the same.
+#[tokio::test]
+async fn an_unlimited_run_past_its_active_limit_does_not_send_a_committed_call() {
+    const ACTIVE_MS: u64 = 1_000;
+    /// How far past the active limit the next pass comes.
+    const LATE_MS: u64 = 250;
+
+    let fx = Box::pin(committed_and_unsent(active_definition(ACTIVE_MS, None))).await;
+    let a = call_to(&fx, "a").await;
+    let held = budget(&fx).await;
+    assert!(
+        !held.active_clock_stopped(),
+        "the run works while its call waits to go"
+    );
+    let end = held
+        .active_end()
+        .expect("a running clock has an end")
+        .as_millis();
+    assert!(clock_now(&fx) < end, "the active limit is still ahead");
+
+    move_clock(&fx, end + LATE_MS);
+    settle(&fx).await;
+
+    assert_never_sent(&fx, std::slice::from_ref(&a), "past the active limit").await;
+    let exhaustion = assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        "past the active limit",
+    )
+    .await;
+    assert_eq!(exhaustion.limit, ACTIVE_MS);
+    assert_eq!(
+        exhaustion.consumed,
+        ACTIVE_MS + LATE_MS,
+        "the active time at the pass"
+    );
 }
 
 // ---------------------------------------------------------------------------

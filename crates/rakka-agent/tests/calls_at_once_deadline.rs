@@ -1,23 +1,23 @@
-//! A call that waits for a slot is not sent past the run's deadline
-//! (issue #257).
+//! No call a turn committed is sent past the run's deadline (issue #257).
 //!
-//! A turn checks the run's deadline when it commits its calls (#253's rule),
-//! and with no limit on calls at once it sends them all at once. Under a
-//! limit, a call can wait for a slot long after its turn was committed. So
-//! the send step of a limited run checks the deadline before it sends a
-//! call that waited. Past it, the step sends none of the calls it took, and
-//! ends the run `BudgetExhausted { WallClock }` in that same transition: the
-//! calls it never sent are cancelled where they stand, a gate of theirs
-//! closes, and the end waits for a call still out.
+//! A turn checks the run's deadline when it commits its calls (#253's rule).
+//! A call can still go out long after that: under a limit on calls at once
+//! it can wait for a slot, behind its gate it waits for a person, and a
+//! crash can leave it unsent until recovery. So the send step checks the
+//! deadline before it sends any call a turn committed, in every run. Past
+//! it, the step sends none of the calls it took, and ends the run
+//! `BudgetExhausted { WallClock }` in that same transition: the calls it
+//! never sent are cancelled where they stand, a gate of theirs closes, and
+//! the end waits for a call still out.
 //!
-//! A call approved after the deadline is not held to it, as today: part 3
-//! of #257 decides how a person's time counts. A call approved in time that
-//! then waited is held to it, and a step that takes both kinds ends the run
-//! with neither sent.
+//! A call approved after the deadline is held to it like any other, and so
+//! is one approved in time that then waited: part 3 of #257 ended the
+//! exemption part 1 gave a late approval. A run with no limit on calls at
+//! once is held to it too: a call its crash left unsent ends the run on
+//! recovery instead of going out, as a limited run's does.
 //!
-//! A run with no limit never waits, and keeps today's behaviour: a call its
-//! crash left unsent goes out on recovery, even past the deadline. A limited
-//! run recovered after its deadline ends instead.
+//! The same step holds a call to the run's active-time limit
+//! (`run_time_limits.rs`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -578,13 +578,14 @@ async fn a_call_approved_in_time_that_waited_is_held_to_the_deadline() {
 }
 
 /// A call whose gate is still open at the deadline, and is approved after
-/// it with a slot free, is sent, and the run goes on. How a person's time
-/// counts is left to part 3 of #257.
+/// it with a slot free, is not sent: the send step that would send it ends
+/// the run for time instead. A person's approval does not buy the call time
+/// the run no longer has (part 3 of #257).
 ///
 /// The call out comes back past the deadline first. Nothing else waits, so
-/// the send step takes no call and the run goes on.
+/// the send step takes no call and the run goes on until the approval.
 #[tokio::test]
-async fn a_call_approved_after_the_deadline_is_still_sent() {
+async fn a_call_approved_after_the_deadline_is_not_sent() {
     use AgentRunEffectStatus::{Pending, Ready, Succeeded};
     let fx = Box::pin(world(&["a", "c"], &["c"], Some(1))).await;
     assert_eq!(statuses_of(&fx, &["a", "c"]).await, vec![Ready, Pending]);
@@ -608,14 +609,8 @@ async fn a_call_approved_after_the_deadline_is_still_sent() {
         issued_at(&fx, &c).await >= deadline(&fx).await,
         "c was approved after the deadline"
     );
-    assert_eq!(
-        statuses_of(&fx, &["a", "c"]).await,
-        vec![Succeeded, Ready],
-        "c went out"
-    );
-    assert!(ever_sent(&fx, &c), "c reached the sink");
-    assert_live(&fx, "with c out").await;
-    assert_within(&fx, 1, "with c out").await;
+    assert_never_sent(&fx, &[c], "after the late approval").await;
+    assert_ended_for_time(&fx, "after the late approval").await;
 }
 
 /// A step that takes a call approved after the deadline beside one
@@ -856,14 +851,13 @@ async fn a_limited_run_that_recovers_after_its_deadline_ends_instead_of_sending(
     assert_ended_for_time(&fx, "after recovery").await;
 }
 
-/// A run with no limit on calls at once never waits, and keeps today's
-/// behaviour: recovered after its deadline, it sends the call its lost send
-/// step left.
+/// A run with no limit on calls at once never waits for a slot, but the
+/// call its lost send step left is held to the deadline all the same:
+/// recovered after it, the run ends for time and never sends the call.
 #[tokio::test]
-async fn an_unlimited_run_that_recovers_after_its_deadline_still_sends() {
+async fn an_unlimited_run_that_recovers_after_its_deadline_ends_instead_of_sending() {
     let fx = Box::pin(recovered_after_the_deadline(None)).await;
     let a = call_to(&fx, "a").await;
-    assert_eq!(a.status, AgentRunEffectStatus::Ready, "a went out");
-    assert!(ever_sent(&fx, &a), "a reached the sink");
-    assert_live(&fx, "after recovery").await;
+    assert_never_sent(&fx, &[a], "after recovery").await;
+    assert_ended_for_time(&fx, "after recovery").await;
 }

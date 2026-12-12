@@ -2058,7 +2058,7 @@ fn sends_only_exempt_kinds(state: &AgentRunState) -> bool {
 
 /// The send step's transition: marks `Ready` what this state's plan takes
 /// ([`AgentLoopState::send_plan`]), or ends the run for time when the plan
-/// finds a call it took past the run's deadline.
+/// takes a call past either of the run's time limits.
 ///
 /// The end comes first, through [`end_when_settled`]: it cancels what the
 /// run never sent and closes any gate of it, or waits for a call still out.
@@ -10868,11 +10868,11 @@ where
     /// once. Nothing is written when nothing can be sent. The second half is
     /// the same for every effect `Ready`, whenever it was marked.
     ///
-    /// A call that waited is not sent past the run's deadline. When the plan
-    /// finds the deadline passed for a call it took, the same transition
-    /// sends none of them and ends the run
-    /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) for wall
-    /// clock time, through `end_when_settled`: what the run never sent is
+    /// No call a turn committed is sent past either of the run's time limits,
+    /// in any run. When the plan takes a call with a limit reached, the same
+    /// transition sends none of the calls it took and ends the run
+    /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
+    /// limit, through `end_when_settled`: what the run never sent is
     /// cancelled and any gate of it closed, a call still out is waited for,
     /// and the transition carries the exchanges the end owes. The end comes
     /// first, and the plan is made again for a run that is winding down, so
