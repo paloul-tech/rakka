@@ -1036,13 +1036,16 @@ async fn a_run_out_of_rejections_waits_for_the_evaluation_it_sent() {
     assert_at_rest(&fx, &sink).await;
 }
 
-/// A budget that cannot be topped up ends a run. Here the next turn would
-/// put a second call out beside the evaluation, past the ceiling. The run
-/// waits for the evaluation it sent, and then ends as the budget says.
+/// A budget that cannot be topped up ends a run. Here the next turn starts
+/// past the run's deadline. The run waits for the evaluation it sent, and
+/// then ends as the budget says.
 #[tokio::test]
 async fn a_run_out_of_budget_waits_for_the_evaluation_it_sent() {
+    /// The run's wall-clock limit, far past anything the test does before
+    /// it moves the clock itself.
+    const RUN_MS: u64 = 10_000_000;
     let definition = task_definition().with_budgets(rakka_agent::AgentBudgetCeilings {
-        max_concurrent_effects: Some(1),
+        max_wall_clock_millis: Some(RUN_MS),
         ..rakka_agent::AgentBudgetCeilings::unbounded()
     });
     let (fx, sink) = goal_world_proposing("", definition).await;
@@ -1071,6 +1074,11 @@ async fn a_run_out_of_budget_waits_for_the_evaluation_it_sent() {
         .await
         .expect("the model's answer applies");
     }
+    // The clock passes the deadline before the evaluation's command, whose
+    // own transition delivers the proposal and takes the rejection: that is
+    // where the next turn starts.
+    fx.clock
+        .store(RUN_MS + 1_000, std::sync::atomic::Ordering::SeqCst);
     let evaluation = send_an_evaluation(&fx).await;
 
     settle(&fx).await;
@@ -1095,6 +1103,19 @@ async fn a_run_out_of_budget_waits_for_the_evaluation_it_sent() {
             Some("budget-exhausted".to_string()),
             false
         )
+    );
+    let reason = fx
+        .run_snapshot()
+        .await
+        .expect("the run exists")
+        .terminal_reason;
+    assert!(
+        matches!(
+            &reason,
+            Some(rakka_agent::AgentRunTerminalReason::BudgetExhausted { exhaustion })
+                if exhaustion.dimension == rakka_agent::AgentBudgetDimension::WallClock
+        ),
+        "the run ended for time: {reason:?}"
     );
     assert_only_what_is_out_is_reserved(&fx, "after the end").await;
     assert_at_rest(&fx, &sink).await;

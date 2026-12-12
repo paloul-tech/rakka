@@ -340,6 +340,24 @@ pub struct AgentPendingTopUp {
     pub exhaustion: AgentBudgetExhaustion,
 }
 
+/// What the send step makes `Ready` in one transition
+/// ([`AgentLoopState::send_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentSendPlan {
+    /// Effects to make `Ready`, in the order they are marked.
+    pub(crate) ready: Vec<AgentEffectId>,
+    /// Set when step 3 would take a call checked against a deadline that has
+    /// passed. `ready` then holds step 1's effects alone, and the run ends
+    /// for time instead of sending the calls step 3 took.
+    ///
+    /// A caller that finds it set must end the run, then plan again as a
+    /// run that is winding down, and mark only that plan's `ready`. It must
+    /// never mark this plan's: step 1 took its effects for a live run, and a
+    /// kind the wind-down fence forbids, made `Ready` beside the end, would
+    /// never be sent.
+    pub(crate) past_deadline: Option<AgentBudgetExhaustion>,
+}
+
 /// The durable, versioned loop state of one run
 /// ([specification 9.4](../../../docs/plans/rakka-agent/spec.md)).
 ///
@@ -896,7 +914,135 @@ impl AgentLoopState {
         self.effects.iter().filter(|effect| effect.is_outstanding())
     }
 
-    /// Every effect committed by a transition but not yet made dispatchable.
+    /// How many calls the run has out against its limit on calls at once:
+    /// every `Ready` effect whose kind is not
+    /// [`outside_the_turn`](crate::AgentRunEffectKind::outside_the_turn).
+    ///
+    /// This is the one count of slots taken. The send step reads it to decide
+    /// how many waiting calls it may send, and nothing else counts the level.
+    ///
+    /// A `Pending` effect holds no slot, whether it waits behind its gate or
+    /// for a slot. A memory promotion and a claim append hold none either:
+    /// each copies work the run already recorded, and the run never waits
+    /// for one. Every other kind holds a slot while it is `Ready`. For a
+    /// delegation or a workflow start, that is only while it is handed over:
+    /// its effect settles then, and the child's own work is bound by limits
+    /// of its own. A call whose outcome is unknown gives its slot up.
+    #[must_use]
+    pub fn calls_at_once(&self) -> usize {
+        self.effects
+            .iter()
+            .filter(|effect| {
+                effect.status == crate::effect::AgentRunEffectStatus::Ready
+                    && effect.kind().holds_a_slot()
+            })
+            .count()
+    }
+
+    /// Which `Pending` effects the send step makes `Ready` now, decided from
+    /// this state alone.
+    ///
+    /// 1. Every dispatchable `Pending` effect of a kind a turn does not commit
+    ///    ([`committed_by_a_turn`](crate::AgentRunEffectKind::committed_by_a_turn)):
+    ///    a compensation, a memory write, a goal evaluation and a workflow
+    ///    cancel go out at once, as they always did. When `winding_down`, only
+    ///    the kinds exempt from the fence go
+    ///    ([`exempt_from_wind_down_fence`](crate::AgentRunEffectKind::exempt_from_wind_down_fence)),
+    ///    and the plan stops there.
+    /// 2. The free slots: the limit on calls at once, less the calls out
+    ///    ([`Self::calls_at_once`]), less the effects step 1 takes that will
+    ///    hold one. With no limit, every slot is free.
+    /// 3. The dispatchable `Pending` effects a turn commits — model calls,
+    ///    tool calls, A2A sends and workflow starts — up to the free slots:
+    ///    those that hold a grant first, then the rest, each in the order the
+    ///    run recorded them.
+    ///
+    /// A goal evaluation or a workflow cancel that goes out at once in step 1
+    /// can take the level past the limit. The turn's calls then wait until it
+    /// is below the limit again. A call behind its gate is not dispatchable,
+    /// so it is skipped and holds nobody up.
+    ///
+    /// Approved calls go first because an approval can run out. Going first
+    /// shortens the wait, and cannot rule the case out: an approval that runs
+    /// out while its call waits behind a longer one is refused by the
+    /// dispatcher once the call goes out, and that ends the run as a late
+    /// approval does. The gate is not opened again.
+    ///
+    /// **The deadline.** A turn checks the run's deadline when it commits its
+    /// calls, and a call that waits for a slot could go out long after. So,
+    /// in a run with a limit on calls at once, step 3 checks the deadline at
+    /// `now` before it sends a call. If the deadline has passed and any call
+    /// it took is checked, it sends none of them: `ready` holds step 1's
+    /// effects alone, and `past_deadline` carries the exhaustion the run ends
+    /// under. A call is checked unless its grant was issued at or after the
+    /// deadline. One approved that late is sent when step 3 takes no checked
+    /// call beside it, as it is today, until part 3 of issue #257 decides how
+    /// a person's time counts. One approved in time
+    /// that then waited is checked like any other. A run with no limit never
+    /// waits, so it sends what its turn committed as it always did, even when
+    /// a crash left a call unsent past the deadline.
+    pub(crate) fn send_plan(&self, winding_down: bool, now: AgentTimestampMillis) -> AgentSendPlan {
+        let unsent = || {
+            self.effects
+                .iter()
+                .filter(|effect| effect.is_pending() && self.is_dispatchable(effect))
+        };
+        let mut ready = Vec::new();
+        let mut taking = 0_usize;
+        for effect in unsent().filter(|effect| !effect.kind().committed_by_a_turn()) {
+            if winding_down && !effect.kind().exempt_from_wind_down_fence() {
+                continue;
+            }
+            if effect.kind().holds_a_slot() {
+                taking += 1;
+            }
+            ready.push(effect.effect_id.clone());
+        }
+        if winding_down {
+            return AgentSendPlan {
+                ready,
+                past_deadline: None,
+            };
+        }
+        let limit = self.budget.limits().max_concurrent_effects;
+        let free = limit.map_or(usize::MAX, |limit| {
+            usize::try_from(limit)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(self.calls_at_once())
+                .saturating_sub(taking)
+        });
+        let mut waiting: Vec<&AgentRunEffect> = unsent()
+            .filter(|effect| effect.kind().committed_by_a_turn())
+            .collect();
+        // Stable, so each group keeps the order the run recorded it in.
+        waiting.sort_by_key(|effect| self.grant_for(effect).is_none());
+        let taken: Vec<&AgentRunEffect> = waiting.into_iter().take(free).collect();
+        if limit.is_some() && !taken.is_empty() {
+            if let (Err(exhaustion), Some(deadline)) =
+                (self.budget.check_deadline(now), self.budget.deadline())
+            {
+                let checked = taken.iter().any(|effect| {
+                    self.grant_for(effect)
+                        .is_none_or(|grant| grant.issued_at.as_millis() < deadline.as_millis())
+                });
+                if checked {
+                    return AgentSendPlan {
+                        ready,
+                        past_deadline: Some(exhaustion),
+                    };
+                }
+            }
+        }
+        ready.extend(taken.into_iter().map(|effect| effect.effect_id.clone()));
+        AgentSendPlan {
+            ready,
+            past_deadline: None,
+        }
+    }
+
+    /// Every effect committed by a transition but not yet `Ready`: one behind
+    /// its gate, one waiting for a slot under the run's limit on calls at
+    /// once ([`Self::calls_at_once`]), and one no send step has reached yet.
     #[must_use]
     pub fn undispatched_effects(&self) -> Vec<AgentRunEffect> {
         self.effects
@@ -1638,7 +1784,9 @@ impl AgentLoopState {
     /// A run may not hold more outstanding effects than
     /// [`AGENT_RUN_MAX_PENDING_EFFECTS`]: an unbounded pending list is an
     /// unbounded durable record. A transition that would cross the bound fails
-    /// closed rather than persisting a wait the run cannot hold.
+    /// closed rather than persisting a wait the run cannot hold. A turn does
+    /// not reach it: its model call and its tool calls wait for room first
+    /// (issue #257).
     pub(crate) fn record_effect(
         &mut self,
         mut effect: AgentRunEffect,

@@ -784,7 +784,11 @@ Guidance: [Hierarchical Budget Ledger](technical-guidance.md#hierarchical-budget
   headroom, the asking always terminates. A *non-conserved* exhaustion (a
   wall-clock deadline, a concurrency ceiling) is not a quantity a parent can
   grant, so it terminates the run rather than parking — `park_or_terminate`
-  branches on `AgentBudgetDimension::is_conserved`.
+  branches on `AgentBudgetDimension::is_conserved`. (Since issue #257 a
+  concurrency ceiling ends a run only at zero. Under any other limit a
+  turn's calls are all committed, and those with no free slot wait, unsent,
+  until earlier calls come back; the per-turn reservation below no longer
+  checks the level.)
 - **Effect and attempt budgets are reserved at commit and settled at
   resolution.** Every effect a run commits reserves one durable `effect` and its
   whole attempt bound from the run's own ledger before dispatch, folded into the
@@ -5182,7 +5186,9 @@ only runs that had ended, the window gap slice 2 built.
   where the brief counted eleven. `awaits_effect` keeps its kind-blind
   meaning: the quiesce condition (`awaits_settlement`), the handoff planning
   fence, the budget's concurrency reservations, and the pending-effect bound
-  count every kind on purpose and are unchanged.
+  count every kind on purpose and are unchanged. (Since issue #257 the
+  reservations count nothing: the limit on calls at once is kept when a
+  call is sent, and a promotion or claim append holds no slot under it.)
 - **Repair of a record already wedged.** `AgentRun::needs_turn_rest` names
   the shape — `AwaitingTools`, no effect of the turn outstanding or
   ambiguous, the run neither winding down nor parked on a checkpoint,

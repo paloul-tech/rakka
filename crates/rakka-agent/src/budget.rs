@@ -110,6 +110,13 @@
 //! parking forever. Because each grant strictly reduces the parent's headroom,
 //! the asking always terminates.
 //!
+//! The limit on calls at once takes no part in either reservation. It is a
+//! level, and the run keeps it when a call is sent: a turn's calls are all
+//! committed, and those with no free slot wait, unsent, until earlier calls
+//! come back ([`crate::AgentLoopState::calls_at_once`]). A turn is never
+//! refused for the level it finds. A limit of zero is the one exception: no
+//! slot would ever free, so both reservations refuse it, and the run ends.
+//!
 //! # Over-consumption is recorded, not rejected
 //!
 //! Tokens and cost are only knowable from the turn a provider actually billed,
@@ -189,7 +196,8 @@ pub enum AgentBudgetDimension {
     Cost,
     /// Elapsed wall-clock time against the run's deadline.
     WallClock,
-    /// Concurrently dispatched effects.
+    /// Calls a run has out at once. A run ends on it only under a limit of
+    /// zero: under any other limit a call waits for a slot.
     ConcurrentEffects,
     /// Delegated descendant tasks across the whole subtree below a scope
     /// ([specification 8.4 and 9.7](../../../docs/plans/rakka-agent/spec.md)).
@@ -497,7 +505,12 @@ impl AgentBudgetAllocation {
 pub struct AgentBudgetLimits {
     /// Maximum wall-clock duration, in milliseconds.
     pub max_wall_clock_millis: Option<u64>,
-    /// Maximum concurrently dispatched effects.
+    /// The limit on calls at once: how many calls the run may have out.
+    ///
+    /// The send step keeps it ([`crate::AgentLoopState::calls_at_once`]). A
+    /// call a turn commits with no free slot waits, unsent, until an earlier
+    /// call comes back, and the run goes on. Only a limit of zero ends the
+    /// run, at its first model call, since no slot would ever free.
     pub max_concurrent_effects: Option<u32>,
 }
 
@@ -1297,15 +1310,21 @@ impl AgentRunBudget {
     /// checked in a stable priority — deadline, concurrency, iteration, tokens,
     /// cost, model call, effect, attempts — so the reported exhaustion is
     /// deterministic.
+    ///
+    /// The limit on calls at once is not a quantity reserved here. It bounds
+    /// how many calls are out, and that level is kept when a call is sent: a
+    /// call the limit has no slot for is committed and waits, unsent, until
+    /// one frees up ([`crate::AgentLoopState::calls_at_once`]). The only
+    /// concurrency this refuses is a limit of zero, under which no slot ever
+    /// frees.
     pub fn reserve_model_turn(
         &mut self,
         max_attempts: u32,
-        outstanding: usize,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
         let attempts = u64::from(max_attempts);
         self.check_deadline(now)?;
-        self.check_concurrency(outstanding, 1)?;
+        self.check_concurrency()?;
         self.check_amount(AgentBudgetDimension::LoopIterations, 1)?;
         self.check(AgentBudgetDimension::Tokens)?;
         self.check(AgentBudgetDimension::Cost)?;
@@ -1328,18 +1347,21 @@ impl AgentRunBudget {
     /// ([specification 11] fan-out atomicity), so the reservation is too: a run
     /// that cannot afford the whole fan-out parks with none of it charged and
     /// re-attempts this exact fan-out on resume. `total_attempts` is the sum of
-    /// the fan-out's per-tool attempt bounds, and `outstanding` is how many
-    /// effects are already in flight, which is a level checked against the
-    /// concurrency ceiling rather than debited.
+    /// the fan-out's per-tool attempt bounds.
+    ///
+    /// The limit on calls at once is kept when a call is sent, not here: a
+    /// fan-out over the limit is reserved whole, and its calls go out as
+    /// slots free up, those that hold a grant first
+    /// ([`crate::AgentLoopState::calls_at_once`]). The only concurrency this
+    /// refuses is a limit of zero, under which no slot ever frees.
     pub fn reserve_tool_turn(
         &mut self,
         count: u64,
         total_attempts: u64,
-        outstanding: usize,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
         self.check_deadline(now)?;
-        self.check_concurrency(outstanding, count)?;
+        self.check_concurrency()?;
         self.check_amount(AgentBudgetDimension::ToolCalls, count)?;
         self.check_amount(AgentBudgetDimension::Effects, count)?;
         self.check_amount(AgentBudgetDimension::EffectAttempts, total_attempts)?;
@@ -1349,26 +1371,20 @@ impl AgentRunBudget {
         Ok(())
     }
 
-    /// Whether `count` more effects fit under the concurrency ceiling given how
-    /// many are already `outstanding`.
+    /// Refuses a turn under a limit of zero calls at once.
     ///
-    /// Concurrency is a *level*, not a total: it bounds how many effects run at
-    /// once, so it is checked against the in-flight count rather than debited
-    /// from a running sum ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)).
-    fn check_concurrency(
-        &self,
-        outstanding: usize,
-        count: u64,
-    ) -> Result<(), AgentBudgetExhaustion> {
-        let Some(maximum) = self.limits.max_concurrent_effects else {
-            return Ok(());
-        };
-        let outstanding = u64::try_from(outstanding).unwrap_or(u64::MAX);
-        if outstanding.saturating_add(count) > u64::from(maximum) {
+    /// Concurrency is a *level*, not a total: it bounds how many calls are out
+    /// at once ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)),
+    /// and the send step keeps it, holding a call that has no slot back until
+    /// one frees ([`crate::AgentLoopState::calls_at_once`]). A turn is never
+    /// refused for the level it finds. A limit of zero is: no slot would ever
+    /// free, and a run that committed a call under it would wait for good.
+    fn check_concurrency(&self) -> Result<(), AgentBudgetExhaustion> {
+        if self.limits.max_concurrent_effects == Some(0) {
             return Err(AgentBudgetExhaustion::new(
                 AgentBudgetDimension::ConcurrentEffects,
-                u64::from(maximum),
-                outstanding,
+                0,
+                0,
             ));
         }
         Ok(())
@@ -1837,12 +1853,12 @@ mod tests {
         let mut budget = AgentRunBudget::allocate(grant, now);
 
         budget
-            .reserve_tool_turn(1, 3, 0, now)
+            .reserve_tool_turn(1, 3, now)
             .expect("three of four attempts");
         // The reservation is spoken for: a second effect wanting three attempts
         // cannot have the one attempt that is left.
         let exhaustion = budget
-            .reserve_tool_turn(1, 3, 0, now)
+            .reserve_tool_turn(1, 3, now)
             .expect_err("only one attempt is unreserved");
         assert_eq!(exhaustion.dimension, AgentBudgetDimension::EffectAttempts);
 
@@ -1852,7 +1868,7 @@ mod tests {
         // Two of the three reserved attempts went unused and are the run's
         // again.
         budget
-            .reserve_tool_turn(1, 3, 0, now)
+            .reserve_tool_turn(1, 3, now)
             .expect("the released attempts are spendable");
     }
 
@@ -1873,7 +1889,7 @@ mod tests {
         let mut budget = AgentRunBudget::allocate(grant, now);
 
         budget
-            .reserve_tool_turn(1, 2, 0, now)
+            .reserve_tool_turn(1, 2, now)
             .expect("two of three attempts");
         budget.reserve_attempts(1).expect("the third is free");
         let exhaustion = budget
@@ -1897,7 +1913,7 @@ mod tests {
         let mut budget = AgentRunBudget::allocate(grant, now);
 
         budget
-            .reserve_tool_turn(1, 1, 0, now)
+            .reserve_tool_turn(1, 1, now)
             .expect("the only attempt");
         // The attempt reached durable `Started` and its outcome is unknown. It
         // is settled exactly as a known one would be.
@@ -1905,37 +1921,46 @@ mod tests {
 
         assert_eq!(budget.consumption().effect_attempts, 1);
         let exhaustion = budget
-            .reserve_tool_turn(1, 1, 0, now)
+            .reserve_tool_turn(1, 1, now)
             .expect_err("the attempt budget is spent");
         assert_eq!(exhaustion.dimension, AgentBudgetDimension::EffectAttempts);
     }
 
     #[test]
-    fn a_concurrency_limit_is_checked_as_a_level_and_never_debited() {
-        let grant = AgentBudgetGrant::new(
-            AgentBudgetAllocation::unbounded(),
-            AgentBudgetLimits {
-                max_wall_clock_millis: None,
-                max_concurrent_effects: Some(2),
-            },
-        );
+    fn a_reservation_ignores_the_level_and_refuses_only_a_limit_of_zero() {
+        let limited = |limit: u32| {
+            AgentBudgetGrant::new(
+                AgentBudgetAllocation::unbounded(),
+                AgentBudgetLimits {
+                    max_wall_clock_millis: None,
+                    max_concurrent_effects: Some(limit),
+                },
+            )
+        };
         let now = AgentTimestampMillis::new(1_752_451_200_000);
-        let mut budget = AgentRunBudget::allocate(grant, now);
 
-        budget
-            .reserve_tool_turn(1, 1, 1, now)
-            .expect("one in flight");
+        // The send step keeps the level, so three turns under a limit of two
+        // all reserve, and each is charged its tool call.
+        let mut budget = AgentRunBudget::allocate(limited(2), now);
+        for turn in 1..=3 {
+            budget
+                .reserve_tool_turn(1, 1, now)
+                .unwrap_or_else(|exhaustion| panic!("turn {turn} reserves: {exhaustion}"));
+        }
+        assert_eq!(budget.consumption().tool_calls, 3);
+
+        // No slot ever frees under a limit of zero, so the first turn is
+        // refused, and nothing is charged.
+        let mut budget = AgentRunBudget::allocate(limited(0), now);
         let exhaustion = budget
-            .reserve_tool_turn(1, 1, 2, now)
-            .expect_err("two are already in flight");
+            .reserve_model_turn(1, now)
+            .expect_err("a limit of zero refuses");
         assert_eq!(
-            exhaustion.dimension,
-            AgentBudgetDimension::ConcurrentEffects
+            exhaustion,
+            AgentBudgetExhaustion::new(AgentBudgetDimension::ConcurrentEffects, 0, 0)
         );
-        // The level cleared, and nothing about it was spent.
-        budget
-            .reserve_tool_turn(1, 1, 0, now)
-            .expect("the level is a level, not a total");
+        assert_eq!(*budget.consumption(), AgentBudgetConsumption::default());
+        assert_eq!(budget.reserved_attempts(), 0);
     }
 
     #[test]

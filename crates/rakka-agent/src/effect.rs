@@ -88,12 +88,19 @@ use crate::schema::{
 };
 use crate::task::{AgentContentDigest, AgentTaskContent, AgentTaskError};
 
-/// Most effects one run may have outstanding at once.
+/// Most effects one run may hold `Pending` or `Ready` at once, of every kind.
 ///
 /// It bounds the run's durable state and its `AwaitingTools` fan-out together:
 /// a model turn cannot request more tool calls than this
-/// ([`crate::model::AGENT_MODEL_MAX_TOOL_CALLS`]), so a turn's effects always
-/// fit.
+/// ([`crate::model::AGENT_MODEL_MAX_TOOL_CALLS`]), so a turn's effects fit a
+/// run that holds nothing. A turn that does not fit beside what the run
+/// already holds waits for room, and the run takes it once enough has come
+/// back (issue #257). A command that would hold more is refused
+/// `effect-pending-overflow`.
+///
+/// This is not the limit on calls at once
+/// ([`crate::AgentBudgetLimits::max_concurrent_effects`]): a call that waits
+/// for a slot under that limit is `Pending`, and counts here.
 pub const AGENT_RUN_MAX_PENDING_EFFECTS: usize = 8;
 
 /// Largest inline tool result a run may commit, in bytes.
@@ -1172,6 +1179,21 @@ impl AgentRunEffectKind {
         matches!(self, Self::MemoryPromotionCall | Self::ClaimAppendCall)
     }
 
+    /// Whether an effect of this kind holds a slot under the run's limit on
+    /// calls at once while it is `Ready`.
+    ///
+    /// Every kind does but the two [outside the turn](Self::outside_the_turn):
+    /// a memory promotion and a claim append copy work the run already
+    /// recorded, and the run never waits for one. This is the one statement
+    /// of the rule. The count of slots taken,
+    /// [`crate::AgentLoopState::calls_at_once`], reads it, and so does the
+    /// send step when it counts the slots the effects it sends at once will
+    /// take.
+    #[must_use]
+    pub(crate) const fn holds_a_slot(self) -> bool {
+        !self.outside_the_turn()
+    }
+
     /// Whether a live run's status may be read from an effect of this kind:
     /// whether its success moves the run's phase or status.
     ///
@@ -1275,6 +1297,9 @@ impl Display for AgentRunEffectKind {
 #[non_exhaustive]
 pub enum AgentRunEffectStatus {
     /// Committed by a run transition and provably not yet handed to the sink.
+    ///
+    /// It waits behind its gate, or for a slot under the run's limit on calls
+    /// at once, or for the next send step. It holds no slot.
     Pending,
     /// Handed to the durable outbox; the dispatch layer owns the attempt.
     Ready,

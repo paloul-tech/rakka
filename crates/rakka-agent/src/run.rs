@@ -99,6 +99,7 @@ use crate::effect::{
     AgentEffectPolicies, AgentEffectResolution, AgentEffectSpec, AgentMemoryPromotionRequest,
     AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectRequest,
     AgentRunEffectSink, AgentRunEffectStatus, AgentToolResult, AGENT_MEMORY_PROMOTION_MAX_ENTRIES,
+    AGENT_RUN_MAX_PENDING_EFFECTS,
 };
 use crate::identity::{
     AgentGoalId, AgentId, AgentIdentityError, AgentOperationId, AgentOperationKind,
@@ -767,12 +768,17 @@ impl AgentRun {
     /// and from a park on what the command resolved as well.
     ///
     /// A run that has ended has left its wait. A live run has resumed when
-    /// nothing holds it, and any of four things does:
+    /// nothing holds it, and any of five things does:
     ///
     /// - its phase is a wait on an effect or on its children;
     /// - its status is a wait: a dispatch wait, an approval or an
     ///   authorization, a reconciliation park;
     /// - it is parked on a top-up request;
+    /// - it waits for room under the cap on what it may hold
+    ///   ([`Self::waits_for_room`], issue #257). A model's result that
+    ///   leaves its turn waiting for a memory write to come back is at a
+    ///   phase that is no wait, under `Running`, as a top-up park is, and
+    ///   the run has not gone on;
     /// - it was winding down before the loop could take a step in this
     ///   pass (`was_winding_down`): the command found it so, or the
     ///   command's own transition began the wind-down, as a cancellation
@@ -800,7 +806,8 @@ impl AgentRun {
         !(was_winding_down
             || self.loop_state.phase().is_waiting()
             || self.status.is_waiting()
-            || self.loop_state.pending_top_up().is_some())
+            || self.loop_state.pending_top_up().is_some()
+            || self.waits_for_room())
     }
 
     /// Whether the run may perform another bounded loop transition right now.
@@ -818,6 +825,15 @@ impl AgentRun {
     /// Whether the loop would take a step from where the run stands, were
     /// its status to permit one: the half of [`Self::can_advance`] that is
     /// not the status.
+    ///
+    /// A step from `PreparingContext` or `EvaluatingModelOutput` that would
+    /// commit more effects than the run may hold is not taken: the run waits
+    /// for room ([`Self::waits_for_room`], issue #257). Committing past the
+    /// cap would fail the whole transition, and the settle pass with it, on
+    /// every pass until something came back. Waiting writes nothing, and the
+    /// rest of the pass goes on: the send step still sends what is waiting,
+    /// so a memory write never sent goes out, and the result that makes room
+    /// starts the pass that takes the step.
     fn loop_would_step(&self) -> bool {
         if self.loop_state.pending_top_up().is_some() {
             // The run exhausted a ceiling and is parked on a top-up request. It
@@ -828,15 +844,53 @@ impl AgentRun {
             return false;
         }
         match self.loop_state.phase() {
-            AgentLoopPhase::PreparingContext
-            | AgentLoopPhase::EvaluatingModelOutput
-            | AgentLoopPhase::RecordingTurn => true,
+            AgentLoopPhase::PreparingContext | AgentLoopPhase::EvaluatingModelOutput => {
+                !self.waits_for_room()
+            }
+            AgentLoopPhase::RecordingTurn => true,
             AgentLoopPhase::DecidingContinuation => self.loop_state.proposal().is_none(),
             AgentLoopPhase::AwaitingModel
             | AgentLoopPhase::AwaitingTools
             | AgentLoopPhase::AwaitingChildren
             | AgentLoopPhase::Suspended
             | AgentLoopPhase::Complete => false,
+        }
+    }
+
+    /// Whether the loop's next step would commit more effects than the run
+    /// may hold, [`AGENT_RUN_MAX_PENDING_EFFECTS`], so the run waits for room
+    /// (issue #257).
+    ///
+    /// What the run holds is every effect that is `Pending` or `Ready`, of
+    /// every kind: the count the cap bounds. At `PreparingContext` the step
+    /// commits one model call, so the run waits while it holds the cap or
+    /// more. At `EvaluatingModelOutput` the step commits the turn's calls, so
+    /// the run waits while what it holds, plus the tool calls the model
+    /// asked for, is more than the cap. It counts the calls asked for, not
+    /// the effects they will become: a call the turn refuses commits none, so
+    /// a turn may wait a little longer than it needs to, and never too
+    /// little. A turn asks for at most as many calls as the cap, so a run
+    /// that holds nothing never waits. It is false at every other phase.
+    ///
+    /// What fills the cap comes back without the loop taking a step: it is
+    /// out, or waits for a slot that frees as calls come back, or waits
+    /// behind a gate a person answers. So a memory write behind its gate can
+    /// make a large turn wait for a person.
+    fn waits_for_room(&self) -> bool {
+        // "A run that holds nothing never waits" needs a turn to fit the cap.
+        const _: () =
+            assert!(crate::model::AGENT_MODEL_MAX_TOOL_CALLS <= AGENT_RUN_MAX_PENDING_EFFECTS);
+        let held = self.loop_state.outstanding_effects().count();
+        match self.loop_state.phase() {
+            AgentLoopPhase::PreparingContext => held >= AGENT_RUN_MAX_PENDING_EFFECTS,
+            AgentLoopPhase::EvaluatingModelOutput => {
+                let asked = self
+                    .loop_state
+                    .pending_turn()
+                    .map_or(0, |turn| turn.tool_calls.len());
+                held.saturating_add(asked) > AGENT_RUN_MAX_PENDING_EFFECTS
+            }
+            _ => false,
         }
     }
 
@@ -849,11 +903,13 @@ impl AgentRun {
     /// segment's timer, which started only on a wait of the phase, starts
     /// here for it too (issue #193).
     ///
-    /// Three parked runs are held by more than their park, and are not
+    /// Four parked runs are held by more than their park, and are not
     /// asked for. One that stands on its proposal: the answer leaves it
     /// where it does nothing until its task decides. One that also asks for
     /// a top-up: its task's reply ends that hold, on whichever pass carries
-    /// the request. And one that is winding down, which nothing sets going.
+    /// the request. One that waits for room under the cap
+    /// ([`Self::waits_for_room`]): the result that makes room ends that
+    /// hold. And one that is winding down, which nothing sets going.
     pub(crate) fn held_by_its_park_alone(&self) -> bool {
         self.status == AgentRunStatus::WaitingForReconciliation
             && !self.winding_down()
@@ -1952,6 +2008,69 @@ fn end_when_settled(
     settle_run_disposition(state, now)
 }
 
+/// Whether the send step may make only the kinds exempt from the wind-down
+/// fence `Ready`: the run has ended, has an end decided, or is cancelling.
+///
+/// One definition, read by `dispatch_effects` before its transition, inside
+/// it, and after it, so the three cannot disagree. The read after it is the
+/// one the hand-over to the sink uses: the transition may itself have ended
+/// the run for time.
+fn sends_only_exempt_kinds(state: &AgentRunState) -> bool {
+    state.status().is_none_or(AgentRunStatus::is_terminal)
+        || state.run().is_some_and(|run| run.terminal_reason.is_some())
+        || state.status() == Some(AgentRunStatus::Cancelling)
+}
+
+/// The send step's transition: marks `Ready` what this state's plan takes
+/// ([`AgentLoopState::send_plan`]), or ends the run for time when the plan
+/// finds a call it took past the run's deadline.
+///
+/// The end comes first, through [`end_when_settled`]: it cancels what the
+/// run never sent and closes any gate of it, or waits for a call still out.
+/// Then the plan is made again for a run that is winding down, which takes
+/// only the kinds the fence exempts. A goal evaluation made `Ready` before
+/// the end would never be sent, and the end would wait for it for good.
+///
+/// Returns how many effects it marked, and the exchanges an end owes.
+fn send_step(
+    state: &mut AgentRunState,
+    now: AgentTimestampMillis,
+) -> AgentRunResult<(usize, Vec<AgentExchangeEnvelope>)> {
+    state.updated_at = now;
+    let winding_down = sends_only_exempt_kinds(state);
+    let Some(plan) = state
+        .loop_state()
+        .map(|loop_state| loop_state.send_plan(winding_down, now))
+    else {
+        return Ok((0, Vec::new()));
+    };
+    let (plan, ended) = match plan.past_deadline {
+        None => (plan, false),
+        Some(exhaustion) => {
+            end_when_settled(
+                state,
+                AgentRunTerminalReason::BudgetExhausted { exhaustion },
+                now,
+            )?;
+            (state.run_mut()?.loop_state.send_plan(true, now), true)
+        }
+    };
+    let run = state.run_mut()?;
+    let mut marked = 0;
+    for effect_id in &plan.ready {
+        if let Some(effect) = run.loop_state.effect_mut(effect_id) {
+            effect.mark_ready(now);
+            marked += 1;
+        }
+    }
+    let owed = if ended {
+        owed_run_exchanges(state, now)?
+    } else {
+        Vec::new()
+    };
+    Ok((marked, owed))
+}
+
 /// Responds to a budget exhaustion: park to ask the parent for more when the
 /// dimension is a conserved quantity, or stop when nothing can grant it.
 ///
@@ -1959,7 +2078,9 @@ fn end_when_settled(
 /// can hand over — the first is elapsed time, the second a level — so a run that
 /// hits one stops with the structured reason rather than asking for more and
 /// re-parking on a ceiling that would never move
-/// ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)).
+/// ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)). A
+/// concurrency ceiling reaches here only at zero: any other limit on calls at
+/// once is kept by the send step, where a call with no free slot waits.
 fn park_or_terminate(
     state: &mut AgentRunState,
     exhaustion: AgentBudgetExhaustion,
@@ -3485,14 +3606,15 @@ fn prepare_context(
     // attempt bound up front is what stops a run from starting work it could not
     // afford to finish retrying ([specification 9.7]). A conserved-dimension
     // exhaustion parks the run — nothing charged — to ask its parent for more; a
-    // deadline stops it.
+    // deadline stops it, and so does a limit of zero calls at once. Any other
+    // limit on calls at once is kept by the send step, which holds the call
+    // back until a slot is free.
     {
         let run = state.run_mut()?;
-        let outstanding = run.loop_state.outstanding_effects().count();
-        if let Err(exhaustion) =
-            run.loop_state
-                .budget_mut()
-                .reserve_model_turn(spec.max_attempts, outstanding, now)
+        if let Err(exhaustion) = run
+            .loop_state
+            .budget_mut()
+            .reserve_model_turn(spec.max_attempts, now)
         {
             return park_or_terminate(state, exhaustion, now);
         }
@@ -4565,12 +4687,13 @@ fn evaluate_model_output(
     }
 
     // The whole fan-out is reserved before any effect is recorded, all-or-nothing:
-    // one tool call and one effect per tool, plus the sum of their attempt bounds,
-    // checked against the concurrency ceiling. A turn either fits its budget or
-    // commits none of it, so the record never holds a partial fan-out; a run that
-    // cannot afford it parks with nothing charged and re-attempts this exact
-    // fan-out once its parent tops it up ([specification 9.7]). Refused calls
-    // commit no effect and reserve nothing.
+    // one tool call and one effect per tool, plus the sum of their attempt bounds.
+    // A turn either fits its budget or commits none of it, so the record never
+    // holds a partial fan-out; a run that cannot afford it parks with nothing
+    // charged and re-attempts this exact fan-out once its parent tops it up
+    // ([specification 9.7]). Refused calls commit no effect and reserve nothing.
+    // The limit on calls at once is not checked here: a fan-out over it is
+    // committed whole, and the send step sends its calls as slots free up.
     {
         let effects = planned
             .iter()
@@ -4586,13 +4709,11 @@ fn evaluate_model_output(
             .fold(0, u64::saturating_add);
         if count > 0 {
             let run = state.run_mut()?;
-            let outstanding = run.loop_state.outstanding_effects().count();
-            if let Err(exhaustion) = run.loop_state.budget_mut().reserve_tool_turn(
-                count,
-                total_attempts,
-                outstanding,
-                now,
-            ) {
+            if let Err(exhaustion) =
+                run.loop_state
+                    .budget_mut()
+                    .reserve_tool_turn(count, total_attempts, now)
+            {
                 return park_or_terminate(state, exhaustion, now);
             }
         }
@@ -10651,6 +10772,27 @@ where
     /// Makes the loop's committed effects dispatchable, then hands every
     /// dispatchable, unresolved effect to the sink.
     ///
+    /// Which effects the first half marks `Ready` is decided inside its own
+    /// transition, from the state that transition commits
+    /// ([`AgentLoopState::send_plan`]). The kinds a turn commits wait for a
+    /// slot under the run's limit on calls at once, and go out as earlier
+    /// calls come back: those that hold a grant first, then the rest, each
+    /// in the order the run recorded them. Every other kind goes out at
+    /// once. Nothing is written when nothing can be sent. The second half is
+    /// the same for every effect `Ready`, whenever it was marked.
+    ///
+    /// A call that waited is not sent past the run's deadline. When the plan
+    /// finds the deadline passed for a call it took, the same transition
+    /// sends none of them and ends the run
+    /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) for wall
+    /// clock time, through `end_when_settled`: what the run never sent is
+    /// cancelled and any gate of it closed, a call still out is waited for,
+    /// and the transition carries the exchanges the end owes. The end comes
+    /// first, and the plan is made again for a run that is winding down, so
+    /// nothing the fence forbids is made `Ready` beside it. What this returns
+    /// counts only the effects marked: the end's decision events and the
+    /// exchanges it owes are flushed and driven later in the same round.
+    ///
     /// The ordering is the fence's foundation: the transition that marks an
     /// effect `Ready` commits **before** any sink write for it starts, so a
     /// `Pending` effect has provably never reached the outbox and a
@@ -10673,13 +10815,6 @@ where
     /// accepted inside the post-terminal window rides this path — and nothing
     /// else, since everything else was fenced at the terminal transition.
     async fn dispatch_effects(&mut self, now: AgentTimestampMillis) -> AgentRunResult<usize> {
-        let winding_down = {
-            let state = self.state()?;
-            state.status().is_none_or(AgentRunStatus::is_terminal)
-                || state.run().is_some_and(|run| run.terminal_reason.is_some())
-                || state.status() == Some(AgentRunStatus::Cancelling)
-        };
-
         // Only a *dispatchable* pending effect is made ready: a checkpoint-gated
         // effect with no grant stays `Pending`, parked behind its approval
         // checkpoint, and never reaches the sink until a resolution stores the
@@ -10692,40 +10827,46 @@ where
         // authorized after the fence
         // ([specification 12.5](../../../docs/plans/rakka-agent/spec.md)) and
         // a promotion or claim append is a copy of work already recorded.
-        let dispatchable: Vec<AgentEffectId> = self
-            .state()?
-            .loop_state()
-            .map(|loop_state| {
-                loop_state
-                    .undispatched_effects()
-                    .into_iter()
-                    .filter(|effect| {
-                        loop_state.is_dispatchable(effect)
-                            && (!winding_down || effect.kind().exempt_from_wind_down_fence())
-                    })
-                    .map(|effect| effect.effect_id)
-                    .collect()
+        //
+        // The plan read here only decides whether to write: something to
+        // send, or an end for time. The transition decides again from the
+        // state it commits, so the effects it marks are exactly those that
+        // state has room for.
+        let sendable = {
+            let state = self.state()?;
+            let winding_down = sends_only_exempt_kinds(state);
+            state.loop_state().is_some_and(|loop_state| {
+                let plan = loop_state.send_plan(winding_down, now);
+                !plan.ready.is_empty() || plan.past_deadline.is_some()
             })
-            .unwrap_or_default();
+        };
 
-        if !dispatchable.is_empty() {
-            self.host
-                .initiate(now, |state| {
-                    if let Some(run) = state.run.as_mut() {
-                        for effect_id in &dispatchable {
-                            if let Some(effect) = run.loop_state.effect_mut(effect_id) {
-                                if effect.is_pending() {
-                                    effect.mark_ready(now);
-                                }
-                            }
-                        }
+        let mut changed = 0_usize;
+        if sendable {
+            let mut rejection = None;
+            let committed = self
+                .host
+                .initiate(now, |state| match send_step(state, now) {
+                    Ok((marked, owed)) => {
+                        changed = marked;
+                        Ok(owed)
                     }
-                    state.updated_at = now;
-                    Ok(Vec::new())
+                    Err(error) => {
+                        let carried = AgentChoreographyError::from(error.clone());
+                        rejection = Some(error);
+                        Err(carried)
+                    }
                 })
-                .await?;
+                .await;
+            if let Some(rejection) = rejection {
+                return Err(rejection);
+            }
+            committed?;
         }
 
+        // Read after the transition: one that ended the run left it winding
+        // down, or ended, and such a run hands only the exempt kinds over.
+        let winding_down = sends_only_exempt_kinds(self.state()?);
         let ready = self
             .state()?
             .loop_state()
@@ -10742,7 +10883,7 @@ where
             })
             .unzip();
         if records.is_empty() {
-            return Ok(dispatchable.len());
+            return Ok(changed);
         }
 
         // One call hands the round's effects over, so a sink that can accept
@@ -10791,7 +10932,7 @@ where
         }
         dispatched?;
 
-        Ok(dispatchable.len())
+        Ok(changed)
     }
 
     /// The [`AgentRunEntityReply::Unchanged`] answer of a timer command whose
@@ -10891,7 +11032,8 @@ where
 pub struct AgentRunProgress {
     /// How many bounded loop transitions it committed.
     pub transitions: usize,
-    /// How many effects it handed to the sink.
+    /// How many effects it made `Ready` for the sink. One handed to the sink
+    /// again, on a later round or pass, is not counted again.
     pub effects_dispatched: usize,
     /// How many session-memory entries it flushed to the session store.
     pub session_entries_flushed: usize,
@@ -15152,12 +15294,112 @@ mod tests {
         }
     }
 
+    /// A run that waits for room under the cap of eight has not resumed
+    /// (issue #257). The fixture's run holds one effect, its handoff send.
+    /// At `EvaluatingModelOutput` a turn of eight tool calls does not fit
+    /// beside it (1 + 8 is more than eight), and a turn of seven does. At
+    /// `PreparingContext` the model call does not fit beside eight held
+    /// effects, and does beside seven. Each run that waits takes no step,
+    /// and each with room takes one.
+    #[test]
+    fn a_run_that_waits_for_room_has_not_resumed() {
+        let turn_of = |calls: usize| {
+            (0..calls).fold(
+                AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION),
+                |turn, index| {
+                    turn.with_tool_call(
+                        AgentToolCallRequest::new(
+                            AgentToolCallId::new(format!("call-{index}"))
+                                .expect("the call id is valid"),
+                            AgentToolId::new(format!("tool-{index}"))
+                                .expect("the tool id is valid"),
+                            serde_json::json!({}),
+                        )
+                        .expect("the arguments are bounded"),
+                    )
+                },
+            )
+        };
+        let fixture = |phase: AgentLoopPhase| {
+            let mut fx = handoff_send_fixture(
+                AgentRunStatus::Running,
+                AgentHandoffStatus::Pending,
+                AgentRunEffectStatus::Ready,
+            );
+            fx.state
+                .run_mut()
+                .expect("the run exists")
+                .loop_state
+                .set_phase(phase);
+            fx
+        };
+
+        for (calls, waits) in [(8, true), (7, false)] {
+            let mut fx = fixture(AgentLoopPhase::EvaluatingModelOutput);
+            fx.state
+                .run_mut()
+                .expect("the run exists")
+                .loop_state
+                .set_pending_turn(turn_of(calls));
+            let run = fx.run();
+            assert_eq!(run.loop_state.outstanding_effects().count(), 1);
+            assert_eq!(
+                run.has_resumed(false),
+                !waits,
+                "one effect held and a turn of {calls} calls"
+            );
+            assert_eq!(run.can_advance(), !waits, "a turn of {calls} calls");
+        }
+
+        for (held, waits) in [(AGENT_RUN_MAX_PENDING_EFFECTS, true), (7, false)] {
+            let mut fx = fixture(AgentLoopPhase::PreparingContext);
+            let now = fx.now;
+            let scope = fx.scope.clone();
+            let run = fx.state.run_mut().expect("the run exists");
+            for slot in 1..held {
+                let mut promotion = AgentRunEffect::new(
+                    &scope,
+                    run.loop_state.turn(),
+                    slot,
+                    AgentRunEffectRequest::MemoryPromotion {
+                        promotion: Box::new(crate::AgentMemoryPromotionRequest {
+                            from_sequence: crate::MemorySequence::new(1),
+                            to_sequence: crate::MemorySequence::new(1),
+                            kind: crate::AgentPrivateMemoryKind::Semantic,
+                            target: None,
+                            confidence_bps: 9_000,
+                            requested_by: operator(),
+                            roles: None,
+                        }),
+                    },
+                    &AgentEffectSpec::idempotent(3).expect("the spec is valid"),
+                    AgentRevisionNumber::INITIAL,
+                    now,
+                )
+                .expect("the promotion derives");
+                promotion.status = AgentRunEffectStatus::Ready;
+                run.loop_state
+                    .record_effect(promotion)
+                    .expect("the promotion records");
+            }
+            let run = fx.run();
+            assert_eq!(run.loop_state.outstanding_effects().count(), held);
+            assert_eq!(
+                run.has_resumed(false),
+                !waits,
+                "{held} effects held before a model call"
+            );
+            assert_eq!(run.can_advance(), !waits, "{held} effects held");
+        }
+    }
+
     /// What the `run-resume` timer starts on beside a wait of the phase
     /// (issue #193): a reconciliation park that alone holds the run. The
     /// loop would take a step with the park taken away, so the answer sets
     /// the run going. A run on its proposal, one that also asks for a
-    /// top-up, one that is winding down, and one on a wait of its phase are
-    /// each held by more than the park. So is a run under any other status.
+    /// top-up, one that waits for room under the cap of eight, one that is
+    /// winding down, and one on a wait of its phase are each held by more
+    /// than the park. So is a run under any other status.
     #[test]
     fn a_park_alone_holds_a_run_the_loop_would_otherwise_step() {
         let fixture = |phase: AgentLoopPhase, status: AgentRunStatus| {
@@ -15248,6 +15490,42 @@ mod tests {
             assert!(
                 !fixture(phase, parked).run().held_by_its_park_alone(),
                 "{phase:?}, parked: a wait of its phase holds it as well"
+            );
+        }
+
+        // One that waits for room under the cap (issue #257): it holds one
+        // effect, its handoff send, and a turn of eight calls does not fit
+        // beside it. A turn of seven does, and then the park alone holds it.
+        for (calls, alone) in [(8, false), (7, true)] {
+            let mut fx = handoff_send_fixture(
+                parked,
+                AgentHandoffStatus::Pending,
+                AgentRunEffectStatus::Ready,
+            );
+            let run = fx.state.run_mut().expect("the run exists");
+            run.loop_state
+                .set_phase(AgentLoopPhase::EvaluatingModelOutput);
+            run.loop_state.set_pending_turn((0..calls).fold(
+                AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION),
+                |turn, index| {
+                    turn.with_tool_call(
+                        AgentToolCallRequest::new(
+                            AgentToolCallId::new(format!("call-{index}"))
+                                .expect("the call id is valid"),
+                            AgentToolId::new(format!("tool-{index}"))
+                                .expect("the tool id is valid"),
+                            serde_json::json!({}),
+                        )
+                        .expect("the arguments are bounded"),
+                    )
+                },
+            ));
+            let run = fx.run();
+            assert_eq!(run.loop_state.outstanding_effects().count(), 1);
+            assert_eq!(
+                run.held_by_its_park_alone(),
+                alone,
+                "parked at EvaluatingModelOutput, holding one effect, with a turn of {calls} calls"
             );
         }
 

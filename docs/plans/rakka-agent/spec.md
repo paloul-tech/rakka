@@ -1014,6 +1014,12 @@ a synchronous cross-entity or cross-shard read, lock, or transaction. Parent
 and definition ceilings are enforced at allocation and admission time;
 goal-window ceilings for continuous goals are enforced at epoch admission.
 
+Concurrent effects is a level rather than a quantity, and it is neither
+escrowed nor reserved. A limit on it MUST make a call wait, not end the run:
+a call the limit has no free slot for stays committed and unsent, and is
+sent as earlier calls come back. A limit of zero, under which no slot would
+ever free, ends the run (issue #257).
+
 The runtime MUST settle usage from the durable accepted result. An effect that
 reaches durable `Started` consumes an attempt even if it later becomes
 `Indeterminate`; an idempotent retry consumes another attempt. Settlement and

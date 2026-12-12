@@ -354,6 +354,66 @@ leaves behind is the same either way.
    released in the transition that cancels it; a compensation is reserved
    after the calls its decision cancels are released, so it can spend what
    they held.
+
+   **A call over the limit on calls at once waits** (issue #257).
+   `max_concurrent_effects` bounds how many calls a run has out at once. A
+   turn commits all its calls, sends as many as there are free slots, and
+   sends the rest as earlier calls come back. The limit ends a run only at
+   zero.
+   - **What holds a slot.** A `Ready` effect of any kind but a memory
+     promotion and a claim append, which copy work the run already recorded.
+     `AgentLoopState::calls_at_once` is the count. A call behind its gate, or
+     waiting for a slot, is `Pending` and holds none. A delegation or a
+     workflow start holds its slot only while it is handed over, not while
+     the child works. A call whose outcome is unknown gives its slot up. It
+     may still be running at the other end, so the number running there can
+     briefly exceed the limit.
+   - **What waits.** Only the four kinds a turn commits: a model call, a tool
+     call, an A2A send and a workflow start. A call sent again after "not
+     executed" keeps its place among them and waits like any other. A
+     workflow cancel and a goal evaluation go out at once and hold a slot
+     while they are out, so they can take the count over the limit. The
+     turn's calls then wait until it is below the limit again.
+   - **The order.** Waiting calls that hold a grant go first, then the rest,
+     each in the order the run recorded them. That shortens an approval's
+     wait, and cannot rule out that it runs out: an approval that runs out
+     while its call waits is refused at dispatch and ends the run, as a late
+     approval does. The gate is not opened again.
+   - **The deadline.** In a run with a limit, the send step checks the run's
+     wall-clock deadline before it sends a waiting call. At or past it, the
+     run sends none of the calls it took and ends `BudgetExhausted` on
+     `wall-clock`: its unsent calls are cancelled and their gates closed, and
+     calls already out are waited for. A call whose grant was issued at or
+     after the deadline is not checked itself, until part 3 of issue #257
+     decides how a person's time counts. Taken with no checked call beside
+     it, it is sent as before. Taken in the same step as a checked call past
+     the deadline, neither is sent and the run ends. One approved in time
+     that then waited is checked. This also reaches a limited run that never
+     waited: one that committed a call and crashed before sending it, and
+     recovers after its deadline, now ends instead of sending it. A run with
+     no limit still sends it. A call the send step had already made `Ready`
+     is sent again as before.
+   - **What a reader sees.** A run whose calls wait rests as it does for any
+     call out: `WaitingForEffect`, or the approval wait while a gate is open.
+     On a live run, a `pending` model call, tool call, A2A send or workflow
+     start among the snapshot's `pending_effects` that needs no grant, or
+     holds one, waits for a slot. Its `dispatched_at` is set when it goes
+     out. `outstanding_effects` still counts waiting calls.
+   - **Room under the cap of eight.** A run holds at most eight `Pending` or
+     `Ready` effects of every kind (`AGENT_RUN_MAX_PENDING_EFFECTS`). A turn
+     that does not fit beside what the run holds waits for room instead of
+     failing every pass: its model call waits while the run holds eight, and
+     the model's result waits while what the run holds, plus the tool calls
+     the model asked for, is more than eight. This applies to every run,
+     with a limit or without. Waiting writes nothing, and the run rests
+     `Running` with the effects that fill the cap listed in its snapshot.
+     Commands that fit are still taken meanwhile, and one past the cap is
+     still refused `effect-pending-overflow`. So a memory write behind its
+     gate, or a human review of a goal, can make a large turn wait for a
+     person.
+   - **A limit of zero** still ends the run at its first model call, as
+     `BudgetExhausted` on `concurrent-effects` with a limit of 0 and 0
+     consumed. No slot would ever free.
 7. **Terminal.** A typed result passes the task's result rules before the task
    completes; a malformed or rejected one records a rejection decision and
    costs bounded iterations. The terminal transition stamps the run's
@@ -783,8 +843,7 @@ from the beginning.
   top-up could start nothing, so the root ends `run-failed` at once, and its
   goal with it.
 - **No top-up grants time, or more calls at once.** A run that passes its
-  wall-clock deadline, or asks for more calls at once than its limit allows,
-  ends its root.
+  wall-clock deadline, or has a limit of zero on calls at once, ends its root.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the
@@ -1172,7 +1231,8 @@ incorrectly.
   sequence window and, optionally, by role — and ranked for retrieval by a
   retriever (pgvector in `rakka-agent-postgres`). A promotion or a communal
   claim append is not new work but a copy of work already recorded: neither
-  is fenced by a wind-down, neither is among the effects a turn waits on —
+  is fenced by a wind-down, neither holds a slot under the run's limit on
+  calls at once (issue #257), neither is among the effects a turn waits on —
   one committed beside a turn's in-flight tool never holds the turn open,
   and its outcome never rests one — a failure of either stays on the effect
   record rather than ending the run (except that, on a live run, a refusal
@@ -1194,8 +1254,9 @@ incorrectly.
   gate closes then too. A wind-down that is not a cancel, such as
   one after a failed effect, leaves the gate open, and the open gate keeps
   the run from ending until it is answered, it expires, or a `Cancel`
-  arrives. A run already at its bound on open
-  checkpoints refuses the command whole with `effect-pending-overflow`. If a
+  arrives. A run already holding eight `Pending` or `Ready` effects (calls
+  that wait for a slot among them), or at its bound on open checkpoints,
+  refuses the command whole with `effect-pending-overflow`. If a
   promotion's or claim append's attempt may have run and its recovery retry
   is refused (the agent was terminated just after the run ended), the
   generation parks `Indeterminate` behind a reconciliation checkpoint, as a
