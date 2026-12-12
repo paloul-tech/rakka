@@ -785,14 +785,21 @@ impl AgentRun {
     }
 
     /// Whether a time limit can end the run where it rests (issue #257): it
-    /// has not ended, is not winding down ([`Self::winding_down`]), and is
-    /// not resting on its result proposal.
+    /// has not ended, is not winding down ([`Self::winding_down`]), is not
+    /// resting on its result proposal, and is not awaiting its handoff's
+    /// answer.
     ///
-    /// A run resting on its proposal has done its work, and the time its
-    /// task takes to decide is not its own. If the task sends it back to
-    /// work, the next turn's charge checks both limits and ends it there. A
-    /// run that is winding down already has its end, or a cancel's, and
-    /// keeps it.
+    /// A run resting on its proposal has done its work, and its task is
+    /// deciding. A run awaiting its handoff's answer has committed its task
+    /// to another agent, and that agent's answer decides: its handoff's send
+    /// is committed or out, or the task recorded the transfer, and the
+    /// target has not answered (`AgentHandoffStatus::awaits_target`, the
+    /// test the run's rest on its handoff reads). Ended there, the run would
+    /// hold a handoff its target could still accept. Either way the active
+    /// clock still runs; only a time limit holds back. If the task sends the
+    /// run back to work, or the target refuses the handoff, the next turn's
+    /// charge checks both limits and ends it there if it is over. A run that
+    /// is winding down already has its end, or a cancel's, and keeps it.
     ///
     /// `fire_checkpoint_timers` ends a run past either limit only when this
     /// holds, and the operational snapshot reports the instant a time limit
@@ -800,7 +807,13 @@ impl AgentRun {
     /// snapshot reports every time limit the fire acts on and none it skips,
     /// as it does for the checkpoint deadlines (issue #127).
     pub(crate) fn time_limit_acts(&self) -> bool {
-        !self.status.is_terminal() && !self.winding_down() && self.loop_state.proposal().is_none()
+        !self.status.is_terminal()
+            && !self.winding_down()
+            && self.loop_state.proposal().is_none()
+            && !self
+                .loop_state
+                .handoff()
+                .is_some_and(|cell| cell.status.awaits_target())
     }
 
     /// The instant a time limit will end the run if nothing changes, or
@@ -7931,8 +7944,13 @@ fn evaluate_goal(
 /// first, then active time) is ended
 /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
 /// limit, through `end_when_settled`, when a time limit can end it
-/// ([`AgentRun::time_limit_acts`]): it has not ended, is not winding down
-/// and is not resting on its result proposal. The end is what any end
+/// ([`AgentRun::time_limit_acts`]): it has not ended, is not winding down,
+/// is not resting on its result proposal and is not awaiting its handoff's
+/// answer. `end_when_settled` does not wait for a handoff's target, so a
+/// run ended while it waits would keep a handoff the target could still
+/// accept on an ended record; left to the answer, it ends `HandedOff` when
+/// the target accepts, and resumes into its next turn's charge when the
+/// target refuses. The end is what any end
 /// does: what the run never sent is cancelled and its gates closed, a call
 /// still out is waited for, `Cancelling`, a call of unknown outcome holds
 /// the run `WaitingForReconciliation` until a person answers, and the end
@@ -11306,9 +11324,15 @@ pub enum AgentRunEntityCommand {
     /// On a checkpoint it can only escalate or expire a waiting one, never
     /// auto-approve it. A run past either time limit is ended
     /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
-    /// limit, unless it has ended, is winding down, or rests on its result
-    /// proposal: the time its task takes to decide is not its own. The end
-    /// waits for a call still out, as any end does.
+    /// limit, unless it has ended, is winding down, rests on its result
+    /// proposal, or awaits its handoff's answer. The end waits for a call
+    /// still out, as any end does.
+    ///
+    /// A run resting on its proposal, or awaiting its handoff's answer, still
+    /// counts that time on its active clock; the command only holds back. If
+    /// its task sends it back to work, or its handoff's target refuses, its
+    /// next turn's charge ends it if it is over either limit. An accepted
+    /// handoff ends it [`HandedOff`](AgentRunTerminalReason::HandedOff).
     ///
     /// A firing with nothing due answers [`AgentRunEntityReply::Unchanged`]
     /// and writes nothing, so its operation id stays free for a later firing.

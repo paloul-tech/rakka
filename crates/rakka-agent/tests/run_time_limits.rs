@@ -20,10 +20,10 @@
 //! limit, however late a person approved it.
 //!
 //! The run's timer command ends a run that rests past either limit, unless
-//! it has ended, is winding down or rests on its result proposal. The
-//! operational snapshot reports the instant a time limit ends the run, from
-//! the same predicate, and folds it into `next_wake`, so the host knows to
-//! fire then.
+//! it has ended, is winding down, rests on its result proposal or awaits
+//! its handoff's answer. The operational snapshot reports the instant a
+//! time limit ends the run, from the same predicate, and folds it into
+//! `next_wake`, so the host knows to fire then.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -31,19 +31,20 @@ use std::sync::Arc;
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     agent_operational_snapshot, promotion_operation_id, run_cancel_operation_id,
-    AgentApprovalDecision, AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetExhaustion,
-    AgentCheckpointDecision, AgentCheckpointKind, AgentCheckpointSla, AgentEffectPolicies,
-    AgentEffectResolution, AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope,
-    AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter, AgentLoopPhase, AgentLoopState,
-    AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRunBudget, AgentRunCancelRequest,
-    AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus,
-    AgentRunEntityCommand, AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunState,
-    AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent,
-    AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId,
-    InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
-    InMemorySessionMemoryStore, MemorySequence, SessionMemoryPromotionExecutor,
-    AGENT_RUN_CANCEL_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentApprovalDecision, AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension,
+    AgentBudgetExhaustion, AgentCheckpointDecision, AgentCheckpointKind, AgentCheckpointSla,
+    AgentEffectPolicies, AgentEffectResolution, AgentEffectSpec, AgentEntityAddress,
+    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter,
+    AgentHandoffStatus, AgentLoopPhase, AgentLoopState, AgentMemoryPromotionRequest,
+    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentOperationalSnapshot,
+    AgentPrivateMemoryKind, AgentRunBudget, AgentRunCancelRequest, AgentRunEffect,
+    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand,
+    AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunState, AgentRunStatus,
+    AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition,
+    AgentToolCallId, AgentToolCallRequest, AgentToolId, InMemoryAgentPrivateMemoryStore,
+    InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
+    MemorySequence, SessionMemoryPromotionExecutor, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{
     AgentCorrelationId, AgentTimestampMillis, HumanCheckpointId, PrincipalRef,
@@ -1487,8 +1488,8 @@ fn proposing_a_refused_answer() -> AgentModelTurn {
         )
 }
 
-/// A run resting on its result proposal has done its work, and the time its
-/// task takes to decide is not its own (design case 6). However far past
+/// A run resting on its result proposal has done its work, and its task is
+/// deciding (design case 6). Its active clock runs, but however far past
 /// both limits, the snapshot reports no instant a time limit ends it and no
 /// wake for one, and the fire finds nothing to do.
 ///
@@ -1569,6 +1570,217 @@ async fn a_run_resting_on_its_proposal_is_not_ended_by_the_fire() {
     )
     .await;
     assert_eq!(exhaustion.limit, LIMIT_MS);
+    assert!(
+        loop_state(&fx)
+            .await
+            .effects()
+            .iter()
+            .all(|effect| effect.kind() != AgentRunEffectKind::ModelCall || effect.turn == 1),
+        "no second model call was committed"
+    );
+}
+
+/// A model turn that hands the task off to the billing specialist.
+fn handing_off() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Transferring the ticket to billing.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-handoff").expect("the call id is valid"),
+                handoff_tool_id(),
+                json!({ "skill": HANDOFF_SKILL, "reason": "needs billing authority" }),
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
+/// The handoff's task definition, under an elapsed limit of `LONG_MS`. Its
+/// per-run allocation is bounded, as in `handoff_record.rs`, so the task
+/// can afford the target's generation beside the source's escrow, which
+/// stays open across the transfer.
+fn handoff_definition() -> AgentTaskDefinition {
+    let mut per_run = AgentBudgetAllocation::unbounded();
+    per_run.set(AgentBudgetDimension::LoopIterations, Some(3));
+    task_definition()
+        .with_budgets(AgentBudgetCeilings {
+            max_loop_iterations: Some(12),
+            max_wall_clock_millis: Some(LONG_MS),
+            ..AgentBudgetCeilings::unbounded()
+        })
+        .with_run_allocation(per_run)
+}
+
+/// A world whose run hands its task off in its first turn and rests
+/// awaiting its target's answer. The send went out, and its executor
+/// recorded the transfer on the task over a router that delivers nothing.
+/// No task settle has run since, so the target has not had its offer. The
+/// target agent exists when `target` is set, and accepts the offer; without
+/// it the offer is refused.
+async fn awaiting_the_handoff(target: bool) -> Fixture {
+    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new()
+            .with_turn(handing_off())
+            .with_turn(proposing()),
+    ))
+    .with_delegation(handoff_config());
+    let executor = ApplyingHandoffExecutor::over(&fx);
+    let _ = fx.dispatcher.clone().with_a2a_handoff_executor(executor);
+    Box::pin(fx.instantiate_agent()).await;
+    if target {
+        Box::pin(fx.instantiate_agent_at(handoff_target_scope())).await;
+    }
+    Box::pin(fx.apply_task_command(goal_task_creation_command(
+        handoff_definition(),
+        goal_spec_draft(goal_spec_with_handoff(), true),
+    )))
+    .await
+    .expect("the goal task creates");
+
+    // Drive the run until its handoff's send is out, without answering it.
+    for _ in 0..8 {
+        Box::pin(fx.settle_task_at(&task_scope()))
+            .await
+            .expect("the task settles");
+        let now = fx.now();
+        let mut run = fx.run();
+        run.recover(now).await.expect("the run recovers");
+        Box::pin(run.settle_side_effects(&fx.router, now))
+            .await
+            .expect("the run settles");
+        let out = run
+            .state()
+            .expect("the run state reads")
+            .loop_state()
+            .is_some_and(|held| {
+                held.effects().iter().any(|effect| {
+                    effect.is_outstanding() && effect.kind() == AgentRunEffectKind::A2aSendCall
+                })
+            });
+        if out {
+            break;
+        }
+        Box::pin(fx.dispatcher.drive(&mut run, &fx.router, fx.now()))
+            .await
+            .expect("the dispatcher drives");
+    }
+
+    // Answer the send once: the transfer is recorded, and nothing delivers.
+    let now = fx.now();
+    let mut run = fx.run();
+    run.recover(now).await.expect("the run recovers");
+    let answered = Box::pin(fx.dispatcher.drive(&mut run, &fx.router, fx.now()))
+        .await
+        .expect("the send answers");
+    assert!(answered >= 1, "the handoff's send was answered");
+    drop(run);
+
+    let held = loop_state(&fx).await;
+    let cell = held.handoff().expect("the run holds its handoff");
+    assert!(
+        matches!(cell.status, AgentHandoffStatus::Sent { .. }),
+        "the handoff awaits its target: {:?}",
+        cell.status
+    );
+    assert_eq!(held.phase(), AgentLoopPhase::AwaitingChildren);
+    assert_eq!(status(&fx).await, AgentRunStatus::Running);
+    fx
+}
+
+/// A run awaiting its handoff's answer is not ended by the fire, however
+/// far past its limit: its target's answer decides. Ended there, the run
+/// would hold a handoff its target could still accept, and the acceptance
+/// would record `HandedOff` on a run that ended `Failed`. While it waits,
+/// the snapshot reports no instant a time limit ends it and no wake for
+/// one, and a fire past the deadline finds nothing to do.
+///
+/// The target accepts, and the run ends `HandedOff`, its status and its
+/// reason agreeing.
+#[tokio::test]
+async fn a_run_awaiting_its_handoff_is_left_to_the_answer() {
+    let fx = Box::pin(awaiting_the_handoff(true)).await;
+    assert_reported(&fx, None, "awaiting the handoff's answer").await;
+    let deadline = deadline_of(&fx).await;
+    move_clock(&fx, deadline + 500);
+    assert_reported(&fx, None, "past the deadline, awaiting the answer").await;
+    assert_fire_changes_nothing(
+        &fx,
+        deadline + 1_000,
+        "fire-on-the-handoff",
+        "past the deadline, awaiting the answer",
+    )
+    .await;
+    assert_live(&fx, "after the fire").await;
+
+    for _ in 0..8 {
+        Box::pin(fx.settle_task_at(&task_scope()))
+            .await
+            .expect("the task settles");
+    }
+    let ended = stored(&fx).await;
+    let run = ended.run().expect("the run accepted");
+    assert_eq!(run.status, AgentRunStatus::HandedOff, "the target accepted");
+    assert!(
+        matches!(
+            run.terminal_reason,
+            Some(AgentRunTerminalReason::HandedOff { .. })
+        ),
+        "the reason agrees with the status: {:?}",
+        run.terminal_reason
+    );
+    assert!(
+        matches!(
+            run.loop_state.handoff().map(|cell| &cell.status),
+            Some(AgentHandoffStatus::Accepted { .. })
+        ),
+        "the handoff settled accepted"
+    );
+    let task = fx.task_snapshot().await;
+    let assignment = task.assignment.as_ref().expect("the task is assigned");
+    assert_eq!(
+        assignment.agent.as_str(),
+        HANDOFF_TARGET,
+        "the target owns the task"
+    );
+}
+
+/// A run whose target refuses its handoff resumes, and its next turn's
+/// charge ends it when it is over a limit. The fire left it to the answer,
+/// and the answer gave it its work back.
+#[tokio::test]
+async fn a_refused_handoff_resumes_the_run_into_its_limit() {
+    let fx = Box::pin(awaiting_the_handoff(false)).await;
+    let deadline = deadline_of(&fx).await;
+    assert_fire_changes_nothing(
+        &fx,
+        deadline + 1_000,
+        "fire-on-the-handoff",
+        "past the deadline, awaiting the answer",
+    )
+    .await;
+    assert_live(&fx, "after the fire").await;
+
+    for _ in 0..8 {
+        Box::pin(fx.settle_task_at(&task_scope()))
+            .await
+            .expect("the task settles");
+    }
+    let held = loop_state(&fx).await;
+    assert!(
+        matches!(
+            held.handoff().map(|cell| &cell.status),
+            Some(AgentHandoffStatus::Refused { .. })
+        ),
+        "the target refused: {:?}",
+        held.handoff().map(|cell| &cell.status)
+    );
+    settle(&fx).await;
+    let exhaustion = assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::WallClock,
+        "at the next turn's charge",
+    )
+    .await;
+    assert_eq!(exhaustion.limit, LONG_MS);
     assert!(
         loop_state(&fx)
             .await

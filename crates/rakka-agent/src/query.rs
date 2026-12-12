@@ -823,7 +823,8 @@ pub struct AgentOperationalSnapshot {
     /// The instant a time limit ends the run (issue #257) is included from
     /// the predicate the timer command reads before it ends a run, so it is
     /// here exactly when the command would act on it: never for a run that
-    /// has ended, is winding down, or rests on its result proposal.
+    /// has ended, is winding down, rests on its result proposal or awaits
+    /// its handoff's answer.
     ///
     /// A deadline or a time limit that has passed but that no timer has
     /// fired yet is still reported, because the next timer acts on it. No
@@ -839,7 +840,8 @@ pub struct AgentOperationalSnapshot {
     /// ([`crate::AgentBudgetLimits::max_active_millis`]), as
     /// [`crate::AgentRunBudget::time_limit_at`] reads them. It is `None` for
     /// a run with neither limit, and for a run that has ended, is winding
-    /// down, or rests on its result proposal, which no time limit ends.
+    /// down, rests on its result proposal or awaits its handoff's answer,
+    /// which no time limit ends.
     ///
     /// While the run waits for a person (an approval, an authorization or a
     /// reconciliation) its active clock stands still, so this is the instant

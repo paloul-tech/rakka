@@ -527,10 +527,16 @@ leaves behind is the same either way.
      keeps its reason. The command reads the clock and never counts it,
      so a fire with nothing due still changes nothing and answers
      `Unchanged` with no write.
-   - **A run resting on its result proposal is not ended by the timer
-     command.** Its work is done and its task is deciding. That time still
-     counts on its active clock, and if the task sends it back to work, its
-     next turn's charge ends it if it is over a limit.
+   - **A run resting on its result proposal, or awaiting its handoff's
+     answer, is not ended by the timer command.** A run resting on its
+     proposal has done its work, and its task is deciding. A run awaiting
+     its handoff's answer has committed its task to another agent: the
+     handoff's send is committed or out, or the task recorded the transfer,
+     and the target has not answered. Ended there, it would keep a handoff
+     the target could still accept. Either way that time still counts on
+     its active clock. If the task sends the run back to work, or the
+     target refuses the handoff, its next turn's charge ends it if it is
+     over a limit. If the target accepts, the run ends `HandedOff`.
    - **What a reader sees.** `AgentOperationalSnapshot::time_limit_at` is the
      instant a time limit will end the run if nothing changes, or `None`: the
      earlier of the deadline and the instant the run's active time reaches
@@ -542,10 +548,11 @@ leaves behind is the same either way.
      crossed, already due, and the deadline. `next_wake` is the earlier of
      the checkpoint wake and `time_limit_at`, and a limit that has passed is
      reported until a fire acts on it. Both leave the time limits out for a
-     run that has ended, is winding down or rests on its result proposal, as
-     the timer command does. The snapshot's `budget` holds the clock as it is
-     stored, and `AgentRunBudget::active_end` reads the instant active time
-     reaches its limit.
+     run that has ended, is winding down, rests on its result proposal or
+     awaits its handoff's answer, as the timer command does. The snapshot's
+     `budget` holds the clock as it is stored, and
+     `AgentRunBudget::active_end` reads the instant active time reaches its
+     limit.
 7. **Terminal.** A typed result passes the task's result rules before the task
    completes; a malformed or rejected one records a rejection decision and
    costs bounded iterations. The terminal transition stamps the run's
