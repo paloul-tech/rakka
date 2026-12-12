@@ -316,7 +316,9 @@ builder's). It is the instant a time limit will end the run if nothing
 changes, or `None`:
 - While the active clock runs, it is the earlier of the elapsed deadline and
   the active end.
-- While the clock is stopped, it is the elapsed deadline.
+- While the clock is stopped, it is the elapsed deadline, unless the run
+  already crossed its active limit (5.2); then it is that crossing instant,
+  which is already due.
 
 A run waiting for a person therefore shows the instant its elapsed limit
 ends it, which is what Studio shows the person being asked.
