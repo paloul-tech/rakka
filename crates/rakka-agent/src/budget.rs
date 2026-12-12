@@ -1238,7 +1238,8 @@ pub struct AgentRunBudget {
 struct AgentActiveClock {
     /// The active time counted up to `counted_at`, in milliseconds.
     used_millis: u64,
-    /// When the clock was last counted.
+    /// When the clock was last counted: the latest instant any count read,
+    /// so it never moves back.
     counted_at: AgentTimestampMillis,
     /// Whether the clock has stood still since `counted_at`.
     stopped: bool,
@@ -1412,18 +1413,23 @@ impl AgentRunBudget {
     }
 
     /// Counts the run's active clock at a write made at `now`: adds the
-    /// stretch since the last count unless the clock stood still, notes
-    /// `now` as the last count, and stops the clock or runs it as `stop`
+    /// stretch since the last count unless the clock stood still, moves the
+    /// last count on to `now`, and stops the clock or runs it as `stop`
     /// says, for the status the write leaves (issue #257).
     ///
     /// The run's seal calls it once per write that changes the record, so a
-    /// stretch is always counted under the status that held over it. A `now`
-    /// earlier than the last count adds nothing. A run with no active-time
-    /// limit has no clock, and this does nothing.
+    /// stretch is always counted under the status that held over it. A run
+    /// with no active-time limit has no clock, and this does nothing.
+    ///
+    /// The last count never moves back. A `now` earlier than it, as a pod
+    /// whose clock reads earlier gives, adds nothing and leaves it where it
+    /// is: set back to that `now`, it would let the next write, on a pod
+    /// whose clock reads later, count the difference between the two clocks
+    /// a second time, and end the run early.
     pub(crate) fn count_active(&mut self, now: AgentTimestampMillis, stop: bool) {
         if let Some(clock) = self.active.as_mut() {
             clock.used_millis = clock.millis_at(now);
-            clock.counted_at = now;
+            clock.counted_at = clock.counted_at.max(now);
             clock.stopped = stop;
         }
     }
@@ -2646,11 +2652,27 @@ mod tests {
         budget.count_active(at(1_000), false);
         assert_eq!(budget.active_millis(at(1_000)), Some(1_000));
 
-        // A pod whose clock reads earlier counts nothing, and never takes
-        // time off.
+        // A pod whose clock reads earlier counts nothing, never takes time
+        // off, and leaves the last count where it was.
         budget.count_active(at(900), false);
         assert_eq!(budget.active_millis(at(900)), Some(1_000));
         assert_eq!(budget.active_millis(at(800)), Some(1_000));
+        assert_eq!(
+            clock_counted_at(&budget),
+            1_000,
+            "the last count never moves back"
+        );
+
+        // So the next count, on a pod whose clock reads later, adds only the
+        // stretch since 1,000, and the difference between the two clocks is
+        // not counted.
+        budget.count_active(at(1_100), false);
+        assert_eq!(clock_counted_at(&budget), 1_100);
+        assert_eq!(
+            budget.active_millis(at(1_100)),
+            Some(1_100),
+            "exactly 100 more"
+        );
     }
 
     #[test]
