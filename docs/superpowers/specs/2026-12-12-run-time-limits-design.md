@@ -278,7 +278,17 @@ widens: after the checkpoint sweep, it ends a run past either limit, through
 - **is not resting on its result proposal** (anti-goal 2, my call). The run's
   work is done, and the time the task takes to decide is not its time. If
   the task sends it back to work, its next turn charge checks both limits as
-  today and ends it there.
+  today and ends it there. (As built: the active clock still runs while it
+  rests; only the fire holds back.)
+- **is not awaiting its handoff's answer** (added by the final review, a
+  controller's ruling during execution). Ending such a run would leave the
+  task's end report racing the target's acceptance, and an acceptance
+  landing on the ended run would record `handed-off` on a failed run. The
+  target's answer decides: accepted, the run ends `HandedOff`; refused, it
+  resumes and its next turn charge ends it if it is over. A handoff whose
+  target never answers is not ended by the fire, and neither is one whose
+  send is parked on reconciliation past the deadline (there the re-send is
+  refused, as before part 3).
 
 **What happens when it ends.** `end_when_settled` does what it does on any
 end:
