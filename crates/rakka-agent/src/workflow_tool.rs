@@ -785,6 +785,11 @@ pub enum AgentWorkflowCancelDisposition {
     /// The wind-down could not afford the request's attempts: no effect
     /// exists, and the parent waits for the child's natural terminal result
     /// rather than blocking its own quiescence on budget.
+    ///
+    /// Never recorded by this build: a workflow cancel is not the agent's
+    /// own work, so it is never refused for the run's attempts (issue #257).
+    /// An earlier build recorded it, and it is kept so a record that holds it
+    /// still reads and a matcher naming it still builds.
     Unaffordable,
 }
 

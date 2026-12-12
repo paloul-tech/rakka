@@ -1148,6 +1148,41 @@ impl AgentRunEffectKind {
         )
     }
 
+    /// Whether a call of this kind is held to the run's limit on attempts
+    /// (issue #257).
+    ///
+    /// Four kinds are not the agent's own work: the compensation a person's
+    /// `Compensate` decision schedules, the workflow cancel the run owes a
+    /// child it no longer wants, and a memory promotion or a claim append,
+    /// each a copy of work the run has already recorded. None of them is
+    /// refused, or left unsent, because the run's attempts are spent, and
+    /// that includes a new generation of one after `ConfirmedNotExecuted`.
+    /// Each is bounded by its own `max_attempts` alone. It still reserves
+    /// them when it is committed and releases them when it resolves, exactly
+    /// as every call does, so the figures the run's ledger holds are the ones
+    /// an older build reads and writes.
+    ///
+    /// Every other kind counts. A goal evaluation does too: it is a paid
+    /// model call the run makes to judge its own work.
+    ///
+    /// The four are the kinds [`Self::exempt_from_wind_down_fence`] names,
+    /// but the two predicates answer different questions and may part. The
+    /// `match` names every kind, so a new kind must choose.
+    #[must_use]
+    pub(crate) const fn counts_against_attempts(self) -> bool {
+        match self {
+            Self::CompensationCall
+            | Self::WorkflowCancelCall
+            | Self::MemoryPromotionCall
+            | Self::ClaimAppendCall => false,
+            Self::ModelCall
+            | Self::ToolCall
+            | Self::GoalEvaluationCall
+            | Self::A2aSendCall
+            | Self::WorkflowStartCall => true,
+        }
+    }
+
     /// Whether an effect of this kind is outside the run's turn: never one of
     /// the effects a turn waits on, and never what rests one.
     ///

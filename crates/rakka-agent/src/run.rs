@@ -6391,8 +6391,10 @@ fn drop_reconciliation_checkpoint(
 /// needs a fresh decision
 /// ([specification 12.3](../../../docs/plans/rakka-agent/spec.md)).
 ///
-/// A re-send is refused, with nothing written, where the run cannot afford its
-/// attempts (`run-redispatch-unaffordable`), and where the run's deadline has
+/// A re-send is refused, with nothing written, where the run cannot afford the
+/// attempts of a call that counts against them (`run-redispatch-unaffordable`;
+/// a compensation, a workflow cancel, a memory promotion or a claim append is
+/// never refused for them, issue #257), and where the run's deadline has
 /// passed for a call a turn committed (`run-redispatch-past-deadline`, issue
 /// #253).
 ///
@@ -6554,28 +6556,35 @@ fn apply_indeterminate_resolution(
                 // becomes dispatchable, exactly as the original turn's was: the
                 // ambiguous generation's settle released its reservation and
                 // consumed only the attempts it made, so re-invocation is new
-                // spend the run must still be able to afford
-                // ([specification 9.7]). A run that cannot afford it keeps the
-                // effect parked `Indeterminate` and refuses the resolution —
-                // the operator's remaining decision is to cancel the run, whose
-                // wind-down settles the generation without invocation.
+                // spend ([specification 9.7]). A call that counts against the
+                // run's attempts must still be affordable. A run that cannot
+                // afford it keeps the effect parked `Indeterminate` and
+                // refuses the resolution — the operator's remaining decision
+                // is to cancel the run, whose wind-down settles the generation
+                // without invocation. A call of the four kinds that are not
+                // the agent's own work is never refused for them (issue
+                // #257): it reserves its attempts without the check.
                 //
                 // A call a turn committed is also held to the run's deadline,
                 // as its first send was (issue #253): no turn commits a call
                 // after it. The deadline is checked before the attempts, as a
                 // turn's charge checks it.
                 let max_attempts = effect.max_attempts;
-                let committed_by_a_turn = effect.kind().committed_by_a_turn();
+                let kind = effect.kind();
                 {
                     let run = state.run_mut()?;
                     let budget = run.loop_state.budget_mut();
-                    if committed_by_a_turn {
+                    if kind.committed_by_a_turn() {
                         if let Err(exhaustion) = budget.check_deadline(now) {
                             return Err(AgentRunError::RedispatchPastDeadline { exhaustion });
                         }
                     }
-                    if let Err(exhaustion) = budget.reserve_attempts(max_attempts) {
-                        return Err(AgentRunError::RedispatchUnaffordable { exhaustion });
+                    if kind.counts_against_attempts() {
+                        if let Err(exhaustion) = budget.reserve_attempts(max_attempts) {
+                            return Err(AgentRunError::RedispatchUnaffordable { exhaustion });
+                        }
+                    } else {
+                        budget.hold_attempts(max_attempts);
                     }
                 }
                 let run = state.run_mut()?;
@@ -7360,24 +7369,16 @@ fn schedule_compensation(
 
     // Wind down first, then commit the compensation: the fence cancels only
     // what was pending before it, and the effect recorded after it is exactly
-    // the one piece of new work the decision authorizes. It also runs before
-    // the reservation below, so the compensation can spend the attempts the
-    // calls it cancels had reserved (issue #132). A refusal below rejects
-    // the transition, and the fence is discarded with it.
+    // the one piece of new work the decision authorizes. The fence also
+    // releases the attempts the calls it cancels had reserved (issue #132).
     fence_unsent(run, &scope, false, now);
 
-    // The compensation is new spend, reserved exactly like a re-authorized
-    // generation's attempts ([specification 9.7](../../../docs/plans/rakka-agent/spec.md));
-    // a run that cannot afford it keeps the effect parked `Indeterminate` and
-    // refuses the decision, leaving cancellation as the operator's remaining
-    // move.
-    if let Err(exhaustion) = run
-        .loop_state
-        .budget_mut()
-        .reserve_attempts(spec.max_attempts)
-    {
-        return Err(AgentRunError::RedispatchUnaffordable { exhaustion });
-    }
+    // The compensation reserves its attempts like any call
+    // ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)), and
+    // releases them when it resolves. It is not the agent's own work, so it
+    // is never refused for the run's attempts (issue #257): a person asked
+    // for it, and only its own `max_attempts` bounds it.
+    run.loop_state.budget_mut().hold_attempts(spec.max_attempts);
 
     if let Some(effect) = run.loop_state.effect_mut(effect_id) {
         effect.status = AgentRunEffectStatus::Compensated;
@@ -7542,9 +7543,10 @@ fn open_commanded_gate(
 /// the post-terminal window ([`check_post_terminal_memory_window`]); the
 /// effect is exempt from the wind-down fence and rides the ordinary outbox,
 /// and its outcome lands on the terminal record without moving it. The
-/// attempt reservation is charged to the run's own budget as for any
-/// generation; the task's escrow settlement, folded at the terminal
-/// transition, is not re-taken for it.
+/// promotion reserves its attempts on the run's ledger as any call does, but
+/// it is never refused for the run's attempts, on a live run or inside the
+/// post-terminal window (issue #257); the task's escrow settlement, folded at
+/// the terminal transition, is not re-taken for it.
 fn promote_memory(
     state: &mut AgentRunState,
     promotion: AgentMemoryPromotionRequest,
@@ -7601,13 +7603,9 @@ fn promote_memory(
         promotion: Box::new(promotion),
     };
     let spec = policies.spec_for(&request).clone();
-    if let Err(exhaustion) = run
-        .loop_state
-        .budget_mut()
-        .reserve_attempts(spec.max_attempts)
-    {
-        return Err(AgentRunError::MemoryPromotionUnaffordable { exhaustion });
-    }
+    // Reserved, never refused: a promotion is not the agent's own work, so the
+    // run's attempts do not bound it (issue #257).
+    run.loop_state.budget_mut().hold_attempts(spec.max_attempts);
 
     let turn = run.loop_state.turn();
     let slot = run.loop_state.next_effect_slot();
@@ -7639,7 +7637,9 @@ fn promote_memory(
 /// Like a promotion, an append is a record *about* the run's work rather than
 /// the work, so the wind-down does not fence it and a run that has ended
 /// still accepts it for the post-terminal window
-/// ([`check_post_terminal_memory_window`]).
+/// ([`check_post_terminal_memory_window`]). For the same reason its
+/// reservation is never refused for the run's attempts, on a live run or
+/// inside that window (issue #257).
 fn append_claim(
     state: &mut AgentRunState,
     append: crate::effect::AgentClaimAppendRequest,
@@ -7684,13 +7684,9 @@ fn append_claim(
         provenance: Box::new(provenance),
     };
     let spec = policies.spec_for(&request).clone();
-    if let Err(exhaustion) = run
-        .loop_state
-        .budget_mut()
-        .reserve_attempts(spec.max_attempts)
-    {
-        return Err(AgentRunError::ClaimAppendUnaffordable { exhaustion });
-    }
+    // Reserved, never refused: an append is not the agent's own work, so the
+    // run's attempts do not bound it (issue #257).
+    run.loop_state.budget_mut().hold_attempts(spec.max_attempts);
 
     let turn = run.loop_state.turn();
     let slot = run.loop_state.next_effect_slot();
@@ -10599,10 +10595,12 @@ where
     /// owes ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)):
     /// for each started, unsettled invocation in a cancelled scope, either
     /// the `WorkflowCancelCall` effect — gated on the descriptor's declared
-    /// `supports_cancellation`, priced like the compensation it parallels —
-    /// or a durable `Unsupported`/`Unaffordable` disposition: the request's
-    /// observable outcome when no effect may exist, leaving the parent to
-    /// wait for the child's natural terminal result.
+    /// `supports_cancellation`, and reserving its attempts like the
+    /// compensation it parallels, never refused for the run's (issue #257) —
+    /// or a durable `Unsupported` disposition: the request's observable
+    /// outcome when no effect may exist, leaving the parent to wait for the
+    /// child's natural terminal result. This build never records
+    /// `Unaffordable`.
     ///
     /// Re-derivable: the cell's disposition is the durable once-guard, so a
     /// pass lost between the wind-down and this commit re-derives the same
@@ -10709,25 +10707,12 @@ where
                             reason: reason.clone(),
                         };
                         let spec = policies.spec_for(&request).clone();
-                        if run
-                            .loop_state
-                            .budget_mut()
-                            .reserve_attempts(spec.max_attempts)
-                            .is_err()
-                        {
-                            // Never block the wind-down on budget: no effect
-                            // exists, and the parent waits for the child's
-                            // natural result instead.
-                            if let Some(cell) =
-                                run.loop_state.workflow_invocation_mut(invocation_id)
-                            {
-                                cell.record_cancel_disposition(
-                                    AgentWorkflowCancelDisposition::Unaffordable,
-                                );
-                            }
-                            committed += 1;
-                            continue;
-                        }
+                        // Reserved, never refused: the cancel is not the
+                        // agent's own work, so the run's attempts do not
+                        // bound it, and a child is always told to stop
+                        // (issue #257). This build never records
+                        // `Unaffordable`.
+                        run.loop_state.budget_mut().hold_attempts(spec.max_attempts);
                         let turn = run.loop_state.turn();
                         let slot = run.loop_state.next_effect_slot();
                         let settings_revision = run.loop_state.agent_settings_revision();
@@ -12424,6 +12409,12 @@ pub enum AgentRunError {
     /// The resolution is refused and the effect stays parked `Indeterminate`;
     /// the operator's remaining decision is to cancel the run, whose wind-down
     /// settles the generation without invocation.
+    ///
+    /// Only a new generation of a call that counts against the run's
+    /// attempts is refused so. A compensation is never refused for them, nor
+    /// is a new generation of a compensation, a workflow cancel, a memory
+    /// promotion or a claim append (issue #257). An earlier build also
+    /// refused a compensation with this code.
     RedispatchUnaffordable {
         /// The ceiling the reservation would cross.
         exhaustion: AgentBudgetExhaustion,
@@ -12502,6 +12493,11 @@ pub enum AgentRunError {
     /// A promotion named an empty role set, which can select nothing.
     MemoryRolesEmpty,
     /// A promotion could not reserve its attempt bound from the run's budget.
+    ///
+    /// No longer returned: a promotion is not the agent's own work, so this
+    /// build never refuses one for the run's attempts (issue #257). An earlier
+    /// build still returns it, and it is kept so a matcher naming it still
+    /// builds.
     MemoryPromotionUnaffordable {
         /// The ceiling the reservation would cross.
         exhaustion: AgentBudgetExhaustion,
@@ -12568,6 +12564,10 @@ pub enum AgentRunError {
     },
     /// A claim append could not reserve its attempt bound from the run's
     /// budget.
+    ///
+    /// No longer returned, for the same reason as
+    /// [`Self::MemoryPromotionUnaffordable`] (issue #257). An earlier build
+    /// still returns it, and it is kept so a matcher naming it still builds.
     ClaimAppendUnaffordable {
         /// The ceiling the reservation would cross.
         exhaustion: AgentBudgetExhaustion,

@@ -1996,17 +1996,27 @@ async fn confirmed_completed_records_an_ended_runs_promotion_outcome() {
     }
 }
 
-/// A re-send the run cannot afford is refused `run-redispatch-unaffordable`:
-/// the checkpoint stays open and the effect stays parked at its generation.
+/// Whether `effect`'s current generation reached the run's sink.
+fn re_sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
+    let ticket = effect.dispatch_ticket_id();
+    fx.effects
+        .dispatched(&run_scope())
+        .iter()
+        .any(|sent| sent.effect_id == ticket)
+}
+
+/// A re-send past the run's ceiling on attempts is accepted: a promotion is
+/// never refused for the run's attempts (issue #257). It used to be refused
+/// `run-redispatch-unaffordable`, with the checkpoint left open.
 #[tokio::test]
-async fn an_unaffordable_re_send_on_an_ended_run_keeps_its_checkpoint() {
+async fn a_re_send_past_the_ceiling_on_an_ended_run_is_sent() {
     // The two model calls spend two attempts; the first promotion reserves
     // its three and settles having made one, so a second reservation of three
-    // overflows the ceiling.
-    let (fx, _stores) = ended_world_configured(Ending::Completed, None, Some(5)).await;
+    // is past the ceiling.
+    let (fx, stores) = ended_world_configured(Ending::Completed, None, Some(5)).await;
     let before = fx.run_snapshot().await.expect("the run exists");
     let parked = park_promotion(&fx, "ambiguous").await;
-    let refusal = apply(
+    let reply = apply_ok(
         &fx,
         resolve_indeterminate(
             "not-executed",
@@ -2015,15 +2025,29 @@ async fn an_unaffordable_re_send_on_an_ended_run_keeps_its_checkpoint() {
             rakka_agent::AgentEffectResolution::ConfirmedNotExecuted,
         ),
     )
-    .await
-    .expect_err("an unaffordable re-send is refused");
-    assert_eq!(refusal.code(), "run-redispatch-unaffordable");
+    .await;
+    assert!(
+        matches!(reply, AgentRunEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
 
-    let held = promotion_record(&fx, &parked).await;
-    assert_eq!(held.status, AgentRunEffectStatus::Indeterminate);
-    assert_eq!(held.generation, parked.generation);
-    assert_eq!(open_checkpoints(&fx).await.len(), 1);
-    assert_terminal_unmoved(&fx, &before, "after the refusal").await;
+    // The command's own settle pass has already handed the new generation to
+    // the sink.
+    let resent = promotion_record(&fx, &parked).await;
+    assert_eq!(resent.status, AgentRunEffectStatus::Ready);
+    assert_eq!(resent.generation, parked.generation.next());
+    assert!(re_sent(&fx, &resent), "the new generation reached the sink");
+    assert!(open_checkpoints(&fx).await.is_empty());
+    assert_terminal_unmoved(&fx, &before, "after the decision").await;
+
+    fx.pump_post_terminal(AgentRunEffectKind::MemoryPromotionCall)
+        .await
+        .expect("the re-sent promotion settles");
+    let done = promotion_record(&fx, &parked).await;
+    assert_eq!(done.status, AgentRunEffectStatus::Succeeded);
+    assert_eq!(done.generation, parked.generation.next());
+    assert_eq!(stores.private.len(&agent_scope()), 1);
+    assert_terminal_unmoved(&fx, &before, "after the pump").await;
 }
 
 /// An ended run answers only an outside-the-turn effect it holds; every other
@@ -2400,18 +2424,17 @@ async fn a_checkpoint_decision_answers_an_ended_runs_promotion() {
     }
 }
 
-/// The same refusal through the checkpoint: `ConfirmedNotExecuted` the run
-/// cannot afford answers `run-redispatch-unaffordable`, and the refused
-/// transition is discarded whole, so the checkpoint (which the decision's arm
-/// drops before the core refuses) stays open, the effect stays parked at its
-/// generation, and the terminal record is unmoved.
+/// The same re-send through the checkpoint: `ConfirmedNotExecuted` past the
+/// run's ceiling on attempts is accepted (issue #257), and closes the
+/// checkpoint as the decision closes it under the ceiling. It used to be
+/// refused `run-redispatch-unaffordable`, with the checkpoint left open.
 #[tokio::test]
-async fn an_unaffordable_re_send_through_the_checkpoint_keeps_it_open() {
-    let (fx, _stores) = ended_world_configured(Ending::Completed, None, Some(5)).await;
+async fn a_re_send_past_the_ceiling_through_the_checkpoint_closes_it() {
+    let (fx, stores) = ended_world_configured(Ending::Completed, None, Some(5)).await;
     let before = fx.run_snapshot().await.expect("the run exists");
     let parked = park_promotion(&fx, "ambiguous").await;
     let checkpoint = the_open_checkpoint(&fx).await;
-    let refusal = apply(
+    let reply = apply_ok(
         &fx,
         resolve_checkpoint_command(
             &checkpoint.checkpoint_id,
@@ -2419,17 +2442,27 @@ async fn an_unaffordable_re_send_through_the_checkpoint_keeps_it_open() {
             reconciliation(rakka_agent::AgentReconciliationDecision::ConfirmedNotExecuted),
         ),
     )
-    .await
-    .expect_err("an unaffordable re-send is refused");
-    assert_eq!(refusal.code(), "run-redispatch-unaffordable");
+    .await;
+    assert!(
+        matches!(reply, AgentRunEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
 
-    let still = the_open_checkpoint(&fx).await;
-    assert_eq!(still.checkpoint_id, checkpoint.checkpoint_id);
-    assert_eq!(still.status, rakka_agent::AgentCheckpointStatus::Open);
-    let held = promotion_record(&fx, &parked).await;
-    assert_eq!(held.status, AgentRunEffectStatus::Indeterminate);
-    assert_eq!(held.generation, parked.generation);
-    assert_terminal_unmoved(&fx, &before, "after the refusal").await;
+    assert!(open_checkpoints(&fx).await.is_empty());
+    let resent = promotion_record(&fx, &parked).await;
+    assert_eq!(resent.status, AgentRunEffectStatus::Ready);
+    assert_eq!(resent.generation, parked.generation.next());
+    assert!(re_sent(&fx, &resent), "the new generation reached the sink");
+    assert_terminal_unmoved(&fx, &before, "after the decision").await;
+
+    fx.pump_post_terminal(AgentRunEffectKind::MemoryPromotionCall)
+        .await
+        .expect("the re-sent promotion settles");
+    let done = promotion_record(&fx, &parked).await;
+    assert_eq!(done.status, AgentRunEffectStatus::Succeeded);
+    assert_eq!(done.generation, parked.generation.next());
+    assert_eq!(stores.private.len(&agent_scope()), 1);
+    assert_terminal_unmoved(&fx, &before, "after the pump").await;
 }
 
 /// A compensation is new work the host did not ask for: `Compensate` on an

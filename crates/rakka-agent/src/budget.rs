@@ -1390,22 +1390,46 @@ impl AgentRunBudget {
         Ok(())
     }
 
-    /// Reserves the attempt bound of one redispatched generation, or reports
-    /// the ceiling it would cross.
+    /// Reserves the attempt bound of one call that counts against the run's
+    /// limit on attempts, or reports the ceiling it would cross.
     ///
-    /// This is the redispatch half of the reservation discipline: a
-    /// reconciliation that proves an ambiguous generation never executed
-    /// authorizes a *new* generation with a fresh attempt budget
+    /// Two calls reserve here: a goal evaluation, and a new generation of a
+    /// counted kind. A new generation is the redispatch half of the
+    /// reservation discipline: a reconciliation that proves an ambiguous
+    /// generation never executed authorizes a *new* generation with a fresh
+    /// attempt budget
     /// ([specification 11.3](../../../docs/plans/rakka-agent/spec.md)), and
     /// that budget must be spoken for before the generation becomes
     /// dispatchable, exactly as the original turn's reservation was. Only the
     /// attempts are reserved — the durable effect was charged once at commit,
     /// and a new generation of it is not a new effect.
+    ///
+    /// A compensation, a workflow cancel, a memory promotion and a claim
+    /// append, and a new generation of any of them, are never refused for the
+    /// run's attempts (issue #257): they reserve through
+    /// [`Self::hold_attempts`] instead.
     pub fn reserve_attempts(&mut self, max_attempts: u32) -> Result<(), AgentBudgetExhaustion> {
         let attempts = u64::from(max_attempts);
         self.check_amount(AgentBudgetDimension::EffectAttempts, attempts)?;
         self.reserved_attempts = self.reserved_attempts.saturating_add(attempts);
         Ok(())
+    }
+
+    /// Reserves the attempt bound of one call that is not the agent's own
+    /// work, without checking it against the run's limit on attempts (issue
+    /// #257).
+    ///
+    /// A compensation, a workflow cancel, a memory promotion and a claim
+    /// append are never refused because the run's attempts are spent; each is
+    /// bounded by its own `max_attempts` alone. It still reserves them here,
+    /// and [`Self::settle_effect`] still releases them when it resolves,
+    /// exactly as for every call, so `reserved_attempts` and `consumed` stay
+    /// the figures an older build reads and writes. Saturating, like every
+    /// reservation.
+    pub fn hold_attempts(&mut self, max_attempts: u32) {
+        self.reserved_attempts = self
+            .reserved_attempts
+            .saturating_add(u64::from(max_attempts));
     }
 
     /// Settles one effect's reservation from its durable result
