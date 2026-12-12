@@ -358,7 +358,18 @@ the elapsed deadline. A new accessor gives active time at `now`.
   1, and a task version 3 would put them outside the window.
 - **What else can carry the new field.**
   - **Definitions.** An older build reads one and ignores the field. It never
-    rewrites a published definition.
+    rewrites a published definition. Two copies are exceptions (found while
+    documenting, a controller's ruling during execution; the owner may ask for
+    stamps instead):
+    - The agent's own record holds its definition and its admitted envelope,
+      unstamped. An older build that writes it, for any agent command, drops
+      the field from the envelope, so after such a rollback the agent's
+      envelope no longer bounds `max_active_millis` for a later setup's
+      narrowing or an admission's check. No run's grant reads it.
+    - A task's copy of its definition can carry the field while its escrow
+      does not (an epoch's limits come from its root's escrow). An older build
+      that rewrites such a task drops the field from the copy, which no grant
+      reads.
   - **Grants in exchange payloads,** such as the assignment a run accepts. An
     older replica that takes one drops the field and creates a run with no
     active limit.
