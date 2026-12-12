@@ -891,36 +891,57 @@ async fn a_compensation_can_spend_what_its_own_wind_down_releases() {
     assert_at_rest(&fx, &sink).await;
 }
 
-/// A compensation the run cannot afford even then is refused, and the
-/// refusal changes nothing: the unsent call is still `Pending` behind its
-/// gate, and the unknown call still waits for a decision.
+/// A compensation is never refused for the run's attempts (issue #257). Under
+/// a ceiling of three, the model call and the unknown call consumed two, and
+/// the compensation takes two more: past the ceiling even once the fence
+/// releases the gated call's one. It used to be refused
+/// `run-redispatch-unaffordable`. It is now scheduled, holding its own two
+/// attempts, and the run ends once it lands.
 #[tokio::test]
-async fn a_compensation_the_run_cannot_afford_changes_nothing() {
+async fn a_compensation_is_scheduled_past_the_ceiling() {
     let calls = [CHARGE, WIRE];
     let two_attempts = policies(&calls, Some((WIRE, Gate::Approval)))
         .with_compensation_spec(
             AgentEffectSpec::idempotent(2).expect("the compensation spec is valid"),
         )
         .expect("the compensation spec is valid");
-    let (fx, _sink) = world(&calls, two_attempts);
+    let (fx, sink) = world(&calls, two_attempts);
     start(&fx, Some(3)).await;
     commit_the_turn(&fx).await;
     report_unknown(&fx, &call_to(&fx, CHARGE).await).await;
     let park = held(&fx, AgentCheckpointKind::IndeterminateEffectReconciliation).await;
-    let before = (revision(&fx).await, loop_state(&fx).await);
+    assert_only_what_is_out_is_reserved(&fx, "parked on the unknown call").await;
 
-    let refused = decide(&fx, &park.checkpoint_id, "compensate", compensate())
+    decide(&fx, &park.checkpoint_id, "compensate", compensate())
         .await
-        .expect_err("two consumed and two more is past a ceiling of three");
+        .expect("two consumed and two more is past a ceiling of three, and accepted");
 
-    assert_eq!(refused.code(), "run-redispatch-unaffordable");
-    assert_eq!((revision(&fx).await, loop_state(&fx).await), before);
     assert_eq!(
         call_to(&fx, WIRE).await.status,
-        AgentRunEffectStatus::Pending
+        AgentRunEffectStatus::Cancelled
     );
-    assert_eq!(waiting(&fx).await.len(), 2, "both checkpoints still wait");
-    assert_only_what_is_out_is_reserved(&fx, "after the refusal").await;
+    let compensation = loop_state(&fx)
+        .await
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::CompensationCall)
+        .cloned()
+        .expect("the compensation is scheduled");
+    assert_eq!(compensation.max_attempts, 2);
+    assert_eq!(compensation.status, AgentRunEffectStatus::Ready);
+    let ticket = compensation.dispatch_ticket_id();
+    assert!(
+        fx.effects
+            .dispatched(&run_scope())
+            .iter()
+            .any(|sent| sent.effect_id == ticket),
+        "the compensation reached the effect sink"
+    );
+    assert_only_what_is_out_is_reserved(&fx, "behind the compensation").await;
+    fx.pump().await.expect("the compensation lands");
+    assert!(status(&fx).await.is_terminal());
+    assert_only_what_is_out_is_reserved(&fx, "after the end").await;
+    assert_at_rest(&fx, &sink).await;
 }
 
 /// A cancel runs the fence too. It already closed the gate; it now releases

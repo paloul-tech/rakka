@@ -1020,6 +1020,23 @@ a call the limit has no free slot for stays committed and unsent, and is
 sent as earlier calls come back. A limit of zero, under which no slot would
 ever free, ends the run (issue #257).
 
+The run's effect attempts bound the agent's own work: its model calls, tool
+calls, A2A sends, workflow starts and goal evaluations. A goal evaluation is
+the run judging its own work, so it counts. Four kinds of call are not that
+work: the compensation a person's decision schedules, the workflow cancel
+owed to a child the run no longer wants, and a memory promotion or a claim
+append, each a copy of work the run already recorded. Such a call, and a new
+generation of one, MUST NOT be refused or left unsent because the run's
+attempts are spent; its own attempt policy bounds it. It reserves and settles
+its attempts as every call does, so the ledger's stored totals stay what an
+earlier build reads, and what it holds and has used MUST be left out of every
+check of the agent's own work against the attempts dimension and of every
+figure that reports the run's spend, its settlement included (issue #257).
+The ledger itself is not such a figure: the stored record, the run
+snapshot's `budget` and the goal view's run nodes keep
+`consumed.effect_attempts` as the raw total, those attempts included, with
+`uncounted_attempts` beside it when it is not zero.
+
 The runtime MUST settle usage from the durable accepted result. An effect that
 reaches durable `Started` consumes an attempt even if it later becomes
 `Indeterminate`; an idempotent retry consumes another attempt. Settlement and

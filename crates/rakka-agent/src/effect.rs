@@ -1148,6 +1148,41 @@ impl AgentRunEffectKind {
         )
     }
 
+    /// Whether a call of this kind is held to the run's limit on attempts
+    /// (issue #257).
+    ///
+    /// Four kinds are not the agent's own work: the compensation a person's
+    /// `Compensate` decision schedules, the workflow cancel the run owes a
+    /// child it no longer wants, and a memory promotion or a claim append,
+    /// each a copy of work the run has already recorded. None of them is
+    /// refused, or left unsent, because the run's attempts are spent, and
+    /// that includes a new generation of one after `ConfirmedNotExecuted`.
+    /// Each is bounded by its own `max_attempts` alone. It still reserves
+    /// them when it is committed and releases them when it resolves, exactly
+    /// as every call does, so the figures the run's ledger holds are the ones
+    /// an older build reads and writes.
+    ///
+    /// Every other kind counts. A goal evaluation does too: it is a paid
+    /// model call the run makes to judge its own work.
+    ///
+    /// The four are the kinds [`Self::exempt_from_wind_down_fence`] names,
+    /// but the two predicates answer different questions and may part. The
+    /// `match` names every kind, so a new kind must choose.
+    #[must_use]
+    pub(crate) const fn counts_against_attempts(self) -> bool {
+        match self {
+            Self::CompensationCall
+            | Self::WorkflowCancelCall
+            | Self::MemoryPromotionCall
+            | Self::ClaimAppendCall => false,
+            Self::ModelCall
+            | Self::ToolCall
+            | Self::GoalEvaluationCall
+            | Self::A2aSendCall
+            | Self::WorkflowStartCall => true,
+        }
+    }
+
     /// Whether an effect of this kind is outside the run's turn: never one of
     /// the effects a turn waits on, and never what rests one.
     ///
@@ -3341,6 +3376,61 @@ impl From<AgentTaskError> for AgentEffectError {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Exactly four kinds of call are not the agent's own work, and so do not
+    /// count against the run's attempts (issue #257). A goal evaluation
+    /// counts.
+    #[test]
+    fn exactly_four_kinds_do_not_count_against_the_runs_attempts() {
+        use super::AgentRunEffectKind as Kind;
+        let every = [
+            Kind::ModelCall,
+            Kind::ToolCall,
+            Kind::CompensationCall,
+            Kind::MemoryPromotionCall,
+            Kind::GoalEvaluationCall,
+            Kind::A2aSendCall,
+            Kind::WorkflowStartCall,
+            Kind::WorkflowCancelCall,
+            Kind::ClaimAppendCall,
+        ];
+        // The match names every kind and has no catch-all, so a kind added
+        // to the enum does not compile here until the match gives it a
+        // place. Nothing checks the list against the enum: 9 below is the
+        // number of the match's arms, written by hand, and a kind added to
+        // the enum must raise it beside its arm and its entry in the list.
+        // With that count held, each listed kind sitting in its own place
+        // means the list names every kind once.
+        assert_eq!(every.len(), 9, "one entry for each of the match's arms");
+        let place = |kind: Kind| match kind {
+            Kind::ModelCall => 0,
+            Kind::ToolCall => 1,
+            Kind::CompensationCall => 2,
+            Kind::MemoryPromotionCall => 3,
+            Kind::GoalEvaluationCall => 4,
+            Kind::A2aSendCall => 5,
+            Kind::WorkflowStartCall => 6,
+            Kind::WorkflowCancelCall => 7,
+            Kind::ClaimAppendCall => 8,
+        };
+        for (index, kind) in every.into_iter().enumerate() {
+            assert_eq!(place(kind), index, "{kind:?} is listed once, in place");
+        }
+
+        let uncounted: Vec<Kind> = every
+            .into_iter()
+            .filter(|kind| !kind.counts_against_attempts())
+            .collect();
+        assert_eq!(
+            uncounted,
+            [
+                Kind::CompensationCall,
+                Kind::MemoryPromotionCall,
+                Kind::WorkflowCancelCall,
+                Kind::ClaimAppendCall,
+            ]
+        );
+    }
+
     /// The attribute names the graph effect bridge reads off a node target are
     /// the dispatch-ticket vocabulary this crate defines; the kernel cannot
     /// import them (the dependency runs the other way), so the strings are

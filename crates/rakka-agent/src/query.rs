@@ -2427,7 +2427,7 @@ pub fn agent_run_struggle_signals(
     }
     push_budget_signals(
         &mut signals,
-        run.budget.consumption(),
+        &run.budget.consumption(),
         run.budget.allocation(),
         policy,
         snapshot.observed_at,
@@ -2903,7 +2903,7 @@ where
             if run_node.settlement == AgentRunSettlementStatus::Owed {
                 budget.live_consumption = budget
                     .live_consumption
-                    .saturating_add(run_node.budget.consumption());
+                    .saturating_add(&run_node.budget.consumption());
             }
             for edge in &run_node.collaboration.delegations {
                 if let AgentDelegationStatus::ChildCreated { child_task, .. } = &edge.status {

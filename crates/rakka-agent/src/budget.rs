@@ -1165,10 +1165,27 @@ impl From<AgentSchemaError> for AgentEscrowError {
 pub struct AgentRunBudget {
     allocation: AgentBudgetAllocation,
     limits: AgentBudgetLimits,
+    /// Everything the run has spent, as every build stores it: its effect
+    /// attempts include those its uncounted calls made.
     consumed: AgentBudgetConsumption,
     reserved_attempts: u64,
+    /// How many of the attempts in `consumed` the run's uncounted calls made
+    /// (issue #257): its compensations, workflow cancels, memory promotions
+    /// and claim appends. Left out of the record while it is zero, so a run
+    /// that never settles one with an attempt made encodes as before; an
+    /// older build that rewrites the record drops it, and those attempts
+    /// then count against the agent again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    uncounted_attempts: u64,
     top_ups: u64,
     deadline: Option<AgentTimestampMillis>,
+}
+
+/// Keeps a zero count off the record, so a run that never counted anything
+/// in it encodes exactly as it would have before the count existed.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl AgentRunBudget {
@@ -1189,6 +1206,7 @@ impl AgentRunBudget {
             limits: grant.limits,
             consumed: AgentBudgetConsumption::zero(),
             reserved_attempts: 0,
+            uncounted_attempts: 0,
             top_ups: 0,
             deadline,
         }
@@ -1206,19 +1224,40 @@ impl AgentRunBudget {
         &self.limits
     }
 
-    /// What this run has consumed.
+    /// What this run has consumed of its own: everything it spent, less the
+    /// effect attempts its uncounted calls made ([`Self::uncounted_attempts`],
+    /// issue #257).
     ///
-    /// This is what its settlement carries upward when it reaches a terminal
-    /// outcome.
+    /// This is the run's own spend. Its settlement carries it upward when it
+    /// reaches a terminal outcome, so its task is charged only the agent's
+    /// own attempts; the struggle signals and the goal view read it too.
     #[must_use]
-    pub const fn consumption(&self) -> &AgentBudgetConsumption {
-        &self.consumed
+    pub const fn consumption(&self) -> AgentBudgetConsumption {
+        let mut own = self.consumed;
+        own.effect_attempts = own.effect_attempts.saturating_sub(self.uncounted_attempts);
+        own
     }
 
-    /// Attempts reserved by effects this run has committed and not resolved.
+    /// Attempts reserved by effects this run has committed and not resolved:
+    /// all of them, those its uncounted calls hold included.
     #[must_use]
     pub const fn reserved_attempts(&self) -> u64 {
         self.reserved_attempts
+    }
+
+    /// How many effect attempts the run's uncounted calls have made (issue
+    /// #257): its compensations, workflow cancels, memory promotions and
+    /// claim appends, none of which is the agent's own work. They are left
+    /// out of [`Self::consumption`] and of every check against the run's
+    /// limit on attempts.
+    ///
+    /// The record stores the attempts made with these in them, and this count
+    /// beside them, left out while it is zero. An older build that rewrites
+    /// the record drops the count, and the attempts it counted are then the
+    /// agent's again: the safe direction.
+    #[must_use]
+    pub const fn uncounted_attempts(&self) -> u64 {
+        self.uncounted_attempts
     }
 
     /// How many top-ups this run has been granted.
@@ -1317,9 +1356,14 @@ impl AgentRunBudget {
     /// one frees up ([`crate::AgentLoopState::calls_at_once`]). The only
     /// concurrency this refuses is a limit of zero, under which no slot ever
     /// frees.
+    ///
+    /// `held_uncounted` is what the run's uncounted calls still out hold
+    /// ([`crate::AgentLoopState::attempts_held_uncounted`]): the attempts are
+    /// checked against the agent's own, as [`Self::reserve_attempts`] says.
     pub fn reserve_model_turn(
         &mut self,
         max_attempts: u32,
+        held_uncounted: u64,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
         let attempts = u64::from(max_attempts);
@@ -1330,7 +1374,7 @@ impl AgentRunBudget {
         self.check(AgentBudgetDimension::Cost)?;
         self.check_amount(AgentBudgetDimension::ModelCalls, 1)?;
         self.check_amount(AgentBudgetDimension::Effects, 1)?;
-        self.check_amount(AgentBudgetDimension::EffectAttempts, attempts)?;
+        self.check_attempts(attempts, held_uncounted)?;
         // Every ceiling cleared, so no charge can now fail.
         self.consumed.add(AgentBudgetDimension::LoopIterations, 1);
         self.consumed.add(AgentBudgetDimension::ModelCalls, 1);
@@ -1354,17 +1398,22 @@ impl AgentRunBudget {
     /// slots free up, those that hold a grant first
     /// ([`crate::AgentLoopState::calls_at_once`]). The only concurrency this
     /// refuses is a limit of zero, under which no slot ever frees.
+    ///
+    /// `held_uncounted` is what the run's uncounted calls still out hold
+    /// ([`crate::AgentLoopState::attempts_held_uncounted`]): the attempts are
+    /// checked against the agent's own, as [`Self::reserve_attempts`] says.
     pub fn reserve_tool_turn(
         &mut self,
         count: u64,
         total_attempts: u64,
+        held_uncounted: u64,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
         self.check_deadline(now)?;
         self.check_concurrency()?;
         self.check_amount(AgentBudgetDimension::ToolCalls, count)?;
         self.check_amount(AgentBudgetDimension::Effects, count)?;
-        self.check_amount(AgentBudgetDimension::EffectAttempts, total_attempts)?;
+        self.check_attempts(total_attempts, held_uncounted)?;
         self.consumed.add(AgentBudgetDimension::ToolCalls, count);
         self.consumed.add(AgentBudgetDimension::Effects, count);
         self.reserved_attempts = self.reserved_attempts.saturating_add(total_attempts);
@@ -1390,22 +1439,59 @@ impl AgentRunBudget {
         Ok(())
     }
 
-    /// Reserves the attempt bound of one redispatched generation, or reports
-    /// the ceiling it would cross.
+    /// Reserves the attempt bound of one call that counts against the run's
+    /// limit on attempts, or reports the ceiling it would cross.
     ///
-    /// This is the redispatch half of the reservation discipline: a
-    /// reconciliation that proves an ambiguous generation never executed
-    /// authorizes a *new* generation with a fresh attempt budget
+    /// Two calls reserve here: a goal evaluation, and a new generation of a
+    /// counted kind. A new generation is the redispatch half of the
+    /// reservation discipline: a reconciliation that proves an ambiguous
+    /// generation never executed authorizes a *new* generation with a fresh
+    /// attempt budget
     /// ([specification 11.3](../../../docs/plans/rakka-agent/spec.md)), and
     /// that budget must be spoken for before the generation becomes
     /// dispatchable, exactly as the original turn's reservation was. Only the
     /// attempts are reserved — the durable effect was charged once at commit,
     /// and a new generation of it is not a new effect.
-    pub fn reserve_attempts(&mut self, max_attempts: u32) -> Result<(), AgentBudgetExhaustion> {
+    ///
+    /// A compensation, a workflow cancel, a memory promotion and a claim
+    /// append, and a new generation of any of them, are never refused for the
+    /// run's attempts (issue #257): they reserve through
+    /// [`Self::hold_attempts`] instead.
+    ///
+    /// The check is against the agent's own attempts: those made, less the
+    /// ones its uncounted calls made ([`Self::uncounted_attempts`]), and those
+    /// reserved, less `held_uncounted`, what its uncounted calls still out
+    /// hold ([`crate::AgentLoopState::attempts_held_uncounted`]). Each comes
+    /// off only the total it accounts for, saturating, so neither can eat
+    /// the other's attempts: a reservation no open call holds, one an earlier
+    /// build leaked, stays counted. A refusal reports the agent's own figure
+    /// as its `consumed`.
+    pub fn reserve_attempts(
+        &mut self,
+        max_attempts: u32,
+        held_uncounted: u64,
+    ) -> Result<(), AgentBudgetExhaustion> {
         let attempts = u64::from(max_attempts);
-        self.check_amount(AgentBudgetDimension::EffectAttempts, attempts)?;
+        self.check_attempts(attempts, held_uncounted)?;
         self.reserved_attempts = self.reserved_attempts.saturating_add(attempts);
         Ok(())
+    }
+
+    /// Reserves the attempt bound of one call that is not the agent's own
+    /// work, without checking it against the run's limit on attempts (issue
+    /// #257).
+    ///
+    /// A compensation, a workflow cancel, a memory promotion and a claim
+    /// append are never refused because the run's attempts are spent; each is
+    /// bounded by its own `max_attempts` alone. It still reserves them here,
+    /// and [`Self::settle_uncounted_effect`] still releases them when it
+    /// resolves, exactly as for every call, so `reserved_attempts` and
+    /// `consumed` stay the figures an older build reads and writes.
+    /// Saturating, like every reservation.
+    pub fn hold_attempts(&mut self, max_attempts: u32) {
+        self.reserved_attempts = self
+            .reserved_attempts
+            .saturating_add(u64::from(max_attempts));
     }
 
     /// Settles one effect's reservation from its durable result
@@ -1417,12 +1503,29 @@ impl AgentRunBudget {
     /// make an attempt free. The rest of the reservation is released back into
     /// the run's own allocation, so an effect that succeeded first try does not
     /// permanently cost the run the retries it never made.
+    ///
+    /// A call that is not the agent's own work settles through
+    /// [`Self::settle_uncounted_effect`] instead (issue #257).
     pub fn settle_effect(&mut self, reserved_attempts: u32, attempts_made: u32) {
         let reserved = u64::from(reserved_attempts);
         let made = u64::from(attempts_made).min(reserved);
         self.consumed
             .add(AgentBudgetDimension::EffectAttempts, made);
         self.reserved_attempts = self.reserved_attempts.saturating_sub(reserved);
+    }
+
+    /// Settles the reservation of one call that is not the agent's own work
+    /// (issue #257): a compensation, a workflow cancel, a memory promotion or
+    /// a claim append.
+    ///
+    /// It settles exactly as [`Self::settle_effect`] does, so the stored
+    /// figures are what an older build would write, and counts the attempts
+    /// it adds there in [`Self::uncounted_attempts`] too, which leaves them
+    /// out of the run's own spend.
+    pub fn settle_uncounted_effect(&mut self, reserved_attempts: u32, attempts_made: u32) {
+        self.settle_effect(reserved_attempts, attempts_made);
+        let made = attempts_made.min(reserved_attempts);
+        self.uncounted_attempts = self.uncounted_attempts.saturating_add(u64::from(made));
     }
 
     /// Records what a completed model turn billed.
@@ -1463,18 +1566,29 @@ impl AgentRunBudget {
     /// The allocation this run holds and will not use.
     ///
     /// This is what its return carries upward once its settlement is
-    /// acknowledged: everything it was granted, less everything it spent.
+    /// acknowledged: everything it was granted, less everything it spent of
+    /// its own ([`Self::consumption`]).
     #[must_use]
     pub fn unused(&self) -> AgentBudgetAllocation {
+        let consumed = self.consumption();
         let mut unused = AgentBudgetAllocation::unbounded();
         for dimension in AgentBudgetDimension::CONSERVED {
             let amount = self
                 .allocation
                 .get(dimension)
-                .map(|held| held.saturating_sub(self.consumed.get(dimension)));
+                .map(|held| held.saturating_sub(consumed.get(dimension)));
             unused.set(dimension, amount);
         }
         unused
+    }
+
+    /// This budget with its count of uncounted attempts set to `attempts`,
+    /// for a test that needs a figure no run reaches quickly.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_uncounted_attempts(mut self, attempts: u64) -> Self {
+        self.uncounted_attempts = attempts;
+        self
     }
 
     /// The ceiling the ledger has already crossed, if it has crossed one.
@@ -1499,19 +1613,56 @@ impl AgentRunBudget {
         dimension: AgentBudgetDimension,
         amount: u64,
     ) -> Result<(), AgentBudgetExhaustion> {
+        let held = match dimension {
+            // The reservations check attempts through `check_attempts`, which
+            // is told what the run's uncounted calls hold. Without that, every
+            // attempt held counts: the safe direction.
+            AgentBudgetDimension::EffectAttempts => self.own_attempts(0),
+            _ => self.consumed.get(dimension),
+        };
+        self.check_held(dimension, held, amount)
+    }
+
+    /// Checks `amount` more attempts against the run's limit on attempts,
+    /// with `held_uncounted` attempts reserved by its uncounted calls still
+    /// out ([`Self::reserve_attempts`]).
+    fn check_attempts(
+        &self,
+        amount: u64,
+        held_uncounted: u64,
+    ) -> Result<(), AgentBudgetExhaustion> {
+        self.check_held(
+            AgentBudgetDimension::EffectAttempts,
+            self.own_attempts(held_uncounted),
+            amount,
+        )
+    }
+
+    /// The agent's own effect attempts, made and reserved, given what its
+    /// uncounted calls still out hold.
+    ///
+    /// Attempts are reserved ahead of the work, so what is spoken for — not
+    /// only what is spent — is what the next reservation is checked against.
+    /// Otherwise two effects could each reserve the last attempt. Each
+    /// uncounted figure comes off only the total it accounts for, saturating:
+    /// what uncounted calls made off what was made, and what they hold off
+    /// what is reserved. A figure too large then removes nothing else.
+    const fn own_attempts(&self, held_uncounted: u64) -> u64 {
+        self.consumption()
+            .effect_attempts
+            .saturating_add(self.reserved_attempts.saturating_sub(held_uncounted))
+    }
+
+    /// Refuses `amount` more of `dimension` when `held` already stands
+    /// against its limit and the two together would cross it.
+    fn check_held(
+        &self,
+        dimension: AgentBudgetDimension,
+        held: u64,
+        amount: u64,
+    ) -> Result<(), AgentBudgetExhaustion> {
         let Some(limit) = self.allocation.get(dimension) else {
             return Ok(());
-        };
-        let held = match dimension {
-            // Attempts are reserved ahead of the work, so what is spoken for —
-            // not only what is spent — is what the next reservation is checked
-            // against. Otherwise two effects could each reserve the last
-            // attempt.
-            AgentBudgetDimension::EffectAttempts => self
-                .consumed
-                .get(dimension)
-                .saturating_add(self.reserved_attempts),
-            _ => self.consumed.get(dimension),
         };
         if held.saturating_add(amount) > limit {
             return Err(AgentBudgetExhaustion::new(dimension, limit, held));
@@ -1853,12 +2004,12 @@ mod tests {
         let mut budget = AgentRunBudget::allocate(grant, now);
 
         budget
-            .reserve_tool_turn(1, 3, now)
+            .reserve_tool_turn(1, 3, 0, now)
             .expect("three of four attempts");
         // The reservation is spoken for: a second effect wanting three attempts
         // cannot have the one attempt that is left.
         let exhaustion = budget
-            .reserve_tool_turn(1, 3, now)
+            .reserve_tool_turn(1, 3, 0, now)
             .expect_err("only one attempt is unreserved");
         assert_eq!(exhaustion.dimension, AgentBudgetDimension::EffectAttempts);
 
@@ -1868,7 +2019,7 @@ mod tests {
         // Two of the three reserved attempts went unused and are the run's
         // again.
         budget
-            .reserve_tool_turn(1, 3, now)
+            .reserve_tool_turn(1, 3, 0, now)
             .expect("the released attempts are spendable");
     }
 
@@ -1889,11 +2040,11 @@ mod tests {
         let mut budget = AgentRunBudget::allocate(grant, now);
 
         budget
-            .reserve_tool_turn(1, 2, now)
+            .reserve_tool_turn(1, 2, 0, now)
             .expect("two of three attempts");
-        budget.reserve_attempts(1).expect("the third is free");
+        budget.reserve_attempts(1, 0).expect("the third is free");
         let exhaustion = budget
-            .reserve_attempts(1)
+            .reserve_attempts(1, 0)
             .expect_err("everything is spoken for");
         assert_eq!(exhaustion.dimension, AgentBudgetDimension::EffectAttempts);
         assert_eq!(budget.reserved_attempts(), 3);
@@ -1913,7 +2064,7 @@ mod tests {
         let mut budget = AgentRunBudget::allocate(grant, now);
 
         budget
-            .reserve_tool_turn(1, 1, now)
+            .reserve_tool_turn(1, 1, 0, now)
             .expect("the only attempt");
         // The attempt reached durable `Started` and its outcome is unknown. It
         // is settled exactly as a known one would be.
@@ -1921,7 +2072,7 @@ mod tests {
 
         assert_eq!(budget.consumption().effect_attempts, 1);
         let exhaustion = budget
-            .reserve_tool_turn(1, 1, now)
+            .reserve_tool_turn(1, 1, 0, now)
             .expect_err("the attempt budget is spent");
         assert_eq!(exhaustion.dimension, AgentBudgetDimension::EffectAttempts);
     }
@@ -1944,7 +2095,7 @@ mod tests {
         let mut budget = AgentRunBudget::allocate(limited(2), now);
         for turn in 1..=3 {
             budget
-                .reserve_tool_turn(1, 1, now)
+                .reserve_tool_turn(1, 1, 0, now)
                 .unwrap_or_else(|exhaustion| panic!("turn {turn} reserves: {exhaustion}"));
         }
         assert_eq!(budget.consumption().tool_calls, 3);
@@ -1953,13 +2104,13 @@ mod tests {
         // refused, and nothing is charged.
         let mut budget = AgentRunBudget::allocate(limited(0), now);
         let exhaustion = budget
-            .reserve_model_turn(1, now)
+            .reserve_model_turn(1, 0, now)
             .expect_err("a limit of zero refuses");
         assert_eq!(
             exhaustion,
             AgentBudgetExhaustion::new(AgentBudgetDimension::ConcurrentEffects, 0, 0)
         );
-        assert_eq!(*budget.consumption(), AgentBudgetConsumption::default());
+        assert_eq!(budget.consumption(), AgentBudgetConsumption::default());
         assert_eq!(budget.reserved_attempts(), 0);
     }
 
@@ -2010,5 +2161,146 @@ mod tests {
 
         assert_eq!(budget.consumption().tokens, 40);
         assert_eq!(budget.unused().tokens, Some(60));
+    }
+
+    /// A run under a ceiling of `limit` effect attempts and no other.
+    fn attempts(limit: u64) -> AgentRunBudget {
+        AgentRunBudget::allocate(
+            AgentBudgetGrant::new(
+                AgentBudgetAllocation {
+                    effect_attempts: Some(limit),
+                    ..AgentBudgetAllocation::unbounded()
+                },
+                AgentBudgetLimits::unbounded(),
+            ),
+            AgentTimestampMillis::new(1_752_451_200_000),
+        )
+    }
+
+    fn out_of_attempts(limit: u64, consumed: u64) -> AgentBudgetExhaustion {
+        AgentBudgetExhaustion::new(AgentBudgetDimension::EffectAttempts, limit, consumed)
+    }
+
+    #[test]
+    fn uncounted_attempts_are_left_out_of_the_check_and_the_consumption() {
+        let mut budget = attempts(4);
+        budget.reserve_attempts(1, 0).expect("one of four attempts");
+        budget.settle_effect(1, 1);
+        // A memory promotion, say, that made all three of its attempts.
+        budget.hold_attempts(3);
+        budget.settle_uncounted_effect(3, 3);
+
+        assert_eq!(budget.consumption().effect_attempts, 1);
+        assert_eq!(budget.uncounted_attempts(), 3);
+        assert_eq!(budget.reserved_attempts(), 0);
+        // The agent has made one attempt of its own, so three more fit.
+        budget
+            .reserve_attempts(3, 0)
+            .expect("one made and three reserved is four");
+        assert_eq!(
+            budget.reserve_attempts(1, 0),
+            Err(out_of_attempts(4, 4)),
+            "the exhaustion reports the agent's own attempts"
+        );
+    }
+
+    #[test]
+    fn attempts_held_by_uncounted_calls_are_left_out_of_the_check() {
+        let mut budget = attempts(2);
+        budget.hold_attempts(5);
+        budget
+            .reserve_attempts(2, 5)
+            .expect("the five held are not the agent's");
+        assert_eq!(budget.reserved_attempts(), 7);
+        assert_eq!(budget.reserve_attempts(1, 5), Err(out_of_attempts(2, 2)));
+    }
+
+    #[test]
+    fn each_subtraction_comes_off_its_own_total() {
+        // A held figure larger than what is reserved removes nothing the
+        // agent has made.
+        let mut made = attempts(3);
+        made.reserve_attempts(2, 0).expect("two of three attempts");
+        made.settle_effect(2, 2);
+        assert_eq!(made.reserved_attempts(), 0);
+        assert_eq!(made.reserve_attempts(2, 50), Err(out_of_attempts(3, 2)));
+
+        // A counter larger than what was made removes nothing the agent holds
+        // reserved.
+        let mut reserved = attempts(3);
+        reserved
+            .reserve_attempts(2, 0)
+            .expect("two of three attempts");
+        let mut reserved = reserved.with_uncounted_attempts(50);
+        assert_eq!(reserved.consumption().effect_attempts, 0);
+        assert_eq!(reserved.reserve_attempts(2, 0), Err(out_of_attempts(3, 2)));
+
+        // Both at their widest saturate at nothing of the agent's own, and
+        // nothing panics.
+        let mut widest = reserved.with_uncounted_attempts(u64::MAX);
+        assert_eq!(widest.consumption().effect_attempts, 0);
+        widest
+            .reserve_attempts(2, u64::MAX)
+            .expect("the agent's own figure is zero");
+        assert_eq!(widest.reserved_attempts(), 4);
+    }
+
+    #[test]
+    fn a_record_without_the_counter_counts_those_attempts_again() {
+        // An older build that rewrites the record drops the counter it does
+        // not know. The attempts it counted are then the agent's again: the
+        // safe direction.
+        let mut budget = attempts(10);
+        budget.reserve_attempts(1, 0).expect("one attempt");
+        budget.settle_effect(1, 1);
+        budget.hold_attempts(3);
+        budget.settle_uncounted_effect(3, 3);
+        assert_eq!(budget.uncounted_attempts(), 3);
+
+        let mut value = serde_json::to_value(budget).expect("the budget serializes");
+        let removed = value
+            .as_object_mut()
+            .expect("the budget is an object")
+            .remove("uncounted_attempts");
+        assert_eq!(removed, Some(serde_json::json!(3)));
+        let mut older: AgentRunBudget = serde_json::from_value(value).expect("the record decodes");
+
+        assert_eq!(older.uncounted_attempts(), 0);
+        assert_eq!(
+            older.consumption().effect_attempts,
+            budget.consumption().effect_attempts + 3
+        );
+
+        // Nine more attempts fit beside the agent's one, and not beside the
+        // four it has once the counter is gone.
+        budget
+            .reserve_attempts(9, 0)
+            .expect("one made and nine reserved is ten");
+        assert_eq!(
+            older.reserve_attempts(9, 0),
+            Err(out_of_attempts(10, 4)),
+            "the check counts the dropped counter's attempts again"
+        );
+    }
+
+    #[test]
+    fn a_budget_with_no_uncounted_attempts_serializes_as_before() {
+        let mut budget = attempts(4);
+        budget.reserve_attempts(1, 0).expect("one attempt");
+        budget.settle_effect(1, 1);
+        // An uncounted call that made no attempt adds nothing to the counter.
+        budget.hold_attempts(3);
+        budget.settle_uncounted_effect(3, 0);
+
+        for budget in [attempts(4), budget] {
+            let value = serde_json::to_value(budget).expect("the budget serializes");
+            assert!(
+                !value
+                    .as_object()
+                    .expect("the budget is an object")
+                    .contains_key("uncounted_attempts"),
+                "{value}"
+            );
+        }
     }
 }
