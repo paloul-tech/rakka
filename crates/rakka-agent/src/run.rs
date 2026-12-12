@@ -765,6 +765,25 @@ impl AgentRun {
         self.terminal_reason.is_some() || self.status == AgentRunStatus::Cancelling
     }
 
+    /// Whether the run's active clock stands still while the run stays as it
+    /// is (issue #257): its status is a wait for a person —
+    /// `WaitingForApproval`, `WaitingForAuthorization` or
+    /// `WaitingForReconciliation` — or it is winding down or has ended.
+    ///
+    /// The wait is read from the status alone, by the owner's ruling, so it
+    /// stops the clock even while the run's other calls run. A run that
+    /// winds down does so until it ends, and an end is final, so from either
+    /// the clock stands still for good.
+    pub(crate) fn stops_the_active_clock(&self) -> bool {
+        matches!(
+            self.status,
+            AgentRunStatus::WaitingForApproval
+                | AgentRunStatus::WaitingForAuthorization
+                | AgentRunStatus::WaitingForReconciliation
+        ) || self.winding_down()
+            || self.status.is_terminal()
+    }
+
     /// Whether a command that found the run on a wait it can be resumed
     /// from has resumed it: a wait of its phase, or a park that alone held
     /// it ([`Self::held_by_its_park_alone`]). It is asked of the run as the
@@ -6598,16 +6617,18 @@ fn apply_indeterminate_resolution(
                 // the agent's own work is never refused for them (issue
                 // #257): it reserves its attempts without the check.
                 //
-                // A call a turn committed is also held to the run's deadline,
-                // as its first send was (issue #253): no turn commits a call
-                // after it. The deadline is checked before the attempts, as a
-                // turn's charge checks it.
+                // A call a turn committed is also held to the run's time
+                // limits, as its first send was (issues #253, #257): no turn
+                // commits a call past either. They are checked before the
+                // attempts, as a turn's charge checks them. A run parked here
+                // has its active clock stopped, so the active time read is
+                // the time its last write counted.
                 let max_attempts = effect.max_attempts;
                 let kind = effect.kind();
                 {
                     let run = state.run_mut()?;
                     if kind.committed_by_a_turn() {
-                        if let Err(exhaustion) = run.loop_state.budget_mut().check_deadline(now) {
+                        if let Err(exhaustion) = run.loop_state.budget().check_time(now) {
                             return Err(AgentRunError::RedispatchPastDeadline { exhaustion });
                         }
                     }
@@ -8555,7 +8576,11 @@ impl AgentExchangeParticipant for AgentRunParticipant {
     /// the transition's own drafts, assembled from `after`'s loop state. A
     /// wait is a fact about the record, not about the site that rested it,
     /// so no turn-rest site records one.
+    ///
+    /// First of all it counts the run's active clock (issue #257), whether a
+    /// sink is wired or not.
     fn seal(&self, before: &Self::State, after: &mut Self::State, now: AgentTimestampMillis) {
+        count_active_time(before, after, now);
         let Some(vocabulary) = self.decisions else {
             if let Some(run) = after.run.as_mut() {
                 run.loop_state.discard_pending_decisions();
@@ -8570,6 +8595,38 @@ impl AgentExchangeParticipant for AgentRunParticipant {
             run.loop_state.queue_decision(&after.scope, wait, now);
         }
         run.loop_state.commit_decisions(vocabulary);
+    }
+}
+
+/// Counts the run's active clock at one write (issue #257): the stretch
+/// since the last count, under the status that held over it, and whether the
+/// clock stands still from here, from the status the write leaves
+/// ([`AgentRun::stops_the_active_clock`]).
+///
+/// The seal runs once per write on every path a status can change by — a
+/// command's transition, a settle pass, an accepted exchange, a settled
+/// reply — so the clock is counted wherever a stretch could end. The two
+/// writes that bypass it, a refusal the courier cannot settle and a failed
+/// delivery, touch the exchange journal alone and leave the status as it
+/// was, so the stretch they fall in is counted by the next write.
+///
+/// A write that changes nothing is not counted, and the comparison comes
+/// before the count: an accepted delivery that leaves the record as it found
+/// it is not written ([`AgentExchangeHost::accept`]), and a count would make
+/// it a write, burning a revision on each re-delivery. Skipping it loses no
+/// time, since the status, and so the clock, did not move. A run with no
+/// active clock pays for no comparison.
+fn count_active_time(before: &AgentRunState, after: &mut AgentRunState, now: AgentTimestampMillis) {
+    let timed = after
+        .run
+        .as_ref()
+        .is_some_and(|run| run.loop_state.budget().active_millis(now).is_some());
+    if !timed || *before == *after {
+        return;
+    }
+    if let Some(run) = after.run.as_mut() {
+        let stop = run.stops_the_active_clock();
+        run.loop_state.budget_mut().count_active(now, stop);
     }
 }
 
@@ -12464,17 +12521,21 @@ pub enum AgentRunError {
         /// The ceiling the reservation would cross.
         exhaustion: AgentBudgetExhaustion,
     },
-    /// A reconciliation authorized a re-invocation after the run's deadline,
-    /// of a call whose first send the deadline bounds: a model call, a tool
-    /// call, an A2A send or a workflow start (issue #253).
+    /// A reconciliation authorized a re-invocation after one of the run's
+    /// time limits, of a call whose first send the limits bound: a model
+    /// call, a tool call, an A2A send or a workflow start (issues #253 and
+    /// #257). The code is the same for both limits; the exhaustion's
+    /// dimension says which one was reached.
     ///
     /// The resolution is refused and the effect stays parked `Indeterminate`
     /// behind its checkpoint. The operator can still record what happened to
     /// the call. To settle it without sending it, they cancel the run and then
-    /// answer again. The deadline never moves, so until then the same answer
-    /// is refused again.
+    /// answer again. The deadline never moves, and the active time of a run
+    /// parked on the call does not fall, so until then the same answer is
+    /// refused again.
     RedispatchPastDeadline {
-        /// The wall-clock ceiling, and the time the run has been going.
+        /// The limit reached: the wall-clock ceiling and the time the run has
+        /// been going, or the active-time limit and the run's active time.
         exhaustion: AgentBudgetExhaustion,
     },
     /// The materialized run record would exceed its bound.
@@ -12731,7 +12792,7 @@ impl Display for AgentRunError {
             ),
             Self::RedispatchPastDeadline { exhaustion } => write!(
                 f,
-                "the run's deadline has passed ({exhaustion}), so the call is not sent again; \
+                "the run's time limit has passed ({exhaustion}), so the call is not sent again; \
                  to settle it without sending it, cancel the run and then answer again"
             ),
             Self::MaterializedStateTooLarge { bytes, maximum } => write!(
@@ -13590,11 +13651,11 @@ mod tests {
     ///
     /// It materializes more than any reachable state carries at once — the
     /// maximal pending turn, its full effect fan-out, every tool result, the
-    /// proposal, the accepted result, the feedback, the terminal reason, and
-    /// the count of attempts uncounted calls made at its widest together — so
-    /// the growth it measures over the baseline bounds what any
-    /// admitted run can grow by within one turn. The decision outbox is left
-    /// empty: the proofs that need it fill it themselves.
+    /// proposal, the accepted result, the feedback, the terminal reason, the
+    /// count of attempts uncounted calls made and the active clock at their
+    /// widest together — so the growth it measures over the baseline bounds
+    /// what any admitted run can grow by within one turn. The decision outbox
+    /// is left empty: the proofs that need it fill it themselves.
     fn maximal_working_set() -> (AgentRun, usize, AgentRunScope) {
         let now = AgentTimestampMillis::new(1);
         let maximal_reason = crate::failure::AgentFailureReason::guardrail(
@@ -13657,7 +13718,18 @@ mod tests {
 
         // The count of attempts the run's uncounted calls made, at its
         // widest. Acceptance stores none, so the whole field is growth.
-        let widest = run.loop_state.budget().with_uncounted_attempts(u64::MAX);
+        //
+        // The active-time limit and its clock, at their widest (issue #257):
+        // the time counted and the instant it was counted at the largest
+        // figures they can hold, and the clock running, the wider of its two
+        // states. Acceptance stores the limit and a clock with nothing
+        // counted, so counting the whole of both as growth over-counts it,
+        // which only tightens the bound.
+        let widest = run
+            .loop_state
+            .budget()
+            .with_uncounted_attempts(u64::MAX)
+            .with_active_clock(u64::MAX, u64::MAX, AgentTimestampMillis::new(u64::MAX));
         *run.loop_state.budget_mut() = widest;
 
         // The feedback of a rejected proposal, at its bound.

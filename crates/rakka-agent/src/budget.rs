@@ -1218,6 +1218,43 @@ pub struct AgentRunBudget {
     uncounted_attempts: u64,
     top_ups: u64,
     deadline: Option<AgentTimestampMillis>,
+    /// The run's active clock (issue #257), present exactly when its limits
+    /// carry [`AgentBudgetLimits::max_active_millis`]. Left out of the record
+    /// otherwise, so a run without the limit encodes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<AgentActiveClock>,
+}
+
+/// A run's active clock (issue #257): the active time counted so far, when
+/// it was last counted, and whether it has stood still since.
+///
+/// Active time is the time elapsed less the time the run's status was a
+/// wait for a person: `WaitingForApproval`, `WaitingForAuthorization` or
+/// `WaitingForReconciliation`. It stands still for good once the run winds
+/// down or ends. The clock is counted at each write of the run's record,
+/// with the status the write leaves ([`AgentRunBudget::count_active`]), and
+/// read in between without a write ([`AgentRunBudget::active_millis`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct AgentActiveClock {
+    /// The active time counted up to `counted_at`, in milliseconds.
+    used_millis: u64,
+    /// When the clock was last counted.
+    counted_at: AgentTimestampMillis,
+    /// Whether the clock has stood still since `counted_at`.
+    stopped: bool,
+}
+
+impl AgentActiveClock {
+    /// The active time at `now`: the time counted, plus the stretch since
+    /// unless the clock stands still. A `now` before the last count adds
+    /// nothing.
+    const fn millis_at(self, now: AgentTimestampMillis) -> u64 {
+        if self.stopped {
+            return self.used_millis;
+        }
+        self.used_millis
+            .saturating_add(now.as_millis().saturating_sub(self.counted_at.as_millis()))
+    }
 }
 
 /// Keeps a zero count off the record, so a run that never counted anything
@@ -1234,12 +1271,19 @@ impl AgentRunBudget {
     /// fixed at the moment it durably accepted its assignment — not at the
     /// moment a pod happened to activate it, which would let a restart extend a
     /// deadline ([specification 15](../../../docs/plans/rakka-agent/spec.md)).
+    /// A grant with an active-time limit starts the run's active clock there
+    /// too: nothing counted, running (issue #257).
     #[must_use]
     pub fn allocate(grant: AgentBudgetGrant, started_at: AgentTimestampMillis) -> Self {
         let deadline = grant
             .limits
             .max_wall_clock_millis
             .map(|millis| AgentTimestampMillis::new(started_at.as_millis().saturating_add(millis)));
+        let active = grant.limits.max_active_millis.map(|_| AgentActiveClock {
+            used_millis: 0,
+            counted_at: started_at,
+            stopped: false,
+        });
         Self {
             allocation: grant.allocation,
             limits: grant.limits,
@@ -1248,6 +1292,7 @@ impl AgentRunBudget {
             uncounted_attempts: 0,
             top_ups: 0,
             deadline,
+            active,
         }
     }
 
@@ -1338,10 +1383,95 @@ impl AgentRunBudget {
         self.consumed.cost_micros
     }
 
-    /// The absolute deadline, when the run has one.
+    /// The absolute deadline, when the run has one: the instant its elapsed
+    /// limit ([`AgentBudgetLimits::max_wall_clock_millis`]) is reached.
     #[must_use]
     pub const fn deadline(&self) -> Option<AgentTimestampMillis> {
         self.deadline
+    }
+
+    /// The run's active time at `now`, in milliseconds, or `None` when it has
+    /// no active-time limit ([`AgentBudgetLimits::max_active_millis`], issue
+    /// #257).
+    ///
+    /// It is the time counted at the run's last write, plus the stretch
+    /// since unless the clock stands still ([`Self::active_clock_stopped`]).
+    /// Reading it changes nothing. A `now` earlier than the last count, as a
+    /// pod whose clock reads earlier gives, adds nothing.
+    #[must_use]
+    pub fn active_millis(&self, now: AgentTimestampMillis) -> Option<u64> {
+        self.active.map(|clock| clock.millis_at(now))
+    }
+
+    /// Whether the run's active clock stands still: its last write left it
+    /// waiting for a person, or winding down, or ended (issue #257). `false`
+    /// for a run with no active-time limit.
+    #[must_use]
+    pub fn active_clock_stopped(&self) -> bool {
+        self.active.is_some_and(|clock| clock.stopped)
+    }
+
+    /// Counts the run's active clock at a write made at `now`: adds the
+    /// stretch since the last count unless the clock stood still, notes
+    /// `now` as the last count, and stops the clock or runs it as `stop`
+    /// says, for the status the write leaves (issue #257).
+    ///
+    /// The run's seal calls it once per write that changes the record, so a
+    /// stretch is always counted under the status that held over it. A `now`
+    /// earlier than the last count adds nothing. A run with no active-time
+    /// limit has no clock, and this does nothing.
+    pub(crate) fn count_active(&mut self, now: AgentTimestampMillis, stop: bool) {
+        if let Some(clock) = self.active.as_mut() {
+            clock.used_millis = clock.millis_at(now);
+            clock.counted_at = now;
+            clock.stopped = stop;
+        }
+    }
+
+    /// The instant the run's active time reaches its limit, when it can be
+    /// told (issue #257).
+    ///
+    /// - A run already at or past its limit crossed it at
+    ///   `counted_at − (used − limit)`, whether its clock runs or stands
+    ///   still. That instant is already due.
+    /// - A run under its limit with its clock running reaches it at
+    ///   `counted_at + (limit − used)`.
+    /// - A run under its limit with its clock standing still has time left
+    ///   and no end instant, and so has a run with no active-time limit:
+    ///   `None`.
+    ///
+    /// The arithmetic saturates.
+    #[must_use]
+    pub fn active_end(&self) -> Option<AgentTimestampMillis> {
+        let clock = self.active?;
+        let limit = self.limits.max_active_millis?;
+        let counted_at = clock.counted_at.as_millis();
+        if clock.used_millis >= limit {
+            Some(AgentTimestampMillis::new(
+                counted_at.saturating_sub(clock.used_millis - limit),
+            ))
+        } else if clock.stopped {
+            None
+        } else {
+            Some(AgentTimestampMillis::new(
+                counted_at.saturating_add(limit - clock.used_millis),
+            ))
+        }
+    }
+
+    /// The earlier of the run's deadline ([`Self::deadline`]) and its active
+    /// end ([`Self::active_end`]): the instant a time limit ends the run,
+    /// when one can be told (issue #257).
+    ///
+    /// At or after the clock's last count, the run's time check, which a
+    /// turn's charge and the recovery check ([`Self::exhaustion`]) take,
+    /// refuses at `now` exactly when this is at or before `now`.
+    #[must_use]
+    pub fn time_limit_at(&self) -> Option<AgentTimestampMillis> {
+        match (self.deadline, self.active_end()) {
+            (Some(deadline), Some(end)) => Some(deadline.min(end)),
+            (deadline, end) => deadline.or(end),
+        }
     }
 
     /// Charges one loop iteration, or reports the ceiling it would cross.
@@ -1349,7 +1479,7 @@ impl AgentRunBudget {
         &mut self,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
-        self.check_deadline(now)?;
+        self.check_time(now)?;
         self.charge(AgentBudgetDimension::LoopIterations, 1)
     }
 
@@ -1358,7 +1488,7 @@ impl AgentRunBudget {
         &mut self,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
-        self.check_deadline(now)?;
+        self.check_time(now)?;
         self.check(AgentBudgetDimension::Tokens)?;
         self.check(AgentBudgetDimension::Cost)?;
         self.charge(AgentBudgetDimension::ModelCalls, 1)
@@ -1369,7 +1499,7 @@ impl AgentRunBudget {
         &mut self,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
-        self.check_deadline(now)?;
+        self.check_time(now)?;
         self.charge(AgentBudgetDimension::ToolCalls, 1)
     }
 
@@ -1385,9 +1515,9 @@ impl AgentRunBudget {
     /// is what makes exhaustion *parkable*: a run that parks to ask its parent
     /// for more budget re-attempts this exact charge on resume without
     /// double-counting a half that already went through. The dimensions are
-    /// checked in a stable priority — deadline, concurrency, iteration, tokens,
-    /// cost, model call, effect, attempts — so the reported exhaustion is
-    /// deterministic.
+    /// checked in a stable priority — time (the deadline, then active time),
+    /// concurrency, iteration, tokens, cost, model call, effect, attempts — so
+    /// the reported exhaustion is deterministic.
     ///
     /// The limit on calls at once is not a quantity reserved here. It bounds
     /// how many calls are out, and that level is kept when a call is sent: a
@@ -1406,7 +1536,7 @@ impl AgentRunBudget {
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
         let attempts = u64::from(max_attempts);
-        self.check_deadline(now)?;
+        self.check_time(now)?;
         self.check_concurrency()?;
         self.check_amount(AgentBudgetDimension::LoopIterations, 1)?;
         self.check(AgentBudgetDimension::Tokens)?;
@@ -1448,7 +1578,7 @@ impl AgentRunBudget {
         held_uncounted: u64,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
-        self.check_deadline(now)?;
+        self.check_time(now)?;
         self.check_concurrency()?;
         self.check_amount(AgentBudgetDimension::ToolCalls, count)?;
         self.check_amount(AgentBudgetDimension::Effects, count)?;
@@ -1630,6 +1760,26 @@ impl AgentRunBudget {
         self
     }
 
+    /// This budget under an active-time limit of `limit`, with its clock at
+    /// `used_millis` counted at `counted_at` and running, for a test that
+    /// needs figures no run reaches quickly.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_active_clock(
+        mut self,
+        limit: u64,
+        used_millis: u64,
+        counted_at: AgentTimestampMillis,
+    ) -> Self {
+        self.limits.max_active_millis = Some(limit);
+        self.active = Some(AgentActiveClock {
+            used_millis,
+            counted_at,
+            stopped: false,
+        });
+        self
+    }
+
     /// The ceiling the ledger has already crossed, if it has crossed one.
     ///
     /// This is the recovery check: a run whose token or cost ceiling was crossed
@@ -1637,7 +1787,7 @@ impl AgentRunBudget {
     /// another one.
     #[must_use]
     pub fn exhaustion(&self, now: AgentTimestampMillis) -> Option<AgentBudgetExhaustion> {
-        self.check_deadline(now)
+        self.check_time(now)
             .and_then(|()| self.check(AgentBudgetDimension::Tokens))
             .and_then(|()| self.check(AgentBudgetDimension::Cost))
             .err()
@@ -1719,12 +1869,40 @@ impl AgentRunBudget {
         Ok(())
     }
 
-    /// Reports the wall-clock ceiling once `now` is at or past the run's
-    /// deadline. A run with no deadline never reaches it.
-    pub(crate) fn check_deadline(
+    /// Reports the time limit the run has reached at `now`, if it has
+    /// reached one (issue #257).
+    ///
+    /// The elapsed limit is checked first, exactly as before the active one
+    /// existed: once `now` is at or past the run's deadline it reports
+    /// [`AgentBudgetDimension::WallClock`] with the limit and the time
+    /// elapsed. Then the active limit: once the run's active time at `now`
+    /// ([`Self::active_millis`]) is at or past
+    /// [`AgentBudgetLimits::max_active_millis`] it reports
+    /// [`AgentBudgetDimension::ActiveTime`] with the limit and that active
+    /// time. A run with neither limit never reaches one. It reads the clock
+    /// and changes nothing.
+    pub(crate) fn check_time(
         &self,
         now: AgentTimestampMillis,
     ) -> Result<(), AgentBudgetExhaustion> {
+        self.check_elapsed(now)?;
+        if let (Some(limit), Some(active)) =
+            (self.limits.max_active_millis, self.active_millis(now))
+        {
+            if active >= limit {
+                return Err(AgentBudgetExhaustion::new(
+                    AgentBudgetDimension::ActiveTime,
+                    limit,
+                    active,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports the wall-clock ceiling once `now` is at or past the run's
+    /// deadline. A run with no deadline never reaches it.
+    fn check_elapsed(&self, now: AgentTimestampMillis) -> Result<(), AgentBudgetExhaustion> {
         let Some(deadline) = self.deadline else {
             return Ok(());
         };
@@ -2423,5 +2601,245 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    fn at(millis: u64) -> AgentTimestampMillis {
+        AgentTimestampMillis::new(millis)
+    }
+
+    /// A run under an active limit of `limit` and no other ceiling,
+    /// allocated at `started_at`.
+    fn active(limit: u64, started_at: u64) -> AgentRunBudget {
+        AgentRunBudget::allocate(
+            AgentBudgetGrant::new(
+                AgentBudgetAllocation::unbounded(),
+                AgentBudgetLimits {
+                    max_active_millis: Some(limit),
+                    ..AgentBudgetLimits::unbounded()
+                },
+            ),
+            at(started_at),
+        )
+    }
+
+    #[test]
+    fn a_running_clock_counts_and_a_stopped_one_does_not() {
+        let mut budget = active(1_000, 0);
+        assert_eq!(budget.active_millis(at(0)), Some(0));
+        assert!(!budget.active_clock_stopped(), "the clock starts running");
+
+        // Running from 0 to 400, then stopped: nothing after 400 counts.
+        budget.count_active(at(400), true);
+        assert!(budget.active_clock_stopped());
+        assert_eq!(budget.active_millis(at(5_000)), Some(400));
+
+        // Stopped from 400 to 5,000, then running again.
+        budget.count_active(at(5_000), false);
+        assert!(!budget.active_clock_stopped());
+        assert_eq!(budget.active_millis(at(5_000)), Some(400));
+        assert_eq!(budget.active_millis(at(5_600)), Some(1_000));
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_adds_nothing() {
+        let mut budget = active(10_000, 0);
+        budget.count_active(at(1_000), false);
+        assert_eq!(budget.active_millis(at(1_000)), Some(1_000));
+
+        // A pod whose clock reads earlier counts nothing, and never takes
+        // time off.
+        budget.count_active(at(900), false);
+        assert_eq!(budget.active_millis(at(900)), Some(1_000));
+        assert_eq!(budget.active_millis(at(800)), Some(1_000));
+    }
+
+    #[test]
+    fn a_budget_without_the_active_limit_has_no_clock() {
+        let mut budget = attempts(4);
+        assert_eq!(budget.active_millis(at(u64::MAX)), None);
+        assert!(!budget.active_clock_stopped());
+        assert_eq!(budget.active_end(), None);
+        assert_eq!(budget.time_limit_at(), None);
+        let before = budget;
+        budget.count_active(at(u64::MAX), true);
+        assert_eq!(budget, before, "a count without the limit does nothing");
+        assert_eq!(budget.check_time(at(u64::MAX)), Ok(()));
+    }
+
+    /// The three states of a clock under a limit of 1,000: running with 400
+    /// used at 400, stopped with 400 used at 400, and stopped with 1,100 used
+    /// at 2,000.
+    fn clock_states() -> [(&'static str, AgentRunBudget); 3] {
+        let mut running = active(1_000, 0);
+        running.count_active(at(400), false);
+        let mut stopped = active(1_000, 0);
+        stopped.count_active(at(400), true);
+        let mut over = active(1_000, 900);
+        over.count_active(at(2_000), true);
+        [
+            ("running", running),
+            ("stopped and under", stopped),
+            ("stopped and over", over),
+        ]
+    }
+
+    #[test]
+    fn the_active_end_while_running_stopped_and_over() {
+        let [(_, running), (_, stopped), (_, over)] = clock_states();
+        assert_eq!(running.active_millis(at(400)), Some(400));
+        assert_eq!(running.active_end(), Some(at(1_000)));
+        assert_eq!(stopped.active_end(), None, "a stopped clock has time left");
+        // Stopped past the limit: the end is the instant it crossed it.
+        assert_eq!(over.active_millis(at(2_000)), Some(1_100));
+        assert_eq!(over.active_end(), Some(at(1_900)));
+
+        for (state, budget) in clock_states() {
+            assert_eq!(
+                budget.time_limit_at(),
+                budget.active_end(),
+                "{state}: no elapsed limit, so the active end is the time limit"
+            );
+        }
+    }
+
+    #[test]
+    fn check_time_and_time_limit_at_agree() {
+        let mut both = AgentRunBudget::allocate(
+            AgentBudgetGrant::new(
+                AgentBudgetAllocation::unbounded(),
+                AgentBudgetLimits {
+                    max_wall_clock_millis: Some(700),
+                    max_active_millis: Some(1_000),
+                    ..AgentBudgetLimits::unbounded()
+                },
+            ),
+            at(0),
+        );
+        both.count_active(at(400), false);
+        assert_eq!(
+            both.time_limit_at(),
+            Some(at(700)),
+            "the earlier of the two"
+        );
+
+        let mut states = clock_states().to_vec();
+        states.push(("both limits", both));
+        for (state, budget) in states {
+            let counted_at = clock_counted_at(&budget);
+            let end = budget.time_limit_at();
+            let mut instants = vec![counted_at, counted_at + 1_000_000];
+            if let Some(end) = end {
+                let end = end.as_millis();
+                instants.extend([end - 1, end, end + 1]);
+            }
+            for now in instants.into_iter().filter(|now| *now >= counted_at) {
+                assert_eq!(
+                    budget.check_time(at(now)).is_err(),
+                    end.is_some_and(|end| end <= at(now)),
+                    "{state} at {now}: the check and the reported end disagree"
+                );
+            }
+        }
+    }
+
+    /// When the clock of `budget` was last counted.
+    fn clock_counted_at(budget: &AgentRunBudget) -> u64 {
+        budget
+            .active
+            .expect("the budget carries an active clock")
+            .counted_at
+            .as_millis()
+    }
+
+    #[test]
+    fn the_elapsed_limit_is_checked_before_the_active_one() {
+        let budget = AgentRunBudget::allocate(
+            AgentBudgetGrant::new(
+                AgentBudgetAllocation::unbounded(),
+                AgentBudgetLimits {
+                    max_wall_clock_millis: Some(1_000),
+                    max_active_millis: Some(1_000),
+                    ..AgentBudgetLimits::unbounded()
+                },
+            ),
+            at(0),
+        );
+        let exhaustion = budget
+            .check_time(at(2_000))
+            .expect_err("both limits are crossed");
+        assert_eq!(exhaustion.dimension, AgentBudgetDimension::WallClock);
+    }
+
+    #[test]
+    fn active_exhaustion_reports_the_limit_and_the_time_used() {
+        let mut budget = active(1_000, 0);
+        assert_eq!(budget.check_time(at(999)), Ok(()));
+        let crossed = AgentBudgetExhaustion::new(AgentBudgetDimension::ActiveTime, 1_000, 1_000);
+        assert_eq!(budget.check_time(at(1_000)), Err(crossed));
+        // The turn charges check it.
+        assert_eq!(budget.charge_iteration(at(1_000)), Err(crossed));
+        assert_eq!(budget.reserve_model_turn(1, 0, at(1_000)), Err(crossed));
+        assert_eq!(budget.reserve_tool_turn(1, 1, 0, at(1_000)), Err(crossed));
+        assert_eq!(budget.exhaustion(at(1_000)), Some(crossed));
+    }
+
+    #[test]
+    fn a_budget_without_the_active_limit_serializes_as_before() {
+        let grant = AgentBudgetGrant::new(
+            AgentBudgetAllocation {
+                model_calls: Some(5),
+                tokens: Some(100),
+                ..AgentBudgetAllocation::unbounded()
+            },
+            AgentBudgetLimits {
+                max_wall_clock_millis: Some(60_000),
+                max_active_millis: None,
+                max_concurrent_effects: Some(2),
+            },
+        );
+        let now = at(1_752_451_200_000);
+        let mut budget = AgentRunBudget::allocate(grant, now);
+        budget
+            .reserve_model_turn(3, 0, now)
+            .expect("the turn is affordable");
+        budget.record_usage(AgentModelUsage {
+            input_tokens: 30,
+            output_tokens: 10,
+            cost_micros: 7,
+            ..Default::default()
+        });
+        budget.settle_effect(3, 1);
+        budget.count_active(at(1_752_451_201_000), true);
+
+        // Written by hand from the field order and attributes at ee47f7b3.
+        assert_eq!(
+            serde_json::to_string(&budget).expect("serializes"),
+            concat!(
+                r#"{"allocation":{"loop_iterations":null,"model_calls":5,"tool_calls":null,"#,
+                r#""effects":null,"effect_attempts":null,"tokens":100,"cost_micros":null,"#,
+                r#""descendants":null},"#,
+                r#""limits":{"max_wall_clock_millis":60000,"max_concurrent_effects":2},"#,
+                r#""consumed":{"loop_iterations":1,"model_calls":1,"tool_calls":0,"effects":1,"#,
+                r#""effect_attempts":1,"tokens":40,"cost_micros":7,"descendants":0},"#,
+                r#""reserved_attempts":0,"top_ups":0,"deadline":1752451260000}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_budget_with_the_active_limit_round_trips_its_clock() {
+        let mut budget = active(1_000, 0);
+        budget.count_active(at(400), true);
+        let value = serde_json::to_value(budget).expect("serializes");
+        assert_eq!(
+            value["limits"]["max_active_millis"],
+            serde_json::json!(1_000)
+        );
+        assert_eq!(
+            value["active"],
+            serde_json::json!({ "used_millis": 400, "counted_at": 400, "stopped": true })
+        );
+        let decoded: AgentRunBudget = serde_json::from_value(value).expect("decodes");
+        assert_eq!(decoded, budget);
     }
 }

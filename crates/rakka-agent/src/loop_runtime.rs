@@ -1039,7 +1039,7 @@ impl AgentLoopState {
         let taken: Vec<&AgentRunEffect> = waiting.into_iter().take(free).collect();
         if limit.is_some() && !taken.is_empty() {
             if let (Err(exhaustion), Some(deadline)) =
-                (self.budget.check_deadline(now), self.budget.deadline())
+                (self.budget.check_time(now), self.budget.deadline())
             {
                 let checked = taken.iter().any(|effect| {
                     self.grant_for(effect)

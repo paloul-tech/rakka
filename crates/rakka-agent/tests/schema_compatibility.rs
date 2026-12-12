@@ -88,7 +88,7 @@ async fn store_with(state: AgentEntityState) -> Store {
 }
 
 #[test]
-fn the_default_policy_reads_the_version_it_writes_and_the_one_before_it() {
+fn the_default_policy_reads_the_version_it_writes_and_refuses_a_newer_one() {
     let policy = AgentSchemaPolicy::default();
 
     // Every record kind, so a milestone that adds one cannot forget to give it a
@@ -505,6 +505,38 @@ async fn the_default_policy_still_reads_a_version_1_run() {
         stored_run_version(&fx).await,
         2,
         "the repair gives the record the version 2 field, and nothing version 3 adds"
+    );
+}
+
+#[tokio::test]
+async fn the_terminal_stamp_backfill_never_lowers_a_version_3_run() {
+    // A run with the active limit that ended without a terminal stamp: the
+    // backfill gives it the stamp and keeps the version it holds.
+    let fx = assigned_run(Some(ACTIVE_MS)).await;
+    run_to_completion(&fx).await;
+    rewrite_run(&fx, |value| {
+        value["run"]
+            .as_object_mut()
+            .expect("an ended run has a materialized record")
+            .remove("terminal_at")
+            .expect("the ended run stamped its terminal time");
+    })
+    .await;
+    assert_eq!(stored_run_version(&fx).await, 3);
+
+    let report = AgentRunTerminalStampBackfill::new(fx.runs.clone())
+        .stamp([common::run_scope()])
+        .await
+        .expect("the backfill reads the version 3 record");
+    assert_eq!(report.stamped, 1, "the backfill repaired it: {report:?}");
+    assert!(
+        stored_run(&fx).await["run"]["terminal_at"].is_u64(),
+        "the repaired record carries its terminal stamp"
+    );
+    assert_eq!(
+        stored_run_version(&fx).await,
+        3,
+        "the repair raises a stamp to version 2 at most, and never lowers one"
     );
 }
 

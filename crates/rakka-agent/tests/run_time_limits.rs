@@ -1,0 +1,933 @@
+//! A run's two time limits (issue #257, part 3).
+//!
+//! `max_wall_clock_millis` bounds the time elapsed since the run accepted its
+//! assignment. `max_active_millis` bounds its active time: the time elapsed
+//! less the time its status was `WaitingForApproval`,
+//! `WaitingForAuthorization` or `WaitingForReconciliation`, read from the
+//! status alone, so even while the run's other calls run. Active time stops
+//! for good once the run winds down or ends.
+//!
+//! The run's ledger keeps the active clock: the time counted so far, when it
+//! was last counted, and whether it stood still since. Every write of the
+//! run's record counts it, with the status the write leaves. A write that
+//! changes nothing is not made, and is not counted. Between writes, a check
+//! reads the time counted plus the stretch since, unless the clock stands
+//! still, and changes nothing.
+//!
+//! The checks the elapsed limit had take both: a turn's charge, and the
+//! re-send after "not executed", which keeps its code.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
+use rakka_agent::{
+    promotion_operation_id, run_cancel_operation_id, AgentApprovalDecision, AgentBudgetCeilings,
+    AgentBudgetDimension, AgentCheckpointDecision, AgentCheckpointKind, AgentEffectPolicies,
+    AgentEffectResolution, AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope,
+    AgentExchangeKind, AgentExchangePayload, AgentLoopState, AgentMemoryPromotionRequest,
+    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentPrivateMemoryKind, AgentRunBudget,
+    AgentRunCancelRequest, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
+    AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunError,
+    AgentRunMemory, AgentRunState, AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy,
+    AgentTaskContent, AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
+    InMemorySessionMemoryStore, MemorySequence, SessionMemoryPromotionExecutor,
+    AGENT_RUN_CANCEL_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+};
+use rakka_agent_workflow::{
+    AgentCorrelationId, AgentTimestampMillis, HumanCheckpointId, PrincipalRef,
+};
+use rakka_persistence::DurableStateStore;
+use serde_json::{json, Value};
+
+mod common;
+
+use common::*;
+
+/// An active limit far past anything a test does before it moves the clock
+/// itself.
+const LONG_MS: u64 = 10_000_000;
+
+/// The refusal a re-send past a time limit answers.
+const PAST_DEADLINE: &str = "run-redispatch-past-deadline";
+
+// ---------------------------------------------------------------------------
+// The world
+// ---------------------------------------------------------------------------
+
+/// The fixture's task definition, for a run of `active` milliseconds of
+/// active time under `limit` calls at once, with no elapsed limit and no
+/// other ceiling.
+fn active_definition(active: u64, limit: Option<u32>) -> AgentTaskDefinition {
+    task_definition().with_budgets(AgentBudgetCeilings {
+        max_active_millis: Some(active),
+        max_concurrent_effects: limit,
+        ..AgentBudgetCeilings::unbounded()
+    })
+}
+
+fn tool(name: &str) -> AgentToolId {
+    AgentToolId::new(name).expect("the tool id is valid")
+}
+
+/// The model's call of `tool`, under the call id `call-{tool}`.
+fn call(name: &str) -> AgentToolCallRequest {
+    AgentToolCallRequest::new(
+        AgentToolCallId::new(format!("call-{name}")).expect("the call id is valid"),
+        tool(name),
+        json!({}),
+    )
+    .expect("the tool call is bounded")
+}
+
+/// A model turn that calls every tool in `tools`, in that order.
+fn calling(tools: &[&str]) -> AgentModelTurn {
+    tools.iter().fold(
+        AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION).with_text("Calling tools."),
+        |turn, name| turn.with_tool_call(call(name)),
+    )
+}
+
+/// A model turn that proposes an answer and calls nothing.
+fn proposing() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Done.")
+        .with_proposal(
+            AgentTaskContent::inline(json!({ "answer": "resolved" }))
+                .expect("the proposal is inline-bounded"),
+        )
+}
+
+/// Effect policies under which each of `tools` is a non-idempotent call,
+/// and each of `gated` waits behind an approval.
+fn policies(tools: &[&str], gated: &[&str]) -> AgentEffectPolicies {
+    tools
+        .iter()
+        .fold(AgentEffectPolicies::new(), |policies, name| {
+            let spec = AgentEffectSpec::non_idempotent();
+            let spec = if gated.contains(name) {
+                spec.with_checkpoint_required()
+            } else {
+                spec
+            };
+            policies
+                .with_tool_spec(tool(name), spec)
+                .expect("the tool spec is valid")
+        })
+}
+
+/// A fixture whose model calls each of `tools` in its first turn and
+/// proposes in its second, with `gated` behind an approval. No task yet.
+fn fixture(tools: &[&str], gated: &[&str]) -> Fixture {
+    let adapter = DeterministicModelAdapter::new()
+        .with_turn_for(1, calling(tools))
+        .with_turn_for(2, proposing());
+    Fixture::with_sink(
+        ScriptedDispatcher::with_adapter(adapter),
+        InMemoryAgentRunEffectSink::new(),
+        policies(tools, gated),
+        Arc::new(AtomicU64::new(1)),
+    )
+}
+
+/// A world whose first turn calls each of `tools`, under `active`
+/// milliseconds of active time and `limit` calls at once, with `gated`
+/// behind an approval. The turn's calls are committed.
+async fn world(tools: &[&str], gated: &[&str], active: u64, limit: Option<u32>) -> Fixture {
+    let fx = fixture(tools, gated);
+    fx.instantiate_agent().await;
+    fx.create_task_with(active_definition(active, limit)).await;
+    Box::pin(commit_the_turn(&fx)).await;
+    fx
+}
+
+/// The run's record, read from its durable store as recovery reads it.
+async fn stored(fx: &Fixture) -> AgentRunState {
+    rakka_agent::load_agent_run_state(&fx.runs, &run_scope(), &AgentSchemaPolicy::default())
+        .await
+        .expect("the run state loads")
+        .expect("the run state exists")
+}
+
+/// The stored record as JSON, so two reads compare whole.
+async fn stored_json(fx: &Fixture) -> Value {
+    serde_json::to_value(stored(fx).await).expect("the record serializes")
+}
+
+/// The run's durable loop state.
+async fn loop_state(fx: &Fixture) -> AgentLoopState {
+    stored(fx)
+        .await
+        .loop_state()
+        .expect("the loop state exists")
+        .clone()
+}
+
+/// The run's ledger, as its record holds it.
+async fn budget(fx: &Fixture) -> AgentRunBudget {
+    *loop_state(fx).await.budget()
+}
+
+/// The run's status, as its record holds it.
+async fn status(fx: &Fixture) -> AgentRunStatus {
+    stored(fx).await.status().expect("the run has a status")
+}
+
+/// The revision of the run's durable record.
+async fn revision(fx: &Fixture) -> rakka_persistence::Revision {
+    DurableStateStore::load(&fx.runs, &run_scope().persistence_id())
+        .await
+        .expect("the record loads")
+        .expect("the record exists")
+        .revision
+}
+
+/// The active clock as the record stores it: the time counted, when it was
+/// counted, and whether it stood still since.
+async fn clock(fx: &Fixture) -> (u64, u64, bool) {
+    let value = stored_json(fx).await;
+    let clock = &value["run"]["loop_state"]["budget"]["active"];
+    (
+        clock["used_millis"]
+            .as_u64()
+            .expect("the record counts active time"),
+        clock["counted_at"]
+            .as_u64()
+            .expect("the record says when it counted it"),
+        clock["stopped"]
+            .as_bool()
+            .expect("the record says whether it stood still"),
+    )
+}
+
+/// The fixture's clock, read without moving it.
+fn clock_now(fx: &Fixture) -> u64 {
+    fx.clock.load(Ordering::SeqCst)
+}
+
+/// Moves the fixture's clock to `at`. The next instant a helper takes from
+/// the fixture is exactly `at`.
+fn move_clock(fx: &Fixture, at: u64) {
+    fx.clock.store(at, Ordering::SeqCst);
+}
+
+/// Runs the run's settle pass from durable state at the fixture's next
+/// instant.
+async fn settle(fx: &Fixture) {
+    let now = fx.now();
+    let mut run = fx.run();
+    run.recover(now).await.expect("the run recovers");
+    Box::pin(run.settle_side_effects(&fx.router, now))
+        .await
+        .expect("the run settles");
+}
+
+/// Applies `command` at the fixture's next instant.
+async fn try_apply(
+    fx: &Fixture,
+    command: AgentRunEntityCommand,
+) -> Result<AgentRunEntityReply, AgentRunError> {
+    let now = fx.now();
+    let mut run = fx.run();
+    run.recover(now).await?;
+    Box::pin(run.apply(command, &fx.router, now)).await
+}
+
+/// Applies `command`, which must be taken, at the fixture's next instant.
+async fn apply(fx: &Fixture, command: AgentRunEntityCommand) {
+    try_apply(fx, command).await.expect("the command applies");
+}
+
+/// The command that records `outcome` as `effect`'s result.
+fn result_of(effect: &AgentRunEffect, outcome: AgentRunEffectOutcome) -> AgentRunEntityCommand {
+    AgentRunEntityCommand::RecordEffectResult {
+        operation_id: effect
+            .result_operation_id(&run_scope())
+            .expect("the result operation id derives"),
+        effect_id: effect.effect_id.clone(),
+        generation: effect.generation,
+        attempt: 1,
+        fence: 1,
+        outcome: Box::new(outcome),
+    }
+}
+
+/// Records what the fixture's dispatcher answers for `effect`.
+async fn answer(fx: &Fixture, effect: &AgentRunEffect) {
+    let outcome = fx.dispatcher.answer(effect).await;
+    apply(fx, result_of(effect, outcome)).await;
+}
+
+/// Records an unknown outcome for `effect`: the call may or may not have
+/// run.
+async fn answer_unknown(fx: &Fixture, effect: &AgentRunEffect) {
+    apply(
+        fx,
+        result_of(
+            effect,
+            AgentRunEffectOutcome::indeterminate(
+                "dispatcher-lost-after-started",
+                "the recovery retry was refused",
+            ),
+        ),
+    )
+    .await;
+}
+
+/// The model call of `turn`, once the run has sent it.
+async fn model_call(fx: &Fixture, turn: u64) -> AgentRunEffect {
+    let model = loop_state(fx)
+        .await
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::ModelCall && effect.turn == turn)
+        .cloned()
+        .unwrap_or_else(|| panic!("the run holds turn {turn}'s model call"));
+    assert_eq!(model.status, AgentRunEffectStatus::Ready, "it is out");
+    model
+}
+
+/// The tool a tool-call effect calls.
+fn tool_of(effect: &AgentRunEffect) -> String {
+    match &effect.request {
+        rakka_agent::AgentRunEffectRequest::Tool { call } => call.tool.to_string(),
+        other => panic!("not a tool call: {other:?}"),
+    }
+}
+
+/// The effect of turn one's call to `tool`, as the run now holds it.
+async fn call_to(fx: &Fixture, name: &str) -> AgentRunEffect {
+    loop_state(fx)
+        .await
+        .effects()
+        .iter()
+        .find(|effect| {
+            effect.kind() == AgentRunEffectKind::ToolCall
+                && effect.turn == 1
+                && tool_of(effect) == name
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("the run holds a call to {name}"))
+}
+
+/// Commits turn one: the run sends its model call, which comes back with
+/// the turn's calls.
+async fn commit_the_turn(fx: &Fixture) {
+    settle(fx).await;
+    let model = model_call(fx, 1).await;
+    answer(fx, &model).await;
+    settle(fx).await;
+}
+
+fn operator() -> PrincipalRef {
+    PrincipalRef {
+        principal_type: "user".to_string(),
+        principal_id: "operator".to_string(),
+        display_name: None,
+    }
+}
+
+fn decision_key(key: &str) -> AgentOperationId {
+    AgentOperationId::for_agent(
+        AgentOperationKind::CheckpointResolution,
+        &agent_scope(),
+        key,
+    )
+    .expect("the decision key derives")
+}
+
+/// The waiting approval that gates `effect`.
+fn gate_of(state: &AgentLoopState, effect: &AgentRunEffect) -> HumanCheckpointId {
+    state
+        .open_checkpoints()
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.kind == AgentCheckpointKind::Approval
+                && checkpoint.bound_effect.effect_id == effect.effect_id
+                && checkpoint.status.is_waiting()
+        })
+        .map(|checkpoint| checkpoint.checkpoint_id.clone())
+        .unwrap_or_else(|| panic!("an approval gates {}", effect.effect_id.as_str()))
+}
+
+/// Approves the gate of `effect` under `key`, for one use, good long after.
+async fn approve(fx: &Fixture, effect: &AgentRunEffect, key: &str) {
+    let gate = gate_of(&loop_state(fx).await, effect);
+    let expires_at = clock_now(fx) + 10 * LONG_MS;
+    apply(
+        fx,
+        AgentRunEntityCommand::ResolveCheckpoint {
+            operation_id: decision_key(key),
+            checkpoint_id: gate,
+            resolver: operator(),
+            decision: Box::new(AgentCheckpointDecision::Approval(
+                AgentApprovalDecision::Approve {
+                    credential_binding: None,
+                    expires_at: AgentTimestampMillis::new(expires_at),
+                    allowed_use_count: 1,
+                },
+            )),
+            telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+        },
+    )
+    .await;
+}
+
+/// The command that answers a parked `effect` with "not executed".
+fn not_executed(effect: &AgentRunEffect, key: &str) -> AgentRunEntityCommand {
+    AgentRunEntityCommand::ResolveIndeterminateEffect {
+        operation_id: decision_key(key),
+        effect_id: effect.effect_id.clone(),
+        generation: effect.generation,
+        resolution: Box::new(AgentEffectResolution::ConfirmedNotExecuted),
+        telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+    }
+}
+
+/// The run's assignment generation.
+async fn generation(fx: &Fixture) -> rakka_agent::AgentAssignmentGeneration {
+    stored(fx).await.run().expect("the run accepted").generation
+}
+
+/// A run-cancel from the run's own task, carrying `payload`.
+fn run_cancel(
+    fx: &Fixture,
+    generation: rakka_agent::AgentAssignmentGeneration,
+    payload: AgentExchangePayload,
+) -> AgentExchangeEnvelope {
+    let operation = run_cancel_operation_id(&task_scope(), generation).expect("derives");
+    AgentExchangeEnvelope::new(
+        operation.clone(),
+        AgentExchangeKind::RunCancel,
+        AgentEntityAddress::Task(task_scope()),
+        AgentEntityAddress::Run(run_scope()),
+        payload,
+        AgentCorrelationId::new(operation.as_str()),
+        AgentTimestampMillis::new(clock_now(fx)),
+    )
+    .expect("the envelope is valid")
+}
+
+/// A readable run-cancel from the run's own task.
+fn readable_run_cancel(
+    fx: &Fixture,
+    generation: rakka_agent::AgentAssignmentGeneration,
+) -> AgentExchangeEnvelope {
+    run_cancel(
+        fx,
+        generation,
+        AgentExchangePayload::encode(
+            AGENT_RUN_CANCEL_PAYLOAD_TYPE,
+            &AgentRunCancelRequest {
+                task: task_scope(),
+                generation,
+                reason: "the task was cancelled".to_string(),
+            },
+        )
+        .expect("the payload encodes"),
+    )
+}
+
+/// Asserts the run has not ended, and is not winding down.
+async fn assert_live(fx: &Fixture, at: &str) {
+    let state = stored(fx).await;
+    let run = state.run().expect("the run accepted");
+    assert_eq!(
+        run.terminal_reason, None,
+        "{at}: the run has no end decided"
+    );
+    assert!(
+        !run.status.is_terminal() && run.status != AgentRunStatus::Cancelling,
+        "{at}: the run goes on, as {:?}",
+        run.status
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The waits for a person stop the clock
+// ---------------------------------------------------------------------------
+
+/// A call parks behind its approval: the run waits for a person, and its
+/// active clock stands still for as long as it does. The approval starts it
+/// again, from the instant of the approval.
+#[tokio::test]
+async fn waiting_for_an_approval_stops_the_active_clock() {
+    let fx = Box::pin(world(&["a"], &["a"], LONG_MS, None)).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    let parked = budget(&fx).await;
+    assert!(parked.active_clock_stopped(), "the wait stops the clock");
+    let used = parked
+        .active_millis(AgentTimestampMillis::new(clock_now(&fx)))
+        .expect("the run has an active clock");
+
+    let later = clock_now(&fx) + 1_000_000;
+    move_clock(&fx, later);
+    // A settle pass that finds nothing to do writes nothing, and counts
+    // nothing.
+    settle(&fx).await;
+    let waited = budget(&fx).await;
+    assert_eq!(
+        waited.active_millis(AgentTimestampMillis::new(later + 1)),
+        Some(used),
+        "no active time passes while the person decides"
+    );
+    assert!(waited.active_clock_stopped());
+
+    let approved_at = clock_now(&fx);
+    approve(&fx, &call_to(&fx, "a").await, "approve-a").await;
+    assert_eq!(
+        call_to(&fx, "a").await.status,
+        AgentRunEffectStatus::Ready,
+        "the approved call is out"
+    );
+    let running = budget(&fx).await;
+    assert!(!running.active_clock_stopped(), "the approval starts it");
+    assert_eq!(
+        clock(&fx).await,
+        (used, approved_at, false),
+        "counted at the approval, with nothing added for the wait"
+    );
+    assert_eq!(
+        running.active_millis(AgentTimestampMillis::new(approved_at + 250)),
+        Some(used + 250),
+        "it runs again from the approval"
+    );
+}
+
+/// The status decides, not what the run is doing (the owner's option A): a
+/// turn of three calls, one behind its approval, sends the other two. The
+/// run shows `WaitingForApproval` while they run, and its clock stands still
+/// over that whole stretch, their results included.
+#[tokio::test]
+async fn the_status_stops_it_even_while_other_calls_run() {
+    let fx = Box::pin(world(&["a", "b", "c"], &["c"], LONG_MS, None)).await;
+    assert_eq!(
+        [
+            call_to(&fx, "a").await.status,
+            call_to(&fx, "b").await.status,
+            call_to(&fx, "c").await.status,
+        ],
+        [
+            AgentRunEffectStatus::Ready,
+            AgentRunEffectStatus::Ready,
+            AgentRunEffectStatus::Pending,
+        ],
+        "a and b are out, and c waits for its approval"
+    );
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    let used = budget(&fx)
+        .await
+        .active_millis(AgentTimestampMillis::new(clock_now(&fx)))
+        .expect("the run has an active clock");
+
+    for (name, step) in [("a", 400_000), ("b", 600_000)] {
+        move_clock(&fx, clock_now(&fx) + step);
+        answer(&fx, &call_to(&fx, name).await).await;
+        assert_eq!(
+            call_to(&fx, name).await.status,
+            AgentRunEffectStatus::Succeeded,
+            "{name} came back"
+        );
+        assert_eq!(
+            status(&fx).await,
+            AgentRunStatus::WaitingForApproval,
+            "after {name}: the run still waits for the person"
+        );
+        let held = budget(&fx).await;
+        assert!(held.active_clock_stopped(), "after {name}");
+        assert_eq!(
+            held.active_millis(AgentTimestampMillis::new(clock_now(&fx))),
+            Some(used),
+            "after {name}: a call that runs while the person decides adds no active time"
+        );
+    }
+}
+
+/// An unknown outcome parks the run for a person to say what happened: no
+/// active time passes until the answer, and the answer starts the clock
+/// again.
+#[tokio::test]
+async fn waiting_for_reconciliation_stops_it() {
+    let fx = Box::pin(world(&["a"], &[], LONG_MS, None)).await;
+    let a = call_to(&fx, "a").await;
+    answer_unknown(&fx, &a).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForReconciliation);
+    let parked = budget(&fx).await;
+    assert!(parked.active_clock_stopped(), "the park stops the clock");
+    let used = parked
+        .active_millis(AgentTimestampMillis::new(clock_now(&fx)))
+        .expect("the run has an active clock");
+
+    move_clock(&fx, clock_now(&fx) + 1_000_000);
+    settle(&fx).await;
+    assert_eq!(
+        budget(&fx)
+            .await
+            .active_millis(AgentTimestampMillis::new(clock_now(&fx))),
+        Some(used),
+        "no active time passes while the person finds out"
+    );
+
+    let answered_at = clock_now(&fx);
+    apply(&fx, not_executed(&a, "not-executed-a")).await;
+    assert_ne!(
+        status(&fx).await,
+        AgentRunStatus::WaitingForReconciliation,
+        "the answer ends the park"
+    );
+    assert_eq!(
+        clock(&fx).await,
+        (used, answered_at, false),
+        "counted at the answer, with nothing added for the park"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The checks
+// ---------------------------------------------------------------------------
+
+/// A run that passes its active limit while a call is out is ended by the
+/// next turn's charge, in the settle pass after the call's result. A run
+/// that spent the same time waiting for a person has spent none of it.
+#[tokio::test]
+async fn the_next_turn_ends_a_run_out_of_active_time() {
+    const ACTIVE_MS: u64 = 1_000;
+
+    let fx = Box::pin(world(&["a"], &[], ACTIVE_MS, None)).await;
+    let end = budget(&fx)
+        .await
+        .active_end()
+        .expect("a running clock has an end")
+        .as_millis();
+    move_clock(&fx, end + 500);
+    answer(&fx, &call_to(&fx, "a").await).await;
+
+    let state = stored(&fx).await;
+    let run = state.run().expect("the run accepted");
+    assert_eq!(run.status, AgentRunStatus::Failed, "the run ended");
+    match &run.terminal_reason {
+        Some(AgentRunTerminalReason::BudgetExhausted { exhaustion }) => {
+            assert_eq!(exhaustion.dimension, AgentBudgetDimension::ActiveTime);
+            assert_eq!(exhaustion.limit, ACTIVE_MS);
+            assert!(
+                exhaustion.consumed >= ACTIVE_MS,
+                "it reports the active time used: {exhaustion:?}"
+            );
+        }
+        other => panic!("the run ended out of active time, not {other:?}"),
+    }
+    assert!(
+        loop_state(&fx)
+            .await
+            .effects()
+            .iter()
+            .all(|effect| effect.kind() != AgentRunEffectKind::ModelCall || effect.turn == 1),
+        "no second model call was committed"
+    );
+
+    // The same stretch, spent waiting for an approval.
+    let fx = Box::pin(world(&["a"], &["a"], ACTIVE_MS, None)).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    move_clock(&fx, end + 500);
+    approve(&fx, &call_to(&fx, "a").await, "approve-a").await;
+    answer(&fx, &call_to(&fx, "a").await).await;
+    assert_live(&fx, "after the same time waiting for a person").await;
+    model_call(&fx, 2).await;
+}
+
+/// A person's "not executed" re-sends a call only while the run has time.
+/// Past its active limit the re-send is refused under the code the elapsed
+/// limit gives it, with the exhaustion naming the active limit, and nothing
+/// is written. Parked before the limit, the run has spent nothing while it
+/// waited, however late the answer comes.
+#[tokio::test]
+async fn a_re_send_past_the_active_limit_is_refused() {
+    const ACTIVE_MS: u64 = 1_000;
+
+    // The call is out when the active limit passes, and its unknown outcome
+    // lands after it: the park counts the run past its limit.
+    let fx = Box::pin(world(&["a"], &[], ACTIVE_MS, None)).await;
+    let a = call_to(&fx, "a").await;
+    let end = budget(&fx)
+        .await
+        .active_end()
+        .expect("a running clock has an end")
+        .as_millis();
+    move_clock(&fx, end + 100);
+    answer_unknown(&fx, &a).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForReconciliation);
+    let (revision_before, record_before) = (revision(&fx).await, stored_json(&fx).await);
+
+    move_clock(&fx, end + 5_000);
+    let refusal = try_apply(&fx, not_executed(&a, "not-executed-a"))
+        .await
+        .expect_err("the re-send is refused");
+    assert_eq!(refusal.code(), PAST_DEADLINE);
+    let AgentRunError::RedispatchPastDeadline { exhaustion } = refusal else {
+        panic!("{refusal:?}");
+    };
+    assert_eq!(exhaustion.dimension, AgentBudgetDimension::ActiveTime);
+    assert_eq!(exhaustion.limit, ACTIVE_MS);
+    assert!(exhaustion.consumed >= ACTIVE_MS, "{exhaustion:?}");
+    assert_eq!(
+        revision(&fx).await,
+        revision_before,
+        "the refusal writes nothing"
+    );
+    assert!(
+        stored_json(&fx).await == record_before,
+        "the record is as it was"
+    );
+    assert_eq!(
+        call_to(&fx, "a").await.status,
+        AgentRunEffectStatus::Indeterminate,
+        "the call stays parked"
+    );
+
+    // Parked well inside the limit, and answered long after it would have
+    // passed on the wall clock: the park spent nothing.
+    let fx = Box::pin(world(&["a"], &[], ACTIVE_MS, None)).await;
+    let a = call_to(&fx, "a").await;
+    answer_unknown(&fx, &a).await;
+    move_clock(&fx, end + 5_000);
+    apply(&fx, not_executed(&a, "not-executed-a")).await;
+    let held = call_to(&fx, "a").await;
+    assert_eq!(held.generation, a.generation.next(), "the call is re-sent");
+    assert!(held.is_outstanding(), "{:?}", held.status);
+}
+
+// ---------------------------------------------------------------------------
+// Where it is counted
+// ---------------------------------------------------------------------------
+
+/// Each kind of write counts the stretch since the last count, with the
+/// status it leaves: a command's own transition, a settle pass's, and an
+/// accepted exchange's. Each write is taken alone: the facade is lost as
+/// soon as the write commits.
+#[tokio::test]
+async fn each_kind_of_write_counts() {
+    // One call out at a time, so a result frees a slot that only a settle
+    // pass fills.
+    let fx = Box::pin(world(&["a", "b", "c"], &[], LONG_MS, Some(1))).await;
+    assert_eq!(call_to(&fx, "a").await.status, AgentRunEffectStatus::Ready);
+    let (used, counted_at, stopped) = clock(&fx).await;
+    assert!(!stopped, "the run works while its call is out");
+
+    // A command transition: a's result, through a facade lost after its
+    // write and before its own settle pass.
+    let at = counted_at + 1_000;
+    move_clock(&fx, at);
+    let a = call_to(&fx, "a").await;
+    let outcome = fx.dispatcher.answer(&a).await;
+    fx.runs.crash_at(1, CrashPoint::AfterWrite);
+    let lost = try_apply(&fx, result_of(&a, outcome)).await;
+    fx.runs.assert_crash_fired(1, CrashPoint::AfterWrite);
+    fx.runs.survive();
+    assert!(lost.is_err(), "the facade was lost after its write");
+    assert_eq!(
+        call_to(&fx, "a").await.status,
+        AgentRunEffectStatus::Succeeded
+    );
+    assert_eq!(
+        call_to(&fx, "b").await.status,
+        AgentRunEffectStatus::Pending,
+        "nothing more was sent"
+    );
+    let used = used + 1_000;
+    assert_eq!(clock(&fx).await, (used, at, false), "the command counted");
+
+    // A settle-pass write: the send step sends b.
+    let at = at + 1_000;
+    move_clock(&fx, at);
+    settle(&fx).await;
+    assert_eq!(call_to(&fx, "b").await.status, AgentRunEffectStatus::Ready);
+    let used = used + 1_000;
+    assert_eq!(
+        clock(&fx).await,
+        (used, at, false),
+        "the settle pass counted"
+    );
+
+    // An accepted exchange: the task's run-cancel winds the run down, and
+    // the wind-down stops the clock for good.
+    let at = at + 1_000;
+    move_clock(&fx, at);
+    let envelope = readable_run_cancel(&fx, generation(&fx).await);
+    fx.runs.crash_at(1, CrashPoint::AfterWrite);
+    let mut run = fx.run();
+    let lost = run.accept(&envelope, &fx.router, fx.now()).await;
+    fx.runs.assert_crash_fired(1, CrashPoint::AfterWrite);
+    fx.runs.survive();
+    assert!(lost.is_err(), "the facade was lost after its write");
+    assert_eq!(status(&fx).await, AgentRunStatus::Cancelling);
+    assert_eq!(
+        clock(&fx).await,
+        (used + 1_000, at, true),
+        "the accepted exchange counted, and the wind-down stopped the clock"
+    );
+}
+
+/// A delivery that reaches the run's transition and leaves its record as it
+/// was is not written, and the count must not make it a write: a run-cancel
+/// this build cannot read is refused without being recorded, so it is
+/// re-delivered for as long as it stands, each time at a later instant than
+/// the clock's last count, which a count would change. A duplicate of an
+/// exchange the run accepted is answered from its journal and writes nothing
+/// either.
+#[tokio::test]
+async fn a_write_that_changes_nothing_is_not_made() {
+    let fx = Box::pin(world(&["a"], &[], LONG_MS, None)).await;
+    assert!(!budget(&fx).await.active_clock_stopped());
+    let generation = generation(&fx).await;
+    let unreadable = run_cancel(
+        &fx,
+        generation,
+        AgentExchangePayload::empty(AGENT_RUN_CANCEL_PAYLOAD_TYPE),
+    );
+    let (revision_before, record_before) = (revision(&fx).await, stored_json(&fx).await);
+
+    for delivery in 1..=3_u64 {
+        move_clock(&fx, clock_now(&fx) + 1_000 * delivery);
+        let mut run = fx.run();
+        let reply = run
+            .accept(&unreadable, &fx.router, fx.now())
+            .await
+            .expect("the delivery succeeds");
+        assert_eq!(
+            reply.result().status().rejection_code(),
+            Some("run-cancel-undecodable"),
+            "delivery {delivery}: this build cannot read it"
+        );
+        assert!(
+            !reply.is_replayed(),
+            "delivery {delivery}: the refusal is not recorded, so the transition runs"
+        );
+        assert_eq!(
+            revision(&fx).await,
+            revision_before,
+            "delivery {delivery}: a delivery that changes nothing is not written"
+        );
+        assert!(
+            stored_json(&fx).await == record_before,
+            "delivery {delivery}: the record is as it was"
+        );
+    }
+
+    // A readable run-cancel is taken, and its duplicate is not.
+    let readable = readable_run_cancel(&fx, generation);
+    let mut run = fx.run();
+    let reply = run
+        .accept(&readable, &fx.router, fx.now())
+        .await
+        .expect("the delivery succeeds");
+    assert!(reply.result().is_accepted(), "{:?}", reply.result());
+    let (revision_taken, record_taken) = (revision(&fx).await, stored_json(&fx).await);
+    move_clock(&fx, clock_now(&fx) + 5_000);
+    let mut run = fx.run();
+    let duplicate = run
+        .accept(&readable, &fx.router, fx.now())
+        .await
+        .expect("the delivery succeeds");
+    assert!(duplicate.is_replayed(), "the journal answers the duplicate");
+    assert_eq!(
+        revision(&fx).await,
+        revision_taken,
+        "a duplicate delivery writes nothing"
+    );
+    assert!(
+        stored_json(&fx).await == record_taken,
+        "the record is as the delivery it duplicates left it"
+    );
+}
+
+/// A run that has ended adds no active time, whatever it writes afterwards:
+/// a memory promotion it accepts inside its post-terminal window, and that
+/// promotion's result, leave its active time where its end left it, at any
+/// later instant.
+#[tokio::test]
+async fn an_ended_run_adds_no_active_time() {
+    let session = Arc::new(InMemorySessionMemoryStore::new());
+    let private = Arc::new(InMemoryAgentPrivateMemoryStore::new());
+    let adapter = DeterministicModelAdapter::new()
+        .with_turn_for(
+            1,
+            AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION).with_text("Thinking."),
+        )
+        .with_turn_for(2, proposing());
+    let dispatcher =
+        ScriptedDispatcher::with_adapter(adapter).with_memory_promotion_executor(Arc::new(
+            SessionMemoryPromotionExecutor::new(session.clone(), private.clone()),
+        ));
+    let fx = Fixture::with_sink(
+        dispatcher,
+        InMemoryAgentRunEffectSink::new(),
+        AgentEffectPolicies::default(),
+        Arc::new(AtomicU64::new(1)),
+    )
+    .with_memory(
+        AgentRunMemory::new(session, Arc::new(InMemoryContextSnapshotStore::new()))
+            .with_private_store(private),
+    );
+    Box::pin(fx.instantiate_agent()).await;
+    Box::pin(
+        fx.create_task_with(task_definition().with_budgets(AgentBudgetCeilings {
+            max_loop_iterations: Some(3),
+            max_active_millis: Some(LONG_MS),
+            ..AgentBudgetCeilings::unbounded()
+        })),
+    )
+    .await;
+    Box::pin(fx.pump()).await.expect("the loop runs to its end");
+    assert_eq!(status(&fx).await, AgentRunStatus::Completed);
+
+    let ended = budget(&fx).await;
+    assert!(ended.active_clock_stopped(), "the end stops the clock");
+    let frozen = ended
+        .active_millis(AgentTimestampMillis::new(clock_now(&fx)))
+        .expect("the run has an active clock");
+
+    // Inside the post-terminal window, which is ten minutes.
+    move_clock(&fx, clock_now(&fx) + 100_000);
+    let reply = try_apply(
+        &fx,
+        AgentRunEntityCommand::PromoteMemory {
+            operation_id: promotion_operation_id(&run_scope(), "after-the-end")
+                .expect("the operation id derives"),
+            promotion: Box::new(AgentMemoryPromotionRequest {
+                from_sequence: MemorySequence::new(1),
+                to_sequence: MemorySequence::new(1),
+                kind: AgentPrivateMemoryKind::Semantic,
+                target: None,
+                confidence_bps: 9_000,
+                requested_by: operator(),
+                roles: None,
+            }),
+        },
+    )
+    .await
+    .expect("an ended run takes a promotion inside its window");
+    assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+    move_clock(&fx, clock_now(&fx) + 100_000);
+    Box::pin(fx.pump_post_terminal(AgentRunEffectKind::MemoryPromotionCall))
+        .await
+        .expect("the promotion settles");
+    let promoted = loop_state(&fx)
+        .await
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::MemoryPromotionCall)
+        .map(|effect| effect.status);
+    assert_eq!(promoted, Some(AgentRunEffectStatus::Succeeded));
+    assert_eq!(status(&fx).await, AgentRunStatus::Completed);
+
+    let after = budget(&fx).await;
+    assert!(after.active_clock_stopped());
+    for later in [clock_now(&fx), clock_now(&fx) + LONG_MS, u64::MAX] {
+        assert_eq!(
+            after.active_millis(AgentTimestampMillis::new(later)),
+            Some(frozen),
+            "at {later}: the clock stays where the end left it"
+        );
+    }
+}
