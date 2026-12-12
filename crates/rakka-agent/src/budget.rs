@@ -194,8 +194,13 @@ pub enum AgentBudgetDimension {
     Tokens,
     /// Provider cost, in micro-units of currency.
     Cost,
-    /// Elapsed wall-clock time against the run's deadline.
+    /// Time elapsed since the run accepted its assignment, against the run's
+    /// deadline.
     WallClock,
+    /// Active time against the run's active limit: the run's time less the
+    /// time it rests on a wait for a person. A limit, not a quantity, so it is
+    /// neither conserved nor work.
+    ActiveTime,
     /// Calls a run has out at once. A run ends on it only under a limit of
     /// zero: under any other limit a call waits for a slot.
     ConcurrentEffects,
@@ -247,7 +252,10 @@ impl AgentBudgetDimension {
     /// Whether this dimension is a conserved, escrowable quantity.
     #[must_use]
     pub const fn is_conserved(self) -> bool {
-        !matches!(self, Self::WallClock | Self::ConcurrentEffects)
+        !matches!(
+            self,
+            Self::WallClock | Self::ActiveTime | Self::ConcurrentEffects
+        )
     }
 
     /// Stable kebab-case label.
@@ -262,6 +270,7 @@ impl AgentBudgetDimension {
             Self::Tokens => "tokens",
             Self::Cost => "cost",
             Self::WallClock => "wall-clock",
+            Self::ActiveTime => "active-time",
             Self::ConcurrentEffects => "concurrent-effects",
             Self::Descendants => "descendants",
         }
@@ -415,7 +424,9 @@ impl AgentBudgetAllocation {
             AgentBudgetDimension::Tokens => self.tokens,
             AgentBudgetDimension::Cost => self.cost_micros,
             AgentBudgetDimension::Descendants => self.descendants,
-            AgentBudgetDimension::WallClock | AgentBudgetDimension::ConcurrentEffects => None,
+            AgentBudgetDimension::WallClock
+            | AgentBudgetDimension::ActiveTime
+            | AgentBudgetDimension::ConcurrentEffects => None,
         }
     }
 
@@ -432,7 +443,9 @@ impl AgentBudgetAllocation {
             AgentBudgetDimension::Tokens => self.tokens = amount,
             AgentBudgetDimension::Cost => self.cost_micros = amount,
             AgentBudgetDimension::Descendants => self.descendants = amount,
-            AgentBudgetDimension::WallClock | AgentBudgetDimension::ConcurrentEffects => {}
+            AgentBudgetDimension::WallClock
+            | AgentBudgetDimension::ActiveTime
+            | AgentBudgetDimension::ConcurrentEffects => {}
         }
     }
 
@@ -503,8 +516,14 @@ impl AgentBudgetAllocation {
 /// are narrowed down the hierarchy rather than debited from it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentBudgetLimits {
-    /// Maximum wall-clock duration, in milliseconds.
+    /// Maximum wall-clock duration, in milliseconds: elapsed since the run
+    /// accepted its assignment.
     pub max_wall_clock_millis: Option<u64>,
+    /// Maximum active time, in milliseconds: the run's time less the time it
+    /// rests on a wait for a person (`WaitingForApproval`,
+    /// `WaitingForAuthorization`, `WaitingForReconciliation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_millis: Option<u64>,
     /// The limit on calls at once: how many calls the run may have out.
     ///
     /// The send step keeps it ([`crate::AgentLoopState::calls_at_once`]). A
@@ -520,6 +539,7 @@ impl AgentBudgetLimits {
     pub const fn unbounded() -> Self {
         Self {
             max_wall_clock_millis: None,
+            max_active_millis: None,
             max_concurrent_effects: None,
         }
     }
@@ -529,6 +549,7 @@ impl AgentBudgetLimits {
     pub const fn from_ceilings(ceilings: &AgentBudgetCeilings) -> Self {
         Self {
             max_wall_clock_millis: ceilings.max_wall_clock_millis,
+            max_active_millis: ceilings.max_active_millis,
             max_concurrent_effects: ceilings.max_concurrent_effects,
         }
     }
@@ -551,6 +572,7 @@ impl AgentBudgetLimits {
                 self.max_wall_clock_millis,
                 ceiling.max_wall_clock_millis,
             ),
+            max_active_millis: tighter(self.max_active_millis, ceiling.max_active_millis),
             max_concurrent_effects: tighter(
                 self.max_concurrent_effects,
                 ceiling.max_concurrent_effects,
@@ -665,7 +687,9 @@ impl AgentBudgetConsumption {
             AgentBudgetDimension::Tokens => self.tokens,
             AgentBudgetDimension::Cost => self.cost_micros,
             AgentBudgetDimension::Descendants => self.descendants,
-            AgentBudgetDimension::WallClock | AgentBudgetDimension::ConcurrentEffects => 0,
+            AgentBudgetDimension::WallClock
+            | AgentBudgetDimension::ActiveTime
+            | AgentBudgetDimension::ConcurrentEffects => 0,
         }
     }
 
@@ -692,7 +716,9 @@ impl AgentBudgetConsumption {
             AgentBudgetDimension::Descendants => {
                 self.descendants = self.descendants.saturating_add(amount);
             }
-            AgentBudgetDimension::WallClock | AgentBudgetDimension::ConcurrentEffects => {}
+            AgentBudgetDimension::WallClock
+            | AgentBudgetDimension::ActiveTime
+            | AgentBudgetDimension::ConcurrentEffects => {}
         }
     }
 
@@ -1714,6 +1740,86 @@ impl AgentRunBudget {
 mod tests {
     use super::*;
 
+    #[test]
+    fn active_time_is_a_limit_not_a_quantity() {
+        assert!(!AgentBudgetDimension::ActiveTime.is_conserved());
+        assert_eq!(AgentBudgetDimension::ActiveTime.as_label(), "active-time");
+        assert!(!AgentBudgetDimension::CONSERVED.contains(&AgentBudgetDimension::ActiveTime));
+        assert!(!AgentBudgetDimension::WORK.contains(&AgentBudgetDimension::ActiveTime));
+    }
+
+    #[test]
+    fn limits_without_an_active_limit_serialize_as_before() {
+        // Written by hand from the field order and attributes at ee47f7b3.
+        assert_eq!(
+            serde_json::to_string(&AgentBudgetLimits::unbounded()).expect("serializes"),
+            r#"{"max_wall_clock_millis":null,"max_concurrent_effects":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentBudgetCeilings::unbounded()).expect("serializes"),
+            concat!(
+                r#"{"max_loop_iterations":null,"max_model_calls":null,"max_tool_calls":null,"#,
+                r#""max_effects":null,"max_effect_attempts":null,"max_tokens":null,"#,
+                r#""max_cost_micros":null,"max_wall_clock_millis":null,"max_concurrent_effects":null}"#
+            )
+        );
+        let full = AgentBudgetCeilings {
+            max_loop_iterations: Some(1),
+            max_model_calls: Some(2),
+            max_tool_calls: Some(3),
+            max_effects: Some(4),
+            max_effect_attempts: Some(5),
+            max_tokens: Some(6),
+            max_cost_micros: Some(7),
+            max_wall_clock_millis: Some(8),
+            max_active_millis: None,
+            max_concurrent_effects: Some(9),
+        };
+        assert_eq!(
+            serde_json::to_string(&full).expect("serializes"),
+            concat!(
+                r#"{"max_loop_iterations":1,"max_model_calls":2,"max_tool_calls":3,"#,
+                r#""max_effects":4,"max_effect_attempts":5,"max_tokens":6,"#,
+                r#""max_cost_micros":7,"max_wall_clock_millis":8,"max_concurrent_effects":9}"#
+            )
+        );
+    }
+
+    #[test]
+    fn an_active_limit_round_trips() {
+        let limits = AgentBudgetLimits {
+            max_active_millis: Some(1_000),
+            ..AgentBudgetLimits::unbounded()
+        };
+        let json = serde_json::to_string(&limits).expect("serializes");
+        assert_eq!(
+            serde_json::from_str::<AgentBudgetLimits>(&json).expect("decodes"),
+            limits
+        );
+        let ceilings = AgentBudgetCeilings {
+            max_active_millis: Some(1_000),
+            ..AgentBudgetCeilings::unbounded()
+        };
+        let json = serde_json::to_string(&ceilings).expect("serializes");
+        assert!(json.contains(r#""max_active_millis":1000"#));
+        assert_eq!(
+            serde_json::from_str::<AgentBudgetCeilings>(&json).expect("decodes"),
+            ceilings
+        );
+    }
+
+    #[test]
+    fn narrowing_keeps_the_tighter_active_limit() {
+        let with = |millis| AgentBudgetLimits {
+            max_active_millis: millis,
+            ..AgentBudgetLimits::unbounded()
+        };
+        let narrowed = |held, bound| with(held).narrowed_to(&with(bound)).max_active_millis;
+        assert_eq!(narrowed(Some(1_000), None), Some(1_000));
+        assert_eq!(narrowed(None, Some(500)), Some(500));
+        assert_eq!(narrowed(Some(1_000), Some(500)), Some(500));
+    }
+
     fn child(id: &str) -> AgentEscrowChildId {
         AgentEscrowChildId::new(id).expect("a valid escrow child id")
     }
@@ -1820,6 +1926,7 @@ mod tests {
             AgentBudgetAllocation::unbounded(),
             AgentBudgetLimits {
                 max_wall_clock_millis: Some(60_000),
+                max_active_millis: None,
                 max_concurrent_effects: None,
             },
         );
@@ -2084,6 +2191,7 @@ mod tests {
                 AgentBudgetAllocation::unbounded(),
                 AgentBudgetLimits {
                     max_wall_clock_millis: None,
+                    max_active_millis: None,
                     max_concurrent_effects: Some(limit),
                 },
             )
