@@ -3394,8 +3394,13 @@ pub(crate) mod tests {
             Kind::ClaimAppendCall,
         ];
         // The match names every kind and has no catch-all, so a kind added
-        // to the enum fails to compile here, which brings whoever adds it to
-        // the list above. Each listed kind is checked to sit in its place.
+        // to the enum does not compile here until the match gives it a
+        // place. Nothing checks the list against the enum: 9 below is the
+        // number of the match's arms, written by hand, and a kind added to
+        // the enum must raise it beside its arm and its entry in the list.
+        // With that count held, each listed kind sitting in its own place
+        // means the list names every kind once.
+        assert_eq!(every.len(), 9, "one entry for each of the match's arms");
         let place = |kind: Kind| match kind {
             Kind::ModelCall => 0,
             Kind::ToolCall => 1,

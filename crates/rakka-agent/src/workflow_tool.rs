@@ -789,7 +789,10 @@ pub enum AgentWorkflowCancelDisposition {
     /// Never recorded by this build: a workflow cancel is not the agent's
     /// own work, so it is never refused for the run's attempts (issue #257).
     /// An earlier build recorded it, and it is kept so a record that holds it
-    /// still reads and a matcher naming it still builds.
+    /// still reads and a matcher naming it still builds. This build reads it
+    /// as no decision: a live run that still chases the child commits the
+    /// cancel on its next pass, and the disposition it records replaces this
+    /// one.
     Unaffordable,
 }
 
@@ -837,8 +840,22 @@ impl AgentWorkflowInvocationCell {
 
     /// Records the wind-down's cancel disposition, first-writer-wins: one
     /// logical request per invocation, ever.
+    ///
+    /// The one exception is [`AgentWorkflowCancelDisposition::Unaffordable`]
+    /// (issue #257). An earlier build recorded it when the run could not
+    /// afford the cancel, and this build reads it as no decision, so any
+    /// other disposition replaces it; nothing else replaces any value. An
+    /// earlier build in the same fleet may record `Unaffordable` again, and
+    /// the next pass of this build replaces it again.
     pub fn record_cancel_disposition(&mut self, disposition: AgentWorkflowCancelDisposition) {
-        if self.cancel.is_none() {
+        let undecided = match &self.cancel {
+            None => true,
+            Some(AgentWorkflowCancelDisposition::Unaffordable) => {
+                !matches!(disposition, AgentWorkflowCancelDisposition::Unaffordable)
+            }
+            Some(_) => false,
+        };
+        if undecided {
             self.cancel = Some(disposition);
         }
     }
@@ -1337,6 +1354,47 @@ mod tests {
         });
         let result = cell.result.as_ref().expect("first result stands");
         assert_eq!(result.status, AgentWorkflowTerminalStatus::Completed);
+    }
+
+    /// A cancel disposition is first-writer-wins, except that a decision
+    /// replaces the `Unaffordable` an earlier build recorded (issue #257).
+    #[test]
+    fn a_decision_replaces_unaffordable_and_nothing_else_replaces_a_disposition() {
+        use AgentWorkflowCancelDisposition as Disposition;
+        let committed = || Disposition::Committed {
+            effect: AgentEffectId::new("effect-cancel"),
+        };
+        let every = || {
+            [
+                committed(),
+                Disposition::Unsupported,
+                Disposition::Unaffordable,
+            ]
+        };
+        let recorded = |held: Option<Disposition>, new: Disposition| {
+            let mut cell = AgentWorkflowInvocationCell::pending(Box::new(record()));
+            cell.cancel = held;
+            cell.record_cancel_disposition(new);
+            cell.cancel
+        };
+
+        for new in every() {
+            assert_eq!(recorded(None, new.clone()), Some(new), "an undecided cell");
+        }
+        for held in every() {
+            for new in every() {
+                let expected = match (&held, &new) {
+                    (Disposition::Unaffordable, Disposition::Committed { .. })
+                    | (Disposition::Unaffordable, Disposition::Unsupported) => new.clone(),
+                    _ => held.clone(),
+                };
+                assert_eq!(
+                    recorded(Some(held.clone()), new.clone()),
+                    Some(expected),
+                    "{new:?} recorded over {held:?}"
+                );
+            }
+        }
     }
 
     #[test]

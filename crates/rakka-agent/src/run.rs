@@ -2952,8 +2952,15 @@ fn chase_context(run: &AgentRun) -> (bool, Vec<crate::fan_in::AgentFanInMemberId
 /// chase owes a cancel decision for right now
 /// ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)). The cell's
 /// recorded disposition is the durable once-guard.
+///
+/// A cell an earlier build recorded `Unaffordable` is owed a decision too
+/// (issue #257): this build never refuses a cancel for the run's attempts,
+/// so it reads that mark as no decision, and the next pass commits the
+/// cancel under every other condition here. An earlier build in the same
+/// fleet may record `Unaffordable` again, and the next pass of this build
+/// repairs it again.
 fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId> {
-    use crate::workflow_tool::AgentWorkflowInvocationStatus;
+    use crate::workflow_tool::{AgentWorkflowCancelDisposition, AgentWorkflowInvocationStatus};
 
     let (winding_down_cancelled, straggler_members) = chase_context(run);
     let stragglers: std::collections::BTreeSet<AgentWorkflowInvocationId> = straggler_members
@@ -2972,7 +2979,10 @@ fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId>
         .filter(|(id, cell)| {
             matches!(cell.status, AgentWorkflowInvocationStatus::Started { .. })
                 && !cell.child_settled()
-                && cell.cancel.is_none()
+                && matches!(
+                    cell.cancel,
+                    None | Some(AgentWorkflowCancelDisposition::Unaffordable)
+                )
                 && (winding_down_cancelled || stragglers.contains(*id))
         })
         .map(|(id, _)| id.clone())
@@ -10614,7 +10624,9 @@ where
     /// or a durable `Unsupported` disposition: the request's observable
     /// outcome when no effect may exist, leaving the parent to wait for the
     /// child's natural terminal result. This build never records
-    /// `Unaffordable`.
+    /// `Unaffordable`, and reads a cell an earlier build recorded it on as
+    /// undecided: this pass commits that cell's cancel, and its disposition
+    /// replaces the mark.
     ///
     /// Re-derivable: the cell's disposition is the durable once-guard, so a
     /// pass lost between the wind-down and this commit re-derives the same
@@ -10639,6 +10651,13 @@ where
         let owed: Vec<AgentWorkflowInvocationId> = {
             let state = self.state()?;
             match state.run() {
+                // The guard in the transition below commits nothing for a
+                // terminal run, so none is opened for one. An empty
+                // transition still writes the record, and an ended run that
+                // still chases a cell, such as one an earlier build recorded
+                // `Unaffordable` (issue #257), would be written on every
+                // pass.
+                Some(run) if run.status.is_terminal() => return Ok(0),
                 Some(run) => chased_workflow_invocations(run),
                 None => return Ok(0),
             }
@@ -10677,7 +10696,17 @@ where
                         let Some(cell) = run.loop_state.workflow_invocation(invocation_id) else {
                             continue;
                         };
-                        if cell.cancel.is_some()
+                        // A cell an earlier build recorded `Unaffordable` is
+                        // undecided here, as in the chase (issue #257): the
+                        // decision this pass records replaces the mark. An
+                        // earlier build in the same fleet may record
+                        // `Unaffordable` again, and the next pass of this
+                        // build repairs it again.
+                        let decided = !matches!(
+                            cell.cancel,
+                            None | Some(AgentWorkflowCancelDisposition::Unaffordable)
+                        );
+                        if decided
                             || cell.child_settled()
                             || !matches!(cell.status, AgentWorkflowInvocationStatus::Started { .. })
                         {

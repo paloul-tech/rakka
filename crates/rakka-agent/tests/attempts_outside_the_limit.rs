@@ -5,7 +5,9 @@
 //! are not the agent's own work. Each still reserves its own `max_attempts`
 //! when it is committed and settles them when it resolves, as every call
 //! does, but none is refused, or left unsent, because the run's attempts are
-//! spent. A call the agent makes for itself still is.
+//! spent. A call the agent makes for itself still is. A workflow cancel an
+//! earlier build gave up on, and recorded `Unaffordable`, is sent by this
+//! build's next pass while the run still chases its child.
 //!
 //! What those calls hold and use is not the agent's either. A call the agent
 //! makes is checked against its own attempts, less those the uncounted calls
@@ -24,23 +26,24 @@ use std::sync::{Arc, Mutex};
 
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    claim_append_operation_id, evaluation_operation_id, load_agent_task_state,
-    promotion_operation_id, AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetExhaustion,
-    AgentCheckpoint, AgentCheckpointDecision, AgentCheckpointKind, AgentClaimAppendExecutor,
-    AgentClaimAppendFinding, AgentClaimAppendProvenance, AgentClaimAppendRequest,
-    AgentClaimObjectRequest, AgentCommunalClaimId, AgentCompensationRef, AgentDispatchFuture,
-    AgentEffectPolicies, AgentEffectResolution, AgentEffectSpec, AgentEscrowLedger, AgentLoopState,
-    AgentMemoryPromotionRequest, AgentModelTurn, AgentModelUsage, AgentOperationId,
-    AgentOperationKind, AgentPrivateMemoryKind, AgentReconciliationDecision, AgentRevisionNumber,
-    AgentRunBudget, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
-    AgentRunEffectRequest, AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply,
-    AgentRunError, AgentRunMemory, AgentRunScope, AgentRunStatus, AgentRunTerminalReason,
-    AgentRunWorkflowConfig, AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition,
-    AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentWorkflowCancelDisposition,
-    AgentWorkflowInvocationRecord, AgentWorkflowInvocationStatus, AgentWorkflowStartExecutor,
-    AgentWorkflowStartFinding, InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink,
+    child_workflow_run_id, claim_append_operation_id, evaluation_operation_id,
+    load_agent_task_state, promotion_operation_id, AgentBudgetCeilings, AgentBudgetDimension,
+    AgentBudgetExhaustion, AgentCheckpoint, AgentCheckpointDecision, AgentCheckpointKind,
+    AgentClaimAppendExecutor, AgentClaimAppendFinding, AgentClaimAppendProvenance,
+    AgentClaimAppendRequest, AgentClaimObjectRequest, AgentCommunalClaimId, AgentCompensationRef,
+    AgentContentDigest, AgentDispatchFuture, AgentEffectPolicies, AgentEffectResolution,
+    AgentEffectSpec, AgentEscrowLedger, AgentLoopState, AgentMemoryPromotionRequest,
+    AgentModelTurn, AgentModelUsage, AgentOperationId, AgentOperationKind, AgentPrivateMemoryKind,
+    AgentReconciliationDecision, AgentRevisionNumber, AgentRunBudget, AgentRunEffect,
+    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectRequest, AgentRunEffectStatus,
+    AgentRunEntityCommand, AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunScope,
+    AgentRunStatus, AgentRunTerminalReason, AgentRunWorkflowConfig, AgentSchemaPolicy,
+    AgentTaskContent, AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    AgentWorkflowCancelDisposition, AgentWorkflowInvocationCell, AgentWorkflowInvocationRecord,
+    AgentWorkflowInvocationStatus, AgentWorkflowStartExecutor, AgentWorkflowStartFinding,
+    AgentWorkflowTerminalStatus, InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink,
     InMemoryContextSnapshotStore, InMemorySessionMemoryStore, KnowledgeSpaceId, MemorySequence,
-    SessionMemoryPromotionExecutor, AGENT_GOAL_EVALUATION_DEFAULT_MAX_ATTEMPTS,
+    SessionMemoryPromotionExecutor, TenantId, AGENT_GOAL_EVALUATION_DEFAULT_MAX_ATTEMPTS,
     CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{
@@ -1124,6 +1127,10 @@ async fn a_late_promotion_result_on_an_ended_run_changes_nothing_reported() {
         *escrow(&fx).await.consumed(),
     );
     assert_eq!(before.0.consumption().effect_attempts, 2);
+    assert_eq!(
+        before.1.effect_attempts, 2,
+        "the run's settlement reached its task before the late result: the two model calls"
+    );
 
     land_at(&fx, &promotion, 2).await;
 
@@ -1438,6 +1445,15 @@ impl AgentWorkflowStartExecutor for StartingWorkflows {
 /// under a start of one attempt, and awaits it. Under a ceiling of two,
 /// nothing is left once the start lands.
 async fn spent_on_a_workflow_start() -> Fixture {
+    let fx = a_started_workflow(2).await;
+    assert_spent(&fx, 2).await;
+    fx
+}
+
+/// The run of [`spent_on_a_workflow_start`], under a ceiling of `attempts`.
+/// Its second turn's model call, when the child's result has let it take
+/// one, is answered by no script: it stays out.
+async fn a_started_workflow(attempts: u32) -> Fixture {
     let turn = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
         .with_text("Starting the refund workflow and awaiting it.")
         .with_usage(usage())
@@ -1475,19 +1491,14 @@ async fn spent_on_a_workflow_start() -> Fixture {
     );
     fx.instantiate_agent().await;
     fx.apply_task_command(goal_task_creation_command(
-        ceiling(2),
+        ceiling(attempts),
         goal_spec_draft(goal_spec_with_workflow(None), true),
     ))
     .await
     .expect("the goal task creates");
     fx.pump().await.expect("the loop rests on its child");
 
-    let state = loop_state(&fx).await;
-    let cell = state
-        .workflow_invocations()
-        .values()
-        .next()
-        .expect("the run holds its invocation");
+    let cell = the_invocation(&fx).await;
     assert!(
         matches!(cell.status, AgentWorkflowInvocationStatus::Started { .. }),
         "the child is started: {:?}",
@@ -1496,20 +1507,26 @@ async fn spent_on_a_workflow_start() -> Fixture {
     assert_eq!(cell.cancel, None);
     let start = the_call(&fx, AgentRunEffectKind::WorkflowStartCall).await;
     assert!(reached_the_sink(&fx, &start), "the start was sent");
-    assert_spent(&fx, 2).await;
+    assert_only_what_is_out_is_reserved(&fx, "resting on the child").await;
     fx
 }
 
-/// A cancelled parent on a run with no attempts left still tells its child
-/// to stop. The cancel used to be recorded `Unaffordable` and never sent, and
-/// the child went on calling its tools after the parent was cancelled.
-#[tokio::test]
-async fn a_workflow_cancel_is_sent_when_the_attempts_are_spent() {
-    let fx = spent_on_a_workflow_start().await;
-    let sent_before = sent(&fx).len();
+/// The run's one workflow invocation.
+async fn the_invocation(fx: &Fixture) -> AgentWorkflowInvocationCell {
+    let state = loop_state(fx).await;
+    let cells: Vec<&AgentWorkflowInvocationCell> = state
+        .workflow_invocations()
+        .values()
+        .map(Box::as_ref)
+        .collect();
+    assert_eq!(cells.len(), 1, "the run holds one invocation");
+    cells[0].clone()
+}
 
+/// Cancels the run, as an operator does.
+async fn cancel_the_run(fx: &Fixture) {
     applied(
-        &fx,
+        fx,
         AgentRunEntityCommand::Cancel {
             operation_id: AgentOperationId::new(
                 AgentOperationKind::Cancellation,
@@ -1520,14 +1537,31 @@ async fn a_workflow_cancel_is_sent_when_the_attempts_are_spent() {
         },
     )
     .await;
+}
+
+/// The run's workflow cancels.
+async fn workflow_cancels(fx: &Fixture) -> Vec<AgentRunEffect> {
+    loop_state(fx)
+        .await
+        .effects()
+        .iter()
+        .filter(|effect| effect.kind() == AgentRunEffectKind::WorkflowCancelCall)
+        .cloned()
+        .collect()
+}
+
+/// A cancelled parent on a run with no attempts left still tells its child
+/// to stop. The cancel used to be recorded `Unaffordable` and never sent, and
+/// the child went on calling its tools after the parent was cancelled.
+#[tokio::test]
+async fn a_workflow_cancel_is_sent_when_the_attempts_are_spent() {
+    let fx = spent_on_a_workflow_start().await;
+    let sent_before = sent(&fx).len();
+
+    cancel_the_run(&fx).await;
     settle(&fx).await;
 
-    let state = loop_state(&fx).await;
-    let cell = state
-        .workflow_invocations()
-        .values()
-        .next()
-        .expect("the run holds its invocation");
+    let cell = the_invocation(&fx).await;
     let Some(AgentWorkflowCancelDisposition::Committed { effect }) = cell.cancel.clone() else {
         panic!("the cancel is committed: {:?}", cell.cancel);
     };
@@ -1540,4 +1574,171 @@ async fn a_workflow_cancel_is_sent_when_the_attempts_are_spent() {
     );
     assert_eq!(sent(&fx).len(), sent_before + 1);
     assert_only_what_is_out_is_reserved(&fx, "with the cancel out").await;
+}
+
+// ---------------------------------------------------------------------------
+// A workflow cancel an earlier build gave up on.
+// ---------------------------------------------------------------------------
+
+/// Marks the run's one workflow invocation as an earlier build left it when
+/// the run could not afford its cancel: `Unaffordable`, with no cancel sent.
+/// `also` edits the run's record in the same write.
+async fn mark_unaffordable(
+    fx: &Fixture,
+    also: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) {
+    rewrite_run(fx, |run| {
+        let cells = run["loop_state"]["workflow_invocations"]
+            .as_object_mut()
+            .expect("the run's invocations are a map");
+        assert_eq!(cells.len(), 1, "the run holds one invocation");
+        for cell in cells.values_mut() {
+            assert_eq!(cell["cancel"], serde_json::Value::Null, "no cancel decided");
+            cell["cancel"] = json!("unaffordable");
+        }
+        also(run);
+    })
+    .await;
+    assert_eq!(
+        the_invocation(fx).await.cancel,
+        Some(AgentWorkflowCancelDisposition::Unaffordable)
+    );
+    assert!(workflow_cancels(fx).await.is_empty(), "no cancel was sent");
+    assert_only_what_is_out_is_reserved(fx, "with the invocation marked").await;
+}
+
+/// A cancelled run whose child an earlier build gave up telling to stop,
+/// because the run's attempts were spent, tells it now: this build's next
+/// pass commits the cancel, the cell names it, and it is sent once. The mark
+/// goes in before the cancel, because this build may settle a cancel in the
+/// same call that applies it.
+#[tokio::test]
+async fn a_cancel_marked_unaffordable_is_sent_by_the_next_pass() {
+    let fx = spent_on_a_workflow_start().await;
+    mark_unaffordable(&fx, |_| {}).await;
+    let sent_before = sent(&fx).len();
+
+    cancel_the_run(&fx).await;
+    settle(&fx).await;
+
+    assert_eq!(
+        fx.run_snapshot().await.expect("the run exists").status,
+        AgentRunStatus::Cancelling,
+        "the run waits for its child"
+    );
+    let cell = the_invocation(&fx).await;
+    let Some(AgentWorkflowCancelDisposition::Committed { effect }) = cell.cancel else {
+        panic!("the cell reads committed: {:?}", cell.cancel);
+    };
+    let cancels = workflow_cancels(&fx).await;
+    assert_eq!(cancels.len(), 1, "one cancel is committed: {cancels:?}");
+    let cancel = &cancels[0];
+    assert_eq!(cancel.effect_id, effect, "the cell names the cancel");
+    assert_eq!(cancel.status, AgentRunEffectStatus::Ready);
+    assert!(reached_the_sink(&fx, cancel), "the cancel reached the sink");
+    assert_eq!(
+        sent(&fx).len(),
+        sent_before + 1,
+        "the cancel alone was sent"
+    );
+    assert_only_what_is_out_is_reserved(&fx, "with the cancel out").await;
+
+    settle(&fx).await;
+    assert_eq!(workflow_cancels(&fx).await, cancels, "no second cancel");
+    let ticket = cancel.dispatch_ticket_id().as_str().to_string();
+    assert_eq!(
+        sent(&fx).iter().filter(|sent| **sent == ticket).count(),
+        1,
+        "the cancel reached the sink once"
+    );
+    assert_eq!(sent(&fx).len(), sent_before + 1);
+    assert_only_what_is_out_is_reserved(&fx, "after a second pass").await;
+}
+
+/// The same mark on a run that has ended stays: an ended run sends nothing,
+/// so a pass commits no cancel for it and writes nothing.
+#[tokio::test]
+async fn a_cancel_marked_unaffordable_stays_on_an_ended_run() {
+    let fx = spent_on_a_workflow_start().await;
+    let now = fx.now().as_millis();
+    mark_unaffordable(&fx, |run| {
+        run["status"] = json!("cancelled");
+        run["terminal_reason"] =
+            json!({ "cancellation-requested": { "reason": "operator stopped the work" } });
+        run["terminal_at"] = json!(now);
+    })
+    .await;
+    assert_eq!(
+        fx.run_snapshot().await.expect("the run exists").status,
+        AgentRunStatus::Cancelled
+    );
+    let before = (revision(&fx).await, sent(&fx));
+
+    settle(&fx).await;
+
+    assert_eq!(
+        (revision(&fx).await, sent(&fx)),
+        before,
+        "the pass wrote nothing and sent nothing"
+    );
+    assert_eq!(
+        the_invocation(&fx).await.cancel,
+        Some(AgentWorkflowCancelDisposition::Unaffordable)
+    );
+    assert!(workflow_cancels(&fx).await.is_empty(), "no cancel exists");
+    assert_only_what_is_out_is_reserved(&fx, "after the pass").await;
+}
+
+/// The same mark on an invocation whose child has reported stays: a child
+/// that has settled is not told to stop. The run has an attempt left for
+/// its next turn, so the child's result moves it on, and it is still
+/// winding down, for that turn's model call, when the pass runs.
+#[tokio::test]
+async fn a_cancel_marked_unaffordable_stays_when_its_child_has_settled() {
+    let fx = a_started_workflow(3).await;
+    let invocation = loop_state(&fx)
+        .await
+        .workflow_invocations()
+        .keys()
+        .next()
+        .cloned()
+        .expect("the run holds its invocation");
+    applied(
+        &fx,
+        AgentRunEntityCommand::record_workflow_result(
+            &TenantId::new(TENANT),
+            invocation.clone(),
+            child_workflow_run_id(&invocation),
+            AgentWorkflowTerminalStatus::Completed,
+            None,
+            None,
+            Some(AgentContentDigest::sha256_of_bytes(b"result")),
+        )
+        .expect("the command derives"),
+    )
+    .await;
+    assert!(the_invocation(&fx).await.child_settled());
+    let model_call = model_call_of_turn(&fx, 2)
+        .await
+        .expect("the child's result moved the run to its next turn");
+    assert!(reached_the_sink(&fx, &model_call), "the model call is out");
+    assert_only_what_is_out_is_reserved(&fx, "with the child reported").await;
+    mark_unaffordable(&fx, |_| {}).await;
+    let sent_before = sent(&fx);
+
+    cancel_the_run(&fx).await;
+    settle(&fx).await;
+
+    assert_eq!(
+        fx.run_snapshot().await.expect("the run exists").status,
+        AgentRunStatus::Cancelling,
+        "the run waits for its model call"
+    );
+    assert_eq!(
+        the_invocation(&fx).await.cancel,
+        Some(AgentWorkflowCancelDisposition::Unaffordable)
+    );
+    assert!(workflow_cancels(&fx).await.is_empty(), "no cancel exists");
+    assert_eq!(sent(&fx), sent_before, "nothing more was sent");
+    assert_only_what_is_out_is_reserved(&fx, "after the pass").await;
 }
