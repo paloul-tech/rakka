@@ -203,7 +203,13 @@ are the builder's to settle:
 - If the clock was not stopped, add `now − active_counted_at` to the used
   total. Saturate at zero, so a clock that reads earlier on another pod adds
   nothing.
-- Set `active_counted_at = now`.
+- If the clock was running before the count, or restarts at it, set
+  `active_counted_at` to the later of itself and `now`. It never moves back,
+  so a write from a pod with a slower clock can't let the next count add the
+  difference twice. A count that finds the clock stopped and leaves it
+  stopped moves nothing, so a run parked after crossing its limit keeps
+  reporting the instant it crossed (as built, a controller's ruling during
+  execution).
 - Set `active_clock_stopped` from the status the write leaves: true for
   `WaitingForApproval`, `WaitingForAuthorization` or
   `WaitingForReconciliation`, and false otherwise.
@@ -234,6 +240,10 @@ check):
 - Such a run's active end is the instant it crossed the limit,
   `counted_at − (used − limit)`, which is already due. The fire ends it, and
   `next_wake` and `time_limit_at` report that instant.
+- If such a run's clock restarts before the run ends, the figure becomes the
+  restart less the time over. That is also due, and the next check ends the
+  run: the send step if that pass takes a call, otherwise the next turn's
+  charge, a later send step or the fire (as built).
 - That keeps issue #127's rule that the snapshot reports every wake the fire
   acts on.
 
