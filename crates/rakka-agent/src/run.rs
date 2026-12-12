@@ -13131,6 +13131,128 @@ mod tests {
         );
     }
 
+    /// Exactly the three waits for a person stop a live run's active clock
+    /// (issue #257): `WaitingForApproval`, `WaitingForAuthorization` and
+    /// `WaitingForReconciliation`. Every other status a live run that is not
+    /// winding down can hold runs it. `Cancelling` is a wind-down and the
+    /// terminal statuses are ends, so each stops it for good, as a recorded
+    /// end does under any status.
+    ///
+    /// The match below is exhaustive, and names each status's successor in
+    /// declaration order, so a new status does not compile until it is
+    /// decided here, and the walk then reaches it.
+    #[test]
+    fn only_the_waits_for_a_person_stop_a_live_runs_active_clock() {
+        use AgentRunStatus as S;
+
+        /// What a status does to the active clock of a run with no end
+        /// recorded.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Clock {
+            /// A live run under it works: its clock runs.
+            Runs,
+            /// A live run under it waits for a person: its clock stops.
+            Stops,
+            /// The run winds down under it, or has ended: its clock stops
+            /// for good.
+            StopsForGood,
+        }
+
+        /// What `status` does to the clock, and the status declared after
+        /// it.
+        const fn decided(status: AgentRunStatus) -> (Clock, Option<AgentRunStatus>) {
+            match status {
+                S::Accepted => (Clock::Runs, Some(S::Running)),
+                S::Running => (Clock::Runs, Some(S::WaitingForTimer)),
+                S::WaitingForTimer => (Clock::Runs, Some(S::WaitingForEffect)),
+                S::WaitingForEffect => (Clock::Runs, Some(S::WaitingForApproval)),
+                S::WaitingForApproval => (Clock::Stops, Some(S::WaitingForAuthorization)),
+                S::WaitingForAuthorization => (Clock::Stops, Some(S::WaitingForReconciliation)),
+                S::WaitingForReconciliation => (Clock::Stops, Some(S::Suspended)),
+                S::Suspended => (Clock::Runs, Some(S::Cancelling)),
+                S::Cancelling => (Clock::StopsForGood, Some(S::Compensating)),
+                S::Compensating => (Clock::Runs, Some(S::HandedOff)),
+                S::HandedOff => (Clock::StopsForGood, Some(S::Superseded)),
+                S::Superseded => (Clock::StopsForGood, Some(S::Completed)),
+                S::Completed => (Clock::StopsForGood, Some(S::Failed)),
+                S::Failed => (Clock::StopsForGood, Some(S::Cancelled)),
+                S::Cancelled => (Clock::StopsForGood, None),
+            }
+        }
+
+        let (scope, loop_state) = segment_mark_fixture();
+        let schema = AgentSchemaRef::new(
+            AgentSchemaId::new("result").expect("the schema id is valid"),
+            AgentRevisionNumber::INITIAL,
+        );
+        let definition = AgentTaskDefinition::new(
+            AgentTaskDefinitionId::new("definition").expect("the definition id is valid"),
+            "The active-clock fixture.",
+            schema.clone(),
+            schema,
+        )
+        .expect("the definition is valid");
+        let run_under = |status, terminal_reason| AgentRun {
+            binding: AgentRunBinding::new(
+                scope.clone(),
+                AgentTaskId::new("task").expect("the task id is valid"),
+            ),
+            generation: AgentAssignmentGeneration::new(1),
+            definition: definition.clone(),
+            input: AgentTaskContent::inline(serde_json::json!({ "input": "x" }))
+                .expect("the input is inline-bounded"),
+            status,
+            loop_state: loop_state.clone(),
+            terminal_reason,
+            settlement: AgentRunSettlementStatus::Owed,
+            accepted_at: AgentTimestampMillis::new(1),
+            terminal_at: None,
+        };
+
+        let mut walked = Vec::new();
+        let mut next = Some(S::Accepted);
+        while let Some(status) = next {
+            assert!(
+                walked.iter().all(|(seen, _)| *seen != status),
+                "the walk comes back to {status:?}"
+            );
+            let (clock, after) = decided(status);
+            let run = run_under(status, None);
+            assert_eq!(
+                clock == Clock::StopsForGood,
+                run.winding_down() || status.is_terminal(),
+                "{status:?}: a wind-down or an end exactly when decided so"
+            );
+            assert_eq!(
+                run.stops_the_active_clock(),
+                clock != Clock::Runs,
+                "{status:?} with no end recorded: decided {clock:?}"
+            );
+            let ending = run_under(status, Some(AgentRunTerminalReason::ResultAccepted));
+            assert!(
+                ending.stops_the_active_clock(),
+                "{status:?} with an end recorded: the clock stops for good"
+            );
+            walked.push((status, clock));
+            next = after;
+        }
+        assert_eq!(walked.len(), 15, "the walk reaches every status once");
+        let for_a_person: Vec<AgentRunStatus> = walked
+            .iter()
+            .filter(|(_, clock)| *clock == Clock::Stops)
+            .map(|(status, _)| *status)
+            .collect();
+        assert_eq!(
+            for_a_person,
+            [
+                S::WaitingForApproval,
+                S::WaitingForAuthorization,
+                S::WaitingForReconciliation
+            ],
+            "the stop set"
+        );
+    }
+
     /// A saturated decision outbox must not silence the decide span.
     ///
     /// The outbox is a ring, and it saturates exactly when a wired decision

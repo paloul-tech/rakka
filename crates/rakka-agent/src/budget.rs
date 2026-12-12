@@ -1238,8 +1238,10 @@ pub struct AgentRunBudget {
 struct AgentActiveClock {
     /// The active time counted up to `counted_at`, in milliseconds.
     used_millis: u64,
-    /// When the clock was last counted: the latest instant any count read,
-    /// so it never moves back.
+    /// When the clock was last counted while it ran, or started again: the
+    /// latest instant such a count read, so it never moves back. A count
+    /// that finds the clock standing still and leaves it so does not move
+    /// it ([`AgentRunBudget::count_active`]).
     counted_at: AgentTimestampMillis,
     /// Whether the clock has stood still since `counted_at`.
     stopped: bool,
@@ -1412,10 +1414,17 @@ impl AgentRunBudget {
         self.active.is_some_and(|clock| clock.stopped)
     }
 
-    /// Counts the run's active clock at a write made at `now`: adds the
-    /// stretch since the last count unless the clock stood still, moves the
-    /// last count on to `now`, and stops the clock or runs it as `stop`
-    /// says, for the status the write leaves (issue #257).
+    /// Counts the run's active clock at a write made at `now`, and stops the
+    /// clock or runs it as `stop` says, for the status the write leaves
+    /// (issue #257):
+    ///
+    /// - A clock that ran adds the stretch since its last count, and the last
+    ///   count moves on to `now`.
+    /// - A clock that stood still and starts again adds nothing, and the last
+    ///   count moves on to `now`, where it starts.
+    /// - A clock that stood still and stays so changes nothing. The last
+    ///   count stays where the clock stopped, so a run stopped past its limit
+    ///   keeps reporting the instant it crossed it ([`Self::active_end`]).
     ///
     /// The run's seal calls it once per write that changes the record, so a
     /// stretch is always counted under the status that held over it. A run
@@ -1428,6 +1437,9 @@ impl AgentRunBudget {
     /// a second time, and end the run early.
     pub(crate) fn count_active(&mut self, now: AgentTimestampMillis, stop: bool) {
         if let Some(clock) = self.active.as_mut() {
+            if clock.stopped && stop {
+                return;
+            }
             clock.used_millis = clock.millis_at(now);
             clock.counted_at = clock.counted_at.max(now);
             clock.stopped = stop;
@@ -1437,16 +1449,21 @@ impl AgentRunBudget {
     /// The instant the run's active time reaches its limit, when it can be
     /// told (issue #257).
     ///
-    /// - A run already at or past its limit crossed it at
-    ///   `counted_at − (used − limit)`, whether its clock runs or stands
-    ///   still. That instant is already due.
+    /// - A run at or past its limit reports `counted_at − (used − limit)`,
+    ///   the instant it crossed it, whether its clock runs or stands still.
+    ///   That instant is already due. A count while the clock stands still
+    ///   moves nothing, so writes while a run rests past its limit leave the
+    ///   figure at the crossing. Only a clock started again past its limit
+    ///   reports a later instant: its start less the time over, due as well.
     /// - A run under its limit with its clock running reaches it at
-    ///   `counted_at + (limit − used)`.
+    ///   `counted_at + (limit − used)`, or never, when that falls past the
+    ///   last instant a timestamp can hold: `None`, as the time check never
+    ///   refuses it.
     /// - A run under its limit with its clock standing still has time left
     ///   and no end instant, and so has a run with no active-time limit:
     ///   `None`.
     ///
-    /// The arithmetic saturates.
+    /// The subtraction saturates.
     #[must_use]
     pub fn active_end(&self) -> Option<AgentTimestampMillis> {
         let clock = self.active?;
@@ -1459,9 +1476,9 @@ impl AgentRunBudget {
         } else if clock.stopped {
             None
         } else {
-            Some(AgentTimestampMillis::new(
-                counted_at.saturating_add(limit - clock.used_millis),
-            ))
+            counted_at
+                .checked_add(limit - clock.used_millis)
+                .map(AgentTimestampMillis::new)
         }
     }
 
@@ -2725,34 +2742,76 @@ mod tests {
     }
 
     #[test]
-    fn check_time_and_time_limit_at_agree() {
-        let mut both = AgentRunBudget::allocate(
+    fn a_stopped_clock_keeps_the_instant_it_crossed_its_limit() {
+        // Running from 0 under a limit of 1,000, the clock crosses it at
+        // 1,000, and a write at 1,300 stops it.
+        let mut budget = active(1_000, 0);
+        budget.count_active(at(1_300), true);
+        assert_eq!(budget.active_end(), Some(at(1_000)));
+
+        // Two more writes while it stands still change nothing.
+        for write in [5_000, 9_000] {
+            budget.count_active(at(write), true);
+            assert_eq!(
+                budget.active_end(),
+                Some(at(1_000)),
+                "after a write at {write}: still the instant it crossed the limit"
+            );
+            assert_eq!(budget.time_limit_at(), Some(at(1_000)));
+            assert_eq!(budget.active_millis(at(write)), Some(1_300));
+            assert_eq!(
+                clock_counted_at(&budget),
+                1_300,
+                "after a write at {write}: the last count stays where the clock stopped"
+            );
+        }
+    }
+
+    /// Both limits under an active limit of 1,000 and an elapsed limit of
+    /// `elapsed`, allocated at 0, with the clock run to 400.
+    fn both_limits(elapsed: u64) -> AgentRunBudget {
+        let mut budget = AgentRunBudget::allocate(
             AgentBudgetGrant::new(
                 AgentBudgetAllocation::unbounded(),
                 AgentBudgetLimits {
-                    max_wall_clock_millis: Some(700),
+                    max_wall_clock_millis: Some(elapsed),
                     max_active_millis: Some(1_000),
                     ..AgentBudgetLimits::unbounded()
                 },
             ),
             at(0),
         );
-        both.count_active(at(400), false);
-        assert_eq!(
-            both.time_limit_at(),
-            Some(at(700)),
-            "the earlier of the two"
-        );
+        budget.count_active(at(400), false);
+        budget
+    }
+
+    #[test]
+    fn check_time_and_time_limit_at_agree() {
+        let deadline_first = both_limits(700);
+        let active_end_first = both_limits(5_000);
+        // Running past its limit, which it crossed at 1,000.
+        let mut running_over = active(1_000, 0);
+        running_over.count_active(at(1_500), false);
+        // Under the widest limit, after standing still from 400 to 1,000:
+        // its end would fall 600 past the last instant a timestamp holds.
+        let mut endless = active(u64::MAX, 0);
+        endless.count_active(at(400), true);
+        endless.count_active(at(1_000), false);
 
         let mut states = clock_states().to_vec();
-        states.push(("both limits", both));
+        states.extend([
+            ("both limits, the deadline first", deadline_first),
+            ("both limits, the active end first", active_end_first),
+            ("running and over", running_over),
+            ("an end past the last instant", endless),
+        ]);
         for (state, budget) in states {
             let counted_at = clock_counted_at(&budget);
             let end = budget.time_limit_at();
-            let mut instants = vec![counted_at, counted_at + 1_000_000];
+            let mut instants = vec![counted_at, counted_at + 1_000_000, u64::MAX];
             if let Some(end) = end {
                 let end = end.as_millis();
-                instants.extend([end - 1, end, end + 1]);
+                instants.extend([end.saturating_sub(1), end, end.saturating_add(1)]);
             }
             for now in instants.into_iter().filter(|now| *now >= counted_at) {
                 assert_eq!(
@@ -2762,6 +2821,23 @@ mod tests {
                 );
             }
         }
+
+        assert_eq!(
+            deadline_first.time_limit_at(),
+            Some(at(700)),
+            "the deadline, before the active end"
+        );
+        assert_eq!(
+            active_end_first.time_limit_at(),
+            Some(at(1_000)),
+            "the active end, before the deadline"
+        );
+        assert_eq!(
+            running_over.time_limit_at(),
+            Some(at(1_000)),
+            "the instant it crossed the limit"
+        );
+        assert_eq!(endless.time_limit_at(), None, "no end it can reach");
     }
 
     /// When the clock of `budget` was last counted.

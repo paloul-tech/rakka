@@ -610,7 +610,8 @@ async fn waiting_for_an_approval_stops_the_active_clock() {
 /// The status decides, not what the run is doing (the owner's option A): a
 /// turn of three calls, one behind its approval, sends the other two. The
 /// run shows `WaitingForApproval` while they run, and its clock stands still
-/// over that whole stretch, their results included.
+/// over that whole stretch, their results included: their writes leave the
+/// clock exactly as the park left it.
 #[tokio::test]
 async fn the_status_stops_it_even_while_other_calls_run() {
     let fx = Box::pin(world(&["a", "b", "c"], &["c"], LONG_MS, None)).await;
@@ -632,6 +633,7 @@ async fn the_status_stops_it_even_while_other_calls_run() {
         .await
         .active_millis(AgentTimestampMillis::new(clock_now(&fx)))
         .expect("the run has an active clock");
+    let parked = clock(&fx).await;
 
     for (name, step) in [("a", 400_000), ("b", 600_000)] {
         move_clock(&fx, clock_now(&fx) + step);
@@ -652,6 +654,11 @@ async fn the_status_stops_it_even_while_other_calls_run() {
             held.active_millis(AgentTimestampMillis::new(clock_now(&fx))),
             Some(used),
             "after {name}: a call that runs while the person decides adds no active time"
+        );
+        assert_eq!(
+            clock(&fx).await,
+            parked,
+            "after {name}: a write while the clock stands still moves nothing"
         );
     }
 }
@@ -722,9 +729,10 @@ async fn the_next_turn_ends_a_run_out_of_active_time() {
         Some(AgentRunTerminalReason::BudgetExhausted { exhaustion }) => {
             assert_eq!(exhaustion.dimension, AgentBudgetDimension::ActiveTime);
             assert_eq!(exhaustion.limit, ACTIVE_MS);
-            assert!(
-                exhaustion.consumed >= ACTIVE_MS,
-                "it reports the active time used: {exhaustion:?}"
+            assert_eq!(
+                exhaustion.consumed,
+                ACTIVE_MS + 500,
+                "it reports the active time at the result's pass"
             );
         }
         other => panic!("the run ended out of active time, not {other:?}"),
@@ -781,7 +789,11 @@ async fn a_re_send_past_the_active_limit_is_refused() {
     };
     assert_eq!(exhaustion.dimension, AgentBudgetDimension::ActiveTime);
     assert_eq!(exhaustion.limit, ACTIVE_MS);
-    assert!(exhaustion.consumed >= ACTIVE_MS, "{exhaustion:?}");
+    assert_eq!(
+        exhaustion.consumed,
+        ACTIVE_MS + 100,
+        "the active time the park froze, counted at the unknown outcome"
+    );
     assert_eq!(
         revision(&fx).await,
         revision_before,
