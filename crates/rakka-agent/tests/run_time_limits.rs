@@ -18,25 +18,32 @@
 //! re-send after "not executed", which keeps its code. So does the send
 //! step, now in every run: no call a turn committed goes out past either
 //! limit, however late a person approved it.
+//!
+//! The run's timer command ends a run that rests past either limit, unless
+//! it has ended, is winding down or rests on its result proposal. The
+//! operational snapshot reports the instant a time limit ends the run, from
+//! the same predicate, and folds it into `next_wake`, so the host knows to
+//! fire then.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    promotion_operation_id, run_cancel_operation_id, AgentApprovalDecision, AgentBudgetCeilings,
-    AgentBudgetDimension, AgentBudgetExhaustion, AgentCheckpointDecision, AgentCheckpointKind,
-    AgentEffectPolicies, AgentEffectResolution, AgentEffectSpec, AgentEntityAddress,
-    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentLoopState,
+    agent_operational_snapshot, promotion_operation_id, run_cancel_operation_id,
+    AgentApprovalDecision, AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetExhaustion,
+    AgentCheckpointDecision, AgentCheckpointKind, AgentEffectPolicies, AgentEffectResolution,
+    AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope, AgentExchangeKind,
+    AgentExchangePayload, AgentExchangeRouter, AgentLoopPhase, AgentLoopState,
     AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentPrivateMemoryKind, AgentRunBudget, AgentRunCancelRequest, AgentRunEffect,
-    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand,
-    AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunState, AgentRunStatus,
-    AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition,
-    AgentToolCallId, AgentToolCallRequest, AgentToolId, InMemoryAgentPrivateMemoryStore,
-    InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
-    MemorySequence, SessionMemoryPromotionExecutor, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRunBudget, AgentRunCancelRequest,
+    AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus,
+    AgentRunEntityCommand, AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunState,
+    AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent,
+    AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
+    InMemorySessionMemoryStore, MemorySequence, SessionMemoryPromotionExecutor,
+    AGENT_RUN_CANCEL_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{
     AgentCorrelationId, AgentTimestampMillis, HumanCheckpointId, PrincipalRef,
@@ -1138,4 +1145,631 @@ async fn an_ended_run_adds_no_active_time() {
             "at {later}: the clock stays where the end left it"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The fire, and what a reader sees
+// ---------------------------------------------------------------------------
+
+/// The run's operational snapshot, observed at the fixture's next instant.
+async fn snapshot_now(fx: &Fixture) -> AgentOperationalSnapshot {
+    agent_operational_snapshot(
+        &fx.runs,
+        &run_scope(),
+        &AgentSchemaPolicy::default(),
+        fx.now(),
+    )
+    .await
+    .expect("the point query answers")
+    .expect("the run exists")
+}
+
+/// Asserts the snapshot reports `expected` both as the instant a time limit
+/// ends the run and as its next wake: no checkpoint deadline wakes it
+/// sooner.
+async fn assert_reported(fx: &Fixture, expected: Option<u64>, at: &str) {
+    let snapshot = snapshot_now(fx).await;
+    let expected = expected.map(AgentTimestampMillis::new);
+    assert_eq!(
+        snapshot.time_limit_at, expected,
+        "{at}: the instant a time limit ends the run"
+    );
+    assert_eq!(snapshot.next_wake, expected, "{at}: the next wake");
+}
+
+/// Fires the run's checkpoint timers at exactly `at`, under `key`, as the
+/// host does at the snapshot's `next_wake`.
+async fn fire_at(fx: &Fixture, at: u64, key: &str) -> AgentRunEntityReply {
+    move_clock(fx, at);
+    try_apply(
+        fx,
+        AgentRunEntityCommand::FireCheckpointTimers {
+            operation_id: decision_key(key),
+        },
+    )
+    .await
+    .expect("the fire is taken")
+}
+
+/// Asserts a fire at `at`, under `key`, acts: it answers `Applied`.
+async fn assert_fire_acts(fx: &Fixture, at: u64, key: &str) {
+    let reply = fire_at(fx, at, key).await;
+    assert!(
+        matches!(reply, AgentRunEntityReply::Applied { .. }),
+        "the fire at {at} acts: {reply:?}"
+    );
+}
+
+/// Asserts a fire at `at`, under `key`, finds nothing to do: it answers
+/// `Unchanged` and writes nothing.
+async fn assert_fire_changes_nothing(fx: &Fixture, at: u64, key: &str, context: &str) {
+    let (revision_before, record_before) = (revision(fx).await, stored_json(fx).await);
+    let reply = fire_at(fx, at, key).await;
+    assert!(
+        matches!(reply, AgentRunEntityReply::Unchanged { .. }),
+        "{context}: the fire finds nothing to do: {reply:?}"
+    );
+    assert_eq!(
+        revision(fx).await,
+        revision_before,
+        "{context}: the fire writes nothing"
+    );
+    assert!(
+        stored_json(fx).await == record_before,
+        "{context}: the record is as it was"
+    );
+}
+
+/// Asserts the run's end is decided out of time on `dimension` and that it
+/// has not ended: it waits, under `status`, for what it sent. Returns the
+/// exhaustion it recorded.
+async fn assert_end_waits(
+    fx: &Fixture,
+    dimension: AgentBudgetDimension,
+    status: AgentRunStatus,
+    at: &str,
+) -> AgentBudgetExhaustion {
+    let state = stored(fx).await;
+    let run = state.run().expect("the run accepted");
+    assert_eq!(run.status, status, "{at}: the run waits for what it sent");
+    assert_eq!(run.terminal_at, None, "{at}: the run has not ended");
+    let exhaustion = match &run.terminal_reason {
+        Some(AgentRunTerminalReason::BudgetExhausted { exhaustion }) => *exhaustion,
+        other => panic!("{at}: the run's end is decided out of time, not {other:?}"),
+    };
+    assert_eq!(
+        exhaustion.dimension, dimension,
+        "{at}: on the limit it crossed"
+    );
+    exhaustion
+}
+
+/// The run's elapsed deadline, as its ledger holds it.
+async fn deadline_of(fx: &Fixture) -> u64 {
+    budget(fx)
+        .await
+        .deadline()
+        .expect("the run has a deadline")
+        .as_millis()
+}
+
+/// The instant the run's active time reaches its limit, as its ledger
+/// holds it.
+async fn active_end_of(fx: &Fixture) -> u64 {
+    budget(fx)
+        .await
+        .active_end()
+        .expect("the run's active end can be told")
+        .as_millis()
+}
+
+/// A run parked on an approval that has no deadline of its own is ended by
+/// the fire at its elapsed limit (design case 1). From the park on, the
+/// snapshot reports the deadline as the instant a time limit ends the run
+/// and as its next wake, so the host knows to fire then. A fire a
+/// millisecond early finds nothing to do. The fire at the deadline ends the
+/// run out of elapsed time: the call it never sent is cancelled, and the
+/// approval is closed.
+#[tokio::test]
+async fn the_fire_ends_a_run_parked_past_its_elapsed_limit() {
+    let fx = Box::pin(world_under(&["a"], &["a"], elapsed_definition(LONG_MS))).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    let a = call_to(&fx, "a").await;
+    let deadline = deadline_of(&fx).await;
+    let parked = snapshot_now(&fx).await;
+    assert_eq!(parked.open_checkpoints.len(), 1, "the approval is open");
+    assert_eq!(
+        (
+            parked.open_checkpoints[0].due_at,
+            parked.open_checkpoints[0].expires_at
+        ),
+        (None, None),
+        "the approval has no deadline of its own"
+    );
+    assert_reported(&fx, Some(deadline), "parked on the approval").await;
+
+    assert_fire_changes_nothing(&fx, deadline - 1, "fire-early", "a millisecond early").await;
+
+    assert_fire_acts(&fx, deadline, "fire-at-the-deadline").await;
+    let exhaustion =
+        assert_ended_out_of(&fx, AgentBudgetDimension::WallClock, "at the deadline").await;
+    assert_eq!(
+        (exhaustion.limit, exhaustion.consumed),
+        (LONG_MS, LONG_MS),
+        "the time elapsed at the fire"
+    );
+    assert_never_sent(&fx, std::slice::from_ref(&a), "at the deadline").await;
+    let ended = snapshot_now(&fx).await;
+    assert!(
+        ended.open_checkpoints.is_empty(),
+        "the approval is closed: {:?}",
+        ended.open_checkpoints
+    );
+    assert_eq!(
+        (ended.time_limit_at, ended.next_wake),
+        (None, None),
+        "an ended run is not woken"
+    );
+}
+
+/// A run waiting for a person spends none of its active time, so while it
+/// waits the snapshot reports no instant a time limit ends it and no wake
+/// for one (design case 2). A fire long after the limit would have passed
+/// on the wall clock finds nothing to do. The approval starts the clock
+/// again: the snapshot then reports the active end, and the fire there
+/// ends the run out of active time. The approved call is out at the fire,
+/// so the run ends when its result lands.
+#[tokio::test]
+async fn while_a_person_decides_no_active_end_is_reported() {
+    const ACTIVE_MS: u64 = 1_000;
+
+    let fx = Box::pin(world(&["a"], &["a"], ACTIVE_MS, None)).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    assert_reported(&fx, None, "while the person decides").await;
+
+    let later = clock_now(&fx) + 10 * LONG_MS;
+    assert_fire_changes_nothing(
+        &fx,
+        later,
+        "fire-while-waiting",
+        "long after, while the person decides",
+    )
+    .await;
+    assert_reported(&fx, None, "after that fire").await;
+
+    let a = call_to(&fx, "a").await;
+    approve(&fx, &a, "approve-a").await;
+    assert_eq!(
+        call_to(&fx, "a").await.status,
+        AgentRunEffectStatus::Ready,
+        "the approved call is out"
+    );
+    let held = budget(&fx).await;
+    let end = held.active_end().expect("a running clock has an end");
+    assert_eq!(
+        held.time_limit_at(),
+        Some(end),
+        "no elapsed limit is earlier"
+    );
+    assert_reported(&fx, Some(end.as_millis()), "after the approval").await;
+
+    assert_fire_acts(&fx, end.as_millis(), "fire-at-the-active-end").await;
+    let exhaustion = assert_end_waits(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        AgentRunStatus::Cancelling,
+        "at the active end",
+    )
+    .await;
+    assert_eq!(
+        (exhaustion.limit, exhaustion.consumed),
+        (ACTIVE_MS, ACTIVE_MS),
+        "the active time at the fire, with nothing for the wait"
+    );
+    answer(&fx, &call_to(&fx, "a").await).await;
+    assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        "when the call's result lands",
+    )
+    .await;
+}
+
+/// A model turn that proposes an answer the task's rule refuses: the answer
+/// is empty, and `NonEmptyString` says no.
+fn proposing_a_refused_answer() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Done.")
+        .with_proposal(
+            AgentTaskContent::inline(json!({ "answer": "" }))
+                .expect("the proposal is inline-bounded"),
+        )
+}
+
+/// A run resting on its result proposal has done its work, and the time its
+/// task takes to decide is not its own (design case 6). However far past
+/// both limits, the snapshot reports no instant a time limit ends it and no
+/// wake for one, and the fire finds nothing to do.
+///
+/// The task's decision is held back: the model's turn is applied through a
+/// router that reaches no entity, so the courier keeps the proposal and the
+/// task never sees it. A settle pass then delivers it. The task refuses it
+/// with feedback, and the run's next turn's charge ends it, on the elapsed
+/// limit, which is checked first.
+#[tokio::test]
+async fn a_run_resting_on_its_proposal_is_not_ended_by_the_fire() {
+    const LIMIT_MS: u64 = 1_000;
+
+    let adapter = DeterministicModelAdapter::new()
+        .with_turn_for(1, proposing_a_refused_answer())
+        .with_turn_for(2, proposing());
+    let fx = Fixture::with_sink(
+        ScriptedDispatcher::with_adapter(adapter),
+        InMemoryAgentRunEffectSink::new(),
+        AgentEffectPolicies::default(),
+        Arc::new(AtomicU64::new(1)),
+    );
+    Box::pin(fx.instantiate_agent()).await;
+    Box::pin(
+        fx.create_task_with(task_definition().with_budgets(AgentBudgetCeilings {
+            max_wall_clock_millis: Some(LIMIT_MS),
+            max_active_millis: Some(LIMIT_MS),
+            ..AgentBudgetCeilings::unbounded()
+        })),
+    )
+    .await;
+    settle(&fx).await;
+    let model = model_call(&fx, 1).await;
+    let turn = fx.dispatcher.answer(&model).await;
+    let now = fx.now();
+    let mut run = fx.run();
+    run.recover(now).await.expect("the run recovers");
+    Box::pin(run.apply(result_of(&model, turn), &AgentExchangeRouter::new(), now))
+        .await
+        .expect("the model's turn applies");
+    assert!(
+        loop_state(&fx).await.proposal().is_some(),
+        "the proposal waits for the task's decision"
+    );
+    assert_live(&fx, "resting on its proposal").await;
+
+    let held = budget(&fx).await;
+    assert!(
+        !held.active_clock_stopped(),
+        "no person is asked: the clock runs"
+    );
+    let past = deadline_of(&fx).await.max(active_end_of(&fx).await) + 500;
+    move_clock(&fx, past);
+    let snapshot = snapshot_now(&fx).await;
+    assert!(snapshot.has_pending_proposal, "it rests on its proposal");
+    assert_eq!(
+        (snapshot.time_limit_at, snapshot.next_wake),
+        (None, None),
+        "past both limits, resting on its proposal"
+    );
+    assert_fire_changes_nothing(&fx, past + 1, "fire-on-the-proposal", "past both limits").await;
+    assert_live(&fx, "after the fire").await;
+    assert_eq!(
+        fx.task_snapshot().await.rejection_count,
+        0,
+        "the task has not seen the proposal"
+    );
+
+    settle(&fx).await;
+    assert_eq!(
+        fx.task_snapshot().await.rejection_count,
+        1,
+        "the task refused the proposal, with feedback"
+    );
+    let exhaustion = assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::WallClock,
+        "at the next turn's charge",
+    )
+    .await;
+    assert_eq!(exhaustion.limit, LIMIT_MS);
+    assert!(
+        loop_state(&fx)
+            .await
+            .effects()
+            .iter()
+            .all(|effect| effect.kind() != AgentRunEffectKind::ModelCall || effect.turn == 1),
+        "no second model call was committed"
+    );
+}
+
+/// The fire ends a run while a tool call is out (design case 7). The end is
+/// decided and recorded at the fire, and the run waits, `Cancelling`, for
+/// the call it sent; nothing reports a time limit for it any more. When the
+/// call's result lands, the result is taken and the run ends under the
+/// exhaustion the fire recorded.
+#[tokio::test]
+async fn the_end_waits_for_a_call_out() {
+    const ACTIVE_MS: u64 = 1_000;
+
+    let fx = Box::pin(world(&["a"], &[], ACTIVE_MS, None)).await;
+    let a = call_to(&fx, "a").await;
+    assert_eq!(a.status, AgentRunEffectStatus::Ready, "a is out");
+    let end = active_end_of(&fx).await;
+    assert_reported(&fx, Some(end), "while a is out").await;
+
+    assert_fire_acts(&fx, end, "fire-at-the-active-end").await;
+    let exhaustion = assert_end_waits(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        AgentRunStatus::Cancelling,
+        "at the active end",
+    )
+    .await;
+    assert_eq!(
+        (exhaustion.limit, exhaustion.consumed),
+        (ACTIVE_MS, ACTIVE_MS)
+    );
+    assert!(ever_sent(&fx, &a), "a went out before the end");
+    assert_eq!(
+        call_to(&fx, "a").await.status,
+        AgentRunEffectStatus::Ready,
+        "a is still out"
+    );
+    assert_reported(&fx, None, "while the end waits").await;
+
+    move_clock(&fx, end + 700);
+    answer(&fx, &a).await;
+    assert_eq!(
+        call_to(&fx, "a").await.status,
+        AgentRunEffectStatus::Succeeded,
+        "the result is taken"
+    );
+    let ended = assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        "when the call's result lands",
+    )
+    .await;
+    assert_eq!(ended, exhaustion, "under the exhaustion the fire recorded");
+}
+
+/// Two fires past the limit end the run once (design case 14): the second
+/// finds it ended, answers `Unchanged` and writes nothing.
+#[tokio::test]
+async fn two_fires_end_the_run_once() {
+    let fx = Box::pin(world_under(&["a"], &["a"], elapsed_definition(LONG_MS))).await;
+    let deadline = deadline_of(&fx).await;
+
+    assert_fire_acts(&fx, deadline + 10, "first-fire").await;
+    assert_ended_out_of(&fx, AgentBudgetDimension::WallClock, "after the first fire").await;
+    let terminal_at = stored(&fx)
+        .await
+        .run()
+        .expect("the run accepted")
+        .terminal_at;
+    assert_eq!(terminal_at, Some(AgentTimestampMillis::new(deadline + 10)));
+
+    assert_fire_changes_nothing(&fx, deadline + 1_000, "second-fire", "the second fire").await;
+}
+
+/// A run whose active clock crosses its limit and then stops before any
+/// fire is ended by the next fire (design case 15). The call is out when
+/// the limit passes, and its unknown outcome lands after it, so the park
+/// counts the run past its limit. Stopped, it still reports the instant it
+/// crossed, which is already due, as the instant a time limit ends it and
+/// as its next wake. The fire decides its end, and it waits,
+/// `WaitingForReconciliation`, for the answer. The answer ends it, and the
+/// call is not sent again.
+#[tokio::test]
+async fn a_run_stopped_and_already_over_is_ended_by_the_next_fire() {
+    const ACTIVE_MS: u64 = 1_000;
+
+    let fx = Box::pin(world(&["a"], &[], ACTIVE_MS, None)).await;
+    let a = call_to(&fx, "a").await;
+    let end = active_end_of(&fx).await;
+    move_clock(&fx, end + 100);
+    answer_unknown(&fx, &a).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForReconciliation);
+    let held = budget(&fx).await;
+    assert!(held.active_clock_stopped(), "the park stops the clock");
+    assert_eq!(
+        held.active_end(),
+        Some(AgentTimestampMillis::new(end)),
+        "it reports the instant it crossed"
+    );
+
+    move_clock(&fx, end + 5_000);
+    let snapshot = snapshot_now(&fx).await;
+    assert_eq!(snapshot.time_limit_at, held.active_end());
+    assert_eq!(snapshot.next_wake, held.active_end());
+    assert!(
+        snapshot.time_limit_at <= Some(snapshot.observed_at),
+        "it is already due"
+    );
+
+    assert_fire_acts(&fx, end + 5_000, "fire-on-the-park").await;
+    let exhaustion = assert_end_waits(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        AgentRunStatus::WaitingForReconciliation,
+        "after the fire",
+    )
+    .await;
+    assert_eq!(
+        (exhaustion.limit, exhaustion.consumed),
+        (ACTIVE_MS, ACTIVE_MS + 100),
+        "the active time the park froze"
+    );
+    assert_reported(&fx, None, "while the end waits for the answer").await;
+
+    apply(&fx, not_executed(&a, "not-executed-a")).await;
+    assert_ended_out_of(&fx, AgentBudgetDimension::ActiveTime, "after the answer").await;
+    let held = call_to(&fx, "a").await;
+    assert_eq!(held.generation, a.generation, "a is not sent again");
+    assert_eq!(held.status, AgentRunEffectStatus::Cancelled);
+}
+
+/// A run whose clock stopped past its active limit and started again
+/// before any fire reports its start less the time over, which is due as
+/// well (carried from the active end's doc). Nothing in the pass that
+/// started it checks the time: the turn still has a call out, so it does
+/// not rest, and the send step takes no call. The fire ends it.
+#[tokio::test]
+async fn a_clock_started_again_past_its_limit_is_ended_by_the_fire() {
+    const ACTIVE_MS: u64 = 1_000;
+
+    let fx = Box::pin(world(&["a", "b"], &[], ACTIVE_MS, None)).await;
+    let (a, b) = (call_to(&fx, "a").await, call_to(&fx, "b").await);
+    let end = active_end_of(&fx).await;
+    move_clock(&fx, end + 100);
+    answer_unknown(&fx, &a).await;
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForReconciliation);
+
+    let restart = end + 5_000;
+    move_clock(&fx, restart);
+    let outcome = fx.dispatcher.answer(&a).await;
+    apply(
+        &fx,
+        AgentRunEntityCommand::ResolveIndeterminateEffect {
+            operation_id: decision_key("executed-a"),
+            effect_id: a.effect_id.clone(),
+            generation: a.generation,
+            resolution: Box::new(AgentEffectResolution::ConfirmedExecuted {
+                outcome: Box::new(outcome),
+            }),
+            telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+        },
+    )
+    .await;
+    assert_live(&fx, "after the answer").await;
+    assert_eq!(
+        call_to(&fx, "b").await.status,
+        AgentRunEffectStatus::Ready,
+        "b is still out"
+    );
+    let held = budget(&fx).await;
+    assert!(!held.active_clock_stopped(), "the answer starts the clock");
+    assert_eq!(
+        held.active_end(),
+        Some(AgentTimestampMillis::new(restart - 100)),
+        "its start less the time over"
+    );
+    assert_reported(&fx, Some(restart - 100), "started again past its limit").await;
+
+    assert_fire_acts(&fx, restart + 1_000, "fire-after-the-restart").await;
+    let exhaustion = assert_end_waits(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        AgentRunStatus::Cancelling,
+        "after the fire",
+    )
+    .await;
+    assert_eq!(
+        (exhaustion.limit, exhaustion.consumed),
+        (ACTIVE_MS, ACTIVE_MS + 100 + 1_000),
+        "the time over, and the stretch since the restart"
+    );
+    answer(&fx, &b).await;
+    assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        "when b's result lands",
+    )
+    .await;
+}
+
+/// A run waiting on its children past its elapsed limit is ended by the
+/// fire, through the ordinary end path (review focus 3): both limits are
+/// its own. The fire does nothing to the children itself. The run's end is
+/// decided for it, as an accepted result's is, so its children are not
+/// chased: no cancel is owed to them, and each goes on under limits of its
+/// own.
+#[tokio::test]
+async fn a_run_waiting_on_its_children_is_ended_at_its_elapsed_limit() {
+    let fx = fan_out_fixture(SkillNamedExecutor::new());
+    Box::pin(fx.instantiate_agent()).await;
+    Box::pin(fx.apply_task_command(goal_task_creation_command(
+        elapsed_definition(LONG_MS),
+        goal_spec_draft(goal_spec_with_fan_out(None, None), true),
+    )))
+    .await
+    .expect("the goal task creates");
+    Box::pin(fx.pump())
+        .await
+        .expect("the run parks awaiting its children");
+    let parked = loop_state(&fx).await;
+    assert_eq!(parked.phase(), AgentLoopPhase::AwaitingChildren);
+    assert!(
+        parked.fan_in().is_some_and(|group| group.closed),
+        "the await closed the group"
+    );
+    assert_eq!(status(&fx).await, AgentRunStatus::Running);
+    let children = parked.delegations().clone();
+    assert_eq!(children.len(), 2, "both children were created");
+    let deadline = deadline_of(&fx).await;
+    assert_reported(&fx, Some(deadline), "awaiting its children").await;
+
+    assert_fire_acts(&fx, deadline, "fire-on-the-children").await;
+    let exhaustion =
+        assert_ended_out_of(&fx, AgentBudgetDimension::WallClock, "at the deadline").await;
+    assert_eq!((exhaustion.limit, exhaustion.consumed), (LONG_MS, LONG_MS));
+    assert_eq!(
+        stored(&fx)
+            .await
+            .run()
+            .expect("the run accepted")
+            .terminal_at,
+        Some(AgentTimestampMillis::new(deadline)),
+        "it ended at the fire"
+    );
+    assert_eq!(
+        loop_state(&fx).await.delegations(),
+        &children,
+        "the children are as they were: none is chased"
+    );
+}
+
+/// A fire past a time limit finds a run that is winding down for a cancel
+/// as it is (review focus 4): it answers `Unchanged`, and the run's reason
+/// stays the cancel's. The run then ends cancelled when its call comes back.
+#[tokio::test]
+async fn a_fire_finds_a_cancelling_run_as_it_is() {
+    const ACTIVE_MS: u64 = 1_000;
+
+    let fx = Box::pin(world(&["a"], &[], ACTIVE_MS, None)).await;
+    let a = call_to(&fx, "a").await;
+    let end = active_end_of(&fx).await;
+    let envelope = readable_run_cancel(&fx, generation(&fx).await);
+    let mut run = fx.run();
+    let reply = run
+        .accept(&envelope, &fx.router, fx.now())
+        .await
+        .expect("the delivery succeeds");
+    assert!(reply.result().is_accepted(), "{:?}", reply.result());
+    let cancelling = stored(&fx).await;
+    let run = cancelling.run().expect("the run accepted");
+    assert_eq!(
+        run.status,
+        AgentRunStatus::Cancelling,
+        "the run waits for its call"
+    );
+    let reason = run.terminal_reason.clone();
+    assert!(
+        matches!(
+            reason,
+            Some(AgentRunTerminalReason::CancellationRequested { .. })
+        ),
+        "{reason:?}"
+    );
+    assert_reported(&fx, None, "while it winds down").await;
+
+    assert_fire_changes_nothing(
+        &fx,
+        end + 500,
+        "fire-on-the-cancel",
+        "past the active limit",
+    )
+    .await;
+
+    answer(&fx, &a).await;
+    let ended = stored(&fx).await;
+    let run = ended.run().expect("the run accepted");
+    assert_eq!(run.status, AgentRunStatus::Cancelled);
+    assert_eq!(run.terminal_reason, reason, "the cancel's reason");
 }

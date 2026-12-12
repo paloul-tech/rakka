@@ -784,6 +784,43 @@ impl AgentRun {
             || self.status.is_terminal()
     }
 
+    /// Whether a time limit can end the run where it rests (issue #257): it
+    /// has not ended, is not winding down ([`Self::winding_down`]), and is
+    /// not resting on its result proposal.
+    ///
+    /// A run resting on its proposal has done its work, and the time its
+    /// task takes to decide is not its own. If the task sends it back to
+    /// work, the next turn's charge checks both limits and ends it there. A
+    /// run that is winding down already has its end, or a cancel's, and
+    /// keeps it.
+    ///
+    /// `fire_checkpoint_timers` ends a run past either limit only when this
+    /// holds, and the operational snapshot reports the instant a time limit
+    /// ends the run only when it holds ([`Self::time_limit_at`]), so the
+    /// snapshot reports every time limit the fire acts on and none it skips,
+    /// as it does for the checkpoint deadlines (issue #127).
+    pub(crate) fn time_limit_acts(&self) -> bool {
+        !self.status.is_terminal() && !self.winding_down() && self.loop_state.proposal().is_none()
+    }
+
+    /// The instant a time limit will end the run if nothing changes, or
+    /// `None` (issue #257): the earlier of its elapsed deadline and its
+    /// active end ([`AgentRunBudget::time_limit_at`]) while a time
+    /// limit can end it ([`Self::time_limit_acts`]), and `None` otherwise.
+    ///
+    /// While the run waits for a person its active clock stands still, so
+    /// this is the instant its elapsed limit ends it, or `None` without one.
+    /// The one exception is a run whose clock stopped after it crossed its
+    /// active limit: it reports the instant it crossed, which is already
+    /// due.
+    pub(crate) fn time_limit_at(&self) -> Option<AgentTimestampMillis> {
+        if self.time_limit_acts() {
+            self.loop_state.budget().time_limit_at()
+        } else {
+            None
+        }
+    }
+
     /// Whether a command that found the run on a wait it can be resumed
     /// from has resumed it: a wait of its phase, or a park that alone held
     /// it ([`Self::held_by_its_park_alone`]). It is asked of the run as the
@@ -7886,6 +7923,26 @@ fn evaluate_goal(
 /// authorization the settle pass has not closed yet. The sweep skips that
 /// one too, on a run that is winding down as on one that has ended
 /// ([`AgentRun::strands`]).
+///
+/// After the sweep it fires the run's time limits (issue #257). A run past
+/// either limit at `now` ([`AgentRunBudget::check_time`]: the elapsed limit
+/// first, then active time) is ended
+/// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
+/// limit, through `end_when_settled`, when a time limit can end it
+/// ([`AgentRun::time_limit_acts`]): it has not ended, is not winding down
+/// and is not resting on its result proposal. The end is what any end
+/// does: what the run never sent is cancelled and its gates closed, a call
+/// still out is waited for, `Cancelling`, a call of unknown outcome holds
+/// the run `WaitingForReconciliation` until a person answers, and the end
+/// itself closes every approval and authorization the ended run could not
+/// answer. A run waiting on its children or on a top-up is ended like any
+/// other live run.
+///
+/// The fire reads the run's active clock and never counts it: the count
+/// belongs to the write ([`AgentRunBudget::count_active`]). So a fire
+/// before either limit adds nothing to the record for them, and is
+/// answered `Unchanged` when nothing else is due. A fire that finds the
+/// run's end decided, by a limit or by anything else, leaves it as it is.
 fn fire_checkpoint_timers(
     state: &mut AgentRunState,
     now: AgentTimestampMillis,
@@ -7955,7 +8012,23 @@ fn fire_checkpoint_timers(
         }
     }
 
-    settle_run_disposition(state, now)
+    settle_run_disposition(state, now)?;
+
+    // The time limits, read after the sweep: an expiry that wound the run
+    // down keeps its own reason. The operational snapshot's `next_wake`
+    // reads the same predicate, `time_limit_acts`.
+    let crossed = state
+        .run()
+        .filter(|run| run.time_limit_acts())
+        .and_then(|run| run.loop_state.budget().check_time(now).err());
+    match crossed {
+        Some(exhaustion) => end_when_settled(
+            state,
+            AgentRunTerminalReason::BudgetExhausted { exhaustion },
+            now,
+        ),
+        None => Ok(()),
+    }
 }
 
 /// Fires the parked fan-in wait's deadline: marks the still-unresolved
@@ -11219,11 +11292,21 @@ pub enum AgentRunEntityCommand {
         telemetry: AgentTelemetryContext,
     },
     /// Fire the durable SLA and expiration timers on the run's open checkpoints
-    /// ([specification 12.6](../../../docs/plans/rakka-agent/spec.md)). A
-    /// scheduler delivers it at a checkpoint's due or expiration instant; it can
-    /// only escalate or expire a waiting checkpoint, never auto-approve one. A
-    /// firing with nothing due answers [`AgentRunEntityReply::Unchanged`] and
-    /// writes nothing, so its operation id stays free for a later firing.
+    /// ([specification 12.6](../../../docs/plans/rakka-agent/spec.md)), and
+    /// the run's time limits (issue #257). A scheduler delivers it at the
+    /// operational snapshot's [`next_wake`](crate::AgentOperationalSnapshot::next_wake):
+    /// a checkpoint's due or expiration instant, or the instant a time limit
+    /// ends the run ([`time_limit_at`](crate::AgentOperationalSnapshot::time_limit_at)).
+    ///
+    /// On a checkpoint it can only escalate or expire a waiting one, never
+    /// auto-approve it. A run past either time limit is ended
+    /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
+    /// limit, unless it has ended, is winding down, or rests on its result
+    /// proposal: the time its task takes to decide is not its own. The end
+    /// waits for a call still out, as any end does.
+    ///
+    /// A firing with nothing due answers [`AgentRunEntityReply::Unchanged`]
+    /// and writes nothing, so its operation id stays free for a later firing.
     FireCheckpointTimers {
         /// The stable operation id this command deduplicates on.
         operation_id: AgentOperationId,
