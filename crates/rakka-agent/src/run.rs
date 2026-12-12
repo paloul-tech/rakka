@@ -6483,9 +6483,11 @@ fn drop_reconciliation_checkpoint(
 /// A re-send is refused, with nothing written, where the run cannot afford the
 /// attempts of a call that counts against them (`run-redispatch-unaffordable`;
 /// a compensation, a workflow cancel, a memory promotion or a claim append is
-/// never refused for them, issue #257), and where the run's deadline has
-/// passed for a call a turn committed (`run-redispatch-past-deadline`, issue
-/// #253).
+/// never refused for them, issue #257), and where either of the run's time
+/// limits is reached for a call a turn committed: its elapsed deadline has
+/// passed, or its active time has reached its limit. Both are refused under
+/// one code, `run-redispatch-past-deadline` (issues #253 and #257), and the
+/// exhaustion it carries names the limit.
 ///
 /// `ConfirmedExecuted` is refused `OutcomeMismatch` (`effect-outcome-mismatch`)
 /// unless its outcome settles the parked effect: the effect's own success
@@ -10941,9 +10943,12 @@ where
     /// once. Nothing is written when nothing can be sent. The second half is
     /// the same for every effect `Ready`, whenever it was marked.
     ///
-    /// No call a turn committed is sent past either of the run's time limits,
-    /// in any run. When the plan takes a call with a limit reached, the same
-    /// transition sends none of the calls it took and ends the run
+    /// No call a turn committed is made `Ready` past either of the run's time
+    /// limits, in any run. One made `Ready` before a limit, whose sink write
+    /// was lost, is handed to the sink again by a later flush, past the limit
+    /// or not, as the second half does for every effect `Ready`. When the
+    /// plan takes a call with a limit reached, the same transition sends
+    /// none of the calls it took and ends the run
     /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
     /// limit, through `end_when_settled`: what the run never sent is
     /// cancelled and any gate of it closed, a call still out is waited for,
@@ -13221,9 +13226,12 @@ mod tests {
     /// terminal statuses are ends, so each stops it for good, as a recorded
     /// end does under any status.
     ///
-    /// The match below is exhaustive, and names each status's successor in
-    /// declaration order, so a new status does not compile until it is
-    /// decided here, and the walk then reaches it.
+    /// The match below is exhaustive, so a new status does not compile until
+    /// it is decided here. It also names each status's successor in
+    /// declaration order, and the walk from `Accepted` checks every status
+    /// that chain reaches. The chain is not checked to reach them all: a
+    /// new status must be linked into it, and the count below raised, for
+    /// the walk to check it.
     #[test]
     fn only_the_waits_for_a_person_stop_a_live_runs_active_clock() {
         use AgentRunStatus as S;

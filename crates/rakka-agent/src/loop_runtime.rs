@@ -347,9 +347,10 @@ pub(crate) struct AgentSendPlan {
     /// Effects to make `Ready`, in the order they are marked.
     pub(crate) ready: Vec<AgentEffectId>,
     /// Set when step 3 would take a call and either of the run's time limits
-    /// is reached: it carries that limit's exhaustion. `ready` then holds
-    /// step 1's effects alone, and the run ends for time instead of sending
-    /// the calls step 3 took.
+    /// is reached: it carries that limit's exhaustion, the elapsed limit's
+    /// when both are reached, as that one is checked first. `ready` then
+    /// holds step 1's effects alone, and the run ends for time instead of
+    /// sending the calls step 3 took.
     ///
     /// A caller that finds it set must end the run, then plan again as a
     /// run that is winding down, and mark only that plan's `ready`. It must

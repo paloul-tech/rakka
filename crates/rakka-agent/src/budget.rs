@@ -1455,6 +1455,10 @@ impl AgentRunBudget {
     ///   moves nothing, so writes while a run rests past its limit leave the
     ///   figure at the crossing. Only a clock started again past its limit
     ///   reports a later instant: its start less the time over, due as well.
+    ///   The next time check ends such a run: the send step, which sends
+    ///   none of its calls, when the pass that started the clock takes one;
+    ///   otherwise the next turn's charge, a later send step or the run's
+    ///   timer command, whichever comes first.
     /// - A run under its limit with its clock running reaches it at
     ///   `counted_at + (limit − used)`, or never, when that falls past the
     ///   last instant a timestamp can hold: `None`, as the time check never
