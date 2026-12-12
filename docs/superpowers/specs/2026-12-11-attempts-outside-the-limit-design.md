@@ -165,7 +165,7 @@ today; the counter only says how many of them are not the agent's.
   counter. The new build then counts those attempts against the agent, which
   is today's behaviour and the safe direction (G3). A bump would instead make
   every older replica refuse the run's record for the rest of a rolling update
-  or a rollback. This is my call; see 5.7.
+  or a rollback. This is my call; see section 7.
 
 ### 5.3 What uncounted calls hold now
 
@@ -283,7 +283,13 @@ dispatch segments and the new counter.
    those attempts against the agent again, and no check ever lets the agent
    past its limit.
 10. A leaked reservation from an earlier build stays counted against the agent.
-11. A run with no `EffectAttempts` limit behaves as today in every case.
+11. A run with no `EffectAttempts` limit has nothing refused or checked
+    differently. It still keeps the counter, and its reported figures (its
+    settlement, the goal view) still leave the uncounted attempts out: there is
+    no branch on the limit. My call, from the builder check: G2 asks for it, and
+    a run whose limit is added later (part 4) then reports the same way. The
+    compatibility entry says a host whose runs are unlimited today sees its
+    attempt figures change.
 
 ## 7. Upgrade, mixed builds and rollback
 
@@ -298,6 +304,13 @@ dispatch segments and the new counter.
   has committed uncounted calls past the limit, an older replica sees the run
   as out of attempts and parks or ends its next turn, as it would today.
 - **Rollback.** The same as an older replica.
+- **A run already parked for a top-up of attempts.** An older build may have
+  parked a turn because uncounted calls filled the limit. Nothing re-checks
+  it: the park ends as today, with a top-up grant, and a grant of nothing
+  still ends the run (`run.rs:3348`), even though the new figure might have let
+  the turn through. My call, from the builder check: it can happen only across
+  an upgrade or in a mixed fleet, and a re-check would add a path for that
+  alone.
 - **The record bound.** The new counter adds at most one field with a 20-digit
   value. The growth-reserve tests (`the_growth_reserve_covers_*`, `run.rs:13775`,
   `:13951`) must cover it, at `u64::MAX`, and still fit.
