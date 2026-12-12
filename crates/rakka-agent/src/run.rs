@@ -2955,12 +2955,15 @@ fn chase_context(run: &AgentRun) -> (bool, Vec<crate::fan_in::AgentFanInMemberId
 ///
 /// A cell an earlier build recorded `Unaffordable` is owed a decision too
 /// (issue #257): this build never refuses a cancel for the run's attempts,
-/// so it reads that mark as no decision, and the next pass commits the
-/// cancel under every other condition here. An earlier build in the same
-/// fleet may record `Unaffordable` again, and the next pass of this build
-/// repairs it again.
+/// so it reads that mark as no decision (`cancel_undecided` on the cell),
+/// and the next pass records its decision under every other condition here:
+/// the cancel, or `Unsupported` when the descriptor no longer supports
+/// cancellation. A pass that has reached the per-run outstanding-effect
+/// bound leaves the cell to a later one. An earlier build in the same fleet
+/// may record `Unaffordable` again, and the next pass of this build repairs
+/// it again.
 fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId> {
-    use crate::workflow_tool::{AgentWorkflowCancelDisposition, AgentWorkflowInvocationStatus};
+    use crate::workflow_tool::AgentWorkflowInvocationStatus;
 
     let (winding_down_cancelled, straggler_members) = chase_context(run);
     let stragglers: std::collections::BTreeSet<AgentWorkflowInvocationId> = straggler_members
@@ -2979,10 +2982,7 @@ fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId>
         .filter(|(id, cell)| {
             matches!(cell.status, AgentWorkflowInvocationStatus::Started { .. })
                 && !cell.child_settled()
-                && matches!(
-                    cell.cancel,
-                    None | Some(AgentWorkflowCancelDisposition::Unaffordable)
-                )
+                && cell.cancel_undecided()
                 && (winding_down_cancelled || stragglers.contains(*id))
         })
         .map(|(id, _)| id.clone())
@@ -10625,8 +10625,10 @@ where
     /// outcome when no effect may exist, leaving the parent to wait for the
     /// child's natural terminal result. This build never records
     /// `Unaffordable`, and reads a cell an earlier build recorded it on as
-    /// undecided: this pass commits that cell's cancel, and its disposition
-    /// replaces the mark.
+    /// undecided: this pass records that cell's decision, the cancel or
+    /// `Unsupported`, and the decision replaces the mark. A cell past the
+    /// batch's bound below waits for a later pass, as an undecided cell
+    /// always has.
     ///
     /// Re-derivable: the cell's disposition is the durable once-guard, so a
     /// pass lost between the wind-down and this commit re-derives the same
@@ -10702,11 +10704,7 @@ where
                         // earlier build in the same fleet may record
                         // `Unaffordable` again, and the next pass of this
                         // build repairs it again.
-                        let decided = !matches!(
-                            cell.cancel,
-                            None | Some(AgentWorkflowCancelDisposition::Unaffordable)
-                        );
-                        if decided
+                        if !cell.cancel_undecided()
                             || cell.child_settled()
                             || !matches!(cell.status, AgentWorkflowInvocationStatus::Started { .. })
                         {

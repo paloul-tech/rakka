@@ -790,9 +790,9 @@ pub enum AgentWorkflowCancelDisposition {
     /// own work, so it is never refused for the run's attempts (issue #257).
     /// An earlier build recorded it, and it is kept so a record that holds it
     /// still reads and a matcher naming it still builds. This build reads it
-    /// as no decision: a live run that still chases the child commits the
-    /// cancel on its next pass, and the disposition it records replaces this
-    /// one.
+    /// as no decision: a live run that still chases the child records its
+    /// decision on a later pass, the cancel or `Unsupported`, and that
+    /// decision replaces this one.
     Unaffordable,
 }
 
@@ -848,16 +848,25 @@ impl AgentWorkflowInvocationCell {
     /// earlier build in the same fleet may record `Unaffordable` again, and
     /// the next pass of this build replaces it again.
     pub fn record_cancel_disposition(&mut self, disposition: AgentWorkflowCancelDisposition) {
-        let undecided = match &self.cancel {
-            None => true,
-            Some(AgentWorkflowCancelDisposition::Unaffordable) => {
-                !matches!(disposition, AgentWorkflowCancelDisposition::Unaffordable)
-            }
-            Some(_) => false,
-        };
-        if undecided {
+        // `Unaffordable` written over `Unaffordable` leaves the value as it
+        // was, so the one rule that decides what is undecided serves here.
+        if self.cancel_undecided() {
             self.cancel = Some(disposition);
         }
+    }
+
+    /// Whether no cancel has been decided for this cell: it holds no
+    /// disposition, or it holds the
+    /// [`AgentWorkflowCancelDisposition::Unaffordable`] an earlier build
+    /// recorded, which this build reads as no decision (issue #257). The
+    /// wind-down and straggler chase owe such a cell a decision: the cancel,
+    /// or `Unsupported`.
+    #[must_use]
+    pub(crate) const fn cancel_undecided(&self) -> bool {
+        matches!(
+            self.cancel,
+            None | Some(AgentWorkflowCancelDisposition::Unaffordable)
+        )
     }
 
     /// Whether the child this cell started has recorded its terminal outcome.
@@ -1358,15 +1367,18 @@ mod tests {
 
     /// A cancel disposition is first-writer-wins, except that a decision
     /// replaces the `Unaffordable` an earlier build recorded (issue #257).
+    ///
+    /// The held and the new `Committed` name different effects, so a new
+    /// `Committed` that replaced a held one would show.
     #[test]
     fn a_decision_replaces_unaffordable_and_nothing_else_replaces_a_disposition() {
         use AgentWorkflowCancelDisposition as Disposition;
-        let committed = || Disposition::Committed {
-            effect: AgentEffectId::new("effect-cancel"),
+        let committed = |effect: &str| Disposition::Committed {
+            effect: AgentEffectId::new(effect),
         };
-        let every = || {
+        let every = |effect: &str| {
             [
-                committed(),
+                committed(effect),
                 Disposition::Unsupported,
                 Disposition::Unaffordable,
             ]
@@ -1377,12 +1389,30 @@ mod tests {
             cell.record_cancel_disposition(new);
             cell.cancel
         };
+        let undecided = |held: Option<Disposition>| {
+            let mut cell = AgentWorkflowInvocationCell::pending(Box::new(record()));
+            cell.cancel = held;
+            cell.cancel_undecided()
+        };
 
-        for new in every() {
+        assert!(undecided(None), "no disposition is undecided");
+        assert!(
+            undecided(Some(Disposition::Unaffordable)),
+            "an earlier build's Unaffordable is undecided"
+        );
+        assert!(
+            !undecided(Some(committed("effect-held"))),
+            "a cancel is a decision"
+        );
+        assert!(
+            !undecided(Some(Disposition::Unsupported)),
+            "Unsupported is a decision"
+        );
+        for new in every("effect-new") {
             assert_eq!(recorded(None, new.clone()), Some(new), "an undecided cell");
         }
-        for held in every() {
-            for new in every() {
+        for held in every("effect-held") {
+            for new in every("effect-new") {
                 let expected = match (&held, &new) {
                     (Disposition::Unaffordable, Disposition::Committed { .. })
                     | (Disposition::Unaffordable, Disposition::Unsupported) => new.clone(),
@@ -1395,6 +1425,11 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            recorded(Some(committed("effect-held")), committed("effect-new")),
+            Some(committed("effect-held")),
+            "a held cancel stays when a second one is recorded"
+        );
     }
 
     #[test]
