@@ -1726,8 +1726,13 @@ async fn a_run_waiting_on_its_children_is_ended_at_its_elapsed_limit() {
 }
 
 /// A fire past a time limit finds a run that is winding down for a cancel
-/// as it is (review focus 4): it answers `Unchanged`, and the run's reason
-/// stays the cancel's. The run then ends cancelled when its call comes back.
+/// as it is (review focus 4). The cancel lands 100 ms past the active end,
+/// with the call still out, and its write freezes the run's active time
+/// past the limit: the ledger alone reports the instant it crossed, already
+/// due. Only the run's winding down keeps the snapshot from reporting it and
+/// the fire from ending the run: the fire answers `Unchanged`, and the run's
+/// reason stays the cancel's. The run then ends cancelled when its call
+/// comes back.
 #[tokio::test]
 async fn a_fire_finds_a_cancelling_run_as_it_is() {
     const ACTIVE_MS: u64 = 1_000;
@@ -1735,6 +1740,7 @@ async fn a_fire_finds_a_cancelling_run_as_it_is() {
     let fx = Box::pin(world(&["a"], &[], ACTIVE_MS, None)).await;
     let a = call_to(&fx, "a").await;
     let end = active_end_of(&fx).await;
+    move_clock(&fx, end + 100);
     let envelope = readable_run_cancel(&fx, generation(&fx).await);
     let mut run = fx.run();
     let reply = run
@@ -1756,6 +1762,18 @@ async fn a_fire_finds_a_cancelling_run_as_it_is() {
             Some(AgentRunTerminalReason::CancellationRequested { .. })
         ),
         "{reason:?}"
+    );
+    let held = budget(&fx).await;
+    assert!(held.active_clock_stopped(), "the wind-down stops the clock");
+    assert_eq!(
+        held.active_millis(AgentTimestampMillis::new(end + 500)),
+        Some(ACTIVE_MS + 100),
+        "the cancel froze the run's active time past its limit"
+    );
+    assert_eq!(
+        held.time_limit_at(),
+        Some(AgentTimestampMillis::new(end)),
+        "the ledger alone reports the instant it crossed"
     );
     assert_reported(&fx, None, "while it winds down").await;
 
