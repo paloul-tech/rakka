@@ -1020,6 +1020,19 @@ a call the limit has no free slot for stays committed and unsent, and is
 sent as earlier calls come back. A limit of zero, under which no slot would
 ever free, ends the run (issue #257).
 
+Time has two dimensions, and both are limits: narrowed down the hierarchy,
+neither escrowed nor topped up (issue #257). The elapsed deadline counts all
+the time since the run durably accepted its assignment. Active execution time
+counts the run's time less the time its status is a wait for a person
+(`WaitingForApproval`, `WaitingForAuthorization` or
+`WaitingForReconciliation`), even while its other calls run; it is counted at
+each write of the run's record and stops for good once the run winds down or
+ends. The runtime MUST NOT release a call a turn committed for dispatch past
+either limit, and MUST end a live run past either one when its timers fire,
+through the run's ordinary end. A run resting on its result proposal is not ended by
+them: that time still counts, and if its task sends it back to work, its next
+turn's charge ends it if it is over either limit.
+
 The run's effect attempts bound the agent's own work: its model calls, tool
 calls, A2A sends, workflow starts and goal evaluations. A goal evaluation is
 the run judging its own work, so it counts. Four kinds of call are not that

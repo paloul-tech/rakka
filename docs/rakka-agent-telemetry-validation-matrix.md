@@ -280,8 +280,9 @@ exists. What the sections still owe:
   three durable records as a reference nothing in the repository writes.
 - **The residency half of 17.18 is absent** from the agent-domain snapshot —
   last activation, recovery, passivation, shard owner, dispatcher — and the
-  run snapshot's `next_wake` reads checkpoints, with timer occurrences joined
-  only through the task-side `next_pending_wake_for_task`. The assembling
+  run snapshot's `next_wake` reads checkpoints and the run's time limits
+  (issue #257), with timer occurrences joined only through the task-side
+  `next_pending_wake_for_task`. The assembling
   task projection is not built; the goal view does not join teams,
   conversations, or run generations before the latest handoff. Nor does it
   join a run the task let go (issue #254), or the children that run delegated,

@@ -286,18 +286,22 @@ leaves behind is the same either way.
      call, a tool call, an A2A send, a workflow start or a goal evaluation.
      A workflow cancel, a memory promotion and a claim append are sent again
      whatever the run's attempts (issue #257).
-   - **`run-redispatch-past-deadline`** (issue #253): the run's wall-clock
-     deadline has passed, and the call is a model call, a tool call, an A2A
-     send or a workflow start. A turn commits those, and commits none after the
-     deadline. A goal evaluation, a workflow cancel, a memory promotion and a
-     claim append are still sent again: their first send never checked it.
+   - **`run-redispatch-past-deadline`** (issues #253 and #257): either of the
+     run's time limits is reached (its wall-clock deadline has passed, or its
+     active time has reached its limit), and the call is a model call, a tool
+     call, an A2A send or a workflow start. A turn commits those, and commits
+     none past either limit. The exhaustion the refusal carries names the
+     limit. A goal evaluation, a workflow cancel, a memory promotion and a
+     claim append are still sent again: their first send never checked the
+     limits.
 
    On a run that is winding down, a cancelled one included,
    `ConfirmedNotExecuted` settles the call `Cancelled` and sends nothing. So a
    refused call can be settled by cancelling the run and then answering. A run
-   that has ended still sends its memory promotion or claim append again. No
-   timer ends a run at its deadline, so a run parked on a call nobody answers
-   waits for a person.
+   that has ended still sends its memory promotion or claim append again. The
+   run's timer command decides the end of a run parked past either time limit
+   (issue #257, under Budgets), but that end waits for the answer like any
+   other, so a run parked on a call nobody answers still waits for a person.
 
    Parked runs consume no live task, thread, or timer. When the last
    ambiguous outcome is answered, a run that is still live and not winding
@@ -429,20 +433,11 @@ leaves behind is the same either way.
      wait, and cannot rule out that it runs out: an approval that runs out
      while its call waits is refused at dispatch and ends the run, as a late
      approval does. The gate is not opened again.
-   - **The deadline.** In a run with a limit, the send step checks the run's
-     wall-clock deadline before it sends a waiting call. At or past it, the
-     run sends none of the calls it took and ends `BudgetExhausted` on
-     `wall-clock`: its unsent calls are cancelled and their gates closed, and
-     calls already out are waited for. A call whose grant was issued at or
-     after the deadline is not checked itself, until part 3 of issue #257
-     decides how a person's time counts. Taken with no checked call beside
-     it, it is sent as before. Taken in the same step as a checked call past
-     the deadline, neither is sent and the run ends. One approved in time
-     that then waited is checked. This also reaches a limited run that never
-     waited: one that committed a call and crashed before sending it, and
-     recovers after its deadline, now ends instead of sending it. A run with
-     no limit still sends it. A call the send step had already made `Ready`
-     is sent again as before.
+   - **The time limits.** A call that waits for a slot can go out long after
+     its turn. The send step checks both of the run's time limits before it
+     sends one, as it does in every run, and at or past either it sends none
+     of the calls it took and the run ends. See the run's two time limits
+     below.
    - **What a reader sees.** A run whose calls wait rests as it does for any
      call out: `WaitingForEffect`, or the approval wait while a gate is open.
      On a live run, a `pending` model call, tool call, A2A send or workflow
@@ -464,6 +459,93 @@ leaves behind is the same either way.
    - **A limit of zero** still ends the run at its first model call, as
      `BudgetExhausted` on `concurrent-effects` with a limit of 0 and 0
      consumed. No slot would ever free.
+
+   **A run has two time limits** (issue #257). Each ends the run
+   `BudgetExhausted` when it is reached. Neither is escrowed, and no top-up
+   grants time.
+   - **The elapsed limit,** `max_wall_clock_millis`, counts all the time since
+     the run accepted its assignment. Its deadline (`AgentRunBudget::deadline`)
+     is fixed then: `started_at` plus the limit. It ends the run on
+     `wall-clock`.
+   - **The active limit,** `max_active_millis`, counts the run's time less the
+     time its status is `WaitingForApproval`, `WaitingForAuthorization` or
+     `WaitingForReconciliation`. It ends the run on `active-time`. The status
+     alone decides, so the clock stops even while the run's other calls run:
+     a turn with one call behind a gate shows `WaitingForApproval` while the
+     rest are out. Every other status runs the clock, so a run waiting on a
+     call, on its children or on a top-up counts that time. The clock stops
+     for good once the run is winding down or has ended.
+   - **Where they are set.** Both are fields of `AgentBudgetCeilings` and
+     `AgentBudgetLimits`, and the active limit is narrowed down the hierarchy
+     as the elapsed one is: a grant takes the smaller of the two, unbounded
+     being no limit, and a narrowed envelope that raises it or leaves it
+     unbounded is refused. Autonomy admission's `BoundedBudgets` requirement
+     does not ask for it. A continuous goal's epoch deadline narrows the
+     elapsed limit only. Set the active limit only once every replica runs a
+     build that knows it: see the issue #257 part 3 entry in
+     [`rakka-compatibility.md`](rakka-compatibility.md).
+   - **How the active clock is kept.** The run's budget holds the active time
+     counted so far, when it was last counted and whether the clock is
+     stopped (`active`, written only for a run with the limit). Each write
+     that changes the run's record counts the stretch since the last count,
+     unless the clock was stopped over it, then stops or starts the clock for
+     the status the write leaves. A delivery that changes nothing writes
+     nothing, and counts nothing. In between,
+     `AgentRunBudget::active_millis(now)` reads it without a write. A clock
+     that reads earlier on another pod adds nothing, and the last count never
+     moves back. Once the run winds down or ends, its clock is frozen where
+     it was, through whatever the ended run still takes.
+   - **Where they are checked.** At `now`, the elapsed limit first: every
+     turn's charge, the recovery check, the send step and the re-send after
+     "not executed" (item 5). A check reads the clock and changes nothing.
+   - **No call a turn committed leaves past either limit.** In every run,
+     with a limit on calls at once or without, the send step checks both
+     before it sends a model call, a tool call, an A2A send or a workflow
+     start. Past either, it sends none of the calls it took, however late a
+     person approved one, and the run ends: its unsent calls are cancelled
+     and their gates closed, and calls already out are waited for. A run
+     that committed a call and crashed before sending it, and recovers past
+     a limit, ends the same way instead of sending it. The other kinds are
+     not checked: when the run ends, the four the wind-down fence exempts
+     are still sent, and an unsent goal evaluation is cancelled with the
+     rest. A call the send step had already made `Ready` before the limit,
+     whose hand-off to the sink was lost, is handed over again by a later
+     flush.
+   - **The timer command ends a run past either limit.** Rakka fires no
+     timer itself: the host delivers
+     `AgentRunEntityCommand::FireCheckpointTimers` at the operational
+     snapshot's `next_wake`, which includes the time limits. After its
+     checkpoint sweep, the command ends a run past either limit
+     `BudgetExhausted` on that limit, through the run's ordinary end: what
+     the run never sent is cancelled and its gates closed, a call still out
+     is waited for (`Cancelling`), and a call of unknown outcome holds the
+     run `WaitingForReconciliation` until a person answers. So a run parked
+     on an approval past its deadline is ended by the fire, and the approval
+     closes. A run waiting on its children or on a top-up is ended the same
+     way, and its children run on under their own limits. A run that has
+     ended, or is winding down (for a cancel, say), is left as it is, and
+     keeps its reason. The command reads the clock and never counts it,
+     so a fire with nothing due still changes nothing and answers
+     `Unchanged` with no write.
+   - **A run resting on its result proposal is not ended by the timer
+     command.** Its work is done and its task is deciding. That time still
+     counts on its active clock, and if the task sends it back to work, its
+     next turn's charge ends it if it is over a limit.
+   - **What a reader sees.** `AgentOperationalSnapshot::time_limit_at` is the
+     instant a time limit will end the run if nothing changes, or `None`: the
+     earlier of the deadline and the instant the run's active time reaches
+     its limit (`AgentRunBudget::time_limit_at`). While the run waits for a
+     person its active clock is stopped, so it is the deadline, or `None`
+     with no elapsed limit: the instant to show the person being asked. A run
+     whose clock stopped after it crossed its active limit, as a park on an
+     unknown outcome can leave it, reports the earlier of the instant it
+     crossed, already due, and the deadline. `next_wake` is the earlier of
+     the checkpoint wake and `time_limit_at`, and a limit that has passed is
+     reported until a fire acts on it. Both leave the time limits out for a
+     run that has ended, is winding down or rests on its result proposal, as
+     the timer command does. The snapshot's `budget` holds the clock as it is
+     stored, and `AgentRunBudget::active_end` reads the instant active time
+     reaches its limit.
 7. **Terminal.** A typed result passes the task's result rules before the task
    completes; a malformed or rejected one records a rejection decision and
    costs bounded iterations. The terminal transition stamps the run's
@@ -892,8 +974,8 @@ from the beginning.
 - **Each new run spends an assignment.** When `max_assignments` is used up, a
   top-up could start nothing, so the root ends `run-failed` at once, and its
   goal with it.
-- **No top-up grants time, or more calls at once.** A run that passes its
-  wall-clock deadline, or has a limit of zero on calls at once, ends its root.
+- **No top-up grants time, or more calls at once.** A run that passes either
+  time limit, or has a limit of zero on calls at once, ends its root.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the
@@ -1128,8 +1210,10 @@ correct while every telemetry path is down. Each pending effect names its
 target (`tool:{tool id}` for a tool call), when it was handed to the sink, and
 its last error code and reason; each open checkpoint names the effect it gates,
 the decisions it allows, and its summary. A run snapshot's `next_wake` is the
-earliest deadline the run's checkpoint timer will act on
-(`AgentCheckpoint::next_timer_deadline`). An expiry counts, except on a
+earliest instant the run's timer command will act on: the earliest deadline
+the run's checkpoint timer will act on (`AgentCheckpoint::next_timer_deadline`)
+or the instant a time limit ends the run (`time_limit_at`, issue #257, under
+Budgets), whichever comes first. An expiry counts, except on a
 reconciliation checkpoint, which never expires. An SLA due time counts only
 while the checkpoint is `Open` and names an escalation target, so a due time an
 escalation has spent is not reported. A person can escalate only a
@@ -1139,8 +1223,9 @@ checkpoint not bound to a memory promotion or claim append adds nothing either,
 because the timer leaves it alone. A run's end closes every other approval and
 authorization, so what is left is a reconciliation checkpoint parked on a call
 of another kind: a run whose result is accepted while a goal evaluation's
-outcome is unknown ends holding one, and no decision answers it. A deadline that has passed but that no timer
-has fired yet is still reported. The checkpoint views keep `due_at` and
+outcome is unknown ends holding one, and no decision answers it. A deadline
+or a time limit that has passed but that no timer has fired yet is still
+reported. The checkpoint views keep `due_at` and
 `expires_at` as the record holds them. The session view by `AgentRunId`
 joins that snapshot with retained decision events and trace segments, exposes
 its own lag, and is a projection, never a second state machine.
@@ -1801,7 +1886,8 @@ matrix's.
 ## Compatibility
 
 Every persisted record carries a schema version and is read under an N/N+1
-window that fails closed in both directions; the exchange codec, the A2A
+window that fails closed in both directions (the run state's window reaches
+back to version 1, issue #257); the exchange codec, the A2A
 extensions, and the A2A protocol version are pinned; the Rig, A2A SDK,
 OpenTelemetry SDK, GenAI convention, and Collector pins are recorded in one
 table a test holds to the manifests. See the Agent Domain section of
