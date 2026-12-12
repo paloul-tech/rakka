@@ -225,8 +225,17 @@ fire must read the clock and never count it. Otherwise every fire would
 write.
 
 **The active end** is the instant active time reaches the limit: `counted_at
-+ (limit − used)`, and only while the clock runs. While it is stopped there is
-no end instant, only time left.
++ (limit − used)` while the clock runs. While it is stopped there is no end
+instant, only time left, with one exception (my call, from the builder
+check):
+- A run can be stopped and already over. An unknown outcome parks the run
+  with no time check, and a write that lands after the active end but before
+  a late fire counts the used total to the limit or past it.
+- Such a run's active end is the instant it crossed the limit,
+  `counted_at − (used − limit)`, which is already due. The fire ends it, and
+  `next_wake` and `time_limit_at` report that instant.
+- That keeps issue #127's rule that the snapshot reports every wake the fire
+  acts on.
 
 ### 5.3 The checks
 
@@ -315,17 +324,42 @@ the elapsed deadline. A new accessor gives active time at `now`.
   limit and the clock, and the run would carry on with no active limit (anti
   goal 3). The precedent is graph state version 3, stamped only by the one
   write that needs it.
-- **Other records that can carry the new field:** definitions, task and goal
-  records, the escrow ledger, and the task's `exhausted` dimension.
-  - An older build ignores the field when it reads one, and drops it if it
-    rewrites one.
-  - An older build cannot decode `active-time` at all, so a task record that
-    names it fails to load there.
-  - The rule is the one the run state's version 2 used: **deploy this build
-    to every replica before setting `max_active_millis`, and do not roll back
-    below it once a run has ended on it.**
-  - Whether the escrow ledger or the task state should also be stamped is
-    left to the builder check (section 9).
+- **The run state's default read window becomes versions 1 to 3** (my call,
+  from the builder check).
+  - Under the plain N/N+1 window, version 3 would close version 1, the first
+    time a window closed on a version that records still carry.
+  - Version 1 run records come only from untagged builds between 2026-07-13
+    and 2026-08-25. They are runs created before the version 2 bump that never
+    ended, and ended ones never repaired by the opt-in
+    `AgentRunTerminalStampBackfill`.
+  - The backfill checks the same policy, so under N/N+1 it could no longer
+    read the records it exists to repair.
+  - Version 3 changes nothing about how a version 1 record decodes, so
+    reading it stays safe. Graph state already reads versions 1 to 3.
+  - Only the run state's default window changes. Every other kind keeps
+    N/N+1.
+- **The escrow ledger moves to version 2, stamped only when its limits carry
+  `max_active_millis`** (my call, from the builder check). An older build then
+  refuses the task or goal holding that ledger, rather than rewriting it
+  without the limit and granting the next run none. Version 1 stays inside
+  the N/N+1 window. The task state is not stamped: most tasks are at version
+  1, and a task version 3 would put them outside the window.
+- **What else can carry the new field.**
+  - **Definitions.** An older build reads one and ignores the field. It never
+    rewrites a published definition.
+  - **Grants in exchange payloads,** such as the assignment a run accepts. An
+    older replica that takes one drops the field and creates a run with no
+    active limit.
+  - **The run-ended report's `exhausted` dimension,** which travels in an
+    exchange payload. The task record never stores it. An older task replica
+    that cannot read a report naming `active-time` treats it as "ended,
+    unreported" (`task/ended_run.rs:170`). The task still ends, under the code
+    `unreported`.
+- **The rollout rule.** Deploy this build to every replica before any
+  definition, task or goal sets `max_active_millis`. Below this build, a
+  rollback finds every run that carries the limit refused, from the moment it
+  accepted its assignment, and so is every task or goal whose escrow carries
+  it. That is the run state's version 2 rule again: refuse, never drop.
 - **The elapsed deadline needs no new record field.** That it now fires
   changes no stored byte.
 
@@ -370,8 +404,10 @@ Times are in milliseconds from acceptance at 0.
 9. **Without the new limit nothing new is written.** A run whose grant has no
    `max_active_millis` encodes byte for byte as before after every write, and
    stays at schema version 2. Pin the bytes against main `ee47f7b3`.
-10. **A version 2 build refuses a version 3 run.** Use the schema gate test
-    pattern.
+10. **A version 2 build refuses a version 3 run,** and a version 1 escrow
+    reader refuses a version 2 ledger. Use the schema gate test pattern. The
+    default policy still reads a version 1 run record, and the terminal stamp
+    backfill still repairs one.
 11. **Each kind of write counts.** A command transition, a settle pass write,
     an accepted exchange and the courier's bookkeeping each add the stretch
     since the last count.
@@ -382,6 +418,9 @@ Times are in milliseconds from acceptance at 0.
     and the definition's.
 14. **The fire is idempotent.** Two fires after the limit end the run once,
     and the second answers `Unchanged`.
+15. **Stopped and already over.** A run whose clock stops after its active end
+    and before any fire is ended by the next fire. `next_wake` reports the
+    instant it crossed the limit.
 
 ## 7. Upgrade, mixed builds and rollback
 
@@ -391,9 +430,10 @@ Times are in milliseconds from acceptance at 0.
     that the send step now checks time in every run.
   - An older replica that handles such a run checks the deadline as it did
     before, at turn charges. It never fires it.
-- **Runs with it.**
-  - Their records are stamped version 3 and refused by version 2 builds.
-  - A task whose run ended on `active-time` can't be loaded by an older build.
+- **Runs with it.** Their records are stamped version 3, and version 2 builds
+  refuse them, live or ended. Escrow ledgers that carry the limit are stamped
+  version 2, and older builds refuse the tasks and goals that hold them.
+- **Version 1 run records** stay readable by default (section 5.6).
 - **Deploy before setting** the new limit, as section 5.6 says.
 
 ## 8. Tests
@@ -404,7 +444,7 @@ Times are in milliseconds from acceptance at 0.
   - the active end;
   - the order in which the two checks run;
   - both serialization cases (absent when unset; present when set).
-- **A new integration test file** holds cases 1 to 14, through the run
+- **A new integration test file** holds cases 1 to 15, through the run
   entity and the real fire command.
 - **Changed tests:**
   - Tests that pinned part 1's exemption for a late grant now assert that the
@@ -438,9 +478,6 @@ Times are in milliseconds from acceptance at 0.
 
 - The names of the three ledger values and of the snapshot field.
 - How `now` reaches the `persist` hook.
-- Whether the escrow ledger or the task state needs a version stamp as well,
-  or whether the rollout rule is enough. Bring the answer back if it changes
-  what gets built.
 - Where exactly the fire's predicate lives, provided the fire and `next_wake`
   share it.
 - Whether "resting on its result proposal" is read from
