@@ -196,9 +196,12 @@ pub const AGENT_RUN_MATERIALIZED_MAX_BYTES: usize = 208 * 1024;
 /// child terminal result
 /// ([`crate::delegation::AgentDelegationChildResult`], bounded identities and
 /// codes); the fan-in group cell with its full membership, timeout marks, and
-/// resolution ([`crate::fan_in::AgentFanInCell`]); and the resolution's
-/// bounded result table recorded as the awaiting call's tool result. The
-/// per-delegation share of that growth is priced at the interception door
+/// resolution ([`crate::fan_in::AgentFanInCell`]); the resolution's bounded
+/// result table recorded as the awaiting call's tool result; and the count of
+/// attempts the run's uncounted calls made
+/// ([`AgentRunBudget::uncounted_attempts`]), one field absent at acceptance
+/// and at most twenty digits wide. The per-delegation share of that growth is
+/// priced at the interception door
 /// (the crate-private `AGENT_DELEGATION_COMMIT_OVERHEAD_BYTES`), and the
 /// reserve covers it again so a result arriving after acceptance can always
 /// be recorded.
@@ -208,10 +211,11 @@ pub const AGENT_RUN_MATERIALIZED_MAX_BYTES: usize = 208 * 1024;
 /// bounds before the seal commits the decision events it queued, so the
 /// events land on top of the record that check measured; the outbox's place
 /// in the reserve is what keeps a run whose sink is down from being refused a
-/// transition over telemetry. Measured on 2026-11-03: the maximal working set
-/// grows the record by 89538 bytes, and the outbox adds at most 40960 bytes of
-/// events and 131 bytes of container (its field, separators and counters), so
-/// 89538 + 40960 + 131 = 130629 must fit these 131072 bytes.
+/// transition over telemetry. Measured on 2026-12-11, with that count at its
+/// widest: the maximal working set grows the record by 89581 bytes, and the
+/// outbox adds at most 40960 bytes of events and 131 bytes of container (its
+/// field, separators and counters), so 89581 + 40960 + 131 = 130672 must fit
+/// these 131072 bytes.
 ///
 /// Acceptance therefore enforces the materialized bound *minus* this reserve,
 /// so a run the entity admits can never later be unable to record the very turn
@@ -3194,7 +3198,7 @@ fn owed_ledger_exchange(
             let settlement = crate::task::AgentBudgetSettlement {
                 run: scope.clone(),
                 generation: run.generation,
-                consumed: *run.loop_state.budget().consumption(),
+                consumed: run.loop_state.budget().consumption(),
             };
             (
                 AgentExchangeKind::BudgetSettlement,
@@ -3611,10 +3615,11 @@ fn prepare_context(
     // back until a slot is free.
     {
         let run = state.run_mut()?;
-        if let Err(exhaustion) = run
-            .loop_state
-            .budget_mut()
-            .reserve_model_turn(spec.max_attempts, now)
+        let held_uncounted = run.loop_state.attempts_held_uncounted();
+        if let Err(exhaustion) =
+            run.loop_state
+                .budget_mut()
+                .reserve_model_turn(spec.max_attempts, held_uncounted, now)
         {
             return park_or_terminate(state, exhaustion, now);
         }
@@ -4709,11 +4714,13 @@ fn evaluate_model_output(
             .fold(0, u64::saturating_add);
         if count > 0 {
             let run = state.run_mut()?;
-            if let Err(exhaustion) =
-                run.loop_state
-                    .budget_mut()
-                    .reserve_tool_turn(count, total_attempts, now)
-            {
+            let held_uncounted = run.loop_state.attempts_held_uncounted();
+            if let Err(exhaustion) = run.loop_state.budget_mut().reserve_tool_turn(
+                count,
+                total_attempts,
+                held_uncounted,
+                now,
+            ) {
                 return park_or_terminate(state, exhaustion, now);
             }
         }
@@ -5254,6 +5261,27 @@ fn build_proposal(
         proposed_at: now,
     };
     Ok((proposal, envelope))
+}
+
+/// Settles the attempt reservation of the effect `effect_id`, whose
+/// generation has just resolved for the first time, from the attempts it
+/// made ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)).
+///
+/// A call that is not the agent's own work settles through
+/// [`AgentRunBudget::settle_uncounted_effect`], so the attempts it made are
+/// left out of the run's own spend (issue #257); every other call through
+/// [`AgentRunBudget::settle_effect`].
+fn settle_reservation(run: &mut AgentRun, effect_id: &AgentEffectId) {
+    let Some(effect) = run.loop_state.effect_mut(effect_id) else {
+        return;
+    };
+    let (kind, reserved, made) = (effect.kind(), effect.max_attempts, effect.attempts);
+    let budget = run.loop_state.budget_mut();
+    if kind.counts_against_attempts() {
+        budget.settle_effect(reserved, made);
+    } else {
+        budget.settle_uncounted_effect(reserved, made);
+    }
 }
 
 /// Records the durable result a dispatcher returned for one effect generation.
@@ -5813,16 +5841,7 @@ fn apply_effect_outcome(
                     }
                 }
                 if first_resolution {
-                    let reservation = {
-                        let run = state.run_mut()?;
-                        run.loop_state
-                            .effect_mut(effect_id)
-                            .map(|effect| (effect.max_attempts, effect.attempts))
-                    };
-                    if let Some((reserved, made)) = reservation {
-                        let run = state.run_mut()?;
-                        run.loop_state.budget_mut().settle_effect(reserved, made);
-                    }
+                    settle_reservation(state.run_mut()?, effect_id);
                 }
                 let run = state.run_mut()?;
                 run.check_bounds(0)?;
@@ -6073,16 +6092,7 @@ fn apply_effect_outcome(
     // billing the same attempts again would inflate the run's consumption — and,
     // through its settlement, its parent's — with attempts nobody made.
     if first_resolution {
-        let reservation = {
-            let run = state.run_mut()?;
-            run.loop_state
-                .effect_mut(effect_id)
-                .map(|effect| (effect.max_attempts, effect.attempts))
-        };
-        if let Some((reserved, made)) = reservation {
-            let run = state.run_mut()?;
-            run.loop_state.budget_mut().settle_effect(reserved, made);
-        }
+        settle_reservation(state.run_mut()?, effect_id);
     }
 
     // The run's own lifecycle refusal winds it down through `cancel`, after
@@ -6573,6 +6583,7 @@ fn apply_indeterminate_resolution(
                 let kind = effect.kind();
                 {
                     let run = state.run_mut()?;
+                    let held_uncounted = run.loop_state.attempts_held_uncounted();
                     let budget = run.loop_state.budget_mut();
                     if kind.committed_by_a_turn() {
                         if let Err(exhaustion) = budget.check_deadline(now) {
@@ -6580,7 +6591,9 @@ fn apply_indeterminate_resolution(
                         }
                     }
                     if kind.counts_against_attempts() {
-                        if let Err(exhaustion) = budget.reserve_attempts(max_attempts) {
+                        if let Err(exhaustion) =
+                            budget.reserve_attempts(max_attempts, held_uncounted)
+                        {
                             return Err(AgentRunError::RedispatchUnaffordable { exhaustion });
                         }
                     } else {
@@ -7778,10 +7791,11 @@ fn evaluate_goal(
             // dispatch until one exists — whatever the deployment's spec says.
             spec.checkpoint_required = true;
         }
+        let held_uncounted = run.loop_state.attempts_held_uncounted();
         if let Err(exhaustion) = run
             .loop_state
             .budget_mut()
-            .reserve_attempts(spec.max_attempts)
+            .reserve_attempts(spec.max_attempts, held_uncounted)
         {
             return Err(AgentRunError::GoalEvaluationUnaffordable { exhaustion });
         }
@@ -13545,8 +13559,9 @@ mod tests {
     ///
     /// It materializes more than any reachable state carries at once — the
     /// maximal pending turn, its full effect fan-out, every tool result, the
-    /// proposal, the accepted result, the feedback, and the terminal reason
-    /// together — so the growth it measures over the baseline bounds what any
+    /// proposal, the accepted result, the feedback, the terminal reason, and
+    /// the count of attempts uncounted calls made at its widest together — so
+    /// the growth it measures over the baseline bounds what any
     /// admitted run can grow by within one turn. The decision outbox is left
     /// empty: the proofs that need it fill it themselves.
     fn maximal_working_set() -> (AgentRun, usize, AgentRunScope) {
@@ -13608,6 +13623,11 @@ mod tests {
             terminal_at: None,
         };
         let baseline = run.materialized_size_bytes();
+
+        // The count of attempts the run's uncounted calls made, at its
+        // widest. Acceptance stores none, so the whole field is growth.
+        let widest = run.loop_state.budget().with_uncounted_attempts(u64::MAX);
+        *run.loop_state.budget_mut() = widest;
 
         // The feedback of a rejected proposal, at its bound.
         run.loop_state
@@ -14624,9 +14644,10 @@ mod tests {
         .expect("the send derives");
         effect.status = effect_status;
         let generation = effect.generation;
+        let held_uncounted = loop_state.attempts_held_uncounted();
         loop_state
             .budget_mut()
-            .reserve_attempts(spec.max_attempts)
+            .reserve_attempts(spec.max_attempts, held_uncounted)
             .expect("the send's attempts are affordable");
         loop_state.record_effect(effect).expect("the send records");
         let mut cell = AgentHandoffCell::pending(Box::new(record));
@@ -16012,10 +16033,7 @@ mod tests {
         )
         .expect("the compensation derives");
         assert!(compensation.is_pending() && compensation.kind().exempt_from_wind_down_fence());
-        run.loop_state
-            .budget_mut()
-            .reserve_attempts(spec.max_attempts)
-            .expect("the compensation's attempts are affordable");
+        run.loop_state.budget_mut().hold_attempts(spec.max_attempts);
         run.loop_state
             .record_effect(compensation)
             .expect("the compensation records");
@@ -16143,10 +16161,7 @@ mod tests {
         assert!(compensation.kind().exempt_from_wind_down_fence());
         assert!(!compensation.kind().outside_the_turn());
         let (effect_id, generation) = (compensation.effect_id.clone(), compensation.generation);
-        run.loop_state
-            .budget_mut()
-            .reserve_attempts(spec.max_attempts)
-            .expect("the compensation's attempts are affordable");
+        run.loop_state.budget_mut().hold_attempts(spec.max_attempts);
         run.loop_state
             .record_effect(compensation)
             .expect("the compensation records");

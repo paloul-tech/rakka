@@ -1996,6 +1996,21 @@ async fn confirmed_completed_records_an_ended_runs_promotion_outcome() {
     }
 }
 
+/// The attempts the run holds reserved, and those its outstanding calls
+/// reserved: a call holds its `max_attempts` while it is out, and nothing
+/// once it has an outcome.
+async fn reserved_and_out(fx: &Fixture) -> (u64, u64) {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    let state = run.state().expect("state");
+    let loop_state = state.loop_state().expect("the loop is started");
+    let out = loop_state
+        .outstanding_effects()
+        .map(|effect| u64::from(effect.max_attempts))
+        .sum();
+    (loop_state.budget().reserved_attempts(), out)
+}
+
 /// Whether `effect`'s current generation reached the run's sink.
 fn re_sent(fx: &Fixture, effect: &AgentRunEffect) -> bool {
     let ticket = effect.dispatch_ticket_id();
@@ -2039,6 +2054,14 @@ async fn a_re_send_past_the_ceiling_on_an_ended_run_is_sent() {
     assert!(re_sent(&fx, &resent), "the new generation reached the sink");
     assert!(open_checkpoints(&fx).await.is_empty());
     assert_terminal_unmoved(&fx, &before, "after the decision").await;
+    assert_eq!(
+        reserved_and_out(&fx).await,
+        (
+            u64::from(resent.max_attempts),
+            u64::from(resent.max_attempts)
+        ),
+        "the new generation holds its attempts, and nothing else is reserved"
+    );
 
     fx.pump_post_terminal(AgentRunEffectKind::MemoryPromotionCall)
         .await
@@ -2048,6 +2071,7 @@ async fn a_re_send_past_the_ceiling_on_an_ended_run_is_sent() {
     assert_eq!(done.generation, parked.generation.next());
     assert_eq!(stores.private.len(&agent_scope()), 1);
     assert_terminal_unmoved(&fx, &before, "after the pump").await;
+    assert_eq!(reserved_and_out(&fx).await, (0, 0), "nothing is reserved");
 }
 
 /// An ended run answers only an outside-the-turn effect it holds; every other
@@ -2454,6 +2478,14 @@ async fn a_re_send_past_the_ceiling_through_the_checkpoint_closes_it() {
     assert_eq!(resent.generation, parked.generation.next());
     assert!(re_sent(&fx, &resent), "the new generation reached the sink");
     assert_terminal_unmoved(&fx, &before, "after the decision").await;
+    assert_eq!(
+        reserved_and_out(&fx).await,
+        (
+            u64::from(resent.max_attempts),
+            u64::from(resent.max_attempts)
+        ),
+        "the new generation holds its attempts, and nothing else is reserved"
+    );
 
     fx.pump_post_terminal(AgentRunEffectKind::MemoryPromotionCall)
         .await
@@ -2463,6 +2495,7 @@ async fn a_re_send_past_the_ceiling_through_the_checkpoint_closes_it() {
     assert_eq!(done.generation, parked.generation.next());
     assert_eq!(stores.private.len(&agent_scope()), 1);
     assert_terminal_unmoved(&fx, &before, "after the pump").await;
+    assert_eq!(reserved_and_out(&fx).await, (0, 0), "nothing is reserved");
 }
 
 /// A compensation is new work the host did not ask for: `Compensate` on an

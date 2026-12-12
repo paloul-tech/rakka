@@ -914,6 +914,26 @@ impl AgentLoopState {
         self.effects.iter().filter(|effect| effect.is_outstanding())
     }
 
+    /// The attempts the run's uncounted calls still out hold (issue #257):
+    /// the sum of `max_attempts` over every `Pending` or `Ready`
+    /// compensation, workflow cancel, memory promotion and claim append.
+    ///
+    /// Each reserved its `max_attempts` when it was committed, or when its
+    /// new generation began, and releases them when it resolves, so this is
+    /// what those calls hold in the run's reserved attempts. It is worked out
+    /// from the calls, never stored: a stored count would not be lowered by
+    /// an older build that settles one of them. A reservation an earlier
+    /// build leaked belongs to no call here, so it stays counted against the
+    /// agent. The run's attempts are checked against its own, less this
+    /// ([`AgentRunBudget::reserve_attempts`]).
+    #[must_use]
+    pub fn attempts_held_uncounted(&self) -> u64 {
+        self.outstanding_effects()
+            .filter(|effect| !effect.kind().counts_against_attempts())
+            .map(|effect| u64::from(effect.max_attempts))
+            .fold(0, u64::saturating_add)
+    }
+
     /// How many calls the run has out against its limit on calls at once:
     /// every `Ready` effect whose kind is not
     /// [`outside_the_turn`](crate::AgentRunEffectKind::outside_the_turn).
@@ -1340,7 +1360,11 @@ impl AgentLoopState {
         for effect in &mut self.effects {
             if fenced_by_wind_down(effect) {
                 effect.status = crate::effect::AgentRunEffectStatus::Cancelled;
-                self.budget.settle_effect(effect.max_attempts, 0);
+                if effect.kind().counts_against_attempts() {
+                    self.budget.settle_effect(effect.max_attempts, 0);
+                } else {
+                    self.budget.settle_uncounted_effect(effect.max_attempts, 0);
+                }
                 if matches!(
                     effect.kind(),
                     crate::effect::AgentRunEffectKind::A2aSendCall
@@ -2597,6 +2621,65 @@ mod tests {
             trace_parent: Some(TRACE_PARENT.to_string()),
             ..AgentTelemetryContext::default()
         }
+    }
+
+    /// A memory promotion in `slot` that may make `max_attempts` attempts.
+    fn promotion_effect(slot: usize, max_attempts: u32) -> AgentRunEffect {
+        AgentRunEffect::new(
+            &scope(),
+            1,
+            slot,
+            AgentRunEffectRequest::MemoryPromotion {
+                promotion: Box::new(crate::effect::AgentMemoryPromotionRequest {
+                    from_sequence: crate::memory::MemorySequence::new(1),
+                    to_sequence: crate::memory::MemorySequence::new(1),
+                    kind: crate::memory::AgentPrivateMemoryKind::Semantic,
+                    target: None,
+                    confidence_bps: 9_000,
+                    requested_by: rakka_agent_workflow::PrincipalRef {
+                        principal_type: "service".to_string(),
+                        principal_id: "memory-curator".to_string(),
+                        display_name: None,
+                    },
+                    roles: None,
+                }),
+            },
+            &AgentEffectSpec::idempotent(max_attempts).expect("the spec is valid"),
+            AgentRevisionNumber::INITIAL,
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the effect derives")
+    }
+
+    #[test]
+    fn only_uncounted_calls_still_out_hold_attempts_uncounted() {
+        use crate::effect::AgentRunEffectStatus as Status;
+        let mut state = state();
+        let with = |mut effect: AgentRunEffect, status: Status| {
+            effect.status = status;
+            effect
+        };
+        // Held: an uncounted call `Ready`, and one `Pending`.
+        state
+            .record_effect(with(promotion_effect(0, 3), Status::Ready))
+            .expect("the effect records");
+        state
+            .record_effect(with(promotion_effect(1, 5), Status::Pending))
+            .expect("the effect records");
+        // Not held: an uncounted call with an outcome, and one whose outcome
+        // is unknown, which settled its reservation when it was reported.
+        state
+            .record_effect(with(promotion_effect(2, 7), Status::Succeeded))
+            .expect("the effect records");
+        state
+            .record_effect(with(promotion_effect(3, 11), Status::Indeterminate))
+            .expect("the effect records");
+        // Not held: the agent's own call, out.
+        let tool = with(tool_effect(4), Status::Ready);
+        assert!(tool.kind().counts_against_attempts());
+        state.record_effect(tool).expect("the effect records");
+
+        assert_eq!(state.attempts_held_uncounted(), 3 + 5);
     }
 
     #[test]

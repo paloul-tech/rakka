@@ -3376,6 +3376,56 @@ impl From<AgentTaskError> for AgentEffectError {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Exactly four kinds of call are not the agent's own work, and so do not
+    /// count against the run's attempts (issue #257). A goal evaluation
+    /// counts.
+    #[test]
+    fn exactly_four_kinds_do_not_count_against_the_runs_attempts() {
+        use super::AgentRunEffectKind as Kind;
+        let every = [
+            Kind::ModelCall,
+            Kind::ToolCall,
+            Kind::CompensationCall,
+            Kind::MemoryPromotionCall,
+            Kind::GoalEvaluationCall,
+            Kind::A2aSendCall,
+            Kind::WorkflowStartCall,
+            Kind::WorkflowCancelCall,
+            Kind::ClaimAppendCall,
+        ];
+        // The match names every kind and has no catch-all, so a kind added
+        // to the enum fails to compile here, which brings whoever adds it to
+        // the list above. Each listed kind is checked to sit in its place.
+        let place = |kind: Kind| match kind {
+            Kind::ModelCall => 0,
+            Kind::ToolCall => 1,
+            Kind::CompensationCall => 2,
+            Kind::MemoryPromotionCall => 3,
+            Kind::GoalEvaluationCall => 4,
+            Kind::A2aSendCall => 5,
+            Kind::WorkflowStartCall => 6,
+            Kind::WorkflowCancelCall => 7,
+            Kind::ClaimAppendCall => 8,
+        };
+        for (index, kind) in every.into_iter().enumerate() {
+            assert_eq!(place(kind), index, "{kind:?} is listed once, in place");
+        }
+
+        let uncounted: Vec<Kind> = every
+            .into_iter()
+            .filter(|kind| !kind.counts_against_attempts())
+            .collect();
+        assert_eq!(
+            uncounted,
+            [
+                Kind::CompensationCall,
+                Kind::MemoryPromotionCall,
+                Kind::WorkflowCancelCall,
+                Kind::ClaimAppendCall,
+            ]
+        );
+    }
+
     /// The attribute names the graph effect bridge reads off a node target are
     /// the dispatch-ticket vocabulary this crate defines; the kernel cannot
     /// import them (the dependency runs the other way), so the strings are

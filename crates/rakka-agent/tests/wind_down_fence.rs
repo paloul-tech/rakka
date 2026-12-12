@@ -928,6 +928,15 @@ async fn a_compensation_is_scheduled_past_the_ceiling() {
         .cloned()
         .expect("the compensation is scheduled");
     assert_eq!(compensation.max_attempts, 2);
+    assert_eq!(compensation.status, AgentRunEffectStatus::Ready);
+    let ticket = compensation.dispatch_ticket_id();
+    assert!(
+        fx.effects
+            .dispatched(&run_scope())
+            .iter()
+            .any(|sent| sent.effect_id == ticket),
+        "the compensation reached the effect sink"
+    );
     assert_only_what_is_out_is_reserved(&fx, "behind the compensation").await;
     fx.pump().await.expect("the compensation lands");
     assert!(status(&fx).await.is_terminal());
