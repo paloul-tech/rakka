@@ -173,11 +173,11 @@ One row per record kind the agent domain persists, keyed by the record's stable 
 | `agent-task-state` | `rakka-agent` | 2 |
 | `agent-task-definition` | `rakka-agent` | 1 |
 | `agent-task-history-entry` | `rakka-agent` | 1 |
-| `agent-run-state` | `rakka-agent` | 2 |
+| `agent-run-state` | `rakka-agent` | 3 |
 | `agent-loop-state` | `rakka-agent` | 1 |
 | `agent-run-effect` | `rakka-agent` | 1 |
 | `agent-model-turn` | `rakka-agent` | 1 |
-| `agent-escrow-ledger` | `rakka-agent` | 1 |
+| `agent-escrow-ledger` | `rakka-agent` | 2 |
 | `agent-admission-decision` | `rakka-agent` | 1 |
 | `agent-exchange-journal` | `rakka-agent` | 1 |
 | `agent-exchange-envelope` | `rakka-agent` | 1 |
