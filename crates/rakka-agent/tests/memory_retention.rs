@@ -29,7 +29,7 @@ use rakka_agent::{
     MemoryOperationId, MemoryTombstoneReason, PrivateMemoryExpectation,
     PrivateMemoryTombstoneRequest, SessionMemoryCursor, SessionMemoryStore, SessionPurgeOutcome,
     SessionRetentionPolicy, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
-    CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION,
+    INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, StateSchemaVersion};
 use rakka_persistence::DurableStateStore;
@@ -620,9 +620,9 @@ async fn a_pre_bump_run_record_upgrades_its_schema_when_it_terminalizes() {
     );
     assert_eq!(
         world.run_schema_version().await,
-        u64::from(CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION.get()),
-        "the record carries a field only the current version knows, and still \
-         claims the version that does not"
+        u64::from(INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION.get()),
+        "the record carries a field only version 2 knows, and still claims the \
+         version that does not"
     );
 
     // And that is what a peer from before the bump now meets on the load path.
@@ -852,7 +852,7 @@ async fn a_repaired_record_fails_closed_on_a_peer_from_before_the_bump() {
 
     assert_eq!(
         world.run_schema_version().await,
-        u64::from(CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION.get()),
+        u64::from(INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION.get()),
         "the repaired record claims the version that can carry what it now holds"
     );
     let older_binary = AgentSchemaPolicy::default().with_compatibility(

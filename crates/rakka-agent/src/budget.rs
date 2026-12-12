@@ -140,7 +140,7 @@ use crate::identity::{validated_id, AgentIdentityError, AgentRunId};
 use crate::model::AgentModelUsage;
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, VersionedAgentRecord,
-    CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
+    CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION, INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
 };
 
 /// How many children one escrow ledger may hold outstanding at once.
@@ -817,10 +817,23 @@ pub struct AgentEscrowLedger {
 
 impl AgentEscrowLedger {
     /// Opens a ledger holding `grant`.
+    ///
+    /// The ledger is stamped by what its limits carry: schema version 2
+    /// ([`CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`]) when they carry an
+    /// active-time limit ([`AgentBudgetLimits::max_active_millis`]), which a
+    /// build that does not know the limit must refuse rather than rewrite
+    /// without it, and version 1
+    /// ([`INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`]) otherwise. Nothing
+    /// changes a ledger's limits after this, so nothing restamps it.
     #[must_use]
     pub fn new(grant: AgentBudgetGrant) -> Self {
+        let schema_version = if grant.limits.max_active_millis.is_some() {
+            CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION
+        } else {
+            INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION
+        };
         Self {
-            schema_version: CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
+            schema_version,
             allocation: grant.allocation,
             limits: grant.limits,
             consumed: AgentBudgetConsumption::zero(),

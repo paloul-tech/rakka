@@ -137,7 +137,7 @@ use crate::observability::{
 use crate::query::AgentCheckpointBoundEffectView;
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
-    CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION,
+    CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION, INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION,
 };
 use crate::task::{
     AgentAcceptedResult, AgentAssignmentGeneration, AgentBudgetLedgerOutcome, AgentRunAcceptance,
@@ -1412,10 +1412,14 @@ pub struct AgentRunState {
 
 impl AgentRunState {
     /// The state of a run that has never accepted an assignment.
+    ///
+    /// It is stamped [`INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION`]. Acceptance
+    /// raises the stamp to [`CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION`] only for
+    /// a grant that carries an active-time limit.
     #[must_use]
     pub fn unassigned(scope: AgentRunScope, now: AgentTimestampMillis) -> Self {
         Self {
-            schema_version: CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION,
+            schema_version: INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION,
             scope,
             run: None,
             applied_operations: AgentRunOperationLog::default(),
@@ -1619,8 +1623,12 @@ impl AgentRunState {
         // record now carries a field only a binary that knows schema version 2
         // can round-trip, so a peer that still writes version 1 must fail
         // closed on it rather than load it and drop the stamp on the next
-        // settlement it applies.
-        self.schema_version = CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION;
+        // settlement it applies. It raises the stamp to version 2 and no
+        // further, and never lowers it: the repair gives the record nothing
+        // version 3 adds.
+        self.schema_version = self
+            .schema_version
+            .max(INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION);
         Some(updated_at)
     }
 
@@ -1961,7 +1969,11 @@ fn terminate(
     // bump would keep saying version 1 — readable, and therefore erasable, by
     // a peer that would drop the stamp on the next settlement it applies, and
     // the already-terminal guard above means nothing could ever restore it.
-    state.schema_version = CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION;
+    // The end raises the stamp to version 2, and never lowers it: a run with
+    // an active-time limit was stamped version 3 at acceptance and stays there.
+    state.schema_version = state
+        .schema_version
+        .max(INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION);
     state.updated_at = now;
     Ok(())
 }
@@ -2184,6 +2196,7 @@ fn accept_assignment(
     // ceiling rather than an escrow and would let every generation of a task
     // spend the task's whole budget again
     // ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)).
+    let carries_active_limit = assignment.budget.limits.max_active_millis.is_some();
     let budget = AgentRunBudget::allocate(assignment.budget, now);
     let mut loop_state = AgentLoopState::started(
         assignment.task.task().clone(),
@@ -2235,6 +2248,17 @@ fn accept_assignment(
 
     let generation = run.generation;
     state.run = Some(run);
+    // A run whose grant carries an active-time limit holds what only a build
+    // that knows schema version 3 can round-trip: an older build would load
+    // it, drop the limit, and let the run carry on with none. So it is stamped
+    // version 3 in the transition that gives it the limit, and an older build
+    // fails closed on it from here on. A run without the limit keeps the
+    // version it was created at.
+    if carries_active_limit {
+        state.schema_version = state
+            .schema_version
+            .max(CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION);
+    }
     state.updated_at = now;
     acceptance(&state.scope, generation, now)
 }
