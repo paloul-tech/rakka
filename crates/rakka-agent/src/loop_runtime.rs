@@ -1763,6 +1763,52 @@ impl AgentLoopState {
         &mut self.budget
     }
 
+    /// Reserves a model turn's attempts against the run's budget, with the
+    /// figure [`Self::attempts_held_uncounted`] gives now.
+    ///
+    /// The held figure is read in the same place it is used, so a stale or
+    /// wrong figure cannot be passed
+    /// ([`AgentRunBudget::reserve_model_turn`]).
+    pub(crate) fn reserve_model_turn(
+        &mut self,
+        max_attempts: u32,
+        now: AgentTimestampMillis,
+    ) -> Result<(), AgentBudgetExhaustion> {
+        let held_uncounted = self.attempts_held_uncounted();
+        self.budget
+            .reserve_model_turn(max_attempts, held_uncounted, now)
+    }
+
+    /// Reserves a tool turn's calls and attempts against the run's budget,
+    /// with the figure [`Self::attempts_held_uncounted`] gives now.
+    ///
+    /// The held figure is read in the same place it is used, so a stale or
+    /// wrong figure cannot be passed
+    /// ([`AgentRunBudget::reserve_tool_turn`]).
+    pub(crate) fn reserve_tool_turn(
+        &mut self,
+        count: u64,
+        total_attempts: u64,
+        now: AgentTimestampMillis,
+    ) -> Result<(), AgentBudgetExhaustion> {
+        let held_uncounted = self.attempts_held_uncounted();
+        self.budget
+            .reserve_tool_turn(count, total_attempts, held_uncounted, now)
+    }
+
+    /// Reserves one effect's attempts against the run's budget, with the
+    /// figure [`Self::attempts_held_uncounted`] gives now.
+    ///
+    /// The held figure is read in the same place it is used, so a stale or
+    /// wrong figure cannot be passed ([`AgentRunBudget::reserve_attempts`]).
+    pub(crate) fn reserve_attempts(
+        &mut self,
+        max_attempts: u32,
+    ) -> Result<(), AgentBudgetExhaustion> {
+        let held_uncounted = self.attempts_held_uncounted();
+        self.budget.reserve_attempts(max_attempts, held_uncounted)
+    }
+
     /// Parks the run on a top-up request after a charge exhausted a ceiling.
     ///
     /// The phase is deliberately left where it was, so the transition that hit

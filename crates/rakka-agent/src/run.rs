@@ -3625,12 +3625,7 @@ fn prepare_context(
     // back until a slot is free.
     {
         let run = state.run_mut()?;
-        let held_uncounted = run.loop_state.attempts_held_uncounted();
-        if let Err(exhaustion) =
-            run.loop_state
-                .budget_mut()
-                .reserve_model_turn(spec.max_attempts, held_uncounted, now)
-        {
+        if let Err(exhaustion) = run.loop_state.reserve_model_turn(spec.max_attempts, now) {
             return park_or_terminate(state, exhaustion, now);
         }
     }
@@ -4724,13 +4719,7 @@ fn evaluate_model_output(
             .fold(0, u64::saturating_add);
         if count > 0 {
             let run = state.run_mut()?;
-            let held_uncounted = run.loop_state.attempts_held_uncounted();
-            if let Err(exhaustion) = run.loop_state.budget_mut().reserve_tool_turn(
-                count,
-                total_attempts,
-                held_uncounted,
-                now,
-            ) {
+            if let Err(exhaustion) = run.loop_state.reserve_tool_turn(count, total_attempts, now) {
                 return park_or_terminate(state, exhaustion, now);
             }
         }
@@ -6593,21 +6582,17 @@ fn apply_indeterminate_resolution(
                 let kind = effect.kind();
                 {
                     let run = state.run_mut()?;
-                    let held_uncounted = run.loop_state.attempts_held_uncounted();
-                    let budget = run.loop_state.budget_mut();
                     if kind.committed_by_a_turn() {
-                        if let Err(exhaustion) = budget.check_deadline(now) {
+                        if let Err(exhaustion) = run.loop_state.budget_mut().check_deadline(now) {
                             return Err(AgentRunError::RedispatchPastDeadline { exhaustion });
                         }
                     }
                     if kind.counts_against_attempts() {
-                        if let Err(exhaustion) =
-                            budget.reserve_attempts(max_attempts, held_uncounted)
-                        {
+                        if let Err(exhaustion) = run.loop_state.reserve_attempts(max_attempts) {
                             return Err(AgentRunError::RedispatchUnaffordable { exhaustion });
                         }
                     } else {
-                        budget.hold_attempts(max_attempts);
+                        run.loop_state.budget_mut().hold_attempts(max_attempts);
                     }
                 }
                 let run = state.run_mut()?;
@@ -7801,12 +7786,7 @@ fn evaluate_goal(
             // dispatch until one exists — whatever the deployment's spec says.
             spec.checkpoint_required = true;
         }
-        let held_uncounted = run.loop_state.attempts_held_uncounted();
-        if let Err(exhaustion) = run
-            .loop_state
-            .budget_mut()
-            .reserve_attempts(spec.max_attempts, held_uncounted)
-        {
+        if let Err(exhaustion) = run.loop_state.reserve_attempts(spec.max_attempts) {
             return Err(AgentRunError::GoalEvaluationUnaffordable { exhaustion });
         }
 
