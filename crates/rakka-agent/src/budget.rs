@@ -2697,6 +2697,44 @@ mod tests {
         );
     }
 
+    /// The other direction: a write stamped by a pod whose clock reads far
+    /// ahead, while the clock runs, counts the whole jump as active time at
+    /// once. The next check on a pod with a correct clock can end the run on
+    /// active time early, and writes from such pods add nothing until real
+    /// time reaches that stamp.
+    #[test]
+    fn a_clock_that_jumps_ahead_counts_the_jump_at_once() {
+        let mut budget = active(10_000, 0);
+        budget.count_active(at(1_000), false);
+
+        budget.count_active(at(20_000), false);
+        assert_eq!(
+            budget.active_millis(at(20_000)),
+            Some(20_000),
+            "the jump is counted at once"
+        );
+        assert_eq!(
+            budget
+                .check_time(at(1_100))
+                .map_err(|exhaustion| exhaustion.dimension),
+            Err(AgentBudgetDimension::ActiveTime),
+            "a pod with a correct clock finds the run over its limit"
+        );
+
+        budget.count_active(at(1_200), false);
+        assert_eq!(clock_counted_at(&budget), 20_000);
+        assert_eq!(
+            budget.active_millis(at(1_200)),
+            Some(20_000),
+            "a write from a correct clock adds nothing"
+        );
+        assert_eq!(
+            budget.active_millis(at(20_500)),
+            Some(20_500),
+            "time counts again once real time passes the stamp"
+        );
+    }
+
     #[test]
     fn a_budget_without_the_active_limit_has_no_clock() {
         let mut budget = attempts(4);
