@@ -246,7 +246,11 @@ fn may_retry(task: &AgentTask, end: Option<&AgentRunEndReport>) -> bool {
     end.is_some_and(|end| end.repeatable)
         && task.run_retries < limits.max_run_retries
         && task.assignments < limits.max_assignments
-        && task_budget_refusal(task).is_none()
+        // The task's own run request, not the agent-bound one an assignment
+        // decision derives: this reads no agent. So it may decline a retry
+        // the bound decision would have assigned, where the agent caps at
+        // zero a dimension the ledger has run out of (issue #257).
+        && task_budget_refusal(task, &task.definition.run_allocation_request()).is_none()
         && task
             .goal_state
             .as_deref()

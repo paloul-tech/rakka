@@ -109,7 +109,7 @@ use crate::agent::{
 };
 use crate::budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,
-    AgentBudgetGrant, AgentEscrowChildId, AgentEscrowError, AgentEscrowLedger,
+    AgentBudgetGrant, AgentBudgetLimits, AgentEscrowChildId, AgentEscrowError, AgentEscrowLedger,
     AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
 };
 use crate::choreography::{
@@ -4046,6 +4046,17 @@ pub struct AgentAssignmentReadiness {
     /// the check fail closed: unattended work needs a decision that says it may
     /// run, and the absence of one is not permission.
     pub admission_refusal: Option<AgentAdmissionRefusal>,
+    /// The budget ceilings of the agent definition's envelope, at
+    /// [`Self::definition_revision`] (issue #257). Not the admission's copy:
+    /// an attended agent has no admission, and admission is re-derived
+    /// against the definition in any case.
+    ///
+    /// They bind each run the decision assigns: its request is narrowed to
+    /// them, its limits are narrowed to them, and its escrow records them as
+    /// a cap where they can bind. Defaulted on decode to ceilings that bound
+    /// nothing, which narrow nothing.
+    #[serde(default)]
+    pub budgets: AgentBudgetCeilings,
 }
 
 impl AgentAssignmentReadiness {
@@ -4111,13 +4122,14 @@ impl AgentAssignmentReadiness {
                         })
                 })
                 .flatten(),
+            budgets: envelope.budgets,
         }
     }
 
     /// The facts of an agent that has no durable state at all.
     ///
     /// It is refused for having no state before any of the rest is consulted,
-    /// so every other fact is the fail-closed one.
+    /// so every other fact is the fail-closed one. Its budgets are never read.
     #[must_use]
     pub fn not_instantiated(agent: AgentId) -> Self {
         Self {
@@ -4130,6 +4142,7 @@ impl AgentAssignmentReadiness {
             declares_required_skills: false,
             permits_team_coordination: false,
             admission_refusal: Some(AgentAdmissionRefusal::Missing),
+            budgets: AgentBudgetCeilings::default(),
         }
     }
 
@@ -9621,15 +9634,21 @@ fn goal_scope_exhaustion(
 }
 
 /// The conserved dimension whose assignment refusal no settlement can relieve,
-/// when there is one: zero available headroom and no outstanding child escrow
-/// in that dimension whose return could restore any.
-fn permanent_budget_exhaustion(task: &AgentTask) -> Option<AgentBudgetDimension> {
+/// when there is one: zero available headroom for `request` and no
+/// outstanding child escrow in that dimension whose return could restore any.
+///
+/// `request` is the run request [`task_budget_refusal`] refused, the
+/// agent-bound one an assignment decision derives
+/// ([`agent_bound_request`]).
+fn permanent_budget_exhaustion(
+    task: &AgentTask,
+    request: &AgentBudgetAllocation,
+) -> Option<AgentBudgetDimension> {
     if task.escrow.outstanding().count() >= AGENT_ESCROW_CHILD_CAPACITY {
         return None;
     }
-    let request = task.definition.run_allocation_request();
     let affordable = request.narrowed_to(&task.escrow.available_allocation());
-    let dimension = affordable.first_empty_for(&request)?;
+    let dimension = affordable.first_empty_for(request)?;
     let outstanding_holds = task
         .escrow
         .outstanding()
@@ -9657,6 +9676,10 @@ fn permanent_budget_exhaustion(task: &AgentTask) -> Option<AgentBudgetDimension>
 ///
 /// Unlike [`task_budget_refusal`], this does not report a ledger that holds
 /// as many children as it can: that is no dimension's shortfall.
+///
+/// It keeps the epoch definition's own run request, not the agent-bound one
+/// an assignment decision derives ([`agent_bound_request`]), because none of
+/// its callers reads the epoch's agent.
 fn epoch_ledger_shortfall(task: &AgentTask) -> Option<(AgentBudgetDimension, bool)> {
     let spec = task.goal_mode.continuous()?;
     // With no epoch contract there is no epoch to pay for, and admission
@@ -10338,7 +10361,15 @@ fn resume_goal(
 /// — an exhausted dimension and a full child set alike — so the decision path
 /// records a stable refusal and stays assignable rather than failing the
 /// transition on an error the prediction never saw.
-fn task_budget_refusal(task: &AgentTask) -> Option<(AgentAssignmentRefusalReason, String)> {
+///
+/// `request` is the run request the ledger would be debited: the agent-bound
+/// one ([`agent_bound_request`]) for the decision and its prediction alike, so
+/// both ask the same question. A dimension `request` asks none of is never
+/// the refusal's, which is what lets an agent capped at zero be assigned.
+fn task_budget_refusal(
+    task: &AgentTask,
+    request: &AgentBudgetAllocation,
+) -> Option<(AgentAssignmentRefusalReason, String)> {
     if task.escrow.outstanding().count() >= AGENT_ESCROW_CHILD_CAPACITY {
         return Some((
             AgentAssignmentRefusalReason::BudgetUnavailable,
@@ -10348,9 +10379,8 @@ fn task_budget_refusal(task: &AgentTask) -> Option<(AgentAssignmentRefusalReason
             ),
         ));
     }
-    let request = task.definition.run_allocation_request();
     let affordable = request.narrowed_to(&task.escrow.available_allocation());
-    let dimension = affordable.first_empty_for(&request)?;
+    let dimension = affordable.first_empty_for(request)?;
     // The exhaustion reports what is *spoken for* — consumption and
     // still-outstanding child escrow together — because that is what the
     // headroom is measured against. Reporting consumption alone would tell an
@@ -10391,7 +10421,79 @@ fn pending_assignment_refusal(
     if task.assignments >= task.definition.limits.max_assignments {
         return None;
     }
-    task_budget_refusal(task)
+    task_budget_refusal(task, &agent_bound_request(task, readiness))
+}
+
+/// The run request one assignment decision makes of the task's ledger: the
+/// task definition's run request, narrowed to the conserved ceilings of the
+/// agent the run is assigned to (issue #257).
+///
+/// The decision derives it once and checks, predicts and debits that one
+/// request. A dimension the agent caps at zero is therefore asked for zero,
+/// and an empty ledger there refuses nothing.
+fn agent_bound_request(
+    task: &AgentTask,
+    readiness: &AgentAssignmentReadiness,
+) -> AgentBudgetAllocation {
+    task.definition
+        .run_allocation_request()
+        .narrowed_to(&AgentBudgetAllocation::from_ceilings(&readiness.budgets))
+}
+
+/// The limits one assigned run inherits: the task's own, narrowed to the
+/// agent's elapsed limit, active limit and limit on calls at once (issue
+/// #257). Each composes by minimum, the epoch deadline already in the task's
+/// limits included.
+fn agent_bound_limits(task: &AgentTask, readiness: &AgentAssignmentReadiness) -> AgentBudgetLimits {
+    task.escrow
+        .limits()
+        .narrowed_to(&AgentBudgetLimits::from_ceilings(&readiness.budgets))
+}
+
+/// The cap one assigned run's escrow is held to, top-ups included: the
+/// agent's figure in each conserved dimension where it can bind, and `None`
+/// when it binds in none (issue #257).
+///
+/// It can bind where the agent's figure is below the most this task's ledger
+/// could ever give one run. That most is unbounded where the ledger is. A
+/// task holding a goal can have its ledger widened up to its definition's
+/// ceiling (`resume_goal`), so its most is the larger of that ceiling and the
+/// ledger's allocation, and unbounded where the ceiling is. Any other ledger,
+/// an epoch's included, is never widened, so its most is its allocation. A
+/// dimension the task's own run request asks none of is left out: no grant
+/// or top-up there can reach the agent's figure.
+///
+/// Recording the cap only where it can bind keeps the ledger of a task no
+/// wider than its agent at the version an older build reads.
+fn agent_run_cap(
+    task: &AgentTask,
+    readiness: &AgentAssignmentReadiness,
+) -> Option<AgentBudgetAllocation> {
+    let agent = AgentBudgetAllocation::from_ceilings(&readiness.budgets);
+    let asked = task.definition.run_allocation_request();
+    let ceiling = AgentBudgetAllocation::from_ceilings(&task.definition.budgets);
+    let mut cap = AgentBudgetAllocation::unbounded();
+    let mut binds = false;
+    for dimension in AgentBudgetDimension::CONSERVED {
+        let Some(figure) = agent.get(dimension) else {
+            continue;
+        };
+        if asked.get(dimension) == Some(0) {
+            continue;
+        }
+        let most = task.escrow.allocation().get(dimension).and_then(|held| {
+            if task.goal_state.is_some() {
+                ceiling.get(dimension).map(|ceiling| ceiling.max(held))
+            } else {
+                Some(held)
+            }
+        });
+        if most.is_none_or(|most| figure < most) {
+            cap.set(dimension, Some(figure));
+            binds = true;
+        }
+    }
+    binds.then_some(cap)
 }
 
 /// Whether the refusal on record already states this fact, so recording it
@@ -10593,7 +10695,12 @@ fn decide_assignment(
     // task stays assignable, and an earlier generation's settlement may restore
     // the headroom, so this takes the same path a suspended agent's refusal
     // takes.
-    if let Some((reason, detail)) = task_budget_refusal(task) {
+    //
+    // The request is bound to the agent the run is assigned to (issue #257):
+    // derived once, it is what the refusal checks, what the settle pass
+    // predicts, and what the ledger is debited.
+    let request = agent_bound_request(task, readiness);
+    if let Some((reason, detail)) = task_budget_refusal(task, &request) {
         if handoff_pending {
             // The source's escrow child is still open — settlement travels
             // only post-terminal, and the source is fenced non-terminal — so
@@ -10613,18 +10720,20 @@ fn decide_assignment(
         // A refusal no settlement can relieve — zero headroom and nothing
         // outstanding to return — is the goal scope's own exhaustion, and the
         // goal's persisted policy decides what it does about it.
-        let permanent = permanent_budget_exhaustion(task);
+        let permanent = permanent_budget_exhaustion(task, &request);
         let refusal = refuse_assignment(state, readiness, reason, detail, now)?;
         if let Some(dimension) = permanent {
             apply_goal_exhaustion(state, &operation_id, dimension, now)?;
         }
         return Ok(refusal.into_iter().collect());
     }
-    let request = task.definition.run_allocation_request();
-    let allocation = task
-        .escrow
-        .open_child(AgentEscrowChildId::for_run(&run)?, &request)?;
-    let budget = AgentBudgetGrant::new(allocation, *task.escrow.limits());
+    // The cap holds the run's top-ups to its agent's figures, on the task's
+    // own record: a top-up is applied where the agent cannot be read.
+    let cap = agent_run_cap(task, readiness);
+    let allocation =
+        task.escrow
+            .open_child_with_cap(AgentEscrowChildId::for_run(&run)?, &request, cap)?;
+    let budget = AgentBudgetGrant::new(allocation, agent_bound_limits(task, readiness));
 
     let assignment = AgentTaskAssignment {
         generation,
