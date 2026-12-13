@@ -400,16 +400,16 @@ fn the_version_constants_name_both_stamps() {
     );
     assert_eq!(
         CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
-        StateSchemaVersion::new(2)
+        StateSchemaVersion::new(3)
     );
     assert_eq!(
         CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
         AgentRecordKind::EscrowLedger.current_schema_version()
     );
-    // The escrow ledger keeps N/N+1: version 1 stays inside its window.
+    // The escrow ledger reads versions 1 to 3: most tasks still hold version 1.
     let escrow = AgentSchemaPolicy::default().compatibility(AgentRecordKind::EscrowLedger);
     assert_eq!(escrow.minimum_supported(), StateSchemaVersion::new(1));
-    assert_eq!(escrow.current(), StateSchemaVersion::new(2));
+    assert_eq!(escrow.current(), StateSchemaVersion::new(3));
 }
 
 #[tokio::test]

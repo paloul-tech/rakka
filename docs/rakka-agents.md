@@ -1898,8 +1898,8 @@ matrix's.
 ## Compatibility
 
 Every persisted record carries a schema version and is read under an N/N+1
-window that fails closed in both directions (the run state's window reaches
-back to version 1, issue #257); the exchange codec, the A2A
+window that fails closed in both directions (the run state's and the escrow
+ledger's windows reach back to version 1, issue #257); the exchange codec, the A2A
 extensions, and the A2A protocol version are pinned; the Rig, A2A SDK,
 OpenTelemetry SDK, GenAI convention, and Collector pins are recorded in one
 table a test holds to the manifests. See the Agent Domain section of

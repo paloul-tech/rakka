@@ -705,3 +705,152 @@ fn a_refusal_that_is_not_the_ledgers_answer_keeps_the_exchange_outstanding() {
             .expect("an accepted ledger exchange settles");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The per-run cap, and the ledger version it stamps (issue #257, part 4).
+// ---------------------------------------------------------------------------
+
+fn tool_calls(amount: u64) -> AgentBudgetAllocation {
+    AgentBudgetAllocation {
+        tool_calls: Some(amount),
+        ..AgentBudgetAllocation::unbounded()
+    }
+}
+
+fn ledger_of_ten_tool_calls() -> rakka_agent::AgentEscrowLedger {
+    rakka_agent::AgentEscrowLedger::new(rakka_agent::AgentBudgetGrant::new(
+        tool_calls(10),
+        rakka_agent::AgentBudgetLimits::unbounded(),
+    ))
+}
+
+#[test]
+fn a_capped_child_is_granted_no_more_than_its_cap_across_top_ups() {
+    use rakka_agent_workflow::StateSchemaVersion;
+
+    let mut ledger = ledger_of_ten_tool_calls();
+    let child = AgentEscrowChildId::new("run-1").expect("a valid child id");
+    let request = AgentBudgetAllocation::unbounded();
+    let first = ledger
+        .open_child_with_cap(child.clone(), &request, Some(tool_calls(3)))
+        .expect("opening never errors");
+    assert_eq!(first.get(AgentBudgetDimension::ToolCalls), Some(3));
+    let more = ledger
+        .top_up_child(&child, 1, &request)
+        .expect("a top-up is answered");
+    assert_eq!(more.get(AgentBudgetDimension::ToolCalls), Some(0));
+    assert_eq!(ledger.available(AgentBudgetDimension::ToolCalls), Some(7));
+    assert_eq!(
+        ledger.child(&child).expect("held").cap(),
+        Some(&tool_calls(3))
+    );
+    assert_eq!(
+        rakka_agent::VersionedAgentRecord::schema_version(&ledger),
+        StateSchemaVersion::new(3)
+    );
+}
+
+#[test]
+fn a_top_up_fills_a_capped_child_up_to_its_cap_and_no_further() {
+    let mut ledger = ledger_of_ten_tool_calls();
+    let sibling = AgentEscrowChildId::new("run-0").expect("a valid child id");
+    let child = AgentEscrowChildId::new("run-1").expect("a valid child id");
+    let request = AgentBudgetAllocation::unbounded();
+    ledger
+        .open_child(sibling.clone(), &tool_calls(8))
+        .expect("opening never errors");
+    let first = ledger
+        .open_child_with_cap(child.clone(), &request, Some(tool_calls(5)))
+        .expect("opening never errors");
+    assert_eq!(first.get(AgentBudgetDimension::ToolCalls), Some(2));
+
+    ledger
+        .settle_child(&sibling, &rakka_agent::AgentBudgetConsumption::zero())
+        .expect("settles");
+    ledger.return_child(&sibling).expect("returns");
+    let more = ledger
+        .top_up_child(&child, 1, &request)
+        .expect("a top-up is answered");
+    assert_eq!(more.get(AgentBudgetDimension::ToolCalls), Some(3));
+    assert_eq!(
+        ledger
+            .child(&child)
+            .expect("held")
+            .allocated()
+            .get(AgentBudgetDimension::ToolCalls),
+        Some(5)
+    );
+}
+
+#[test]
+fn a_child_opened_without_a_cap_encodes_and_tops_up_as_before() {
+    use rakka_agent_workflow::StateSchemaVersion;
+
+    let mut plain = ledger_of_ten_tool_calls();
+    let child = AgentEscrowChildId::new("run-1").expect("a valid child id");
+    plain
+        .open_child(child.clone(), &tool_calls(2))
+        .expect("opening never errors");
+    let json = serde_json::to_value(&plain).expect("encodes");
+    assert!(json["outstanding"]["run-1"].get("cap").is_none());
+    assert_eq!(
+        rakka_agent::VersionedAgentRecord::schema_version(&plain),
+        StateSchemaVersion::new(1)
+    );
+    assert!(plain.child(&child).expect("held").cap().is_none());
+    let more = plain
+        .top_up_child(&child, 1, &AgentBudgetAllocation::unbounded())
+        .expect("a top-up is answered");
+    assert_eq!(
+        more.get(AgentBudgetDimension::ToolCalls),
+        Some(8),
+        "the full available headroom, as before the cap"
+    );
+}
+
+#[test]
+fn a_capped_ledger_stays_at_version_3_after_its_capped_child_returns() {
+    use rakka_agent_workflow::StateSchemaVersion;
+
+    let mut ledger = ledger_of_ten_tool_calls();
+    let child = AgentEscrowChildId::new("run-1").expect("a valid child id");
+    ledger
+        .open_child_with_cap(
+            child.clone(),
+            &AgentBudgetAllocation::unbounded(),
+            Some(tool_calls(3)),
+        )
+        .expect("opening never errors");
+    ledger
+        .settle_child(&child, &rakka_agent::AgentBudgetConsumption::zero())
+        .expect("settles");
+    ledger.return_child(&child).expect("returns");
+    assert_eq!(ledger.outstanding().count(), 0);
+    assert_eq!(
+        rakka_agent::VersionedAgentRecord::schema_version(&ledger),
+        StateSchemaVersion::new(3),
+        "an older build must still refuse the ledger once a cap has been in it"
+    );
+    let round_trip: rakka_agent::AgentEscrowLedger =
+        serde_json::from_value(serde_json::to_value(&ledger).expect("encodes")).expect("decodes");
+    assert_eq!(round_trip, ledger);
+}
+
+#[test]
+fn an_active_limit_ledger_is_still_opened_at_version_2() {
+    let limited = rakka_agent::AgentEscrowLedger::new(rakka_agent::AgentBudgetGrant::new(
+        tool_calls(10),
+        rakka_agent::AgentBudgetLimits {
+            max_active_millis: Some(1_000),
+            ..rakka_agent::AgentBudgetLimits::unbounded()
+        },
+    ));
+    assert_eq!(
+        rakka_agent::VersionedAgentRecord::schema_version(&limited),
+        rakka_agent::AGENT_ESCROW_LEDGER_ACTIVE_LIMIT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        rakka_agent::AGENT_ESCROW_LEDGER_ACTIVE_LIMIT_SCHEMA_VERSION.get(),
+        2
+    );
+}
