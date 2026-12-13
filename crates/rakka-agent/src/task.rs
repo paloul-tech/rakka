@@ -18668,3 +18668,233 @@ mod wake_wait_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod agent_run_cap_tests {
+    //! Where the cap an assigned run's escrow records can bind, one row per
+    //! arm of [`agent_run_cap`] (issue #257). Every flow that reaches it
+    //! debits a first grant first, and in most of them the first grant is
+    //! already the agent's figure, so only a direct call can pin each arm.
+
+    use super::*;
+    use crate::definition::AgentPolicyRef;
+    use crate::goal::{
+        AgentGoalCriteria, AgentGoalExhaustionPolicy, AgentGoalObjective, AgentGoalSpec,
+    };
+    use rakka_agent_workflow::{AgentAuditEventId, PrincipalRef};
+
+    /// An active goal record. The cap reads only whether the task holds one.
+    fn goal_state() -> AgentGoalState {
+        let principal = PrincipalRef {
+            principal_type: "user".to_string(),
+            principal_id: "owner".to_string(),
+            display_name: None,
+        };
+        let spec = AgentGoalSpec {
+            owner: principal.clone(),
+            objective: AgentGoalObjective {
+                artifact: None,
+                summary: "resolve one ticket".to_string(),
+            },
+            criteria: AgentGoalCriteria {
+                source: AgentGoalCriteriaSource::Policy(
+                    AgentPolicyRef::new("ticket-resolved").expect("the policy ref is valid"),
+                ),
+                revision: AgentRevisionNumber::INITIAL,
+                digest: None,
+            },
+            priority: None,
+            deadline: None,
+            cancellation: None,
+            allocation: AgentBudgetAllocation::unbounded(),
+            limits: AgentBudgetLimits::unbounded(),
+            delegation: None,
+            fan_in: None,
+            exhaustion: AgentGoalExhaustionPolicy::default(),
+            allowed_skills: BTreeSet::new(),
+            allowed_tools: BTreeSet::new(),
+            allowed_workflows: BTreeSet::new(),
+            knowledge_spaces: BTreeSet::new(),
+            environments: BTreeSet::new(),
+            evaluator: None,
+            required_evidence: BTreeSet::new(),
+            escalation: None,
+            terminal_decision: None,
+            stagnation: None,
+            stagnation_policy: AgentGoalStagnationPolicy::default(),
+            settings_revision: None,
+            policy_revision: None,
+        };
+        let provenance = AgentRevisionProvenance {
+            principal,
+            accepted_at: AgentTimestampMillis::new(1),
+            causation_id: AgentCausationId::new("cause-1"),
+            audit_ref: AgentAuditEventId::new("audit-1"),
+        };
+        let revision =
+            AgentGoalSpecRevision::initial(spec, provenance).expect("the goal spec is valid");
+        AgentGoalState::new(revision, true, AgentTimestampMillis::new(1))
+    }
+
+    /// One case, in tool calls alone: every other dimension is unbounded
+    /// everywhere, so only this one can bind.
+    struct Row {
+        name: &'static str,
+        /// The agent's figure.
+        agent: Option<u32>,
+        /// The task definition's per-run request, when it declares one.
+        asked: Option<u64>,
+        /// The task's ledger allocation.
+        ledger: Option<u64>,
+        /// The task definition's ceiling.
+        ceiling: Option<u32>,
+        /// Whether the task holds a goal, whose ledger a resume can widen.
+        goal: bool,
+        /// The cap recorded, if any.
+        cap: Option<u64>,
+    }
+
+    const ROWS: [Row; 11] = [
+        Row {
+            name: "the agent sets no figure",
+            agent: None,
+            asked: None,
+            ledger: Some(20),
+            ceiling: Some(20),
+            goal: false,
+            cap: None,
+        },
+        Row {
+            name: "the task asks none for its runs",
+            agent: Some(3),
+            asked: Some(0),
+            ledger: Some(20),
+            ceiling: Some(20),
+            goal: false,
+            cap: None,
+        },
+        Row {
+            name: "the task asks less than the figure of a wider ledger",
+            agent: Some(3),
+            asked: Some(1),
+            ledger: Some(20),
+            ceiling: Some(20),
+            goal: false,
+            cap: Some(3),
+        },
+        Row {
+            name: "the task asks exactly the figure of a wider ledger",
+            agent: Some(3),
+            asked: Some(3),
+            ledger: Some(20),
+            ceiling: Some(20),
+            goal: false,
+            cap: Some(3),
+        },
+        Row {
+            name: "the ledger is unbounded",
+            agent: Some(3),
+            asked: None,
+            ledger: None,
+            ceiling: None,
+            goal: false,
+            cap: Some(3),
+        },
+        Row {
+            name: "a plain ledger holds exactly the figure",
+            agent: Some(3),
+            asked: None,
+            ledger: Some(3),
+            ceiling: Some(3),
+            goal: false,
+            cap: None,
+        },
+        Row {
+            name: "a plain ledger below the figure, under a wider definition ceiling",
+            agent: Some(3),
+            asked: None,
+            ledger: Some(2),
+            ceiling: Some(20),
+            goal: false,
+            cap: None,
+        },
+        Row {
+            name: "a goal's ledger below the figure, under a wider definition ceiling",
+            agent: Some(3),
+            asked: None,
+            ledger: Some(2),
+            ceiling: Some(20),
+            goal: true,
+            cap: Some(3),
+        },
+        Row {
+            name: "a goal's ledger below the figure, under no definition ceiling",
+            agent: Some(3),
+            asked: None,
+            ledger: Some(2),
+            ceiling: None,
+            goal: true,
+            cap: Some(3),
+        },
+        Row {
+            name: "a goal's ledger below the figure, under a definition ceiling at it",
+            agent: Some(3),
+            asked: None,
+            ledger: Some(2),
+            ceiling: Some(3),
+            goal: true,
+            cap: None,
+        },
+        Row {
+            name: "a goal's ledger wider than the figure and than its definition ceiling",
+            agent: Some(3),
+            asked: None,
+            ledger: Some(20),
+            ceiling: Some(2),
+            goal: true,
+            cap: Some(3),
+        },
+    ];
+
+    fn tool_calls(limit: Option<u64>) -> AgentBudgetAllocation {
+        AgentBudgetAllocation {
+            tool_calls: limit,
+            ..AgentBudgetAllocation::unbounded()
+        }
+    }
+
+    fn ceilings(limit: Option<u32>) -> AgentBudgetCeilings {
+        AgentBudgetCeilings {
+            max_tool_calls: limit,
+            ..AgentBudgetCeilings::unbounded()
+        }
+    }
+
+    #[test]
+    fn the_cap_is_recorded_exactly_where_the_agents_figure_can_bind() {
+        for row in ROWS {
+            let (_, mut task) = super::lifecycle_agent_tests::assigned_to_support();
+            let mut definition = task.definition.clone().with_budgets(ceilings(row.ceiling));
+            if let Some(asked) = row.asked {
+                definition = definition.with_run_allocation(tool_calls(Some(asked)));
+            }
+            task.definition = definition;
+            task.escrow = AgentEscrowLedger::new(AgentBudgetGrant::new(
+                tool_calls(row.ledger),
+                AgentBudgetLimits::unbounded(),
+            ));
+            task.goal_state = row.goal.then(|| Box::new(goal_state()));
+            let mut readiness = AgentAssignmentReadiness::not_instantiated(
+                AgentId::new("support").expect("the agent id is valid"),
+            );
+            readiness.budgets = ceilings(row.agent);
+
+            assert_eq!(
+                agent_run_cap(&task, &readiness),
+                row.cap.map(|cap| tool_calls(Some(cap))),
+                "{}",
+                row.name
+            );
+        }
+    }
+}

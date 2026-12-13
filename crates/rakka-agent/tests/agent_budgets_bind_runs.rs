@@ -38,17 +38,18 @@ use rakka_agent::{
     AgentBudgetGrant, AgentBudgetLedgerOutcome, AgentBudgetLimits, AgentBudgetTopUpRequest,
     AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentEffectPolicies,
     AgentEffectSpec, AgentEntityAddress, AgentEntityCommand, AgentEntityReply, AgentEntityStore,
-    AgentEscrowChildId, AgentEscrowLedger, AgentExchangeEnvelope, AgentExchangeKind,
-    AgentExchangePayload, AgentExchangeState, AgentExchangeTransport, AgentGoalExhaustionAction,
-    AgentGoalId, AgentGoalState, AgentGoalStatus, AgentGoalTerminalReason, AgentGoalWaitReason,
-    AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
-    AgentRunAssignment, AgentRunBudget, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
-    AgentRunTerminalReason, AgentSchemaPolicy, AgentScope, AgentTask, AgentTaskContent,
-    AgentTaskCreation, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskEntityReply,
-    AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskLimits,
-    AgentTaskOutcome, AgentTaskStatus, AgentTaskTerminalReason, AgentTeamCreation,
-    AgentTeamEntityCommand, AgentTeamId, AgentTeamPolicy, AgentTeamScope, AgentToolCallId,
-    AgentToolCallRequest, AgentToolId, AgentWakePolicy, AgentWakeScanOutcome, AgentWakeTriggerKind,
+    AgentEpochSpec, AgentEscrowChildId, AgentEscrowLedger, AgentExchangeEnvelope,
+    AgentExchangeKind, AgentExchangePayload, AgentExchangeState, AgentExchangeTransport,
+    AgentGoalExhaustionAction, AgentGoalId, AgentGoalState, AgentGoalStatus,
+    AgentGoalTerminalReason, AgentGoalWaitReason, AgentId, AgentModelTurn, AgentOperationId,
+    AgentOperationKind, AgentRevisionNumber, AgentRunAssignment, AgentRunBudget,
+    AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentRunTerminalReason,
+    AgentSchemaPolicy, AgentScope, AgentTask, AgentTaskContent, AgentTaskCreation,
+    AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError,
+    AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskLimits, AgentTaskOutcome,
+    AgentTaskStatus, AgentTaskTerminalReason, AgentTeamCreation, AgentTeamEntityCommand,
+    AgentTeamId, AgentTeamPolicy, AgentTeamScope, AgentToolCallId, AgentToolCallRequest,
+    AgentToolId, AgentWakePolicy, AgentWakeScanOutcome, AgentWakeTriggerKind,
     InMemoryAgentRunEffectSink, ScheduleRevision, AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE,
     AGENT_BUDGET_TOP_UP_PAYLOAD_TYPE, AGENT_RUN_ASSIGNMENT_PAYLOAD_TYPE,
     CURRENT_AGENT_LOOP_ADAPTER_VERSION,
@@ -871,6 +872,48 @@ async fn a_run_stopped_at_its_agents_cap_ends_its_task_without_parking_the_goal(
     );
 }
 
+/// The task asks one tool call per run, under an agent allowed three, so the
+/// first grant is the task's one and not the agent's figure. The cap is
+/// recorded all the same: top-ups take the run up to its agent's three, and
+/// no further, though the task's ledger had seventeen more (design case 5).
+#[tokio::test]
+async fn a_small_per_run_request_tops_up_to_the_agents_figure_and_no_further() {
+    let fx = tool_world();
+    call_the_tool(&fx, 6);
+    create_goal_task(
+        &fx,
+        tool_calls(3),
+        definition(tool_calls(20)).with_run_allocation(tool_call_allocation(1)),
+        tool_call_allocation(20),
+    )
+    .await;
+    let child = AgentEscrowChildId::for_run(run_of(1).run()).expect("the child id derives");
+    assert_eq!(
+        task(&fx)
+            .await
+            .escrow
+            .child(&child)
+            .expect("the run's escrow is out")
+            .allocated()
+            .tool_calls,
+        Some(1),
+        "the first grant is the task's own request"
+    );
+
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    let stopped = task(&fx).await;
+    assert_eq!(
+        stopped.escrow.consumed().tool_calls,
+        3,
+        "the run topped up to its agent's three calls, and made them"
+    );
+    assert_eq!(stopped.agent_cap_stop, Some(generation(1)));
+    assert_eq!(goal_of(&stopped).wait(), None, "the goal is not parked");
+}
+
 /// The goal parked on its loop iterations, and a person topped it up and
 /// resumed it. The run that started stops at its agent's cap. The task does
 /// not take the earlier resume for a top-up meant for that run: it ends with
@@ -1483,6 +1526,127 @@ async fn the_settle_pass_predicts_the_bound_decision() {
     assert_eq!(tool_calls_of(&fx, &run_scope()).await, Some(0));
 }
 
+/// A refused decision runs the goal's policy only when no settlement could
+/// relieve it, and it asks that of the agent-bound request it refused, not
+/// the task's own (design 5.3, A1).
+///
+/// An agent-owned continuous goal holds no tool calls, and its first epoch
+/// holds every token it has. The root's agent is instantiated only after
+/// that, allowed no tool calls. Its run is asked for none, so what refuses it
+/// is the tokens the epoch holds, which come back when the epoch settles: the
+/// goal is not parked. The task's own request asks for tool calls, which
+/// nothing outstanding could give back, so asked of that request the refusal
+/// would read as the goal's budget running out, and park it.
+#[tokio::test]
+async fn a_refusal_an_epoch_can_relieve_never_parks_the_goal_over_a_dimension_its_agent_caps_at_zero(
+) {
+    let fx = Fixture::new(ScriptedDispatcher::new());
+    let tokens = AgentBudgetAllocation {
+        tokens: Some(1_000),
+        ..AgentBudgetAllocation::unbounded()
+    };
+    let policy = AgentWakePolicy::new([AgentWakeTriggerKind::DurableTimer], tokens, Some(60_000))
+        .expect("the wake policy is valid");
+    let goal_mode = continuous_goal_mode_with_epoch(
+        policy,
+        Some(AgentEpochSpec {
+            // Its run asks for no tool calls, so the goal's empty tool calls
+            // do not close admission (issue #179).
+            definition: task_definition().with_run_allocation(tool_call_allocation(0)),
+            assignee: agent_id(),
+            observation_scope: None,
+        }),
+    );
+    let mut spec = goal_spec();
+    spec.allocation = AgentBudgetAllocation {
+        tool_calls: Some(0),
+        ..tokens
+    };
+    fx.apply_task_command(AgentTaskEntityCommand::Create {
+        operation_id: AgentOperationId::new(AgentOperationKind::TaskCreation, [TENANT, TASK, "1"])
+            .expect("the operation id derives"),
+        creation: Box::new(AgentTaskCreation {
+            definition: unbounded_task_definition(),
+            input: AgentTaskContent::inline(json!({ "goal": 1 }))
+                .expect("the input is inline-bounded"),
+            assignee: Some(agent_id()),
+            team: None,
+            goal: Some(goal_id()),
+            goal_mode,
+            goal_spec: Some(Box::new(goal_spec_draft(spec, true))),
+            parent: None,
+            dependencies: Vec::new(),
+            escrow: None,
+            wake: None,
+            delegation: None,
+            telemetry: Default::default(),
+        }),
+    })
+    .await
+    .expect("the goal's root is created");
+    assert_eq!(
+        task(&fx).await.last_refusal.map(|refusal| refusal.reason),
+        Some(AgentAssignmentRefusalReason::AgentNotInstantiated),
+        "the root's own run waits for its agent"
+    );
+
+    let due_at = 10_000;
+    let binding = fx.schedule_wake(due_at, ScheduleRevision::INITIAL).await;
+    fx.clock.store(due_at + 1_000, Ordering::SeqCst);
+    let scan = fx
+        .wake_scanner()
+        .scan_due()
+        .await
+        .expect("the scan pass runs");
+    assert!(
+        matches!(
+            &scan.outcomes[..],
+            [AgentWakeScanOutcome::Dispositioned { disposition, .. }] if disposition.is_admission()
+        ),
+        "the occurrence is admitted: {:?}",
+        scan.outcomes
+    );
+    let (_, epoch_run) = epoch_scopes_for(binding.wake_id());
+    let epoch_child = AgentEscrowChildId::for_run(epoch_run.run()).expect("the child id derives");
+    let admitted = task(&fx).await;
+    assert_eq!(
+        admitted
+            .escrow
+            .child(&epoch_child)
+            .expect("the epoch's escrow is out")
+            .allocated()
+            .tokens,
+        Some(1_000),
+        "the epoch holds every token"
+    );
+    assert_eq!(
+        admitted.escrow.available(AgentBudgetDimension::ToolCalls),
+        Some(0)
+    );
+
+    agent(&fx, tool_calls(0)).await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+    let refused = task(&fx).await;
+    assert!(
+        refused.assignment.is_none(),
+        "the root's run is not assigned"
+    );
+    let last = refused
+        .last_refusal
+        .clone()
+        .expect("the refusal is recorded");
+    assert_eq!(last.reason, AgentAssignmentRefusalReason::BudgetUnavailable);
+    assert!(
+        last.detail.contains("the tokens budget"),
+        "the tokens refuse the run: {}",
+        last.detail
+    );
+    assert_eq!(goal_of(&refused).wait(), None, "the goal is not parked");
+    assert_eq!(goal_of(&refused).status(), AgentGoalStatus::Active);
+}
+
 // ---------------------------------------------------------------------------
 // A board claim
 // ---------------------------------------------------------------------------
@@ -1769,6 +1933,11 @@ async fn a_redelivered_assignment_carries_the_same_bound_grant() {
         let run = fx.run_snapshot().await.expect("the run accepted");
         assert_eq!(*run.budget.allocation(), bound.allocation, "{fault:?}");
         assert_eq!(*run.budget.limits(), bound.limits, "{fault:?}");
+        assert_eq!(
+            before.is_some(),
+            matches!(fault, ExchangeFault::LoseReply),
+            "{fault:?}: the run had accepted before the re-drive only when the reply was lost"
+        );
         if let Some(before) = before {
             assert_eq!(
                 run.budget, before,
