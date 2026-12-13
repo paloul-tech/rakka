@@ -2015,6 +2015,31 @@ impl AgentLoopState {
         self.handoff.as_deref()
     }
 
+    /// Whether the run awaits the answer to a handoff whose send has left
+    /// it (issue #257): the task recorded the transfer (`Sent`), or the
+    /// cell is `Pending` and its send is no longer `Pending` (it is out, in
+    /// flight or of unknown outcome).
+    ///
+    /// A `Pending` send has provably not reached the outbox: it waits behind
+    /// its gate or for room, and no target can accept a handoff it never
+    /// sent. A send the record does not hold cannot be shown unsent, so it
+    /// counts as left. This is narrower than
+    /// [`AgentHandoffStatus::awaits_target`](crate::coordination::AgentHandoffStatus::awaits_target),
+    /// which the run's rest reads and which holds from the commit on.
+    pub(crate) fn awaits_handoff_sent_out(&self) -> bool {
+        use crate::coordination::AgentHandoffStatus;
+        self.handoff
+            .as_deref()
+            .is_some_and(|cell| match cell.status {
+                AgentHandoffStatus::Sent { .. } => true,
+                AgentHandoffStatus::Pending => !self
+                    .effects
+                    .iter()
+                    .any(|effect| effect.effect_id == cell.record.effect && effect.is_pending()),
+                _ => false,
+            })
+    }
+
     /// Mutable access to the handoff cell, for the transitions that mark it
     /// sent or settle it.
     pub(crate) fn handoff_mut(&mut self) -> Option<&mut crate::coordination::AgentHandoffCell> {

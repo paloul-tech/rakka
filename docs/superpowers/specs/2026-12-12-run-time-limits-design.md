@@ -280,8 +280,15 @@ widens: after the checkpoint sweep, it ends a run past either limit, through
   the task sends it back to work, its next turn charge checks both limits as
   today and ends it there. (As built: the active clock still runs while it
   rests; only the fire holds back.)
-- **is not awaiting its handoff's answer** (added by the final review, a
-  controller's ruling during execution). Ending such a run would leave the
+- **is not awaiting the answer to a handoff whose send has left it** (added
+  by the final review, a controller's ruling during execution, and narrowed
+  by the owner before the push). The send has left when the task recorded
+  the transfer (`Sent`), or when the cell is `Pending` and its send is no
+  longer `Pending`: out, in flight or of unknown outcome. A handoff whose
+  send is still `Pending`, behind its approval or authorization or waiting
+  for room, is not exempt: the fire ends the run like any run with an
+  unsent call, and the fence cancels the send and settles the handoff
+  `Failed`. Ending a run whose send has left would leave the
   task's end report racing the target's acceptance, and an acceptance
   landing on the ended run would record `handed-off` on a failed run. The
   target's answer decides: accepted, the run ends `HandedOff`; refused, it

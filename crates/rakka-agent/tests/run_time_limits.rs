@@ -21,7 +21,9 @@
 //!
 //! The run's timer command ends a run that rests past either limit, unless
 //! it has ended, is winding down, rests on its result proposal or awaits
-//! its handoff's answer. The operational snapshot reports the instant a
+//! the answer to a handoff whose send has left it. A handoff whose send
+//! waits unsent behind a gate is ended like any unsent call. The
+//! operational snapshot reports the instant a
 //! time limit ends the run, from the same predicate, and folds it into
 //! `next_wake`, so the host knows to fire then.
 
@@ -1610,13 +1612,10 @@ fn handoff_definition() -> AgentTaskDefinition {
         .with_run_allocation(per_run)
 }
 
-/// A world whose run hands its task off in its first turn and rests
-/// awaiting its target's answer. The send went out, and its executor
-/// recorded the transfer on the task over a router that delivers nothing.
-/// No task settle has run since, so the target has not had its offer. The
-/// target agent exists when `target` is set, and accepts the offer; without
-/// it the offer is refused.
-async fn awaiting_the_handoff(target: bool) -> Fixture {
+/// A world whose run hands its task off in its first turn, and whose send
+/// is out: handed to the sink and not yet answered. The handoff's cell is
+/// still `Pending`. The target agent exists when `target` is set.
+async fn handoff_send_out(target: bool) -> Fixture {
     let fx = Fixture::new(ScriptedDispatcher::with_adapter(
         DeterministicModelAdapter::new()
             .with_turn(handing_off())
@@ -1663,6 +1662,17 @@ async fn awaiting_the_handoff(target: bool) -> Fixture {
             .await
             .expect("the dispatcher drives");
     }
+    fx
+}
+
+/// A world whose run hands its task off in its first turn and rests
+/// awaiting its target's answer. The send went out, and its executor
+/// recorded the transfer on the task over a router that delivers nothing.
+/// No task settle has run since, so the target has not had its offer. The
+/// target agent exists when `target` is set, and accepts the offer; without
+/// it the offer is refused.
+async fn awaiting_the_handoff(target: bool) -> Fixture {
+    let fx = Box::pin(handoff_send_out(target)).await;
 
     // Answer the send once: the transfer is recorded, and nothing delivers.
     let now = fx.now();
@@ -1788,6 +1798,158 @@ async fn a_refused_handoff_resumes_the_run_into_its_limit() {
             .iter()
             .all(|effect| effect.kind() != AgentRunEffectKind::ModelCall || effect.turn == 1),
         "no second model call was committed"
+    );
+}
+
+/// A run whose handoff's send is out, handed to the sink with no answer
+/// yet, is left to the answer as well. The task has not recorded the
+/// transfer, so the cell is still `Pending`, but the send has left the run
+/// and the target could still accept it. Past the deadline the snapshot
+/// reports no instant a time limit ends the run, and a fire finds nothing
+/// to do.
+#[tokio::test]
+async fn a_run_whose_handoff_send_is_out_is_left_to_the_answer() {
+    let fx = Box::pin(handoff_send_out(true)).await;
+    let held = loop_state(&fx).await;
+    let cell = held.handoff().expect("the run holds its handoff");
+    assert_eq!(
+        cell.status,
+        AgentHandoffStatus::Pending,
+        "the task has not recorded the transfer"
+    );
+    let send = handoff_send(&fx).await;
+    assert_eq!(send.status, AgentRunEffectStatus::Ready, "the send is out");
+    assert!(ever_sent(&fx, &send), "the send reached the sink");
+    let deadline = deadline_of(&fx).await;
+    move_clock(&fx, deadline + 500);
+    assert_reported(&fx, None, "past the deadline, the send out").await;
+    assert_fire_changes_nothing(
+        &fx,
+        deadline + 1_000,
+        "fire-on-the-send",
+        "past the deadline, the send out",
+    )
+    .await;
+    assert_live(&fx, "after the fire").await;
+}
+
+/// Effect policies under which every A2A send, a handoff's among them,
+/// waits behind an approval.
+fn gated_sends() -> AgentEffectPolicies {
+    AgentEffectPolicies::new()
+        .with_a2a_send_spec(
+            AgentEffectSpec::idempotent(2)
+                .expect("the spec is valid")
+                .with_checkpoint_required(),
+        )
+        .expect("the gated send spec is valid")
+}
+
+/// The handoff's send, as the run now holds it.
+async fn handoff_send(fx: &Fixture) -> AgentRunEffect {
+    loop_state(fx)
+        .await
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::A2aSendCall)
+        .cloned()
+        .expect("the run holds its handoff's send")
+}
+
+/// A world whose run hands its task off in its first turn under an A2A
+/// send policy that requires an approval. The handoff is committed, its
+/// cell `Pending`, and its send waits behind the approval: it has not left
+/// the run. The run rests `WaitingForApproval`.
+async fn handing_off_behind_an_approval() -> Fixture {
+    let fx = Fixture::with_sink(
+        ScriptedDispatcher::with_adapter(
+            DeterministicModelAdapter::new()
+                .with_turn(handing_off())
+                .with_turn(proposing()),
+        ),
+        InMemoryAgentRunEffectSink::new(),
+        gated_sends(),
+        Arc::new(AtomicU64::new(1)),
+    )
+    .with_delegation(handoff_config());
+    Box::pin(fx.instantiate_agent()).await;
+    Box::pin(fx.apply_task_command(goal_task_creation_command(
+        handoff_definition(),
+        goal_spec_draft(goal_spec_with_handoff(), true),
+    )))
+    .await
+    .expect("the goal task creates");
+    Box::pin(commit_the_turn(&fx)).await;
+
+    let held = loop_state(&fx).await;
+    let cell = held.handoff().expect("the run holds its handoff");
+    assert_eq!(
+        cell.status,
+        AgentHandoffStatus::Pending,
+        "the handoff is committed"
+    );
+    let send = handoff_send(&fx).await;
+    assert_eq!(
+        send.status,
+        AgentRunEffectStatus::Pending,
+        "the send has not left the run"
+    );
+    assert_eq!(
+        send.effect_id, cell.record.effect,
+        "it is the handoff's send"
+    );
+    let _gate = gate_of(&held, &send);
+    assert!(!ever_sent(&fx, &send), "the send has not reached the sink");
+    assert_eq!(status(&fx).await, AgentRunStatus::WaitingForApproval);
+    fx
+}
+
+/// A run whose handoff's send waits behind an approval has handed its task
+/// to no one: the send has not left the run, and no target can accept it.
+/// So a time limit ends it like any run whose call waits unsent behind a
+/// gate. From the park on, the snapshot reports the elapsed deadline as the
+/// instant a time limit ends the run and as its next wake, so the person
+/// asked can be shown it. A fire a millisecond early finds nothing to do.
+/// The fire at the deadline ends the run out of elapsed time: the send is
+/// cancelled where it stood and never made, the handoff settles `Failed`,
+/// and the approval is closed.
+#[tokio::test]
+async fn a_handoff_whose_send_waits_behind_an_approval_is_ended_at_the_limit() {
+    let fx = Box::pin(handing_off_behind_an_approval()).await;
+    let send = handoff_send(&fx).await;
+    let deadline = deadline_of(&fx).await;
+    assert_reported(&fx, Some(deadline), "the send waits behind its approval").await;
+
+    assert_fire_changes_nothing(&fx, deadline - 1, "fire-early", "a millisecond early").await;
+
+    assert_fire_acts(&fx, deadline, "fire-at-the-deadline").await;
+    let exhaustion =
+        assert_ended_out_of(&fx, AgentBudgetDimension::WallClock, "at the deadline").await;
+    assert_eq!(
+        (exhaustion.limit, exhaustion.consumed),
+        (LONG_MS, LONG_MS),
+        "the time elapsed at the fire"
+    );
+    let held = loop_state(&fx).await;
+    assert!(
+        matches!(
+            held.handoff().map(|cell| &cell.status),
+            Some(AgentHandoffStatus::Failed { .. })
+        ),
+        "the handoff settled failed: {:?}",
+        held.handoff().map(|cell| &cell.status)
+    );
+    assert_never_sent(&fx, std::slice::from_ref(&send), "at the deadline").await;
+    let ended = snapshot_now(&fx).await;
+    assert!(
+        ended.open_checkpoints.is_empty(),
+        "the approval is closed: {:?}",
+        ended.open_checkpoints
+    );
+    assert_eq!(
+        (ended.time_limit_at, ended.next_wake),
+        (None, None),
+        "an ended run is not woken"
     );
 }
 

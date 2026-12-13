@@ -1030,10 +1030,13 @@ each write of the run's record and stops for good once the run winds down or
 ends. The runtime MUST NOT release a call a turn committed for dispatch past
 either limit, and MUST end a live run past either one when its timers fire,
 through the run's ordinary end. A run resting on its result proposal, or
-awaiting its handoff's answer, is not ended by them: that time still counts,
-and if its task sends it back to work, or the handoff's target refuses, its
-next turn's charge ends it if it is over either limit. A target that accepts
-ends the run `HandedOff`.
+awaiting the answer to a handoff whose send has left it (out, in flight or
+of unknown outcome, or recorded by the task), is not ended by them: that
+time still counts, and if its task sends it back to work, or the handoff's
+target refuses, its next turn's charge ends it if it is over either limit.
+A target that accepts ends the run `HandedOff`. A handoff whose send has not
+left the run, waiting behind a gate or for room, MUST be ended like any
+unsent call: the send is cancelled and the handoff settles `Failed`.
 
 The run's effect attempts bound the agent's own work: its model calls, tool
 calls, A2A sends, workflow starts and goal evaluations. A goal evaluation is

@@ -786,20 +786,26 @@ impl AgentRun {
 
     /// Whether a time limit can end the run where it rests (issue #257): it
     /// has not ended, is not winding down ([`Self::winding_down`]), is not
-    /// resting on its result proposal, and is not awaiting its handoff's
-    /// answer.
+    /// resting on its result proposal, and is not awaiting the answer to a
+    /// handoff whose send has left the run.
     ///
     /// A run resting on its proposal has done its work, and its task is
-    /// deciding. A run awaiting its handoff's answer has committed its task
-    /// to another agent, and that agent's answer decides: its handoff's send
-    /// is committed or out, or the task recorded the transfer, and the
-    /// target has not answered (`AgentHandoffStatus::awaits_target`, the
-    /// test the run's rest on its handoff reads). Ended there, the run would
-    /// hold a handoff its target could still accept. Either way the active
-    /// clock still runs; only a time limit holds back. If the task sends the
-    /// run back to work, or the target refuses the handoff, the next turn's
-    /// charge checks both limits and ends it there if it is over. A run that
-    /// is winding down already has its end, or a cancel's, and keeps it.
+    /// deciding. A run whose handoff's send has left it has offered its task
+    /// to another agent, and that agent's answer decides: the task recorded
+    /// the transfer, or the send is out, in flight or of unknown outcome,
+    /// and the target has not answered
+    /// ([`AgentLoopState::awaits_handoff_sent_out`]). Ended there, the run
+    /// would hold a handoff its target could still accept. Either way the
+    /// active clock still runs; only a time limit holds back. If the task
+    /// sends the run back to work, or the target refuses the handoff, the
+    /// next turn's charge checks both limits and ends it there if it is
+    /// over. A run that is winding down already has its end, or a cancel's,
+    /// and keeps it.
+    ///
+    /// A handoff whose send has not left the run, waiting behind its
+    /// approval or authorization or for room, is ended like any unsent
+    /// call: no target can accept it, so the end cancels the send where it
+    /// stands, settles the handoff `Failed` and closes its gate.
     ///
     /// `fire_checkpoint_timers` ends a run past either limit only when this
     /// holds, and the operational snapshot reports the instant a time limit
@@ -810,10 +816,7 @@ impl AgentRun {
         !self.status.is_terminal()
             && !self.winding_down()
             && self.loop_state.proposal().is_none()
-            && !self
-                .loop_state
-                .handoff()
-                .is_some_and(|cell| cell.status.awaits_target())
+            && !self.loop_state.awaits_handoff_sent_out()
     }
 
     /// The instant a time limit will end the run if nothing changes, or
@@ -7946,12 +7949,16 @@ fn evaluate_goal(
 /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
 /// limit, through `end_when_settled`, when a time limit can end it
 /// ([`AgentRun::time_limit_acts`]): it has not ended, is not winding down,
-/// is not resting on its result proposal and is not awaiting its handoff's
-/// answer. `end_when_settled` does not wait for a handoff's target, so a
-/// run ended while it waits would keep a handoff the target could still
-/// accept on an ended record; left to the answer, it ends `HandedOff` when
-/// the target accepts, and resumes into its next turn's charge when the
-/// target refuses. The end is what any end
+/// is not resting on its result proposal and is not awaiting the answer to
+/// a handoff whose send has left the run (the task recorded the transfer,
+/// or the send is out, in flight or of unknown outcome).
+/// `end_when_settled` does not wait for a handoff's target, so a run ended
+/// while it waits would keep a handoff the target could still accept on an
+/// ended record; left to the answer, it ends `HandedOff` when the target
+/// accepts, and resumes into its next turn's charge when the target
+/// refuses. A handoff whose send has not left, waiting behind a gate or
+/// for room, is ended like any unsent call: the send is cancelled where it
+/// stands and the handoff settles `Failed`. The end is what any end
 /// does: what the run never sent is cancelled and its gates closed, a call
 /// still out is waited for, `Cancelling`, a call of unknown outcome holds
 /// the run `WaitingForReconciliation` until a person answers, and the end
@@ -11326,14 +11333,18 @@ pub enum AgentRunEntityCommand {
     /// auto-approve it. A run past either time limit is ended
     /// [`BudgetExhausted`](AgentRunTerminalReason::BudgetExhausted) on that
     /// limit, unless it has ended, is winding down, rests on its result
-    /// proposal, or awaits its handoff's answer. The end waits for a call
-    /// still out, as any end does.
+    /// proposal, or awaits the answer to a handoff whose send has left it
+    /// (out, in flight or of unknown outcome, or recorded by the task). The
+    /// end waits for a call still out, as any end does. A handoff whose send
+    /// waits unsent behind a gate or for room is ended like any unsent call:
+    /// the send is cancelled and the handoff settles failed.
     ///
-    /// A run resting on its proposal, or awaiting its handoff's answer, still
-    /// counts that time on its active clock; the command only holds back. If
-    /// its task sends it back to work, or its handoff's target refuses, its
-    /// next turn's charge ends it if it is over either limit. An accepted
-    /// handoff ends it [`HandedOff`](AgentRunTerminalReason::HandedOff).
+    /// A run resting on its proposal, or awaiting the answer to a handoff
+    /// whose send has left it, still counts that time on its active clock;
+    /// the command only holds back. If its task sends it back to work, or
+    /// its handoff's target refuses, its next turn's charge ends it if it is
+    /// over either limit. An accepted handoff ends it
+    /// [`HandedOff`](AgentRunTerminalReason::HandedOff).
     ///
     /// A firing with nothing due answers [`AgentRunEntityReply::Unchanged`]
     /// and writes nothing, so its operation id stays free for a later firing.
