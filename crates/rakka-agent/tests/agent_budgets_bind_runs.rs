@@ -9,6 +9,11 @@
 //! rest for a later run. Where the agent's figure can bind, the run's escrow
 //! records it as a cap, and a ledger holding a cap is stamped version 3.
 //!
+//! A run that reaches its cap and asks for more is granted none. That is a
+//! per-run limit, not the goal's budget running out: the goal's policy is not
+//! asked, and the task acts on the run's end by issue #254's rule, unless its
+//! own ledger is empty too.
+//!
 //! Every test drives real task, agent and run entities over durable stores.
 //! Between them they cover each way a run is assigned: the first run, a retry
 //! after the agent was republished, a handoff's target, a board claim and an
@@ -20,26 +25,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use common::ended_run::{generation, run_of, stored_state, task_history, task_revision};
+use common::ended_run::{
+    asks, generation, releases, run_of, run_status, stored_state, task_history, task_revision,
+    twist, Twist,
+};
 use common::*;
 use rakka_agent::testkit::{DeterministicModelAdapter, ExchangeFault, ScriptedDispatcher};
 use rakka_agent::{
     assignment_operation_id, load_agent_run_state, run_id_for_assignment,
-    AgentAssignmentRefusalReason, AgentAuthorityEnvelope, AgentBudgetAllocation,
-    AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetGrant, AgentBudgetLimits,
+    AgentAssignmentGeneration, AgentAssignmentRefusalReason, AgentAssignmentStatus,
+    AgentAuthorityEnvelope, AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension,
+    AgentBudgetGrant, AgentBudgetLedgerOutcome, AgentBudgetLimits, AgentBudgetTopUpRequest,
     AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentEffectPolicies,
-    AgentEffectSpec, AgentEntityCommand, AgentEntityReply, AgentEntityStore, AgentEscrowChildId,
-    AgentExchangeState, AgentGoalId, AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentRunAssignment, AgentRunBudget, AgentRunEntityCommand, AgentRunScope,
-    AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy, AgentScope, AgentTask,
-    AgentTaskContent, AgentTaskCreation, AgentTaskDefinition, AgentTaskEntityCommand,
-    AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskLimits, AgentTaskStatus,
-    AgentTeamCreation, AgentTeamEntityCommand, AgentTeamId, AgentTeamPolicy, AgentTeamScope,
-    AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentWakePolicy, AgentWakeScanOutcome,
-    AgentWakeTriggerKind, InMemoryAgentRunEffectSink, ScheduleRevision,
-    AGENT_RUN_ASSIGNMENT_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentEffectSpec, AgentEntityAddress, AgentEntityCommand, AgentEntityReply, AgentEntityStore,
+    AgentEscrowChildId, AgentEscrowLedger, AgentExchangeEnvelope, AgentExchangeKind,
+    AgentExchangePayload, AgentExchangeState, AgentExchangeTransport, AgentGoalExhaustionAction,
+    AgentGoalId, AgentGoalState, AgentGoalStatus, AgentGoalTerminalReason, AgentGoalWaitReason,
+    AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
+    AgentRunAssignment, AgentRunBudget, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
+    AgentRunTerminalReason, AgentSchemaPolicy, AgentScope, AgentTask, AgentTaskContent,
+    AgentTaskCreation, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskEntityReply,
+    AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskLimits,
+    AgentTaskOutcome, AgentTaskStatus, AgentTaskTerminalReason, AgentTeamCreation,
+    AgentTeamEntityCommand, AgentTeamId, AgentTeamPolicy, AgentTeamScope, AgentToolCallId,
+    AgentToolCallRequest, AgentToolId, AgentWakePolicy, AgentWakeScanOutcome, AgentWakeTriggerKind,
+    InMemoryAgentRunEffectSink, ScheduleRevision, AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE,
+    AGENT_BUDGET_TOP_UP_PAYLOAD_TYPE, AGENT_RUN_ASSIGNMENT_PAYLOAD_TYPE,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
-use rakka_agent_workflow::AgentTimestampMillis;
+use rakka_agent_workflow::{AgentCorrelationId, AgentTimestampMillis};
 use rakka_persistence::{DurableStateStore, Revision};
 use serde_json::{json, Value};
 
@@ -572,6 +586,630 @@ async fn a_narrowing_republish_binds_the_next_run_and_not_the_one_going() {
         Some(4),
         "the next run is bound by the new figure"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A run stopped at its agent's cap
+// ---------------------------------------------------------------------------
+
+fn operation(step: &str) -> AgentOperationId {
+    AgentOperationId::new(AgentOperationKind::Command, [TENANT, TASK, step])
+        .expect("the operation id derives")
+}
+
+fn applied(result: Result<AgentTaskEntityReply, AgentTaskError>) -> AgentTaskOutcome {
+    match result {
+        Ok(AgentTaskEntityReply::Applied { outcome }) => outcome,
+        other => panic!("expected the command to apply, got {other:?}"),
+    }
+}
+
+fn goal_of(task: &AgentTask) -> &AgentGoalState {
+    task.goal_state.as_deref().expect("the goal record exists")
+}
+
+/// An allocation of `tool_calls` tool calls and nothing else bounded.
+fn tool_call_allocation(tool_calls: u64) -> AgentBudgetAllocation {
+    AgentBudgetAllocation {
+        tool_calls: Some(tool_calls),
+        ..AgentBudgetAllocation::unbounded()
+    }
+}
+
+/// A world under which [`TOOL`] is read-only, and whose model calls nothing
+/// until [`call_the_tool`] scripts it to.
+fn tool_world() -> Fixture {
+    Fixture::with_sink(
+        ScriptedDispatcher::new(),
+        InMemoryAgentRunEffectSink::new(),
+        read_only_tool(),
+        Arc::new(AtomicU64::new(1)),
+    )
+}
+
+/// Scripts the model's next `turns` turns to call [`TOOL`] once each.
+fn call_the_tool(fx: &Fixture, turns: u64) {
+    let _ = (0..turns).fold(fx.dispatcher.clone(), |dispatcher, n| {
+        dispatcher.with_turn(calling(TOOL, json!({ "n": n })))
+    });
+}
+
+/// Instantiates the agent under `budgets`, and creates the fixture task under
+/// `definition` as the root of an active goal holding `allocation`, whose
+/// policy is to park when its budget runs out. The creation assigns the first
+/// run.
+async fn create_goal_task(
+    fx: &Fixture,
+    budgets: AgentBudgetCeilings,
+    definition: AgentTaskDefinition,
+    allocation: AgentBudgetAllocation,
+) {
+    agent(fx, budgets).await;
+    let mut spec = goal_spec();
+    spec.allocation = allocation;
+    spec.exhaustion.default = AgentGoalExhaustionAction::Park;
+    fx.apply_task_command(goal_task_creation_command(
+        definition,
+        goal_spec_draft(spec, true),
+    ))
+    .await
+    .expect("the creation applies");
+}
+
+/// Settles the run `number` and answers the calls it sent.
+async fn drive_run(fx: &Fixture, number: u64) {
+    let mut run = fx.run_at(&run_of(number));
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.settle_side_effects(&fx.router, fx.now())
+        .await
+        .expect("the run settles");
+    fx.dispatcher
+        .drive(&mut run, &fx.router, fx.now())
+        .await
+        .expect("the dispatcher drives");
+}
+
+/// Settles the task until a pass writes nothing.
+async fn settle_the_task(fx: &Fixture) {
+    for _pass in 0..8 {
+        let before = task_revision(fx).await;
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+        if task_revision(fx).await == before {
+            return;
+        }
+    }
+    panic!("the task did not come to rest");
+}
+
+/// Drives the run `number` until it has ended on a spent budget and returned
+/// it, with no settle pass of the task after that, and asserts where that
+/// leaves them: the run ended `budget-exhausted`, and the task is still in
+/// progress on it, with its ledger closed and its ask out. Returns the
+/// dimension the run spent.
+async fn end_the_run_on_its_budget(fx: &Fixture, number: u64) -> AgentBudgetDimension {
+    for _round in 0..64 {
+        if run_status(fx, &run_of(number))
+            .await
+            .is_some_and(AgentRunStatus::is_terminal)
+        {
+            if fx.task_snapshot().await.outstanding_escrow == 0 {
+                break;
+            }
+        } else {
+            fx.settle_task_at(&task_scope())
+                .await
+                .expect("the task settles");
+        }
+        drive_run(fx, number).await;
+    }
+    let mut run = fx.run_at(&run_of(number));
+    run.recover(fx.now()).await.expect("the run recovers");
+    let run = run
+        .snapshot()
+        .expect("the snapshot reads")
+        .expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Failed);
+    let Some(AgentRunTerminalReason::BudgetExhausted { exhaustion }) = run.terminal_reason else {
+        panic!("the run spent its budget, got {:?}", run.terminal_reason);
+    };
+
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.outstanding_escrow, 0, "the run returned its budget");
+    assert_eq!(task.status, AgentTaskStatus::InProgress);
+    assert_eq!(
+        task.assignment
+            .map(|assignment| (assignment.generation, assignment.status)),
+        Some((generation(number), AgentAssignmentStatus::Accepted))
+    );
+    assert_eq!(asks(fx, number).await, (1, 0), "the ask is out, unanswered");
+    exhaustion.dimension
+}
+
+/// [`end_the_run_on_its_budget`], and the goal is parked for the loop
+/// iterations the run spent.
+async fn park_the_goal(fx: &Fixture, number: u64) {
+    assert_eq!(
+        end_the_run_on_its_budget(fx, number).await,
+        AgentBudgetDimension::LoopIterations
+    );
+    let task = task(fx).await;
+    let goal = goal_of(&task);
+    assert_eq!(goal.status(), AgentGoalStatus::Waiting);
+    assert_eq!(
+        goal.wait()
+            .and_then(AgentGoalWaitReason::exhaustion)
+            .map(|exhaustion| exhaustion.dimension),
+        Some(AgentBudgetDimension::LoopIterations),
+        "the goal waits for budget: {:?}",
+        goal.wait()
+    );
+}
+
+/// A person grants the parked goal `iterations` more loop iterations and
+/// resumes it.
+async fn top_up(fx: &Fixture, step: &str, iterations: u64) -> AgentTaskOutcome {
+    let goal = goal_of(&task(fx).await).clone();
+    let outcome = applied(
+        fx.apply_task_command(AgentTaskEntityCommand::ResumeGoal {
+            operation_id: operation(step),
+            expected_status_revision: goal.status_revision(),
+            top_up: Some(Box::new(AgentBudgetAllocation {
+                loop_iterations: Some(iterations),
+                ..AgentBudgetAllocation::unbounded()
+            })),
+            provenance: Box::new(provenance(81)),
+        })
+        .await,
+    );
+    assert_eq!(
+        outcome
+            .goal
+            .as_ref()
+            .expect("the goal outcome rides")
+            .status,
+        AgentGoalStatus::Active
+    );
+    outcome
+}
+
+/// The task let the run `number` go for `code` and waits with its goal: it is
+/// open, it holds no run, it is still its agent's, and a further pass writes
+/// nothing.
+async fn assert_let_go(fx: &Fixture, number: u64, code: &str) {
+    let task = task(fx).await;
+    assert_eq!(task.status, AgentTaskStatus::Created);
+    assert!(task.assignment.is_none(), "the ended run is let go");
+    assert!(task.terminal_reason.is_none() && task.cancellation.is_none());
+    assert_eq!(task.assignee, Some(agent_id()), "the agent keeps the task");
+    assert!(task.last_refusal.is_none(), "nobody refused anything");
+    assert_eq!(u64::from(task.assignments), number, "nothing was assigned");
+    assert_eq!(goal_of(&task).status(), AgentGoalStatus::Waiting);
+    assert_eq!(asks(fx, number).await, (0, 1), "the run was asked once");
+    let releases = releases(fx).await;
+    assert_eq!(releases.len() as u64, number, "each run is let go once");
+    assert_eq!(
+        releases.last(),
+        Some(&(AgentTaskStatus::Created, run_of(number), code.to_string()))
+    );
+
+    let before = task_revision(fx).await;
+    for _pass in 0..3 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the waiting task settles");
+    }
+    assert_eq!(
+        task_revision(fx).await,
+        before,
+        "a waiting task writes nothing"
+    );
+}
+
+/// The task ended because its run `number` did, for `code`, and the goal it
+/// holds ended with it. No further run was assigned.
+async fn assert_ended_with_its_run(fx: &Fixture, number: u64, code: &str) {
+    let task = task(fx).await;
+    assert_eq!(task.status, AgentTaskStatus::Failed);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::RunFailed {
+            agent: agent_id(),
+            run: run_of(number).run().clone(),
+            code: code.to_string(),
+            cause: None,
+            reason: None,
+        })
+    );
+    assert_eq!(u64::from(task.assignments), number, "no run was added");
+    assert_eq!(
+        goal_of(&task)
+            .terminal()
+            .map(|decision| decision.reason.clone()),
+        Some(AgentGoalTerminalReason::ExecutionFailed {
+            code: "run-failed".to_string()
+        })
+    );
+}
+
+/// A run that has made its agent's two tool calls asks for a top-up, and its
+/// cap grants it none, though the task's ledger has eighteen more (design
+/// 5.3, A1). The goal's policy is to park, and it is never asked: the task
+/// records that its run stopped at its agent's cap, and ends with it by issue
+/// #254's rule (design 5.3a).
+#[tokio::test]
+async fn a_run_stopped_at_its_agents_cap_ends_its_task_without_parking_the_goal() {
+    let fx = tool_world();
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)),
+        tool_call_allocation(20),
+    )
+    .await;
+
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    let stopped = task(&fx).await;
+    assert_eq!(goal_of(&stopped).wait(), None, "the goal is not parked");
+    assert_eq!(goal_of(&stopped).status(), AgentGoalStatus::Active);
+    assert_eq!(
+        stopped.escrow.available(AgentBudgetDimension::ToolCalls),
+        Some(18),
+        "the task's ledger had more to give"
+    );
+    assert_eq!(
+        stopped.agent_cap_stop,
+        Some(AgentAssignmentGeneration::new(1))
+    );
+
+    settle_the_task(&fx).await;
+    assert_ended_with_its_run(&fx, 1, "budget-exhausted").await;
+    assert_eq!(
+        task(&fx).await.agent_cap_stop,
+        Some(AgentAssignmentGeneration::new(1))
+    );
+}
+
+/// The goal parked on its loop iterations, and a person topped it up and
+/// resumed it. The run that started stops at its agent's cap. The task does
+/// not take the earlier resume for a top-up meant for that run: it ends with
+/// the run, and no third run is assigned (design 5.3a).
+#[tokio::test]
+async fn a_capped_run_on_a_goal_a_person_once_resumed_is_not_let_go() {
+    let fx = tool_world();
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(AgentBudgetCeilings {
+            max_loop_iterations: Some(10),
+            max_tool_calls: Some(20),
+            ..AgentBudgetCeilings::unbounded()
+        }),
+        AgentBudgetAllocation {
+            loop_iterations: Some(3),
+            tool_calls: Some(20),
+            ..AgentBudgetAllocation::unbounded()
+        },
+    )
+    .await;
+    park_the_goal(&fx, 1).await;
+    settle_the_task(&fx).await;
+    assert_let_go(&fx, 1, "budget-exhausted").await;
+    top_up(&fx, "resume", 5).await;
+    let resumed = task(&fx).await;
+    assert_eq!(
+        resumed
+            .assignment
+            .as_ref()
+            .map(|assignment| assignment.generation),
+        Some(generation(2)),
+        "the top-up assigns the second run"
+    );
+    assert!(
+        goal_of(&resumed).changed_by().is_some(),
+        "a person resumed the goal"
+    );
+
+    call_the_tool(&fx, 3);
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 2).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    assert_eq!(task(&fx).await.agent_cap_stop, Some(generation(2)));
+    settle_the_task(&fx).await;
+    assert_ended_with_its_run(&fx, 2, "budget-exhausted").await;
+    assert!(!exists(&fx, &run_of(3)).await, "no third run was started");
+}
+
+/// The task's ledger holds only the two tool calls the agent allows, so when
+/// the run asks for more, its cap and the ledger both have none to give. The
+/// ledger wins (design 5.3): the goal's policy parks it for its tool calls,
+/// as it does whenever the goal's own budget runs out, the task lets the run
+/// go to wait with it, and nothing records a cap stop.
+#[tokio::test]
+async fn when_the_cap_and_the_task_ledger_are_both_empty_the_goal_parks() {
+    let fx = tool_world();
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)),
+        tool_call_allocation(2),
+    )
+    .await;
+    let child = AgentEscrowChildId::for_run(run_of(1).run()).expect("the child id derives");
+    assert_eq!(
+        task(&fx)
+            .await
+            .escrow
+            .child(&child)
+            .and_then(|escrow| escrow.cap())
+            .and_then(|cap| cap.get(AgentBudgetDimension::ToolCalls)),
+        Some(2),
+        "the run's escrow holds a cap: a resume could widen the ledger past it"
+    );
+
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    let parked = task(&fx).await;
+    assert!(
+        matches!(
+            goal_of(&parked).wait(),
+            Some(AgentGoalWaitReason::BudgetExhausted { exhaustion })
+                if exhaustion.dimension == AgentBudgetDimension::ToolCalls
+        ),
+        "the goal parks for its tool calls: {:?}",
+        goal_of(&parked).wait()
+    );
+    assert_eq!(parked.agent_cap_stop, None);
+
+    settle_the_task(&fx).await;
+    assert_let_go(&fx, 1, "budget-exhausted").await;
+}
+
+/// Only a cap makes a cap stop. The task asks for no tool calls for its runs,
+/// and its agent sets no limit on them, so the run holds none and carries no
+/// cap. Its top-up is granted none, with twenty in the ledger: that is the
+/// task's own request, so the goal's policy is asked as before, and parks it.
+#[tokio::test]
+async fn a_zero_grant_to_a_run_with_no_cap_parks_the_goal() {
+    let fx = tool_world();
+    call_the_tool(&fx, 1);
+    create_goal_task(
+        &fx,
+        AgentBudgetCeilings::unbounded(),
+        definition(tool_calls(20)).with_run_allocation(tool_call_allocation(0)),
+        tool_call_allocation(20),
+    )
+    .await;
+    let child = AgentEscrowChildId::for_run(run_of(1).run()).expect("the child id derives");
+    let assigned = task(&fx).await;
+    let escrow = assigned
+        .escrow
+        .child(&child)
+        .expect("the run's escrow is out");
+    assert_eq!(escrow.allocated().tool_calls, Some(0));
+    assert_eq!(escrow.cap(), None, "nothing caps the run");
+
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    let parked = task(&fx).await;
+    assert_eq!(
+        parked.escrow.available(AgentBudgetDimension::ToolCalls),
+        Some(20),
+        "the ledger had all its tool calls to give"
+    );
+    assert!(
+        matches!(
+            goal_of(&parked).wait(),
+            Some(AgentGoalWaitReason::BudgetExhausted { exhaustion })
+                if exhaustion.dimension == AgentBudgetDimension::ToolCalls
+        ),
+        "the goal parks for its tool calls: {:?}",
+        goal_of(&parked).wait()
+    );
+    assert_eq!(parked.agent_cap_stop, None);
+}
+
+/// A task that opted into a retry starts a new run after its run stopped at
+/// its agent's cap, and the new run holds its agent's figure again (design
+/// 5.3a). The goal is not parked.
+///
+/// A run that spent its budget reports its work as not repeatable, so the
+/// report is rewritten here to say it is: what this proves is the task's
+/// side, which lets a cap stop through to issue #254's retry rule.
+#[tokio::test]
+async fn a_task_that_opted_into_retries_starts_a_new_run_bound_by_its_agent() {
+    let mut fx = tool_world();
+    twist(
+        &mut fx,
+        Twist::Receipt(Box::new(|receipt| {
+            let end = receipt.end.as_mut().expect("the run reports its end");
+            end.repeatable = true;
+        })),
+    );
+    call_the_tool(&fx, 3);
+    let _ = fx.dispatcher.clone().with_turn(proposing_turn());
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)).with_limits(
+            AgentTaskLimits::new()
+                .with_max_assignments(3)
+                .with_max_run_retries(1),
+        ),
+        tool_call_allocation(20),
+    )
+    .await;
+
+    Box::pin(drive_to_rest(&fx, &[run_of(1), run_of(2)])).await;
+
+    let task = task(&fx).await;
+    assert_eq!(
+        task.status,
+        AgentTaskStatus::Completed,
+        "{:?}",
+        task.terminal_reason
+    );
+    assert_eq!((task.assignments, task.run_retries), (2, 1));
+    assert_eq!(task.agent_cap_stop, Some(generation(1)));
+    assert_eq!(goal_of(&task).wait(), None, "the goal never parked");
+    assert_eq!(
+        task.escrow.consumed().tool_calls,
+        2,
+        "the first run made its two calls"
+    );
+    assert_eq!(
+        tool_calls_of(&fx, &run_of(2)).await,
+        Some(2),
+        "the new run holds its agent's figure again"
+    );
+}
+
+/// Opens an escrow for a sibling on the task's ledger, holding every tool
+/// call the ledger has left, so the ledger is empty in that dimension.
+async fn take_what_the_ledger_has_left(fx: &Fixture) {
+    let id = task_scope().persistence_id();
+    let record = fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the store loads")
+        .expect("the record exists");
+    let mut encoded = serde_json::to_value(&record.state).expect("the state encodes");
+    let mut ledger: AgentEscrowLedger =
+        serde_json::from_value(encoded["task"]["escrow"].clone()).expect("the ledger decodes");
+    let left = ledger
+        .available(AgentBudgetDimension::ToolCalls)
+        .expect("the ledger bounds tool calls");
+    ledger
+        .open_child(
+            AgentEscrowChildId::new("sibling").expect("the child id is valid"),
+            &tool_call_allocation(left),
+        )
+        .expect("the sibling's escrow opens");
+    encoded["task"]["escrow"] = serde_json::to_value(&ledger).expect("the ledger encodes");
+    let state = serde_json::from_value(encoded).expect("the rewritten state decodes");
+    fx.tasks
+        .compare_and_set(&id, record.revision, state)
+        .await
+        .expect("the rewritten state is written");
+}
+
+/// Delivers the first run's top-up request for `sequence` again, under an id
+/// the task's journal has never seen, as a re-delivery that has outlived the
+/// journal's window arrives. Returns what the task granted.
+async fn redeliver_the_top_up(fx: &Fixture, sequence: u64) -> AgentBudgetAllocation {
+    let run = fx.run_snapshot().await.expect("the run exists");
+    let Some(AgentRunTerminalReason::BudgetExhausted { exhaustion }) = run.terminal_reason else {
+        panic!("the run spent its budget, got {:?}", run.terminal_reason);
+    };
+    let request = AgentBudgetTopUpRequest {
+        run: run_of(1),
+        generation: generation(1),
+        sequence,
+        exhaustion,
+    };
+    let operation_id = AgentOperationId::new(
+        AgentOperationKind::BudgetAllocation,
+        [TENANT, TASK, "top-up-redelivered"],
+    )
+    .expect("the operation id derives");
+    let envelope = AgentExchangeEnvelope::new(
+        operation_id.clone(),
+        AgentExchangeKind::BudgetAllocation,
+        AgentEntityAddress::Run(run_of(1)),
+        AgentEntityAddress::Task(task_scope()),
+        AgentExchangePayload::encode(AGENT_BUDGET_TOP_UP_PAYLOAD_TYPE, &request)
+            .expect("the request encodes"),
+        AgentCorrelationId::new(operation_id.as_str()),
+        fx.now(),
+    )
+    .expect("the envelope builds");
+    let reply = fx
+        .task_transport
+        .deliver(&envelope)
+        .await
+        .expect("the task answers");
+    assert!(
+        reply.result().is_accepted(),
+        "the ledger answers the re-delivery: {:?}",
+        reply.result()
+    );
+    let outcome: AgentBudgetLedgerOutcome = reply
+        .result()
+        .payload()
+        .decode(AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE)
+        .expect("the outcome decodes");
+    outcome.granted.expect("a top-up is answered with a grant")
+}
+
+/// The first run's top-up is delivered again after a sibling took everything
+/// the task's ledger had left (review focus 3). The ledger answers it from
+/// the run's escrow with the same zero grant. The task keeps its record of
+/// the cap stop, and does not take the ledger, empty now, for the goal's
+/// budget running out: the goal is not parked.
+#[tokio::test]
+async fn a_redriven_top_up_after_a_cap_stop_keeps_the_record_and_parks_nothing() {
+    let mut fx = tool_world();
+    // The run's escrow stays out, so the ledger can answer a re-delivery.
+    twist(&mut fx, Twist::HoldSettlements);
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)),
+        tool_call_allocation(20),
+    )
+    .await;
+    fx.pump()
+        .await
+        .expect("the run asks, is refused, and stops");
+    assert_eq!(
+        run_status(&fx, &run_of(1)).await,
+        Some(AgentRunStatus::Failed)
+    );
+
+    let stopped = task(&fx).await;
+    assert_eq!(stopped.agent_cap_stop, Some(generation(1)));
+    assert_eq!(goal_of(&stopped).wait(), None);
+    let child = AgentEscrowChildId::for_run(run_of(1).run()).expect("the child id derives");
+    let sequence = stopped
+        .escrow
+        .child(&child)
+        .expect("the run's escrow is still out")
+        .granted_through();
+    assert_eq!(sequence, 1, "the run asked once");
+
+    take_what_the_ledger_has_left(&fx).await;
+    assert_eq!(
+        task(&fx)
+            .await
+            .escrow
+            .available(AgentBudgetDimension::ToolCalls),
+        Some(0),
+        "the sibling took the rest"
+    );
+
+    let granted = redeliver_the_top_up(&fx, sequence).await;
+    assert_eq!(
+        granted.get(AgentBudgetDimension::ToolCalls),
+        Some(0),
+        "the same zero grant"
+    );
+    let after = task(&fx).await;
+    assert_eq!(after.agent_cap_stop, Some(generation(1)));
+    assert_eq!(goal_of(&after).wait(), None, "the goal is not parked");
+    assert_eq!(goal_of(&after).status(), AgentGoalStatus::Active);
 }
 
 // ---------------------------------------------------------------------------

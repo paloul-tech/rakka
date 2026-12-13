@@ -109,8 +109,8 @@ use crate::agent::{
 };
 use crate::budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,
-    AgentBudgetGrant, AgentBudgetLimits, AgentEscrowChildId, AgentEscrowError, AgentEscrowLedger,
-    AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
+    AgentBudgetGrant, AgentBudgetLimits, AgentChildEscrow, AgentEscrowChildId, AgentEscrowError,
+    AgentEscrowLedger, AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
 };
 use crate::choreography::{
     drive_pending_exchanges, AgentChoreographyError, AgentChoreographyResult, AgentEntityAddress,
@@ -4289,6 +4289,20 @@ pub struct AgentTask {
     /// (issue #254). Records persisted before this field load with zero.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub run_retries: u32,
+    /// The generation whose run a top-up refused at its agent's cap, when one
+    /// was (issue #257). The run's report says only that its budget ran out,
+    /// and its escrow, which held the cap, is gone by the time the task acts
+    /// on how it ended; this is what tells that task the run stopped on its
+    /// agent's per-run limit and not on the goal's budget, so the goal's
+    /// policy is never asked and the run is not let go to wait for a top-up.
+    ///
+    /// It is tied to the generation, so a later generation never matches it.
+    /// It is only ever set where the run's escrow held a cap, and a ledger a
+    /// cap has been in is stamped version 3 for good, so a build that does
+    /// not know this field refuses the record rather than dropping it.
+    /// Records persisted before this field load without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cap_stop: Option<AgentAssignmentGeneration>,
     /// The latest handoff, when one was recorded
     /// ([specification 8.9](../../../docs/plans/rakka-agent/spec.md)); the
     /// chain is history. Records persisted before this field load without
@@ -5659,6 +5673,7 @@ fn create_task(
         assignment_generation: AgentAssignmentGeneration::UNASSIGNED,
         assignments: 0,
         run_retries: 0,
+        agent_cap_stop: None,
         handoff: None,
         handoffs: 0,
         team: creation.team,
@@ -11526,18 +11541,41 @@ fn apply_top_up(
     let task = state.task_mut()?;
     // The grant is the parent-local decision of specification 9.7: what the run
     // asks for, narrowed to what this task can still afford under its own
-    // ceilings. Nothing here reads another scope's ledger.
+    // ceilings, and to the run's cap. Nothing here reads another scope's ledger.
     let wanted = task.definition.run_allocation_request();
+    let dimension = request.exhaustion.dimension;
+    // Read before the grant debits it: whether the ledger itself had anything
+    // left to give in the dimension the run ran out of.
+    let held = task.escrow.available(dimension);
     let granted = task
         .escrow
         .top_up_child(&child, request.sequence, &wanted)?;
     // The run still receives the honest zero grant and stops with its original
-    // exhaustion; what is new in slice 4.1 is that the *goal* now consults its
-    // exhaustion policy instead of silently idling: the empty grant in the
-    // dimension the run ran out of is the goal scope observing its own ceiling.
-    let dimension = request.exhaustion.dimension;
+    // exhaustion. What it stopped on decides what the task does about it.
     if dimension.is_conserved() && granted.get(dimension) == Some(0) {
-        apply_goal_exhaustion(state, operation_id, dimension, now)?;
+        let capped = task
+            .escrow
+            .child(&child)
+            .and_then(AgentChildEscrow::cap)
+            .is_some_and(|cap| cap.get(dimension).is_some());
+        if task.agent_cap_stop == Some(request.generation) {
+            // A re-delivery of the request that stopped it there. The ledger
+            // may be empty by now, but the record says what the zero was.
+        } else if held != Some(0) && capped {
+            // The ledger had more, so the run's cap gave it nothing: its
+            // agent's per-run limit, not the goal's budget (issue #257). The
+            // goal's policy is not asked, and the task records the stop, so
+            // that when it acts on the run's end it does not take the run for
+            // one waiting for a person's top-up.
+            task.agent_cap_stop = Some(request.generation);
+        } else {
+            // Slice 4.1: the *goal* consults its exhaustion policy instead of
+            // silently idling. The empty grant in the dimension the run ran
+            // out of is the goal scope observing its own ceiling, and that
+            // holds when the cap would have given nothing as well: the empty
+            // ledger wins.
+            apply_goal_exhaustion(state, operation_id, dimension, now)?;
+        }
     }
     Ok(Some(granted))
 }
