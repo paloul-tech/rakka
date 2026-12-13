@@ -11547,6 +11547,12 @@ fn apply_top_up(
     // Read before the grant debits it: whether the ledger itself had anything
     // left to give in the dimension the run ran out of.
     let held = task.escrow.available(dimension);
+    // Read before the grant too: a sequence the escrow has already granted is
+    // a re-delivery, which the escrow answers with the original grant.
+    let replay = task
+        .escrow
+        .child(&child)
+        .is_some_and(|escrow| request.sequence <= escrow.granted_through());
     let granted = task
         .escrow
         .top_up_child(&child, request.sequence, &wanted)?;
@@ -11558,9 +11564,17 @@ fn apply_top_up(
             .child(&child)
             .and_then(AgentChildEscrow::cap)
             .is_some_and(|cap| cap.get(dimension).is_some());
-        if task.agent_cap_stop == Some(request.generation) {
-            // A re-delivery of the request that stopped it there. The ledger
-            // may be empty by now, but the record says what the zero was.
+        if replay {
+            // What the original grant caused, the goal's exhaustion policy or
+            // the cap-stop record below, committed in the same compare-and-set
+            // as the grant, so a re-delivery owes nothing. The ledger may have
+            // emptied or refilled since, and reading it again would misjudge
+            // what that zero was: a resumed goal parked again, or an empty
+            // ledger's stop recorded as the cap's.
+        } else if task.agent_cap_stop == Some(request.generation) {
+            // The request that stopped this generation at its cap, again. The
+            // ledger may be empty by now, but the record says what the zero
+            // was.
         } else if held != Some(0) && capped {
             // The ledger had more, so the run's cap gave it nothing: its
             // agent's per-run limit, not the goal's budget (issue #257). The

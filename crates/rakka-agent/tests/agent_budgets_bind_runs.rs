@@ -747,18 +747,14 @@ async fn park_the_goal(fx: &Fixture, number: u64) {
     );
 }
 
-/// A person grants the parked goal `iterations` more loop iterations and
-/// resumes it.
-async fn top_up(fx: &Fixture, step: &str, iterations: u64) -> AgentTaskOutcome {
+/// A person grants the parked goal `more` and resumes it.
+async fn top_up(fx: &Fixture, step: &str, more: AgentBudgetAllocation) -> AgentTaskOutcome {
     let goal = goal_of(&task(fx).await).clone();
     let outcome = applied(
         fx.apply_task_command(AgentTaskEntityCommand::ResumeGoal {
             operation_id: operation(step),
             expected_status_revision: goal.status_revision(),
-            top_up: Some(Box::new(AgentBudgetAllocation {
-                loop_iterations: Some(iterations),
-                ..AgentBudgetAllocation::unbounded()
-            })),
+            top_up: Some(Box::new(more)),
             provenance: Box::new(provenance(81)),
         })
         .await,
@@ -900,7 +896,15 @@ async fn a_capped_run_on_a_goal_a_person_once_resumed_is_not_let_go() {
     park_the_goal(&fx, 1).await;
     settle_the_task(&fx).await;
     assert_let_go(&fx, 1, "budget-exhausted").await;
-    top_up(&fx, "resume", 5).await;
+    top_up(
+        &fx,
+        "resume",
+        AgentBudgetAllocation {
+            loop_iterations: Some(5),
+            ..AgentBudgetAllocation::unbounded()
+        },
+    )
+    .await;
     let resumed = task(&fx).await;
     assert_eq!(
         resumed
@@ -1024,9 +1028,12 @@ async fn a_zero_grant_to_a_run_with_no_cap_parks_the_goal() {
 /// its agent's cap, and the new run holds its agent's figure again (design
 /// 5.3a). The goal is not parked.
 ///
-/// A run that spent its budget reports its work as not repeatable, so the
-/// report is rewritten here to say it is: what this proves is the task's
-/// side, which lets a cap stop through to issue #254's retry rule.
+/// A run never reports `repeatable` for a budget end today: only a failed
+/// effect is, and under issue #254's rule the run decides it, so in practice
+/// a cap stop ends its task, as a time limit does. The report is rewritten
+/// here to say the work is repeatable, to reach the task's retry path: what
+/// this proves is the task's side, which lets a cap stop through to the retry
+/// rule.
 #[tokio::test]
 async fn a_task_that_opted_into_retries_starts_a_new_run_bound_by_its_agent() {
     let mut fx = tool_world();
@@ -1210,6 +1217,105 @@ async fn a_redriven_top_up_after_a_cap_stop_keeps_the_record_and_parks_nothing()
     assert_eq!(after.agent_cap_stop, Some(generation(1)));
     assert_eq!(goal_of(&after).wait(), None, "the goal is not parked");
     assert_eq!(goal_of(&after).status(), AgentGoalStatus::Active);
+}
+
+/// The ledger was empty when the run asked, though its cap was too, so the
+/// zero grant parked the goal. A person then tops the goal up and resumes
+/// it, which gives the ledger room again, and the same request is delivered
+/// again. The escrow answers it with the original zero, and the task does
+/// nothing more: it does not read the refilled ledger as a cap stop, and does
+/// not park the resumed goal again. Once the run's budget comes back, the
+/// task starts the run the person asked for.
+#[tokio::test]
+async fn a_redriven_top_up_after_the_goal_was_resumed_is_no_cap_stop() {
+    let mut fx = tool_world();
+    let unchanged = fx.router.clone();
+    // The run's escrow stays out, so the ledger can answer a re-delivery.
+    twist(&mut fx, Twist::HoldSettlements);
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)),
+        tool_call_allocation(2),
+    )
+    .await;
+    fx.pump()
+        .await
+        .expect("the run asks, is refused, and stops");
+    assert_eq!(
+        run_status(&fx, &run_of(1)).await,
+        Some(AgentRunStatus::Failed)
+    );
+
+    let parked = task(&fx).await;
+    assert_eq!(parked.agent_cap_stop, None);
+    assert!(
+        matches!(
+            goal_of(&parked).wait(),
+            Some(AgentGoalWaitReason::BudgetExhausted { exhaustion })
+                if exhaustion.dimension == AgentBudgetDimension::ToolCalls
+        ),
+        "the empty ledger parked the goal: {:?}",
+        goal_of(&parked).wait()
+    );
+    let child = AgentEscrowChildId::for_run(run_of(1).run()).expect("the child id derives");
+    let escrow = parked
+        .escrow
+        .child(&child)
+        .expect("the run's escrow is still out");
+    assert_eq!(
+        escrow
+            .cap()
+            .and_then(|cap| cap.get(AgentBudgetDimension::ToolCalls)),
+        Some(2),
+        "the cap bounds the dimension too"
+    );
+    let sequence = escrow.granted_through();
+
+    top_up(&fx, "resume", tool_call_allocation(5)).await;
+    assert_eq!(
+        task(&fx)
+            .await
+            .escrow
+            .available(AgentBudgetDimension::ToolCalls),
+        Some(5),
+        "the resume gave the ledger room again"
+    );
+
+    let granted = redeliver_the_top_up(&fx, sequence).await;
+    assert_eq!(
+        granted.get(AgentBudgetDimension::ToolCalls),
+        Some(0),
+        "the same zero grant"
+    );
+    let after = task(&fx).await;
+    assert_eq!(after.agent_cap_stop, None, "no cap stop is recorded");
+    assert_eq!(goal_of(&after).wait(), None, "the goal is not parked again");
+    assert_eq!(goal_of(&after).status(), AgentGoalStatus::Active);
+    assert!(after.terminal_reason.is_none(), "the task is not ended");
+
+    fx.router = unchanged;
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    settle_the_task(&fx).await;
+    let task = task(&fx).await;
+    assert!(task.terminal_reason.is_none(), "{:?}", task.terminal_reason);
+    assert_eq!(
+        task.assignment.map(|assignment| assignment.generation),
+        Some(generation(2)),
+        "the run the person asked for is started"
+    );
+    assert_eq!(
+        releases(&fx).await,
+        vec![(
+            AgentTaskStatus::Created,
+            run_of(1),
+            "budget-exhausted".to_string()
+        )]
+    );
 }
 
 // ---------------------------------------------------------------------------
