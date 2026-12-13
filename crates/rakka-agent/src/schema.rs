@@ -11,7 +11,9 @@
 //! version immediately before it, which is what a Kubernetes rolling update
 //! needs while both generations share a cluster. Anything older must be
 //! backfilled before the next deployment; anything newer means an older binary
-//! is reading a record written by a newer peer, and it fails closed.
+//! is reading a record written by a newer peer, and it fails closed. The run
+//! state is the one kind whose default window reaches further back: see
+//! [`AgentSchemaPolicy::n_plus_one`].
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -20,7 +22,36 @@ use rakka_agent_workflow::StateSchemaVersion;
 use serde::{Deserialize, Serialize};
 
 /// Current schema version of the durable [`crate::agent::AgentEntityState`].
+///
+/// Version 2 adds the active-time limit
+/// ([`crate::definition::AgentBudgetCeilings::max_active_millis`], issue #257)
+/// to the envelopes the agent's record holds: its definition's, and the one
+/// its admission decision admitted. A version-1 build would drop it when it
+/// rewrote the record, which every agent command does, and the agent's
+/// envelope would stop bounding the limit for a later setup's narrowing or an
+/// admission's check, even after a roll forward. Under the N/N+1 policy it
+/// fails closed on a version-2 record instead.
+///
+/// The stamp is by content. An agent is stored at
+/// [`INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION`] unless one of those envelopes
+/// carries `max_active_millis`, and the write that first gives the record the
+/// field raises it to version 2. No write lowers a stamp. An agent without the
+/// limit stays at version 1, encodes byte for byte as before, and both
+/// generations keep reading and writing it. The definition and admission
+/// records nested in it keep their own versions: the agent's stamp is the one
+/// an older build checks first, on every load.
 pub const CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION: StateSchemaVersion =
+    StateSchemaVersion::new(2);
+
+/// The schema version of an [`crate::agent::AgentEntityState`] that holds none
+/// of what version 2 added.
+///
+/// An agent is stored at it until its definition's envelope, or the envelope
+/// its admission decision admitted, carries an active-time limit
+/// ([`crate::definition::AgentBudgetCeilings::max_active_millis`]). The write
+/// that puts the limit there stamps
+/// [`CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION`].
+pub const INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION: StateSchemaVersion =
     StateSchemaVersion::new(1);
 
 /// Current schema version of a persisted [`crate::definition::AgentDefinitionRevision`].
@@ -53,8 +84,8 @@ pub const INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSch
 /// the write that first gives the record any of that content, and never lowers
 /// it. A task that holds none of it stays at version 1, encodes byte for byte
 /// as before, and both generations keep reading and writing it. The run state
-/// differs: a new one is created at its current version, and only a record
-/// older than its bump is raised later.
+/// follows the same rule from its version 3
+/// ([`CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION`]).
 pub const CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(2);
 
 /// Current schema version of a persisted [`crate::task::AgentTaskDefinition`].
@@ -78,10 +109,35 @@ pub const CURRENT_AGENT_TASK_HISTORY_SCHEMA_VERSION: StateSchemaVersion =
 ///
 /// A record created before the bump keeps saying version 1 until the run
 /// terminalizes, which is the transition that gives it the version-2 field;
-/// [`crate::run::AgentRunState`] upgrades its own stamp there. Until then both
-/// generations round-trip it losslessly, so a live run is never stalled by the
-/// bump.
-pub const CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(2);
+/// [`crate::run::AgentRunState`] raises its own stamp to at least version 2
+/// there. Until then both generations round-trip it losslessly, so a live run
+/// is never stalled by the bump.
+///
+/// Version 3 adds the run's active-time limit
+/// ([`crate::budget::AgentBudgetLimits::max_active_millis`], issue #257) and
+/// what the run counts against it. A version-2 build would drop both when it
+/// re-persisted the record, and the run would carry on with no active limit,
+/// so under the N/N+1 policy it fails closed on a version-3 record instead.
+///
+/// The stamp is by content, as the task state's is. A new run is stored at
+/// [`INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION`], and is raised to version 3 when
+/// it accepts a grant whose limits carry `max_active_millis`, and only then.
+/// A run without the limit stays at version 2, encodes byte for byte as
+/// before, and both generations keep reading and writing it. No write lowers
+/// a stamp.
+///
+/// Version 3 changes nothing about how a version-1 record decodes, so the
+/// default policy still reads version 1 (see [`AgentSchemaPolicy::n_plus_one`]).
+pub const CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(3);
+
+/// The schema version of an [`crate::run::AgentRunState`] that holds none of
+/// what version 3 added: every new run is stored at it.
+///
+/// A run stays at it unless the grant it accepts carries an active-time limit
+/// ([`crate::budget::AgentBudgetLimits::max_active_millis`]). That run is
+/// stamped [`CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION`] in the transition that
+/// accepts its assignment.
+pub const INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(2);
 
 /// Current schema version of the durable [`crate::team::AgentTeamState`].
 pub const CURRENT_AGENT_TEAM_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
@@ -125,7 +181,30 @@ pub const CURRENT_AGENT_MODEL_TURN_SCHEMA_VERSION: StateSchemaVersion = StateSch
 /// escrow hierarchy grows a scope — a goal, an epoch — without any of that
 /// touching the records of the entities it hangs under
 /// ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)).
+///
+/// Version 2 adds the active-time limit to the limits a ledger passes down
+/// ([`crate::budget::AgentBudgetLimits::max_active_millis`], issue #257). A
+/// version-1 build would drop it when it rewrote the ledger, which every
+/// assignment, settlement and return does, and would grant the next run of
+/// the task or goal no active limit. Under the N/N+1 policy it fails closed on
+/// the task that holds a version-2 ledger instead.
+///
+/// A ledger is stamped by what its limits carry when it is opened
+/// ([`crate::budget::AgentEscrowLedger::new`]), and its limits never change
+/// after that. A ledger without the limit stays at
+/// [`INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`] and encodes byte for byte as
+/// before. The task state that carries the ledger keeps its own version: the
+/// ledger's stamp is the one an older build checks.
 pub const CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION: StateSchemaVersion =
+    StateSchemaVersion::new(2);
+
+/// The schema version of an [`crate::budget::AgentEscrowLedger`] whose limits
+/// carry no active-time limit.
+///
+/// A ledger is opened at it unless its limits carry
+/// [`crate::budget::AgentBudgetLimits::max_active_millis`]: that one is opened
+/// at [`CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`].
+pub const INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION: StateSchemaVersion =
     StateSchemaVersion::new(1);
 
 /// Current schema version of a persisted
@@ -586,7 +665,17 @@ pub struct AgentSchemaPolicy {
 
 impl AgentSchemaPolicy {
     /// Creates the default N/N+1 policy: for every record kind, the version this
-    /// binary writes and the version immediately before it.
+    /// binary writes and the version immediately before it, with one exception.
+    ///
+    /// The run state ([`AgentRecordKind::RunState`]) reads every version from 1
+    /// to the one this binary writes. Under N/N+1 its version 3 would stop
+    /// reading version 1, which records still carry: runs created before its
+    /// version 2 that never ended, and ended ones the opt-in
+    /// [`crate::memory_retention::AgentRunTerminalStampBackfill`] has not
+    /// repaired yet. Reading them stays safe, because version 3 changes nothing
+    /// about how a version-1 record decodes. And it is needed, because the
+    /// backfill checks this same policy, and must keep reading the records it
+    /// exists to repair. Every other kind keeps N/N+1.
     #[must_use]
     pub const fn n_plus_one() -> Self {
         let mut windows = [AgentSchemaCompatibility::n_plus_one(StateSchemaVersion::new(1));
@@ -597,7 +686,13 @@ impl AgentSchemaPolicy {
             windows[index] = AgentSchemaCompatibility::n_plus_one(record.current_schema_version());
             index += 1;
         }
-        Self { windows }
+        Self { windows }.with_compatibility(
+            AgentRecordKind::RunState,
+            AgentSchemaCompatibility::new(
+                CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION,
+                StateSchemaVersion::new(1),
+            ),
+        )
     }
 
     /// Replaces the accepted window for one record kind.

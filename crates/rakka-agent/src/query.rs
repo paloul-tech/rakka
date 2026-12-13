@@ -807,19 +807,56 @@ pub struct AgentOperationalSnapshot {
     pub has_accepted_result: bool,
     /// The bounded label of the wait the run is in, when it is waiting.
     pub wait_reason: Option<String>,
-    /// The earliest durable checkpoint deadline that will wake the run, when
-    /// one is set: the earliest [`AgentCheckpoint::next_timer_deadline`] over
-    /// the checkpoints the run's timer sweep acts on (issue #127). A due time
-    /// already spent by escalation, a due time with no escalation target, an
-    /// expiry on a reconciliation checkpoint, and any deadline on a checkpoint
-    /// an ended run's sweep skips are not reported; the checkpoint views
-    /// still carry them as the record holds them. A deadline that has passed
-    /// but that no timer has fired yet is still reported, because the next
-    /// timer acts on it. No agent run enters `WaitingForTimer`: a run waits on
-    /// checkpoints, effects, children and handoffs, and timer wakes belong to
-    /// the wake controller's epochs on the task, not to the run, so no timer
+    /// The earliest instant the run's timer command
+    /// ([`crate::AgentRunEntityCommand::FireCheckpointTimers`]) acts on,
+    /// when there is one: the earlier of the earliest checkpoint deadline
+    /// that will wake the run and [`Self::time_limit_at`].
+    ///
+    /// The checkpoint deadline is the earliest
+    /// [`AgentCheckpoint::next_timer_deadline`] over the checkpoints the
+    /// run's timer sweep acts on (issue #127). A due time already spent by
+    /// escalation, a due time with no escalation target, an expiry on a
+    /// reconciliation checkpoint, and any deadline on a checkpoint an ended
+    /// run's sweep skips are not reported; the checkpoint views still carry
+    /// them as the record holds them.
+    ///
+    /// The instant a time limit ends the run (issue #257) is included from
+    /// the predicate the timer command reads before it ends a run, so it is
+    /// here exactly when the command would act on it: never for a run that
+    /// has ended, is winding down, rests on its result proposal or awaits
+    /// the answer to a handoff whose send has left it (out, in flight or of
+    /// unknown outcome, or recorded by the task). A handoff whose send waits
+    /// unsent behind a gate is ended like any unsent call, so it is
+    /// reported.
+    ///
+    /// A deadline or a time limit that has passed but that no timer has
+    /// fired yet is still reported, because the next timer acts on it. No
+    /// agent run enters `WaitingForTimer`: a run waits on checkpoints,
+    /// effects, children and handoffs, and timer wakes belong to the wake
+    /// controller's epochs on the task, not to the run, so no timer
     /// occurrence ever appears here.
     pub next_wake: Option<AgentTimestampMillis>,
+    /// The instant a time limit will end the run if nothing changes, or
+    /// `None` (issue #257): the earlier of its elapsed deadline
+    /// ([`crate::AgentBudgetLimits::max_wall_clock_millis`]) and the instant
+    /// its active time reaches its limit
+    /// ([`crate::AgentBudgetLimits::max_active_millis`]), as
+    /// [`crate::AgentRunBudget::time_limit_at`] reads them. It is `None` for
+    /// a run with neither limit, and for a run that has ended, is winding
+    /// down, rests on its result proposal or awaits the answer to a handoff
+    /// whose send has left it, which no time limit ends. A run whose
+    /// handoff's send waits unsent behind a gate is ended like any unsent
+    /// call, so its time limit is reported.
+    ///
+    /// While the run waits for a person (an approval, an authorization or a
+    /// reconciliation) its active clock stands still, so this is the instant
+    /// its elapsed limit ends it, or `None` without one: what the person
+    /// being asked should see. A run whose clock stopped after it crossed
+    /// its active limit reports the earlier of the instant it crossed, which
+    /// is already due, and its elapsed deadline. Snapshots serialized before
+    /// this field load with it unset.
+    #[serde(default)]
+    pub time_limit_at: Option<AgentTimestampMillis>,
     /// Every effect the run holds that is not yet resolved.
     pub pending_effects: Vec<AgentPendingEffectView>,
     /// Every checkpoint the run has open.
@@ -922,15 +959,22 @@ impl AgentOperationalSnapshot {
             .unwrap_or_default();
         // Read from the records, not the views: only a deadline the run's
         // timer sweep will act on is a wake (issue #127). The views above
-        // keep every deadline as the record holds it.
-        let next_wake = run.and_then(|run| {
-            run.loop_state
-                .open_checkpoints()
-                .iter()
-                .filter(|checkpoint| run.timer_sweep_acts_on(checkpoint))
-                .filter_map(AgentCheckpoint::next_timer_deadline)
-                .min()
-        });
+        // keep every deadline as the record holds it. So is the instant a
+        // time limit ends the run, from the predicate the timer command
+        // reads before it ends one (issue #257).
+        let time_limit_at = run.and_then(AgentRun::time_limit_at);
+        let next_wake = run
+            .and_then(|run| {
+                run.loop_state
+                    .open_checkpoints()
+                    .iter()
+                    .filter(|checkpoint| run.timer_sweep_acts_on(checkpoint))
+                    .filter_map(AgentCheckpoint::next_timer_deadline)
+                    .min()
+            })
+            .into_iter()
+            .chain(time_limit_at)
+            .min();
         let wait_reason = run.and_then(|run| {
             run.status
                 .is_waiting()
@@ -959,6 +1003,7 @@ impl AgentOperationalSnapshot {
             run: run_snapshot,
             wait_reason,
             next_wake,
+            time_limit_at,
             pending_effects,
             open_checkpoints,
             cancellation: run.map_or(AgentCancellationProgress::NotRequested, |run| {

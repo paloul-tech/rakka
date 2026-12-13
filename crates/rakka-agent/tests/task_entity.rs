@@ -37,7 +37,7 @@ use rakka_agent::{
     AgentTaskStatus, AgentWakePolicy, AgentWakePolicyRevision, AgentWakeTriggerKind,
     InMemoryAgentTaskHistoryStore, ScheduleRevision, TenantId,
     AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE, AGENT_TASK_CREATION_PAYLOAD_TYPE,
-    CURRENT_AGENT_WAKE_POLICY_SCHEMA_VERSION,
+    CURRENT_AGENT_WAKE_POLICY_SCHEMA_VERSION, INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
 };
 use rakka_agent_workflow::{
     AgentAuditEventId, AgentCausationId, AgentCorrelationId, AgentTimestampMillis, PrincipalRef,
@@ -1436,9 +1436,11 @@ async fn an_escrow_ledger_from_a_newer_binary_fails_closed_on_load() {
         .get();
     let mut value = serde_json::to_value(&record.state).expect("the state serializes");
     let stored = &mut value["task"]["escrow"]["schema_version"];
+    // The fixture's ledger carries no active-time limit, so it is stamped
+    // the initial version, not the current one.
     assert_eq!(
         *stored,
-        serde_json::json!(current),
+        serde_json::json!(INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION.get()),
         "the doctored path must reach the ledger's schema version"
     );
     *stored = serde_json::json!(current + 1);

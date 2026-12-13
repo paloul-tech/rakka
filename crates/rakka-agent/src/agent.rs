@@ -80,7 +80,7 @@ use crate::identity::{
 };
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
-    CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION,
+    CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION, INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION,
 };
 
 /// Default sharded entity type of the agent entity.
@@ -302,6 +302,11 @@ pub struct AgentEntityState {
 impl AgentEntityState {
     /// Instantiates an agent's durable state from its first definition and
     /// settings revision.
+    ///
+    /// It is stamped by what it holds, as every write of the entity stamps
+    /// it: schema version 2 ([`CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION`])
+    /// when the definition's envelope carries an active-time limit, and
+    /// version 1 ([`INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION`]) otherwise.
     #[must_use]
     pub fn new(
         scope: AgentScope,
@@ -309,8 +314,8 @@ impl AgentEntityState {
         settings: SettingsRevision,
         updated_at: AgentTimestampMillis,
     ) -> Self {
-        Self {
-            schema_version: CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION,
+        let mut state = Self {
+            schema_version: INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION,
             scope,
             status: AgentLifecycleStatus::Active,
             lifecycle_revision: AgentRevisionNumber::INITIAL,
@@ -327,6 +332,40 @@ impl AgentEntityState {
             admission_provenance: None,
             applied_operations: AgentOperationLog::default(),
             updated_at,
+        };
+        state.stamp_by_content();
+        state
+    }
+
+    /// Whether the record carries an active-time limit
+    /// ([`crate::definition::AgentBudgetCeilings::max_active_millis`], issue
+    /// #257) in either envelope it holds: its definition's, or the one its
+    /// admission decision admitted. A setup is not held in the record.
+    fn carries_active_limit(&self) -> bool {
+        self.definition
+            .envelope()
+            .budgets
+            .max_active_millis
+            .is_some()
+            || self.admission.as_ref().is_some_and(|admission| {
+                admission
+                    .admitted_envelope()
+                    .budgets
+                    .max_active_millis
+                    .is_some()
+            })
+    }
+
+    /// Raises the stamp to [`CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION`] when
+    /// the record carries an active-time limit, so a build that does not know
+    /// the limit refuses the record instead of rewriting it without it. It
+    /// never lowers a stamp: a record that once carried the limit stays at
+    /// version 2 after a write takes it out.
+    fn stamp_by_content(&mut self) {
+        if self.carries_active_limit() {
+            self.schema_version = self
+                .schema_version
+                .max(CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION);
         }
     }
 
@@ -1221,11 +1260,17 @@ where
         self.persist(state, expected_revision).await
     }
 
+    // Every write of the agent's record passes through here: `Instantiate`
+    // directly, and every other command through `mutate`. So this is where
+    // the record is stamped by what it holds (issue #257): the write that
+    // first gives either envelope an active-time limit raises it to version 2,
+    // whichever command it is.
     async fn persist(
         &mut self,
-        state: AgentEntityState,
+        mut state: AgentEntityState,
         expected_revision: Revision,
     ) -> AgentEntityResult<AgentEntityReply> {
+        state.stamp_by_content();
         let persisted = match self
             .store
             .compare_and_set(&self.persistence_id, expected_revision, state)

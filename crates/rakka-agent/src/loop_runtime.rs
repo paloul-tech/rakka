@@ -346,9 +346,11 @@ pub struct AgentPendingTopUp {
 pub(crate) struct AgentSendPlan {
     /// Effects to make `Ready`, in the order they are marked.
     pub(crate) ready: Vec<AgentEffectId>,
-    /// Set when step 3 would take a call checked against a deadline that has
-    /// passed. `ready` then holds step 1's effects alone, and the run ends
-    /// for time instead of sending the calls step 3 took.
+    /// Set when step 3 would take a call and either of the run's time limits
+    /// is reached: it carries that limit's exhaustion, the elapsed limit's
+    /// when both are reached, as that one is checked first. `ready` then
+    /// holds step 1's effects alone, and the run ends for time instead of
+    /// sending the calls step 3 took.
     ///
     /// A caller that finds it set must end the run, then plan again as a
     /// run that is winding down, and mark only that plan's `ready`. It must
@@ -988,19 +990,15 @@ impl AgentLoopState {
     /// dispatcher once the call goes out, and that ends the run as a late
     /// approval does. The gate is not opened again.
     ///
-    /// **The deadline.** A turn checks the run's deadline when it commits its
-    /// calls, and a call that waits for a slot could go out long after. So,
-    /// in a run with a limit on calls at once, step 3 checks the deadline at
-    /// `now` before it sends a call. If the deadline has passed and any call
-    /// it took is checked, it sends none of them: `ready` holds step 1's
-    /// effects alone, and `past_deadline` carries the exhaustion the run ends
-    /// under. A call is checked unless its grant was issued at or after the
-    /// deadline. One approved that late is sent when step 3 takes no checked
-    /// call beside it, as it is today, until part 3 of issue #257 decides how
-    /// a person's time counts. One approved in time
-    /// that then waited is checked like any other. A run with no limit never
-    /// waits, so it sends what its turn committed as it always did, even when
-    /// a crash left a call unsent past the deadline.
+    /// **The time limits.** A turn checks the run's two time limits when it
+    /// commits its calls, and a call can go out long after: it waits for a
+    /// slot, or behind its gate for a person, or a crash leaves it unsent
+    /// until recovery. So, in every run, step 3 checks both limits at `now`
+    /// before it sends a call it took: the elapsed deadline, then active
+    /// time (`AgentRunBudget::check_time`). If either is reached, it sends
+    /// none of the calls it took, however late a person approved them:
+    /// `ready` holds step 1's effects alone, and `past_deadline` carries the
+    /// exhaustion the run ends under (issue #257).
     pub(crate) fn send_plan(&self, winding_down: bool, now: AgentTimestampMillis) -> AgentSendPlan {
         let unsent = || {
             self.effects
@@ -1037,20 +1035,12 @@ impl AgentLoopState {
         // Stable, so each group keeps the order the run recorded it in.
         waiting.sort_by_key(|effect| self.grant_for(effect).is_none());
         let taken: Vec<&AgentRunEffect> = waiting.into_iter().take(free).collect();
-        if limit.is_some() && !taken.is_empty() {
-            if let (Err(exhaustion), Some(deadline)) =
-                (self.budget.check_deadline(now), self.budget.deadline())
-            {
-                let checked = taken.iter().any(|effect| {
-                    self.grant_for(effect)
-                        .is_none_or(|grant| grant.issued_at.as_millis() < deadline.as_millis())
-                });
-                if checked {
-                    return AgentSendPlan {
-                        ready,
-                        past_deadline: Some(exhaustion),
-                    };
-                }
+        if !taken.is_empty() {
+            if let Err(exhaustion) = self.budget.check_time(now) {
+                return AgentSendPlan {
+                    ready,
+                    past_deadline: Some(exhaustion),
+                };
             }
         }
         ready.extend(taken.into_iter().map(|effect| effect.effect_id.clone()));
@@ -1763,6 +1753,52 @@ impl AgentLoopState {
         &mut self.budget
     }
 
+    /// Reserves a model turn's attempts against the run's budget, with the
+    /// figure [`Self::attempts_held_uncounted`] gives now.
+    ///
+    /// The held figure is read in the same place it is used, so a stale or
+    /// wrong figure cannot be passed
+    /// ([`AgentRunBudget::reserve_model_turn`]).
+    pub(crate) fn reserve_model_turn(
+        &mut self,
+        max_attempts: u32,
+        now: AgentTimestampMillis,
+    ) -> Result<(), AgentBudgetExhaustion> {
+        let held_uncounted = self.attempts_held_uncounted();
+        self.budget
+            .reserve_model_turn(max_attempts, held_uncounted, now)
+    }
+
+    /// Reserves a tool turn's calls and attempts against the run's budget,
+    /// with the figure [`Self::attempts_held_uncounted`] gives now.
+    ///
+    /// The held figure is read in the same place it is used, so a stale or
+    /// wrong figure cannot be passed
+    /// ([`AgentRunBudget::reserve_tool_turn`]).
+    pub(crate) fn reserve_tool_turn(
+        &mut self,
+        count: u64,
+        total_attempts: u64,
+        now: AgentTimestampMillis,
+    ) -> Result<(), AgentBudgetExhaustion> {
+        let held_uncounted = self.attempts_held_uncounted();
+        self.budget
+            .reserve_tool_turn(count, total_attempts, held_uncounted, now)
+    }
+
+    /// Reserves one effect's attempts against the run's budget, with the
+    /// figure [`Self::attempts_held_uncounted`] gives now.
+    ///
+    /// The held figure is read in the same place it is used, so a stale or
+    /// wrong figure cannot be passed ([`AgentRunBudget::reserve_attempts`]).
+    pub(crate) fn reserve_attempts(
+        &mut self,
+        max_attempts: u32,
+    ) -> Result<(), AgentBudgetExhaustion> {
+        let held_uncounted = self.attempts_held_uncounted();
+        self.budget.reserve_attempts(max_attempts, held_uncounted)
+    }
+
     /// Parks the run on a top-up request after a charge exhausted a ceiling.
     ///
     /// The phase is deliberately left where it was, so the transition that hit
@@ -1977,6 +2013,31 @@ impl AgentLoopState {
     #[must_use]
     pub fn handoff(&self) -> Option<&crate::coordination::AgentHandoffCell> {
         self.handoff.as_deref()
+    }
+
+    /// Whether the run awaits the answer to a handoff whose send has left
+    /// it (issue #257): the task recorded the transfer (`Sent`), or the
+    /// cell is `Pending` and its send is no longer `Pending` (it is out, in
+    /// flight or of unknown outcome).
+    ///
+    /// A `Pending` send has provably not reached the outbox: it waits behind
+    /// its gate or for room, and no target can accept a handoff it never
+    /// sent. A send the record does not hold cannot be shown unsent, so it
+    /// counts as left. This is narrower than
+    /// [`AgentHandoffStatus::awaits_target`](crate::coordination::AgentHandoffStatus::awaits_target),
+    /// which the run's rest reads and which holds from the commit on.
+    pub(crate) fn awaits_handoff_sent_out(&self) -> bool {
+        use crate::coordination::AgentHandoffStatus;
+        self.handoff
+            .as_deref()
+            .is_some_and(|cell| match cell.status {
+                AgentHandoffStatus::Sent { .. } => true,
+                AgentHandoffStatus::Pending => !self
+                    .effects
+                    .iter()
+                    .any(|effect| effect.effect_id == cell.record.effect && effect.is_pending()),
+                _ => false,
+            })
     }
 
     /// Mutable access to the handoff cell, for the transitions that mark it

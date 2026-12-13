@@ -438,8 +438,14 @@ pub struct AgentBudgetCeilings {
     pub max_tokens: Option<u64>,
     /// Maximum cost, in micro-units of currency.
     pub max_cost_micros: Option<u64>,
-    /// Maximum wall-clock duration, in milliseconds.
+    /// Maximum wall-clock duration, in milliseconds: elapsed since the run
+    /// accepted its assignment.
     pub max_wall_clock_millis: Option<u64>,
+    /// Maximum active time, in milliseconds: the run's time less the time it
+    /// rests on a wait for a person (`WaitingForApproval`,
+    /// `WaitingForAuthorization`, `WaitingForReconciliation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_millis: Option<u64>,
     /// The limit on calls at once: how many calls a run may have out.
     ///
     /// A call over it waits for a slot and does not end the run; only a
@@ -460,13 +466,14 @@ impl AgentBudgetCeilings {
             max_tokens: None,
             max_cost_micros: None,
             max_wall_clock_millis: None,
+            max_active_millis: None,
             max_concurrent_effects: None,
         }
     }
 
     fn narrowing_violations(&self, candidate: &Self) -> Vec<AgentEnvelopeViolation> {
         let mut violations = Vec::new();
-        let dimensions: [(&str, Option<u64>, Option<u64>); 9] = [
+        let dimensions: [(&str, Option<u64>, Option<u64>); 10] = [
             (
                 "max_loop_iterations",
                 self.max_loop_iterations.map(u64::from),
@@ -502,6 +509,11 @@ impl AgentBudgetCeilings {
                 "max_wall_clock_millis",
                 self.max_wall_clock_millis,
                 candidate.max_wall_clock_millis,
+            ),
+            (
+                "max_active_millis",
+                self.max_active_millis,
+                candidate.max_active_millis,
             ),
             (
                 "max_concurrent_effects",
@@ -1645,5 +1657,37 @@ impl Error for AgentDefinitionError {
 impl From<AgentIdentityError> for AgentDefinitionError {
     fn from(error: AgentIdentityError) -> Self {
         Self::Identity(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_narrowed_envelope_cannot_widen_or_unbound_the_active_limit() {
+        let ceilings = AgentBudgetCeilings {
+            max_active_millis: Some(1_000),
+            ..AgentBudgetCeilings::unbounded()
+        };
+        let candidate = |max_active_millis| AgentBudgetCeilings {
+            max_active_millis,
+            ..AgentBudgetCeilings::unbounded()
+        };
+
+        let unbounded = ceilings.narrowing_violations(&candidate(None));
+        assert_eq!(unbounded.len(), 1);
+        assert_eq!(unbounded[0].dimension, AgentEnvelopeDimension::Budget);
+        assert!(unbounded[0].detail.contains("max_active_millis"));
+        assert!(unbounded[0].detail.contains("unbounded"));
+
+        let wider = ceilings.narrowing_violations(&candidate(Some(2_000)));
+        assert_eq!(wider.len(), 1);
+        assert!(wider[0].detail.contains("max_active_millis"));
+        assert!(wider[0].detail.contains("exceeds the ceiling 1000"));
+
+        assert!(ceilings
+            .narrowing_violations(&candidate(Some(500)))
+            .is_empty());
     }
 }

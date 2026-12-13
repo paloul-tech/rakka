@@ -69,6 +69,7 @@ fn admittable_envelope() -> AgentAuthorityEnvelope {
         max_tokens: Some(100_000),
         max_cost_micros: Some(1_000_000),
         max_wall_clock_millis: Some(600_000),
+        max_active_millis: None,
         max_concurrent_effects: Some(2),
     };
     envelope
