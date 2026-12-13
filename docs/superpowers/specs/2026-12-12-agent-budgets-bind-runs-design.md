@@ -241,6 +241,9 @@ agent's cap as a per-run limit, like the time limits and calls at once.**
 - The run ends budget-exhausted.
 - The task follows issue #254's rule: it ends by default, or retries if the
   task opted in, each retry with a fresh grant bound by its agent.
+  **As built:** a run that ends on its budget always reports its work as not
+  repeatable (`AgentRunTerminalReason::end_report`), so the task never
+  retries it. A cap stop always ends its task, exactly as a time limit does.
 - The goal's exhaustion policy is never asked. The goal's own scope isn't
   exhausted, and a person's top-up of the goal couldn't relieve the agent's
   cap anyway.
@@ -335,8 +338,10 @@ A run's grant MUST NOT exceed either.
    gets zero in that dimension and ends on its own exhaustion. The goal is not
    parked or ended for budget (A1). The task then ends `RunFailed` by
    default, including on a goal a person once resumed, which today's
-   `waits_for_budget` would misread. A task that opted into retries starts a
-   new run, again bound by its agent.
+   `waits_for_budget` would misread. A task that opted into retries
+   starts a new run, again bound by its agent. **As built:** no run is
+   started, because a run that ends on its budget is never repeatable; the
+   task ends `RunFailed` whatever its definition allows.
 4a. **Both empty.** When the cap and the task's ledger are both empty in the
     dimension, the goal's exhaustion policy runs as today.
 5. **Top-up partial.** A run whose first grant was cut short by a low escrow

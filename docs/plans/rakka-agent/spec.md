@@ -994,6 +994,16 @@ allocation, task/epoch allocation, run allocation, and turn/effect reservation
 and settlement. A child allocation MUST NOT widen its parent or definition
 ceiling.
 
+The hierarchy begins at two ceilings, not one: the task's definition ceiling,
+which bounds the task's escrow, and the envelope of the agent a run is
+assigned to, which bounds each run's grant and its top-ups, applied when the
+run is assigned (issue #257). A run's grant MUST NOT exceed either. The
+agent's ceilings bind each run, not the agent's total across its runs, and a
+run keeps the grant its assignment computed. A top-up never takes a run past
+the agent's figure, and a run that stops at it is stopped by the agent's
+per-run limit, not by the goal's budget: the goal's exhaustion policy MUST NOT
+be consulted for it.
+
 The ledger MUST support applicable dimensions for autonomous iterations,
 model calls, tokens, provider cost, tool calls, external effect starts and
 attempts, active execution time, elapsed deadline, concurrent effects,
