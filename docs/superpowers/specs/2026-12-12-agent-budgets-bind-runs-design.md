@@ -30,7 +30,11 @@ Rakka bind the runs itself, so that every deployment gets it.
   not per agent, fixed at assignment, no record change, and the setup's
   budgets out of scope.
 - One of those calls, "no record change", turned out false while writing this
-  design (section 5.3). It is marked as changed, for the owner to check.
+  design (section 5.3). The owner was told, along with the epoch-task
+  exception the builder check found.
+- After the builder check: a run stopped by its agent's cap is a per-run
+  limit. The task follows issue #254's rule, and the goal is not parked
+  (section 5.3a).
 
 ## 2. Goals, Non-Goals, Anti-Goals
 
@@ -205,7 +209,7 @@ agent. So the bound the assignment applied has to be on the task's own record.
     did, so version-1 and version-2 ledgers stay readable.
   - The run record, the grant's shape and the task state don't change.
 
-### 5.3a After a run stops on its agent's cap (OPEN: the owner's question)
+### 5.3a After a run stops on its agent's cap (the owner's decision: a per-run limit)
 
 Since issue #254, a task acts on how its run ended (`act_on_ended_run`).
 The builder check found that a cap stop goes wrong on that path, by code
@@ -232,19 +236,27 @@ records that fact durably on its own record (on the assignment, say), and
 - The fact can only exist where a cap exists, and a ledger with a cap is
   stamped 3. So an older build refuses the task and can't drop the fact.
 
-**What the task then does is the owner's question.** My recommendation is to
-treat the agent's cap as a per-run limit, like the time limits and calls at
-once:
-- the run ends budget-exhausted;
-- the task follows issue #254's rule: it ends by default, or retries if the
-  task opted in, each retry with a fresh grant bound by its agent;
-- the goal's exhaustion policy is never asked, because the goal's own scope
-  isn't exhausted, and a person's top-up of the goal couldn't relieve the
-  agent's cap anyway.
+**What the task then does: the owner decided (2026-12-12) to treat the
+agent's cap as a per-run limit, like the time limits and calls at once.**
+- The run ends budget-exhausted.
+- The task follows issue #254's rule: it ends by default, or retries if the
+  task opted in, each retry with a fresh grant bound by its agent.
+- The goal's exhaustion policy is never asked. The goal's own scope isn't
+  exhausted, and a person's top-up of the goal couldn't relieve the agent's
+  cap anyway.
+- When the task ends, its goal is decided as for any run that failed under
+  #254.
 
-The alternative keeps the task open, parked for a person under a new wait
-reason (to republish the agent or reassign the task). That is new task-side
-behaviour with its own record and tests.
+Declined: keeping the task open, parked for a person under a new wait reason
+(to republish the agent or reassign the task).
+
+A1 reads accordingly. The cap never triggers the goal's exhaustion policy,
+which is to park, escalate or end for budget. A task that ends by #254's rule
+is not a breach of A1.
+
+Consequence, for the docs: 5.2's "the rest stays in the task's escrow, for a
+reassignment to a broader agent" holds only while the task lives. A task
+ended by a cap stop leaves that remainder unspent, as any ended task does.
 
 ### 5.4 Fixed at assignment
 
@@ -321,8 +333,10 @@ A run's grant MUST NOT exceed either.
    assignment.
 4. **Top-up capped.** A run uses its agent's figure and asks for a top-up. It
    gets zero in that dimension and ends on its own exhaustion. The goal is not
-   parked or ended for budget (A1). The task then does what 5.3a settles, and
-   is not released and reassigned on a goal a person once resumed.
+   parked or ended for budget (A1). The task then ends `RunFailed` by
+   default, including on a goal a person once resumed, which today's
+   `waits_for_budget` would misread. A task that opted into retries starts a
+   new run, again bound by its agent.
 4a. **Both empty.** When the cap and the task's ledger are both empty in the
     dimension, the goal's exhaustion policy runs as today.
 5. **Top-up partial.** A run whose first grant was cut short by a low escrow
