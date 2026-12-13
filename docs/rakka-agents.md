@@ -620,8 +620,8 @@ leaves behind is the same either way.
      agent is allowed, and a retry can be declined where the agent caps at
      zero a dimension the ledger has run out of.
    - **Records.** A ledger holding a cap is stamped version 3 and never
-     lowered. A task whose agents are no narrower than its definition
-     records no cap and keeps its ledger bytes. See the issue #257 part 4
+     lowered. A task records no cap where its agent's figure cannot
+     bind, and keeps its ledger bytes. See the issue #257 part 4
      entry in [`rakka-compatibility.md`](rakka-compatibility.md).
 7. **Terminal.** A typed result passes the task's result rules before the task
    completes; a malformed or rejected one records a rejection decision and

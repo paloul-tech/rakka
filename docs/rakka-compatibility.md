@@ -162,7 +162,7 @@ Every persisted agent record carries its schema version, and the version is chec
 
 ### Durable record schema versions
 
-One row per record kind the agent domain persists, keyed by the record's stable label where it has one and by its constant where it does not. The version is the one the current binary writes; the window it reads is that version and the one before, with two exceptions, each read from version 1 to 3: `agent-run-state` (the run state below) and `CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION` (the graph run state below).
+One row per record kind the agent domain persists, keyed by the record's stable label where it has one and by its constant where it does not. The version is the one the current binary writes; the window it reads is that version and the one before, with three exceptions, each read from version 1 to 3: `agent-run-state` (the run state below), `agent-escrow-ledger` (the escrow ledger below) and `CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION` (the graph run state below).
 
 | Record | Crate | Version |
 | --- | --- | --- |
@@ -1881,11 +1881,11 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **A top-up delivered again no longer consults the goal's policy.** A top-up whose sequence the run's escrow has already granted is answered with the original grant and nothing else: no cap stop is recorded, and the goal's exhaustion policy is not run a second time. This changes every task, capped or not. Before, a re-delivered zero top-up ran the policy again, and could park a goal a person had resumed in between.
   - **Epoch tasks can record a cap even where task definitions are narrowed.** An epoch task's ledger comes from its wake policy's epoch budget, not from its own definition, so a deployment that narrows every task definition to its agent can still have an epoch task whose ledger is wider than its agent.
 
-  **Where no cap binds.** A task whose ledger is no wider than its agent's figures records no cap, and its ledger encodes byte for byte as before and stays at its old version. Its grants still carry the narrower of the two figures.
+  **Where no cap binds.** A task records no cap where its agent's figure is not below the most the task's ledger could ever give one run (a task that holds a goal can have its ledger widened up to its definition's ceiling, so its most is that ceiling or the ledger's allocation if larger, and unbounded where the definition has no ceiling), and its ledger encodes byte for byte as before and stays at its old version. Its grants still carry the narrower of the two figures.
 
   **Records.**
   - **The escrow ledger is at version 3.** A ledger is stamped 3 once any child has been opened with a cap, and stays 3 after that child returns. Version 2 (`AGENT_ESCROW_LEDGER_ACTIVE_LIMIT_SCHEMA_VERSION`, new) is the active-limit stamp it was, and version 1 the default. No write lowers a stamp.
-  - **The ledger's default window reads versions 1 to 3,** so version-1 ledgers, which most tasks hold, keep loading. Every other kind keeps N/N+1.
+  - **The ledger's default window reads versions 1 to 3,** so version-1 ledgers, which most tasks hold, keep loading. Every other kind keeps N/N+1, except the run state (part 3).
   - **The task state keeps its version, and so do the run state and the grant's shape.** `AgentTask::agent_cap_stop` can be set only where a cap exists, and a ledger a cap has been in is stamped 3, so a build that does not know the field refuses the task and cannot drop it.
 
   **What a host meets.**

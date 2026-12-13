@@ -307,6 +307,10 @@ The hierarchy begins at two ceilings, not one:
 
 A run's grant MUST NOT exceed either.
 
+**As built:** the first ceiling is the task's escrow ceiling: its definition's,
+or for an epoch task its wake policy's epoch budget, which seeds the epoch's
+escrow without narrowing to the epoch's definition. The spec text says so.
+
 ## 6. Upgrade, Mixed Builds, Rollback
 
 - **No new opt-in.** The binding takes effect as soon as a replica of this
