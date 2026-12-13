@@ -608,11 +608,13 @@ leaves behind is the same either way.
    - **When the ledger is empty too,** in the dimension the run ran out of,
      the ledger wins: the goal's exhaustion policy runs as it does without a
      cap.
-   - **A top-up delivered again** (its sequence already granted) is answered
-     with the original grant and nothing else. It records no cap stop and no
-     longer consults the goal's exhaustion policy a second time, so a zero
-     top-up re-delivered after a person resumed the goal does not park it
-     again. This holds for every task, capped or not.
+   - **A top-up delivered again** (for the sequence the run's escrow last
+     granted) is answered with the original grant and nothing else. It
+     records no cap stop and no longer consults the goal's exhaustion policy
+     a second time, so a zero top-up re-delivered after a person resumed the
+     goal does not park it again. This holds for every task, capped or not.
+     A top-up for an older sequence is refused `escrow-top-up-stale`, as
+     before.
    - **Two readers keep the task's own request.** `epoch_ledger_shortfall`,
      which asks whether the goal's ledger can pay for an epoch's next run,
      and the retry check read no agent. A continuous goal whose own ledger
@@ -1053,6 +1055,15 @@ from the beginning.
   goal with it.
 - **No top-up grants time, or more calls at once.** A run that passes either
   time limit, or has a limit of zero on calls at once, ends its root.
+- **No top-up widens the agent.** A run stopped at its agent's cap (issue
+  #257) ends its root `run-failed` without asking the policy, and its goal is
+  decided `execution-failed`. The agent's figure holds every run, the one a
+  top-up starts included. So when the goal parks because its own ledger is
+  empty and a person tops it up, the next run is still held to its agent's
+  figure: if that figure is the real limit, the run stops at its cap and the
+  goal ends `execution-failed`. Widen the agent by republishing its
+  definition, and admit it again if it works unattended, rather than only
+  topping up the goal.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the

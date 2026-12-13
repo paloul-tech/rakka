@@ -16,12 +16,24 @@
 //! # The hierarchy, and what is escrowed
 //!
 //! ```text
-//! definition ceiling          enforced at admission ([`crate::admission`])
-//!   └─ task allocation        AgentEscrowLedger on the task entity
+//! task escrow ceiling         the task definition's ceilings, or for an epoch
+//!   │                         its wake policy's epoch budget
+//!   └─ task allocation        AgentEscrowLedger on the task entity; a goal's
+//!        │                    root holds the goal's allocation, narrowed to it
 //!        └─ run allocation    debited in the assignment transition,
-//!           │                 carried on the assignment command
+//!           │                 carried on the assignment command, and
+//!           │                 narrowed to the assigned agent's envelope
+//!           │                 (the second ceiling, issue #257), which also
+//!           │                 caps the run's top-ups (AgentChildEscrow::cap)
 //!           └─ turn/effect reservation   AgentRunBudget, single-entity
 //! ```
+//!
+//! The hierarchy begins at two ceilings, not one
+//! ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)): the task's
+//! escrow ceiling bounds the task's escrow, and the envelope of the agent a run
+//! is assigned to bounds that run's grant and its top-ups. A run's grant never
+//! exceeds either. An agent's envelope must state its ceilings before it is
+//! admitted to unattended work ([`crate::admission`]).
 //!
 //! The dimensions split in two, and the split is the whole design:
 //!

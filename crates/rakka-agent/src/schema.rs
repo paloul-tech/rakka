@@ -680,20 +680,22 @@ pub struct AgentSchemaPolicy {
 
 impl AgentSchemaPolicy {
     /// Creates the default N/N+1 policy: for every record kind, the version this
-    /// binary writes and the version immediately before it, with one exception.
+    /// binary writes and the version immediately before it, with two
+    /// exceptions.
     ///
     /// The run state ([`AgentRecordKind::RunState`]) and the escrow ledger
     /// ([`AgentRecordKind::EscrowLedger`]) read every version from 1 to the one
-    /// this binary writes. Under N/N+1 its version 3 would stop
-    /// reading version 1, which records still carry: runs created before its
-    /// version 2 that never ended, and ended ones the opt-in
+    /// this binary writes. Under N/N+1 the run state's version 3 would stop
+    /// reading version 1, which records still carry: runs created before the
+    /// run state's version 2 that never ended, and ended ones the opt-in
     /// [`crate::memory_retention::AgentRunTerminalStampBackfill`] has not
     /// repaired yet. Reading them stays safe, because version 3 changes nothing
     /// about how a version-1 record decodes. And it is needed, because the
     /// backfill checks this same policy, and must keep reading the records it
     /// exists to repair. The escrow ledger is the same: its version 3 would
-    /// stop reading version 1, which most tasks still hold. Every other kind
-    /// keeps N/N+1.
+    /// stop reading version 1, which most tasks still hold, and its versions 2
+    /// and 3 change nothing about how a version-1 ledger decodes. Every other
+    /// kind keeps N/N+1.
     #[must_use]
     pub const fn n_plus_one() -> Self {
         let mut windows = [AgentSchemaCompatibility::n_plus_one(StateSchemaVersion::new(1));

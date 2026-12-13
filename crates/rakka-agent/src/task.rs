@@ -202,7 +202,10 @@ pub const AGENT_TASK_MATERIALIZED_MAX_BYTES: usize = 32 * 1024;
 /// After admission, the materialized record may still grow by at most one live
 /// assignment, one assignment refusal, one rejection decision, one terminal
 /// reason, and one resolution outcome per declared dependency — each of them
-/// individually bounded, and together under this reserve. Creation and
+/// individually bounded, and together under this reserve. Since issue #257 it
+/// may also grow by the cap an assignment's escrow child records (up to about
+/// 230 bytes per child: the live run's, and during a handoff its source's) and
+/// by [`AgentTask::agent_cap_stop`] (about 30 bytes). Creation and
 /// post-creation dependency declarations therefore enforce the materialized
 /// bound *minus* this reserve: a task the entity admits can never later be
 /// refused its own assignment, rejection, or terminal reason because the
@@ -11548,7 +11551,8 @@ fn apply_top_up(
     // left to give in the dimension the run ran out of.
     let held = task.escrow.available(dimension);
     // Read before the grant too: a sequence the escrow has already granted is
-    // a re-delivery, which the escrow answers with the original grant.
+    // a re-delivery. The escrow answers the sequence it last granted with the
+    // original grant, and refuses an older one before anything below runs.
     let replay = task
         .escrow
         .child(&child)
