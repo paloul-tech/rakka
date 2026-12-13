@@ -22,7 +22,36 @@ use rakka_agent_workflow::StateSchemaVersion;
 use serde::{Deserialize, Serialize};
 
 /// Current schema version of the durable [`crate::agent::AgentEntityState`].
+///
+/// Version 2 adds the active-time limit
+/// ([`crate::definition::AgentBudgetCeilings::max_active_millis`], issue #257)
+/// to the envelopes the agent's record holds: its definition's, and the one
+/// its admission decision admitted. A version-1 build would drop it when it
+/// rewrote the record, which every agent command does, and the agent's
+/// envelope would stop bounding the limit for a later setup's narrowing or an
+/// admission's check, even after a roll forward. Under the N/N+1 policy it
+/// fails closed on a version-2 record instead.
+///
+/// The stamp is by content. An agent is stored at
+/// [`INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION`] unless one of those envelopes
+/// carries `max_active_millis`, and the write that first gives the record the
+/// field raises it to version 2. No write lowers a stamp. An agent without the
+/// limit stays at version 1, encodes byte for byte as before, and both
+/// generations keep reading and writing it. The definition and admission
+/// records nested in it keep their own versions: the agent's stamp is the one
+/// an older build checks first, on every load.
 pub const CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION: StateSchemaVersion =
+    StateSchemaVersion::new(2);
+
+/// The schema version of an [`crate::agent::AgentEntityState`] that holds none
+/// of what version 2 added.
+///
+/// An agent is stored at it until its definition's envelope, or the envelope
+/// its admission decision admitted, carries an active-time limit
+/// ([`crate::definition::AgentBudgetCeilings::max_active_millis`]). The write
+/// that puts the limit there stamps
+/// [`CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION`].
+pub const INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION: StateSchemaVersion =
     StateSchemaVersion::new(1);
 
 /// Current schema version of a persisted [`crate::definition::AgentDefinitionRevision`].

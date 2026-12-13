@@ -375,14 +375,15 @@ the elapsed deadline. A new accessor gives active time at `now`.
   1, and a task version 3 would put them outside the window.
 - **What else can carry the new field.**
   - **Definitions.** An older build reads one and ignores the field. It never
-    rewrites a published definition. Two copies are exceptions (found while
-    documenting, a controller's ruling during execution; the owner may ask for
-    stamps instead):
-    - The agent's own record holds its definition and its admitted envelope,
-      unstamped. An older build that writes it, for any agent command, drops
-      the field from the envelope, so after such a rollback the agent's
-      envelope no longer bounds `max_active_millis` for a later setup's
-      narrowing or an admission's check. No run's grant reads it.
+    rewrites a published definition. Two copies were exceptions (found while
+    documenting, a controller's ruling during execution); the owner then had
+    the first stamped:
+    - The agent's own record holds its definition and its admitted envelope.
+      It moves to version 2 (`agent-entity-state`), stamped by the write that
+      gives either envelope `max_active_millis` and never lowered, with
+      `INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION` 1 for an agent without it.
+      An older build refuses it on load instead of rewriting it without the
+      field.
     - A task's copy of its definition can carry the field while its escrow
       does not (an epoch's limits come from its root's escrow). An older build
       that rewrites such a task drops the field from the copy, which no grant
@@ -399,7 +400,8 @@ the elapsed deadline. A new accessor gives active time at `now`.
   definition, task or goal sets `max_active_millis`. Below this build, a
   rollback finds every run that carries the limit refused, from the moment it
   accepted its assignment, and so is every task or goal whose escrow carries
-  it. That is the run state's version 2 rule again: refuse, never drop.
+  it, and every agent whose record carries it. That is the run state's
+  version 2 rule again: refuse, never drop.
 - **The elapsed deadline needs no new record field.** That it now fires
   changes no stored byte.
 

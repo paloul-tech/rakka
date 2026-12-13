@@ -5,19 +5,23 @@
 //! that check runs on the load path — not only where a record is constructed —
 //! because that is where an N/N+1 rolling update actually meets a foreign record.
 
+use std::collections::BTreeSet;
+
 use rakka_agent::schema::CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION;
 use rakka_agent::testkit::ScriptedDispatcher;
 use rakka_agent::{
     load_agent_entity_state, load_agent_run_state, load_agent_task_state, AgentAdmissionEvaluator,
     AgentAdmissionRequirement, AgentAuthorityEnvelope, AgentBudgetCeilings, AgentBudgetGrant,
-    AgentDefinition, AgentDefinitionId, AgentDefinitionRevision, AgentEntityState,
-    AgentEntityStore, AgentEscrowLedger, AgentId, AgentOperationClass, AgentRecordKind,
+    AgentDefinition, AgentDefinitionId, AgentDefinitionRevision, AgentEntityCommand,
+    AgentEntityReply, AgentEntityState, AgentEntityStore, AgentEscrowLedger, AgentId,
+    AgentOperationClass, AgentOperationId, AgentOperationKind, AgentRecordKind,
     AgentRevisionNumber, AgentRevisionProvenance, AgentRunStatus, AgentRunTerminalStampBackfill,
-    AgentSchemaCompatibility, AgentSchemaPolicy, AgentScope, AgentSettings, AgentTaskDefinition,
-    AutonomyAdmissionDecision, SettingsRevision, TenantId, VersionedAgentRecord,
-    CURRENT_AGENT_DEFINITION_SCHEMA_VERSION, CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION,
-    CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION, CURRENT_AGENT_SETTINGS_SCHEMA_VERSION,
-    CURRENT_AGENT_SETUP_SCHEMA_VERSION, INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
+    AgentSchemaCompatibility, AgentSchemaPolicy, AgentScope, AgentSettings, AgentSettingsChange,
+    AgentTaskDefinition, AutonomyAdmissionDecision, SettingsRevision, TenantId,
+    VersionedAgentRecord, CURRENT_AGENT_DEFINITION_SCHEMA_VERSION,
+    CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION, CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION,
+    CURRENT_AGENT_SETTINGS_SCHEMA_VERSION, CURRENT_AGENT_SETUP_SCHEMA_VERSION,
+    INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION, INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
     INITIAL_AGENT_RUN_STATE_SCHEMA_VERSION,
 };
 use rakka_agent_workflow::{
@@ -152,7 +156,8 @@ fn a_record_older_than_the_supported_window_fails_closed() {
 
 #[tokio::test]
 async fn loading_an_entity_state_from_a_newer_binary_fails_closed() {
-    let store = store_with(state_with_schema_version(&["schema_version"], 2)).await;
+    let ahead = u64::from(CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION.get()) + 1;
+    let store = store_with(state_with_schema_version(&["schema_version"], ahead)).await;
 
     let error = load_agent_entity_state(&store, &scope(), &AgentSchemaPolicy::default())
         .await
@@ -244,7 +249,8 @@ async fn the_entity_store_recovery_path_fails_closed_as_well() {
     // The read path used by assignment and the recovery path used by the entity
     // actor apply the same check, so neither can advance against a record it
     // cannot interpret.
-    let store = store_with(state_with_schema_version(&["schema_version"], 2)).await;
+    let ahead = u64::from(CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION.get()) + 1;
+    let store = store_with(state_with_schema_version(&["schema_version"], ahead)).await;
 
     let mut entity = AgentEntityStore::new(scope(), store);
     let error = entity
@@ -575,4 +581,322 @@ async fn an_escrow_ledger_is_stamped_2_only_with_the_active_limit() {
         .await
         .expect("a ledger without the limit stays readable by a version 1 build")
         .expect("the task exists");
+}
+
+// ---------------------------------------------------------------------------
+// The agent's own record (issue #257).
+//
+// Two envelopes in the agent's record can carry `max_active_millis`: its
+// definition's, and the one its admission decision admitted. A setup is not
+// held in the record. The write that first gives either the limit stamps the
+// record version 2, so a build that does not know the limit refuses it rather
+// than rewriting it without the limit. An agent without it stays at version 1.
+// ---------------------------------------------------------------------------
+
+/// The agent record a build without the active limit (`ee47f7b3`) wrote
+/// through `Instantiate` and `Admit`, captured byte for byte from what it
+/// stored, with the inputs `instantiate_agent(None)` and
+/// `admit_agent(1, None, "admit")` give.
+const AGENT_RECORD_BEFORE: &str = r#"{"schema_version":1,"scope":"acme/support-agent","status":"active","lifecycle_revision":1,"definition":{"schema_version":1,"revision":1,"definition":{"definition_id":"support-v1","description":"Resolves customer support tickets end to end.","instructions":null,"envelope":{"tools":{},"model_profiles":[],"workflow_tools":[],"task_definitions":[],"collaborators":[],"knowledge_spaces":[],"environments":[],"credential_bindings":[],"coordination_capabilities":[],"operation_classes":[],"mandatory_guardrails":[],"budgets":{"max_loop_iterations":null,"max_model_calls":null,"max_tool_calls":null,"max_effects":null,"max_effect_attempts":null,"max_tokens":null,"max_cost_micros":null,"max_wall_clock_millis":null,"max_concurrent_effects":null}},"policies":{"approval":null,"authorization":null,"escalation":null,"guardrail":null,"retention":null}},"provenance":{"principal":{"principal_type":"service","principal_id":"control-plane","display_name":null},"accepted_at":1,"causation_id":"cause-1","audit_ref":"audit-1"}},"settings":{"schema_version":1,"revision":1,"settings":{"instructions":null,"model_profile":null,"sampling":{"temperature_milli":null,"top_p_milli":null,"max_output_tokens":null},"retrieval_limit":null,"revoked_tools":[],"revoked_credential_bindings":[],"guardrail_policy":null,"loop_state_schema_version":null,"memory_schema_version":null},"changes":[],"provenance":{"principal":{"principal_type":"service","principal_id":"control-plane","display_name":null},"accepted_at":1,"causation_id":"cause-1","audit_ref":"audit-1"}},"admission":{"schema_version":1,"operation_classes":["interactive"],"definition_revision":1,"settings_revision":1,"setup_revision":null,"admitted_envelope":{"tools":{},"model_profiles":[],"workflow_tools":[],"task_definitions":[],"collaborators":[],"knowledge_spaces":[],"environments":[],"credential_bindings":[],"coordination_capabilities":[],"operation_classes":[],"mandatory_guardrails":[],"budgets":{"max_loop_iterations":null,"max_model_calls":null,"max_tool_calls":null,"max_effects":null,"max_effect_attempts":null,"max_tokens":null,"max_cost_micros":null,"max_wall_clock_millis":null,"max_concurrent_effects":null}},"evaluator":{"service":"admission-policy"},"verified":[],"constraints":[],"created_at":2,"expires_at":null},"admission_retraction":null,"admission_revision":2,"admission_provenance":null,"applied_operations":[{"operation_id":"command/acme/support-agent/instantiate","outcome":{"status":"active","lifecycle_revision":1,"definition_revision":1,"settings_revision":1,"admission_revision":1}},{"operation_id":"command/acme/support-agent/admit","outcome":{"status":"active","lifecycle_revision":1,"definition_revision":1,"settings_revision":1,"admission_revision":2}}],"updated_at":2}"#;
+
+/// An agent envelope that grants nothing, with the active limit or without
+/// it.
+fn agent_envelope(active: Option<u64>) -> AgentAuthorityEnvelope {
+    let mut envelope = AgentAuthorityEnvelope::empty();
+    envelope.budgets.max_active_millis = active;
+    envelope
+}
+
+fn agent_operation(key: &str) -> AgentOperationId {
+    AgentOperationId::for_agent(AgentOperationKind::Command, &scope(), key)
+        .expect("the operation id derives")
+}
+
+fn agent_definition(active: Option<u64>) -> AgentDefinition {
+    AgentDefinition::new(
+        AgentDefinitionId::new("support-v1").expect("definition id should be valid"),
+        "Resolves customer support tickets end to end.",
+        agent_envelope(active),
+    )
+    .expect("definition should be valid")
+}
+
+fn instantiate_agent(active: Option<u64>) -> AgentEntityCommand {
+    AgentEntityCommand::Instantiate {
+        operation_id: agent_operation("instantiate"),
+        definition: Box::new(agent_definition(active)),
+        settings: Box::new(AgentSettings::default()),
+        provenance: Box::new(provenance()),
+    }
+}
+
+fn publish_agent(active: Option<u64>, key: &str) -> AgentEntityCommand {
+    AgentEntityCommand::PublishDefinition {
+        operation_id: agent_operation(key),
+        definition: Box::new(agent_definition(active)),
+        provenance: Box::new(provenance()),
+        expected_revision: None,
+    }
+}
+
+/// An interactive admission of definition revision `definition` and the
+/// first settings, admitting an envelope with the active limit or without
+/// it.
+fn admit_agent(definition: u64, active: Option<u64>, key: &str) -> AgentEntityCommand {
+    let decision = AutonomyAdmissionDecision::new(
+        BTreeSet::from([AgentOperationClass::Interactive]),
+        AgentRevisionNumber::new(definition),
+        AgentRevisionNumber::INITIAL,
+        agent_envelope(active),
+        AgentAdmissionEvaluator::Service("admission-policy".to_string()),
+        BTreeSet::new(),
+        AgentTimestampMillis::new(2),
+    )
+    .expect("an interactive admission is valid");
+    AgentEntityCommand::Admit {
+        operation_id: agent_operation(key),
+        decision: Box::new(decision),
+        expected_admission_revision: None,
+        provenance: None,
+    }
+}
+
+fn update_agent_settings(key: &str) -> AgentEntityCommand {
+    AgentEntityCommand::UpdateSettings {
+        operation_id: agent_operation(key),
+        expected_revision: AgentRevisionNumber::INITIAL,
+        changes: vec![AgentSettingsChange::RetrievalLimit(4)],
+        provenance: Box::new(provenance()),
+    }
+}
+
+fn retract_agent(key: &str) -> AgentEntityCommand {
+    AgentEntityCommand::Retract {
+        operation_id: agent_operation(key),
+        reason: "re-evaluating".to_string(),
+        provenance: Box::new(provenance()),
+    }
+}
+
+/// Applies `command`, which must be taken, to the agent over `store`.
+async fn command_agent(store: &Store, command: AgentEntityCommand) {
+    let mut agent = AgentEntityStore::new(scope(), store.clone());
+    agent.recover().await.expect("the agent recovers");
+    let reply = agent.apply(command).await.expect("the command applies");
+    assert!(
+        matches!(reply, AgentEntityReply::Applied { .. }),
+        "the command is applied: {reply:?}"
+    );
+}
+
+/// The agent's stored record as JSON, read without a schema check, so a
+/// stamp the code never wrote cannot be asserted into existence.
+async fn stored_agent(store: &Store) -> Value {
+    let record = store
+        .load(&scope().persistence_id())
+        .await
+        .expect("the agent record loads")
+        .expect("the agent record exists");
+    serde_json::to_value(&record.state).expect("the agent state serializes")
+}
+
+/// The schema version the agent's stored record carries.
+async fn stored_agent_version(store: &Store) -> u64 {
+    stored_agent(store).await["schema_version"]
+        .as_u64()
+        .expect("the record carries a numeric schema version")
+}
+
+/// Whether the agent's stored record carries an active limit anywhere.
+async fn stored_agent_carries_the_limit(store: &Store) -> bool {
+    stored_agent(store)
+        .await
+        .to_string()
+        .contains("max_active_millis")
+}
+
+#[test]
+fn the_agent_version_constants_name_both_stamps() {
+    assert_eq!(
+        INITIAL_AGENT_ENTITY_STATE_SCHEMA_VERSION,
+        StateSchemaVersion::new(1)
+    );
+    assert_eq!(
+        CURRENT_AGENT_ENTITY_STATE_SCHEMA_VERSION,
+        StateSchemaVersion::new(2)
+    );
+    // The agent keeps N/N+1: version 1 stays inside its window.
+    let window = AgentSchemaPolicy::default().compatibility(AgentRecordKind::EntityState);
+    assert_eq!(window.minimum_supported(), StateSchemaVersion::new(1));
+    assert_eq!(window.current(), StateSchemaVersion::new(2));
+}
+
+#[tokio::test]
+async fn an_agent_without_the_active_limit_stays_at_version_1() {
+    let store = Store::new();
+    command_agent(&store, instantiate_agent(None)).await;
+    assert_eq!(stored_agent_version(&store).await, 1, "at instantiation");
+    command_agent(&store, publish_agent(None, "publish")).await;
+    assert_eq!(stored_agent_version(&store).await, 1, "after a publish");
+    command_agent(&store, admit_agent(2, None, "admit")).await;
+    assert_eq!(stored_agent_version(&store).await, 1, "after an admission");
+    command_agent(&store, update_agent_settings("settings")).await;
+    assert_eq!(
+        stored_agent_version(&store).await,
+        1,
+        "after a settings update"
+    );
+    command_agent(&store, retract_agent("retract")).await;
+    assert_eq!(stored_agent_version(&store).await, 1, "after a retraction");
+    assert!(!stored_agent_carries_the_limit(&store).await);
+}
+
+#[tokio::test]
+async fn an_agent_whose_definition_carries_the_active_limit_is_stamped_2() {
+    let store = Store::new();
+    command_agent(&store, instantiate_agent(Some(ACTIVE_MS))).await;
+    assert_eq!(
+        stored_agent_version(&store).await,
+        2,
+        "an instantiation whose definition carries the limit"
+    );
+
+    let store = Store::new();
+    command_agent(&store, instantiate_agent(None)).await;
+    assert_eq!(stored_agent_version(&store).await, 1);
+    command_agent(&store, publish_agent(Some(ACTIVE_MS), "publish")).await;
+    assert_eq!(
+        stored_agent_version(&store).await,
+        2,
+        "the publish that gives the definition the limit"
+    );
+}
+
+/// A state built outside the entity, with the public constructor, is
+/// stamped by what it holds as the entity stamps it.
+#[test]
+fn a_state_built_with_the_active_limit_is_stamped_2() {
+    let state_with = |active: Option<u64>| {
+        let definition = AgentDefinitionRevision::initial(agent_definition(active), provenance());
+        let settings =
+            SettingsRevision::initial(&definition, AgentSettings::default(), provenance())
+                .expect("initial settings should be accepted");
+        AgentEntityState::new(scope(), definition, settings, AgentTimestampMillis::new(1))
+    };
+    assert_eq!(
+        state_with(Some(ACTIVE_MS)).schema_version(),
+        StateSchemaVersion::new(2)
+    );
+    assert_eq!(
+        state_with(None).schema_version(),
+        StateSchemaVersion::new(1)
+    );
+}
+
+/// The admission's admitted envelope narrows the definition's, and may bound
+/// active time where the definition leaves it unbounded.
+#[tokio::test]
+async fn an_agent_whose_admission_narrows_to_the_active_limit_is_stamped_2() {
+    let store = Store::new();
+    command_agent(&store, instantiate_agent(None)).await;
+    assert_eq!(stored_agent_version(&store).await, 1);
+    command_agent(&store, admit_agent(1, Some(ACTIVE_MS), "admit")).await;
+    assert_eq!(
+        stored_agent_version(&store).await,
+        2,
+        "the admission that admits an envelope with the limit"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_at_version_2_is_never_lowered() {
+    // A publish that takes the limit out of the definition.
+    let store = Store::new();
+    command_agent(&store, instantiate_agent(Some(ACTIVE_MS))).await;
+    command_agent(&store, publish_agent(None, "publish")).await;
+    assert!(
+        !stored_agent_carries_the_limit(&store).await,
+        "the record no longer carries the limit"
+    );
+    assert_eq!(
+        stored_agent_version(&store).await,
+        2,
+        "a publish without the limit keeps the stamp"
+    );
+
+    // A retraction that drops the admission that carried it.
+    let store = Store::new();
+    command_agent(&store, instantiate_agent(None)).await;
+    command_agent(&store, admit_agent(1, Some(ACTIVE_MS), "admit")).await;
+    command_agent(&store, retract_agent("retract")).await;
+    assert!(
+        !stored_agent_carries_the_limit(&store).await,
+        "the record no longer carries the limit"
+    );
+    assert_eq!(
+        stored_agent_version(&store).await,
+        2,
+        "a retraction keeps the stamp"
+    );
+}
+
+#[tokio::test]
+async fn a_version_1_reader_refuses_a_version_2_agent() {
+    let version_1_reader = reader_at(AgentRecordKind::EntityState, 1);
+
+    let limited = Store::new();
+    command_agent(&limited, instantiate_agent(Some(ACTIVE_MS))).await;
+    let error = load_agent_entity_state(&limited, &scope(), &version_1_reader)
+        .await
+        .expect_err("a build that would drop the active limit must not load the agent");
+    assert_eq!(error.code(), "schema-version-ahead");
+    // Its entity cannot recover the record either, so no command it takes
+    // can rewrite it.
+    let mut entity =
+        AgentEntityStore::new(scope(), limited.clone()).with_schema_policy(version_1_reader);
+    let error = entity
+        .recover()
+        .await
+        .expect_err("a build that would drop the active limit must not recover the agent");
+    assert_eq!(error.code(), "schema-version-ahead");
+
+    // The same reader still reads an agent that holds nothing version 2 adds.
+    let unlimited = Store::new();
+    command_agent(&unlimited, instantiate_agent(None)).await;
+    load_agent_entity_state(&unlimited, &scope(), &version_1_reader)
+        .await
+        .expect("an agent without the limit stays readable by a version 1 build")
+        .expect("the agent exists");
+}
+
+#[tokio::test]
+async fn a_version_1_agent_an_older_build_wrote_still_loads() {
+    // The record the older build stored, loaded by default.
+    let older: AgentEntityState =
+        serde_json::from_str(AGENT_RECORD_BEFORE).expect("the older record decodes");
+    let store = store_with(older).await;
+    let loaded = load_agent_entity_state(&store, &scope(), &AgentSchemaPolicy::default())
+        .await
+        .expect("a version 1 agent loads under the default policy")
+        .expect("the agent exists");
+    assert_eq!(loaded.schema_version(), StateSchemaVersion::new(1));
+    assert!(loaded.admission().is_some(), "with its admission");
+    // A write that adds no limit keeps it at version 1.
+    command_agent(&store, update_agent_settings("settings")).await;
+    assert_eq!(stored_agent_version(&store).await, 1);
+
+    // This build writes the same agent byte for byte as the older build did.
+    let store = Store::new();
+    command_agent(&store, instantiate_agent(None)).await;
+    command_agent(&store, admit_agent(1, None, "admit")).await;
+    let record = store
+        .load(&scope().persistence_id())
+        .await
+        .expect("the agent record loads")
+        .expect("the agent record exists");
+    assert_eq!(
+        serde_json::to_string(&record.state).expect("the agent state serializes"),
+        AGENT_RECORD_BEFORE,
+        "an agent without the limit encodes as before"
+    );
 }
