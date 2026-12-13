@@ -141,6 +141,14 @@ the code's own comments require. So that one request is what:
 
 The grant is `AgentBudgetGrant::new(allocation, bound_limits)`.
 
+One other reader keeps the task's own request (my call, from the builder
+check):
+- **Where:** `may_retry` (`task/ended_run.rs`) calls `task_budget_refusal`
+  from `act_on_ended_run`, which reads no agent.
+- **Why it's acceptable:** it can only decline a retry the bound decision
+  would have assigned, when the agent's ceiling is zero in a dimension the
+  ledger has run out of. The docs say so.
+
 **Effects.**
 - **The zero-limit trap goes.** A dimension the agent caps at zero is requested
   as zero, so `first_empty_for` does not refuse it (G4).
@@ -168,14 +176,26 @@ agent. So the bound the assignment applied has to be on the task's own record.
   holds or could be widened to: its definition ceiling, or without bound when
   it has none (`AgentEscrowLedger::widen`).
   - A deployment whose task definitions never exceed their agents, such as one
-    that narrows them itself as the host does, records no cap, so it sees no
-    record change.
+    that narrows them itself as the host does, records no cap on those tasks.
+  - **The exception is epoch tasks** (corrected by the builder check). An
+    epoch task's ledger is seeded from its root's grant of the wake policy's
+    epoch budget, not from its own definition (`task.rs`, the creation path
+    and the epoch's `open_child` in its root). So a narrowed epoch definition
+    can still sit under a ledger wider than its agent, and that task records a
+    cap.
+  - The cap is computed from the ledger's own allocation. An epoch ledger
+    can't be widened, because `resume_goal` needs a goal record.
   - If no dimension binds, `cap` is `None`.
 - **A1.** When a top-up is cut short by the cap, the run gets the honest
   smaller grant. If that is zero in the dimension it ran out of, it stops with
   its exhaustion, as it does on an empty escrow.
   - But `apply_goal_exhaustion` runs only when the *escrow* had nothing to
     give, never when the cap stopped it.
+  - **When both would give zero, the escrow wins** (my call, from the builder
+    check). If the task's ledger is itself empty in that dimension, the goal's
+    exhaustion policy runs as today: the goal parks, and a person's top-up
+    starts a new run, again bound by its agent. The goal's owner sees what
+    they see today whenever the goal's own scope is exhausted.
   - The run's end reports its own ceiling, the agent's figure, as its
     exhaustion's limit.
 - **Record versions** (my call, the same pattern as part 3):
@@ -184,6 +204,47 @@ agent. So the bound the assignment applied has to be on the task's own record.
   - The ledger's default window widens to versions 1 to 3, as the run state's
     did, so version-1 and version-2 ledgers stay readable.
   - The run record, the grant's shape and the task state don't change.
+
+### 5.3a After a run stops on its agent's cap (OPEN: the owner's question)
+
+Since issue #254, a task acts on how its run ended (`act_on_ended_run`).
+The builder check found that a cap stop goes wrong on that path, by code
+reading:
+- **The task can't tell a cap stop from an escrow stop.** The run's report
+  carries only `budget-exhausted` and the dimension. The cap sits on the
+  child's escrow record, which `return_child` removes before `ended_run`
+  acts.
+- **`waits_for_budget` misreads it** (`task/ended_run.rs`). Its second arm
+  reads "budget-exhausted in a conserved dimension, the policy is Park or
+  Escalate, and the goal was resumed by a person" as "a person topped the goal
+  up before the task heard".
+  - That inference holds today only because an empty top-up always consults
+    the goal's policy first. A cap stop skips that.
+  - So on a goal ever resumed, the task would release the capped run and
+    assign a new one, again and again up to `max_assignments`, with nobody
+    asked.
+- **Otherwise the task ends** `RunFailed` (the #254 default), and its goal is
+  decided `ExecutionFailed`.
+
+The fix in any case: when `apply_top_up` is stopped by the cap, the task
+records that fact durably on its own record (on the assignment, say), and
+`waits_for_budget` excludes such a run.
+- The fact can only exist where a cap exists, and a ledger with a cap is
+  stamped 3. So an older build refuses the task and can't drop the fact.
+
+**What the task then does is the owner's question.** My recommendation is to
+treat the agent's cap as a per-run limit, like the time limits and calls at
+once:
+- the run ends budget-exhausted;
+- the task follows issue #254's rule: it ends by default, or retries if the
+  task opted in, each retry with a fresh grant bound by its agent;
+- the goal's exhaustion policy is never asked, because the goal's own scope
+  isn't exhausted, and a person's top-up of the goal couldn't relieve the
+  agent's cap anyway.
+
+The alternative keeps the task open, parked for a person under a new wait
+reason (to republish the agent or reassign the task). That is new task-side
+behaviour with its own record and tests.
 
 ### 5.4 Fixed at assignment
 
@@ -211,14 +272,16 @@ grant.
 
 ### 5.6 The goal's affordability for an epoch's next run
 
-The checks at ~9666 and ~11421 ask whether the goal can pay for one more run,
-from the epoch definition's request. The rule (the builder settles where it
-applies):
-- Where the agent the run will go to is known at that point, use the
-  agent-bound request.
-- Where it isn't, keep the task's request. That is conservative: it may say
-  "can't afford" a run the agent would have asked less for.
-- Document whichever the code does.
+There is one such check, `epoch_ledger_shortfall` (task.rs ~9660; the
+builder check corrected the design's second citation, which was
+`apply_top_up`'s own request).
+- **It keeps the epoch definition's request** (my call). Every caller is a pure
+  transition that reads no agent, so the agent-bound request isn't available
+  there.
+- **Its answer drives the goal's exhaustion policy** (`settle_epoch_ledger_gate`).
+  A continuous goal whose own ledger is zero in a work dimension parks or ends
+  over it, as today, whatever its epoch agent is allowed. G4 covers
+  assignment, not this check (a non-goal, documented).
 
 ### 5.7 Spec 9.7
 
@@ -258,7 +321,10 @@ A run's grant MUST NOT exceed either.
    assignment.
 4. **Top-up capped.** A run uses its agent's figure and asks for a top-up. It
    gets zero in that dimension and ends on its own exhaustion. The goal is not
-   parked or ended for budget (A1).
+   parked or ended for budget (A1). The task then does what 5.3a settles, and
+   is not released and reassigned on a goal a person once resumed.
+4a. **Both empty.** When the cap and the task's ledger are both empty in the
+    dimension, the goal's exhaustion policy runs as today.
 5. **Top-up partial.** A run whose first grant was cut short by a low escrow
    tops up to its agent's figure, and no further.
 6. **Handoff.** The target agent's figures bind the target's run.
@@ -284,9 +350,10 @@ A run's grant MUST NOT exceed either.
 - The exact field and helper names, and where the agent-bound request is
   derived. Derive it once and pass it down, rather than recomputing it in
   three places.
-- The "could ever grant" computation for the cap (5.3), including a delegated
-  child whose escrow came from its parent.
-- Whether the goal checks of 5.6 can know the agent.
+- The "could ever grant" computation for the cap (5.3), including an epoch
+  task, whose ledger comes from its root. A delegated child's ledger comes
+  from its own definition.
+- Where the cap-stop fact of 5.3a lives on the task's record.
 - Whether `AgentAssignmentReadiness` gains a public field (a source-breaking
   addition for struct literals) or a private one with an accessor.
 - Golden bytes for a ledger without a cap.
