@@ -16,12 +16,24 @@
 //! # The hierarchy, and what is escrowed
 //!
 //! ```text
-//! definition ceiling          enforced at admission ([`crate::admission`])
-//!   └─ task allocation        AgentEscrowLedger on the task entity
+//! task escrow ceiling         the task definition's ceilings, or for an epoch
+//!   │                         its wake policy's epoch budget
+//!   └─ task allocation        AgentEscrowLedger on the task entity; a goal's
+//!        │                    root holds the goal's allocation, narrowed to it
 //!        └─ run allocation    debited in the assignment transition,
-//!           │                 carried on the assignment command
+//!           │                 carried on the assignment command, and
+//!           │                 narrowed to the assigned agent's envelope
+//!           │                 (the second ceiling, issue #257), which also
+//!           │                 caps the run's top-ups (AgentChildEscrow::cap)
 //!           └─ turn/effect reservation   AgentRunBudget, single-entity
 //! ```
+//!
+//! The hierarchy begins at two ceilings, not one
+//! ([specification 9.7](../../../docs/plans/rakka-agent/spec.md)): the task's
+//! escrow ceiling bounds the task's escrow, and the envelope of the agent a run
+//! is assigned to bounds that run's grant and its top-ups. A run's grant never
+//! exceeds either. An agent's envelope must state its ceilings before it is
+//! admitted to unattended work ([`crate::admission`]).
 //!
 //! The dimensions split in two, and the split is the whole design:
 //!
@@ -141,7 +153,8 @@ use crate::identity::{validated_id, AgentIdentityError, AgentRunId};
 use crate::model::AgentModelUsage;
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, VersionedAgentRecord,
-    CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION, INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
+    AGENT_ESCROW_LEDGER_ACTIVE_LIMIT_SCHEMA_VERSION, CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
+    INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
 };
 
 /// How many children one escrow ledger may hold outstanding at once.
@@ -468,6 +481,22 @@ impl AgentBudgetAllocation {
         narrowed
     }
 
+    /// What this grant, taken as a cap, leaves room for beyond `held`: per
+    /// conserved dimension, the cap less what is held, saturating at zero, and
+    /// unbounded where the cap is.
+    #[must_use]
+    fn remaining_after(&self, held: &Self) -> Self {
+        let mut room = Self::unbounded();
+        for dimension in AgentBudgetDimension::CONSERVED {
+            room.set(
+                dimension,
+                self.get(dimension)
+                    .map(|cap| cap.saturating_sub(held.get(dimension).unwrap_or(0))),
+            );
+        }
+        room
+    }
+
     /// Whether this grant bounds nothing at all.
     #[must_use]
     pub fn is_unbounded(&self) -> bool {
@@ -774,6 +803,8 @@ pub struct AgentChildEscrow {
     granted_through: u64,
     last_top_up: Option<AgentBudgetAllocation>,
     settled: Option<AgentBudgetConsumption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cap: Option<AgentBudgetAllocation>,
 }
 
 impl AgentChildEscrow {
@@ -787,6 +818,18 @@ impl AgentChildEscrow {
     #[must_use]
     pub const fn granted_through(&self) -> u64 {
         self.granted_through
+    }
+
+    /// The most this child may hold in total, top-ups included, or `None` when
+    /// nothing but its parent's headroom bounds it.
+    ///
+    /// A ledger holding any cap is stamped
+    /// [`CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`] (3): a build that did
+    /// not know the field would drop it on the next rewrite and top the child
+    /// up past its cap.
+    #[must_use]
+    pub const fn cap(&self) -> Option<&AgentBudgetAllocation> {
+        self.cap.as_ref()
     }
 
     /// What the child settled, once it has.
@@ -819,17 +862,20 @@ pub struct AgentEscrowLedger {
 impl AgentEscrowLedger {
     /// Opens a ledger holding `grant`.
     ///
-    /// The ledger is stamped by what its limits carry: schema version 2
-    /// ([`CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`]) when they carry an
-    /// active-time limit ([`AgentBudgetLimits::max_active_millis`]), which a
-    /// build that does not know the limit must refuse rather than rewrite
-    /// without it, and version 1
-    /// ([`INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`]) otherwise. Nothing
-    /// changes a ledger's limits after this, so nothing restamps it.
+    /// The ledger is stamped by what it carries, and the stamp is never
+    /// lowered. A new ledger is version 1
+    /// ([`INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`]); version 2
+    /// ([`AGENT_ESCROW_LEDGER_ACTIVE_LIMIT_SCHEMA_VERSION`]) when its limits
+    /// carry an active-time limit ([`AgentBudgetLimits::max_active_millis`]),
+    /// which a build that does not know the limit must refuse rather than
+    /// rewrite without it; and version 3
+    /// ([`CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`]) once any child is
+    /// opened with a cap ([`AgentEscrowLedger::open_child_with_cap`]). Nothing
+    /// changes a ledger's limits after this, so only a cap restamps it.
     #[must_use]
     pub fn new(grant: AgentBudgetGrant) -> Self {
         let schema_version = if grant.limits.max_active_millis.is_some() {
-            CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION
+            AGENT_ESCROW_LEDGER_ACTIVE_LIMIT_SCHEMA_VERSION
         } else {
             INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION
         };
@@ -913,6 +959,28 @@ impl AgentEscrowLedger {
         child: AgentEscrowChildId,
         request: &AgentBudgetAllocation,
     ) -> AgentEscrowResult<AgentBudgetAllocation> {
+        self.open_child_with_cap(child, request, None)
+    }
+
+    /// [`Self::open_child`], with a cap on what the child may hold in total.
+    ///
+    /// The first grant is `request` narrowed to what this scope can still
+    /// afford, then to `cap` when one is given. The cap is recorded on the
+    /// child's escrow, and [`Self::top_up_child`] holds the child to it: it
+    /// bounds the child's total, top-ups included. A replay for a child that
+    /// already holds an escrow returns the original grant and changes nothing,
+    /// the cap passed to the replay included.
+    ///
+    /// A `Some` cap raises the ledger's stamp to
+    /// [`CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION`], and nothing lowers it
+    /// again, not even the child's return: an older build must refuse a ledger
+    /// that a cap has been in.
+    pub fn open_child_with_cap(
+        &mut self,
+        child: AgentEscrowChildId,
+        request: &AgentBudgetAllocation,
+        cap: Option<AgentBudgetAllocation>,
+    ) -> AgentEscrowResult<AgentBudgetAllocation> {
         if let Some(escrow) = self.outstanding.get(&child) {
             return Ok(escrow.allocated);
         }
@@ -921,7 +989,11 @@ impl AgentEscrowLedger {
                 capacity: AGENT_ESCROW_CHILD_CAPACITY,
             });
         }
-        let allocated = request.narrowed_to(&self.available_allocation());
+        let mut allocated = request.narrowed_to(&self.available_allocation());
+        if let Some(cap) = &cap {
+            allocated = allocated.narrowed_to(cap);
+            self.schema_version = CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION;
+        }
         self.outstanding.insert(
             child,
             AgentChildEscrow {
@@ -929,6 +1001,7 @@ impl AgentEscrowLedger {
                 granted_through: 0,
                 last_top_up: None,
                 settled: None,
+                cap,
             },
         );
         Ok(allocated)
@@ -977,7 +1050,10 @@ impl AgentEscrowLedger {
             });
         }
 
-        let granted = request.narrowed_to(&available);
+        let mut granted = request.narrowed_to(&available);
+        if let Some(cap) = &escrow.cap {
+            granted = granted.narrowed_to(&cap.remaining_after(&escrow.allocated));
+        }
         escrow.allocated = escrow.allocated.saturating_add(&granted);
         escrow.granted_through = sequence;
         escrow.last_top_up = Some(granted);

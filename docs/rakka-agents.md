@@ -558,6 +558,73 @@ leaves behind is the same either way.
      `budget` holds the clock as it is stored, and
      `AgentRunBudget::active_end` reads the instant active time reaches its
      limit.
+
+   **A run is bound by its agent's budgets** (issue #257). The ceilings in an
+   agent definition's envelope (`AgentAuthorityEnvelope::budgets`) bind each
+   run the agent is assigned, whatever the task's own definition allows. A
+   deployment need not narrow its task definitions to their agents.
+   - **At assignment.** Every assignment decision reads the assigned agent's
+     ceilings from its definition, at the revision the assignment records, and
+     not from the admission's copy. This covers the first run, a
+     reassignment, a retry, a handoff's target, a team-board claim, a
+     delegated child task's run and an epoch's run. The task's run request is
+     narrowed to the agent's figures in each conserved dimension, and the
+     run's limits to the agent's elapsed limit, active limit and limit on
+     calls at once, each by minimum, the epoch deadline included. The task's
+     escrow is debited only what the run may use; the rest stays in it, for a
+     reassignment to a broader agent while the task lives.
+   - **Per run, fixed at assignment.** The envelope bounds each run, not the
+     agent's total across its runs. A run keeps the grant its assignment
+     computed. An envelope republished narrower binds the next run, never one
+     already going. The per-run setup's budgets are not touched.
+   - **A prediction and a decision agree.** The settle pass predicts an
+     unaffordable run from the same agent-bound request the decision checks
+     and debits.
+   - **Zero is assignable.** A dimension the agent caps at zero is asked for
+     as zero, so an empty escrow there refuses nothing and the agent is
+     assigned. The run ends on that dimension only if it tries to use it.
+   - **The cap on top-ups.** A top-up is applied inside the task's own
+     transition, which reads no agent. So where an agent's figure is below
+     the most the task's ledger could ever give one run, the child's escrow
+     records it as a cap (`AgentChildEscrow::cap`): the most the run may hold
+     in total, top-ups included. A top-up grants at most the cap less what
+     the run holds. No cap is recorded in a dimension where the agent's
+     figure cannot bind, and none at all where no dimension binds. An epoch
+     task's ledger comes from its wake policy's epoch budget, not from its
+     own definition, so an epoch task can record a cap even where every task
+     definition is narrowed to its agent.
+   - **A cap stop is the agent's per-run limit.** A run whose top-up the cap
+     alone cut to zero in the dimension it ran out of ends `BudgetExhausted`
+     as it does on an empty escrow, and the task records the generation
+     (`AgentTask::agent_cap_stop`). It never asks the goal's exhaustion
+     policy, because the goal's own scope is not exhausted and a person's
+     top-up of the goal could not lift the agent's cap. A run that ends on
+     its budget always reports its work as not repeatable, so the task acts
+     on it by issue #254's rule as for a time limit: it ends `run-failed`,
+     and its goal is decided as for any run that failed. No retry is
+     started, even where the definition allows them. The task does not
+     release such a run to wait for a top-up, even on a goal a person has
+     resumed.
+   - **When the ledger is empty too,** in the dimension the run ran out of,
+     the ledger wins: the goal's exhaustion policy runs as it does without a
+     cap.
+   - **A top-up delivered again** (for the sequence the run's escrow last
+     granted) is answered with the original grant and nothing else. It
+     records no cap stop and no longer consults the goal's exhaustion policy
+     a second time, so a zero top-up re-delivered after a person resumed the
+     goal does not park it again. This holds for every task, capped or not.
+     A top-up for an older sequence is refused `escrow-top-up-stale`, as
+     before.
+   - **Two readers keep the task's own request.** `epoch_ledger_shortfall`,
+     which asks whether the goal's ledger can pay for an epoch's next run,
+     and the retry check read no agent. A continuous goal whose own ledger
+     is empty in a work dimension parks or ends over it, whatever its epoch
+     agent is allowed, and a retry can be declined where the agent caps at
+     zero a dimension the ledger has run out of.
+   - **Records.** A ledger holding a cap is stamped version 3 and never
+     lowered. A task records no cap where its agent's figure cannot
+     bind, and keeps its ledger bytes. See the issue #257 part 4
+     entry in [`rakka-compatibility.md`](rakka-compatibility.md).
 7. **Terminal.** A typed result passes the task's result rules before the task
    completes; a malformed or rejected one records a rejection decision and
    costs bounded iterations. The terminal transition stamps the run's
@@ -988,6 +1055,15 @@ from the beginning.
   goal with it.
 - **No top-up grants time, or more calls at once.** A run that passes either
   time limit, or has a limit of zero on calls at once, ends its root.
+- **No top-up widens the agent.** A run stopped at its agent's cap (issue
+  #257) ends its root `run-failed` without asking the policy, and its goal is
+  decided `execution-failed`. The agent's figure holds every run, the one a
+  top-up starts included. So when the goal parks because its own ledger is
+  empty and a person tops it up, the next run is still held to its agent's
+  figure: if that figure is the real limit, the run stops at its cap and the
+  goal ends `execution-failed`. Widen the agent by republishing its
+  definition, and admit it again if it works unattended, rather than only
+  topping up the goal.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the
@@ -1898,8 +1974,8 @@ matrix's.
 ## Compatibility
 
 Every persisted record carries a schema version and is read under an N/N+1
-window that fails closed in both directions (the run state's window reaches
-back to version 1, issue #257); the exchange codec, the A2A
+window that fails closed in both directions (the run state's and the escrow
+ledger's windows reach back to version 1, issue #257); the exchange codec, the A2A
 extensions, and the A2A protocol version are pinned; the Rig, A2A SDK,
 OpenTelemetry SDK, GenAI convention, and Collector pins are recorded in one
 table a test holds to the manifests. See the Agent Domain section of

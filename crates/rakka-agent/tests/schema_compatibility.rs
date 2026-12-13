@@ -400,16 +400,16 @@ fn the_version_constants_name_both_stamps() {
     );
     assert_eq!(
         CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
-        StateSchemaVersion::new(2)
+        StateSchemaVersion::new(3)
     );
     assert_eq!(
         CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
         AgentRecordKind::EscrowLedger.current_schema_version()
     );
-    // The escrow ledger keeps N/N+1: version 1 stays inside its window.
+    // The escrow ledger reads versions 1 to 3: most tasks still hold version 1.
     let escrow = AgentSchemaPolicy::default().compatibility(AgentRecordKind::EscrowLedger);
     assert_eq!(escrow.minimum_supported(), StateSchemaVersion::new(1));
-    assert_eq!(escrow.current(), StateSchemaVersion::new(2));
+    assert_eq!(escrow.current(), StateSchemaVersion::new(3));
 }
 
 #[tokio::test]
@@ -580,6 +580,64 @@ async fn an_escrow_ledger_is_stamped_2_only_with_the_active_limit() {
     load_agent_task_state(&fx.tasks, &common::task_scope(), &version_1_reader)
         .await
         .expect("a ledger without the limit stays readable by a version 1 build")
+        .expect("the task exists");
+}
+
+/// A task created under `task_tool_calls` whose run is assigned to an agent
+/// allowed `agent_tool_calls`.
+async fn assigned_to_an_agent(agent_tool_calls: u32, task_tool_calls: u32) -> common::Fixture {
+    let fx = common::Fixture::new(ScriptedDispatcher::new());
+    let mut envelope = AgentAuthorityEnvelope::empty();
+    envelope
+        .task_definitions
+        .insert(common::task_definition_id());
+    envelope.budgets.max_tool_calls = Some(agent_tool_calls);
+    fx.instantiate_agent_with_envelope(envelope).await;
+    fx.create_task_with(common::task_definition().with_budgets(AgentBudgetCeilings {
+        max_tool_calls: Some(task_tool_calls),
+        ..AgentBudgetCeilings::unbounded()
+    }))
+    .await;
+    fx
+}
+
+/// An agent narrower than its task gives the run a cap, which stamps the
+/// task's ledger version 3 (issue #257). A build whose ledger window ends at
+/// version 2 would drop the cap on its next write, so it refuses the task.
+#[tokio::test]
+async fn a_task_whose_ledger_holds_a_cap_is_refused_by_a_version_2_reader() {
+    let version_2_reader = reader_at(AgentRecordKind::EscrowLedger, 2);
+
+    let capped = assigned_to_an_agent(4, 50).await;
+    let task = stored_task(&capped).await;
+    assert_eq!(task["task"]["escrow"]["schema_version"], json!(3));
+    assert_eq!(
+        task["schema_version"],
+        json!(1),
+        "the task state itself is not stamped"
+    );
+    let error = load_agent_task_state(&capped.tasks, &common::task_scope(), &version_2_reader)
+        .await
+        .expect_err("a build that would drop the run's cap must not load the task");
+    assert_eq!(error.code(), "schema-version-ahead");
+    load_agent_task_state(
+        &capped.tasks,
+        &common::task_scope(),
+        &AgentSchemaPolicy::default(),
+    )
+    .await
+    .expect("this build reads the capped ledger")
+    .expect("the task exists");
+
+    // The same reader still reads a task no wider than its agent: no cap.
+    let uncapped = assigned_to_an_agent(100, 50).await;
+    assert_eq!(
+        stored_task(&uncapped).await["task"]["escrow"]["schema_version"],
+        json!(1)
+    );
+    load_agent_task_state(&uncapped.tasks, &common::task_scope(), &version_2_reader)
+        .await
+        .expect("a ledger without a cap stays readable by a version 2 build")
         .expect("the task exists");
 }
 
