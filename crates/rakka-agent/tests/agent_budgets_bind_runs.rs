@@ -32,7 +32,7 @@ use common::ended_run::{
 use common::*;
 use rakka_agent::testkit::{DeterministicModelAdapter, ExchangeFault, ScriptedDispatcher};
 use rakka_agent::{
-    assignment_operation_id, load_agent_run_state, run_id_for_assignment,
+    assemble_agent_goal_view, assignment_operation_id, load_agent_run_state, run_id_for_assignment,
     AgentAssignmentGeneration, AgentAssignmentRefusalReason, AgentAssignmentStatus,
     AgentAuthorityEnvelope, AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension,
     AgentBudgetGrant, AgentBudgetLedgerOutcome, AgentBudgetLimits, AgentBudgetTopUpRequest,
@@ -40,19 +40,19 @@ use rakka_agent::{
     AgentEffectSpec, AgentEntityAddress, AgentEntityCommand, AgentEntityReply, AgentEntityStore,
     AgentEpochSpec, AgentEscrowChildId, AgentEscrowLedger, AgentExchangeEnvelope,
     AgentExchangeKind, AgentExchangePayload, AgentExchangeState, AgentExchangeTransport,
-    AgentGoalExhaustionAction, AgentGoalId, AgentGoalState, AgentGoalStatus,
+    AgentGoalExhaustionAction, AgentGoalId, AgentGoalState, AgentGoalStatus, AgentGoalTaskNode,
     AgentGoalTerminalReason, AgentGoalWaitReason, AgentId, AgentModelTurn, AgentOperationId,
     AgentOperationKind, AgentRevisionNumber, AgentRunAssignment, AgentRunBudget,
     AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentRunTerminalReason,
     AgentSchemaPolicy, AgentScope, AgentTask, AgentTaskContent, AgentTaskCreation,
     AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError,
-    AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskLimits, AgentTaskOutcome,
-    AgentTaskStatus, AgentTaskTerminalReason, AgentTeamCreation, AgentTeamEntityCommand,
-    AgentTeamId, AgentTeamPolicy, AgentTeamScope, AgentToolCallId, AgentToolCallRequest,
-    AgentToolId, AgentWakePolicy, AgentWakeScanOutcome, AgentWakeTriggerKind,
-    InMemoryAgentRunEffectSink, ScheduleRevision, AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE,
-    AGENT_BUDGET_TOP_UP_PAYLOAD_TYPE, AGENT_RUN_ASSIGNMENT_PAYLOAD_TYPE,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskLimits, AgentTaskOperationalSnapshot,
+    AgentTaskOutcome, AgentTaskSnapshot, AgentTaskStatus, AgentTaskTerminalReason,
+    AgentTeamCreation, AgentTeamEntityCommand, AgentTeamId, AgentTeamPolicy, AgentTeamScope,
+    AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentWakePolicy, AgentWakeScanOutcome,
+    AgentWakeTriggerKind, InMemoryAgentRunEffectSink, ScheduleRevision,
+    AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE, AGENT_BUDGET_TOP_UP_PAYLOAD_TYPE,
+    AGENT_RUN_ASSIGNMENT_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentCorrelationId, AgentTimestampMillis};
 use rakka_persistence::{DurableStateStore, Revision};
@@ -1019,6 +1019,167 @@ async fn when_the_cap_and_the_task_ledger_are_both_empty_the_goal_parks() {
 
     settle_the_task(&fx).await;
     assert_let_go(&fx, 1, "budget-exhausted").await;
+}
+
+/// The task's snapshot and its root node in the goal view, as a reader gets them.
+async fn read_surfaces(fx: &Fixture) -> (AgentTaskSnapshot, AgentGoalTaskNode) {
+    let state = stored_state(fx).await;
+    let snapshot = state.snapshot().expect("the task is created");
+    let goal = snapshot.goal.clone().expect("the task holds a goal");
+    let view = assemble_agent_goal_view(
+        &fx.tasks,
+        &fx.runs,
+        &tenant(),
+        &goal,
+        &AgentSchemaPolicy::default(),
+        None,
+        AgentTimestampMillis::new(999_000),
+    )
+    .await
+    .expect("the view assembles")
+    .expect("the goal has a view");
+    let node = view
+        .tasks
+        .into_iter()
+        .find(|node| node.is_root)
+        .expect("the root task is in the view");
+    (snapshot, node)
+}
+
+/// A run stopped at its agent's cap shows where a person reads the task
+/// (issue #264): the task's snapshot, the operational answer that wraps it,
+/// and the task's node in the goal view all name the generation the cap
+/// stopped. Ending the task does not clear it.
+#[tokio::test]
+async fn a_cap_stop_shows_on_the_task_snapshot_and_its_goal_view_node() {
+    let fx = tool_world();
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)),
+        tool_call_allocation(20),
+    )
+    .await;
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    let stopped = Some(AgentAssignmentGeneration::new(1));
+
+    let (snapshot, node) = read_surfaces(&fx).await;
+    assert_eq!(snapshot.agent_cap_stop, stopped);
+    assert_eq!(node.agent_cap_stop, stopped);
+    // The operational answer strips the accepted result and keeps the mark.
+    let record = fx
+        .tasks
+        .load(&task_scope().persistence_id())
+        .await
+        .expect("the task record loads")
+        .expect("the task record exists");
+    let operational = AgentTaskOperationalSnapshot::derive(
+        &record.state,
+        record.revision,
+        AgentTimestampMillis::new(999_000),
+    );
+    assert_eq!(
+        operational
+            .task
+            .expect("the task is created")
+            .agent_cap_stop,
+        stopped
+    );
+
+    settle_the_task(&fx).await;
+    assert_ended_with_its_run(&fx, 1, "budget-exhausted").await;
+    let (snapshot, node) = read_surfaces(&fx).await;
+    assert_eq!(
+        snapshot.agent_cap_stop, stopped,
+        "the ended task still shows it"
+    );
+    assert_eq!(
+        node.agent_cap_stop, stopped,
+        "the ended task still shows it"
+    );
+}
+
+/// Neither surface marks a run that has not met its cap, nor a goal that
+/// parked on its own empty ledger though the run had spent its cap as well:
+/// the owner ruled out a hint at the park. With no mark, neither surface puts
+/// the field on the wire.
+#[tokio::test]
+async fn a_goal_parked_on_its_own_ledger_shows_no_cap_stop() {
+    let fx = tool_world();
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)),
+        tool_call_allocation(2),
+    )
+    .await;
+    let (snapshot, node) = read_surfaces(&fx).await;
+    assert_eq!(snapshot.agent_cap_stop, None, "the run has not met its cap");
+    assert_eq!(node.agent_cap_stop, None, "the run has not met its cap");
+
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    assert!(goal_of(&task(&fx).await).wait().is_some(), "the goal parks");
+
+    let (snapshot, node) = read_surfaces(&fx).await;
+    assert_eq!(snapshot.agent_cap_stop, None);
+    assert_eq!(node.agent_cap_stop, None);
+    let snapshot_json = serde_json::to_value(&snapshot).expect("the snapshot serializes");
+    let node_json = serde_json::to_value(&node).expect("the node serializes");
+    assert!(snapshot_json.get("agent_cap_stop").is_none());
+    assert!(node_json.get("agent_cap_stop").is_none());
+}
+
+/// A snapshot or a goal-view node serialized before the field existed, here
+/// the JSON of a capped task with the key taken out, decodes with no cap stop
+/// and nothing else changed.
+#[tokio::test]
+async fn a_snapshot_or_node_serialized_before_the_field_decodes_without_a_cap_stop() {
+    let fx = tool_world();
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        tool_calls(2),
+        definition(tool_calls(20)),
+        tool_call_allocation(20),
+    )
+    .await;
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+
+    let (snapshot, node) = read_surfaces(&fx).await;
+    let mut snapshot_json = serde_json::to_value(&snapshot).expect("the snapshot serializes");
+    let mut node_json = serde_json::to_value(&node).expect("the node serializes");
+    assert_eq!(snapshot_json["agent_cap_stop"], json!(1));
+    assert_eq!(node_json["agent_cap_stop"], json!(1));
+    snapshot_json
+        .as_object_mut()
+        .expect("an object")
+        .remove("agent_cap_stop");
+    node_json
+        .as_object_mut()
+        .expect("an object")
+        .remove("agent_cap_stop");
+
+    let older: AgentTaskSnapshot = serde_json::from_value(snapshot_json).expect("it decodes");
+    let older_node: AgentGoalTaskNode = serde_json::from_value(node_json).expect("it decodes");
+    assert_eq!(older.agent_cap_stop, None);
+    assert_eq!(older_node.agent_cap_stop, None);
+    let mut expected = snapshot.clone();
+    expected.agent_cap_stop = None;
+    assert_eq!(older, expected, "nothing else changes");
+    let mut expected_node = node.clone();
+    expected_node.agent_cap_stop = None;
+    assert_eq!(older_node, expected_node, "nothing else changes");
 }
 
 /// Only a cap makes a cap stop. The task asks for no tool calls for its runs,
