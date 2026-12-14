@@ -57,6 +57,7 @@ This change lets the reader tell which case they are in.
   - `AgentGoalTaskNode` is `#[non_exhaustive]`, so the field is additive there.
   - On the wire the field is additive and absent when unset.
 - **Mixed builds.** A cap stop is only ever recorded on a task whose escrow ledger is version 3. A build older than #263 refuses that task, so it can never serve a read that hides a cap stop. No new rollback concern.
+  - **As built:** that holds for builds older than #263 only. A build with #263 and without this change loads the capped task and serves its snapshot and node without the field, which reads as no cap stop. Such builds exist only between the two changes on `main`, and the compatibility entry says so.
 - **Docs.**
   - `docs/rakka-agents.md`: the cap-stop bullet in item 6 (around line 596) and the Goals bullet "No top-up widens the agent" (around line 1058) say where a reader sees the stop.
   - `docs/rakka-compatibility.md`: a new entry for #264, plus the caveat fix.
