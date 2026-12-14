@@ -4828,6 +4828,7 @@ impl AgentTaskState {
             last_refusal: task.last_refusal.clone(),
             accepted_result: task.accepted_result.clone(),
             terminal_reason: task.terminal_reason.clone(),
+            agent_cap_stop: task.agent_cap_stop,
             cancellation: task.cancellation.clone(),
             outstanding_escrow: task.escrow.outstanding().count(),
             history_entries: self.next_history_sequence.get().saturating_sub(1),
@@ -5043,6 +5044,18 @@ pub struct AgentTaskSnapshot {
     pub accepted_result: Option<Box<AgentAcceptedResult>>,
     /// Why it reached its terminal status.
     pub terminal_reason: Option<AgentTaskTerminalReason>,
+    /// The generation whose run its assigned agent's per-run budget cap
+    /// stopped while the task's own ledger still had more
+    /// ([`AgentTask::agent_cap_stop`], issue #257).
+    ///
+    /// A run stopped here ran out of what its agent allows one run, not of the
+    /// goal's budget, so topping the goal up gives runs no more: widening the
+    /// agent does. The run of that generation carries the dimension and the
+    /// limit in its own terminal reason, unless something else, such as a time
+    /// limit or a cancellation, ended it first. Snapshots persisted before this
+    /// field load without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cap_stop: Option<AgentAssignmentGeneration>,
     /// The nonterminal cancellation request it carries while its wind-down
     /// propagates ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
     /// Snapshots persisted before this field load without one.

@@ -604,7 +604,11 @@ leaves behind is the same either way.
      and its goal is decided as for any run that failed. No retry is
      started, even where the definition allows them. The task does not
      release such a run to wait for a top-up, even on a goal a person has
-     resumed.
+     resumed. A reader sees the stop as `agent_cap_stop` on the task's
+     snapshot (`AgentTaskSnapshot`) and on the task's node in the goal view
+     (`AgentGoalTaskNode`) (issue #264). The run of that generation carries
+     the dimension and the limit in its own terminal reason, unless something
+     else, such as a time limit or a cancellation, ended it first.
    - **When the ledger is empty too,** in the dimension the run ran out of,
      the ledger wins: the goal's exhaustion policy runs as it does without a
      cap.
@@ -1063,7 +1067,9 @@ from the beginning.
   figure: if that figure is the real limit, the run stops at its cap and the
   goal ends `execution-failed`. Widen the agent by republishing its
   definition, and admit it again if it works unattended, rather than only
-  topping up the goal.
+  topping up the goal. The task's snapshot and its node in the goal view tell
+  the two cases apart: `agent_cap_stop` is set only when the agent's cap
+  stopped the run, and when it is set, widen the agent.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the
