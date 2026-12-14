@@ -5050,9 +5050,10 @@ pub struct AgentTaskSnapshot {
     ///
     /// A run stopped here ran out of what its agent allows one run, not of the
     /// goal's budget, so topping the goal up gives runs no more: widening the
-    /// agent does. The run [`Self::terminal_reason`] names carries the
-    /// dimension and the limit in its own terminal reason. Snapshots persisted
-    /// before this field load without one.
+    /// agent does. The run of that generation carries the dimension and the
+    /// limit in its own terminal reason, unless something else, such as a time
+    /// limit or a cancellation, ended it first. Snapshots persisted before this
+    /// field load without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_cap_stop: Option<AgentAssignmentGeneration>,
     /// The nonterminal cancellation request it carries while its wind-down

@@ -607,7 +607,8 @@ leaves behind is the same either way.
      resumed. A reader sees the stop as `agent_cap_stop` on the task's
      snapshot (`AgentTaskSnapshot`) and on the task's node in the goal view
      (`AgentGoalTaskNode`) (issue #264). The run of that generation carries
-     the dimension and the limit in its own terminal reason.
+     the dimension and the limit in its own terminal reason, unless something
+     else, such as a time limit or a cancellation, ended it first.
    - **When the ledger is empty too,** in the dimension the run ran out of,
      the ledger wins: the goal's exhaustion policy runs as it does without a
      cap.

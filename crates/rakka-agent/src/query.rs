@@ -1596,8 +1596,9 @@ pub struct AgentGoalTaskNode {
     /// A run stopped here ran out of what its agent allows one run, not of the
     /// goal's budget, so topping the goal up gives runs no more: widening the
     /// agent does. The run of that generation carries the dimension and the
-    /// limit in its own terminal reason. Nodes assembled before the field
-    /// existed load without one.
+    /// limit in its own terminal reason, unless something else, such as a time
+    /// limit or a cancellation, ended it first. Nodes assembled before the
+    /// field existed load without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_cap_stop: Option<AgentAssignmentGeneration>,
     /// How many result proposals deterministic rules have refused.
