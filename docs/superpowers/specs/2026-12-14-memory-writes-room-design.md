@@ -531,7 +531,7 @@ Saturation is per piece. A piece that is larger now than its widest form, such a
 
 **now(piece)** is the piece's serialized bytes as the record holds it today, or 0 if it is absent.
 
-**widest(piece)** is the piece's serialized bytes in the widest state the write can still reach. It is built every time from the rules below, whatever the piece holds now:
+**widest(piece)** is the piece's serialized bytes in the widest state the write can still reach. It is built every time from the rules below, whatever the piece holds now. One exception: a checkpoint the record already holds is widened from its own clone, with its status at `escalated` and its numbers at their widest. That keeps its applied keys and decision as they are, and needs no accessor into the checkpoint.
 
 - **Known strings count as they serialize**, so their escaping is exact:
   - the effect's identifiers, request, `safety.external_key` and credential binding;
@@ -552,17 +552,17 @@ Saturation is per piece. A piece that is larger now than its widest form, such a
   The builder confirms each row against the code and adds any string the table misses. Unknown-outcome evidence holds only numbers. The checkpoint SLA's `due_at` and `expires_at` come from policies, which are not on the record, so they count as unknown numbers at their widest.
 - **Every number** counts at its widest.
 - **The effect entry** counts its widest status and outcome fields. It also counts a next generation: the re-derived idempotency and external keys at the widest generation, and its current telemetry in full plus `AGENT_TELEMETRY_MAX_SPAN_LINKS` superseded links. That generation is counted for **every** write, because any write can be parked and re-sent.
-- **The reconciliation checkpoint** is counted for **every** write, in the widest state the machinery can give it: open, with the SLA timer's escalation applied.
+- **The reconciliation checkpoint** is counted for **every** write, in the widest state the machinery can give it: status `escalated` by the SLA timer.
   - **Submitted escalations are not reserved.** Their applied keys, decision and resolver count as they are now (A7).
-- **The gate checkpoint and the grant** are counted only if `gate_kind()` is some. A gate holds no applied key and no decision: an approval or a denial drops the gate in the same transition.
+- **The gate checkpoint and the grant** are counted only if `gate_kind()` is some. A gate is counted at status `escalated`, since the SLA timer escalates any open checkpoint. It holds no applied key and no decision: an approval or a denial drops the gate in the same transition.
 - **Pieces that can exist together.** One gate, one grant (A4) and one reconciliation checkpoint are counted together, which is simple and conservative. There are never two gates or two grants.
 - **For an evaluation:** the cell holds a record at the A2 budget, plus the cell's own fields (exchange operation id, `reported`, refusal) at their widest.
 
 **The run-level term.** Counted once while any write blocks settlement:
 - the run's status at its longest label (a parked write moves a live run to `waiting-for-reconciliation`);
-- the budget's `reserved_attempts`, `uncounted_attempts` and `consumed` figures, and `repeatable`, at their widest;
+- the budget's `reserved_attempts`, `uncounted_attempts` and `consumed` figures, the active clock's `used_millis` and `counted_at`, and `repeatable`, at their widest;
 - the receipt list's field name while the list is empty;
-- the terminal reason a refused write's wind-down can set.
+- the terminal reason a refused write's wind-down can set, at 512 raw bytes with the 6-byte filler (A6 leaves it alone).
 
 **The C7 term.** The goal-evaluation cell's settle growth (refusal and `reported` at their widest) is counted while the cell is unreported, keyed on the cell. A finished evaluation's effect can leave with its turn while its cell is still unreported.
 
@@ -572,23 +572,35 @@ The receipt-list term of §3 is unchanged.
 - From the run record alone, without running transitions. The widest checkpoints are built with the same constructors `open_effect_checkpoint` uses.
 - It lives on the run (`AgentRun::growth_of` and `AgentRun::pending_growth`), because it needs the run's scope (the checkpoint's binding) and status (an ended run's checkpoint omits `compensate`).
 
-**The test that holds it.** For each shape, the test walks the write's widest future through the real commands, measuring after every step and asserting on the maximum. Starting at acceptance, every not-yet-known string is at its widest filler. The steps:
-1. Accept the write, and approve its gate if it has one.
-2. Send an `Indeterminate` result with the widest code and reason.
-3. Fire the checkpoint's SLA timer.
-4. Send `ConfirmedNotExecuted`, and approve the re-opened gate if any.
+**The test that holds it.** For each shape, the test walks the write's widest future through the real commands. It measures after every step, with owed decision events left out, and asserts on the maximum. From acceptance on, every not-yet-known string is at its widest filler.
+
+**Fixture:**
+- Timestamps have 20 digits from the start.
+- The run has no deadline, and its active limit is `u64::MAX`, so the timer's time-limit check never trips.
+- The policies carry an SLA with a 512-byte escalation target.
+- Right after acceptance, and before `start` and `g` are read, one patch sets the effect's generation to `u32::MAX − 16`, since `next()` saturates. The budget counters are not patched; the run-level term covers them.
+
+**The steps:**
+1. Accept the write, and read `start` and `g = pending_growth()`. In a gated shape, fire the SLA timer once on the open gate (`due_at ≤ now < expires_at`), then approve it.
+2. Send an `Indeterminate` result with the widest code and reason. Assert the reconciliation checkpoint is open.
+3. Fire the SLA timer. Assert the checkpoint is `escalated`.
+4. Send `ConfirmedNotExecuted`, and approve the re-opened gate if any. Assert the effect is `Pending` at the next generation.
 5. Repeat steps 2–4 `AGENT_TELEMETRY_MAX_SPAN_LINKS` times.
 6. Finish with the widest result.
+7. For an evaluation, settle the cell's exchange with a refusal at the 512-byte filler.
 
-The numbers the walk cannot reach, such as a generation near `u32::MAX` and the budget counters, are set by one patch before acceptance, named in the test.
+**What it asserts:**
+- The record never grew past `start` by more than `g`.
+- `start + g` is within the room, so a shape too large for the room fails plainly.
 
-The test asserts the record never grew past the start by more than `pending_growth()` computed at acceptance. It covers six shapes:
+It covers seven shapes:
 - a default-spec claim append;
 - a default-spec memory promotion;
 - a gated claim append;
 - a default-spec goal evaluation, confirmed through a parked `ConfirmedExecuted` carrying a record at the A2 budget;
 - a human-review evaluation, which is always gated;
-- a claim append on an untraced run.
+- a claim append on an untraced run;
+- a default-spec claim append that takes one submitted escalation, with a key at the A3 cap, after its first park. `g` is read again after the escalation (A7 re-establishes the bound there), and the walk continues against it.
 
 A second test shows the point: with default policies and ordinary identifiers, at least four small unfinished claim appends are accepted at once, and a goal evaluation is accepted on a small record.
 
@@ -628,16 +640,20 @@ These gaps were there before this work. They are drafted as one follow-up issue,
 
 ### A6. Stored codes and the escalation target are held by their serialized size (my call)
 
-- **What changes.** `bounded_detail` holds a detail string to `AGENT_RUN_DETAIL_MAX_LENGTH` bytes **as it serializes**, escaping included, on a character boundary. It used to count raw bytes. This covers the effect's error code and the cell's refusal.
-- **The escalation target** stored on a checkpoint is held to 512 serialized bytes the same way. It used to be 512 characters.
-- **Effect.** This changes only strings with characters JSON escapes, or long multi-byte targets. It keeps those three strings at 512 serialized bytes, where they could reach 3,072.
+- **What changes.** Three stored strings are held to 512 bytes **of their JSON escape**: the longest prefix, in whole characters, whose escaped length is at most 512. Today the first two are held to 512 raw bytes and the third to 512 characters.
+  - The effect's error code, where `run.rs` stores it.
+  - The goal-evaluation cell's refusal.
+  - A checkpoint's escalation target.
+- **How.** A new helper does this, used only at those sites. `bounded_detail` and every other detail the run stores keep their raw-byte rule; the cancellation reason, model feedback, tool-result errors and other cells' codes are unchanged. The denial reason, which shares `AGENT_CHECKPOINT_DETAIL_MAX_LENGTH` with the target, keeps its character rule.
+- **Effect.** This changes only those three strings, and only when they hold characters JSON escapes or, for the target, long multi-byte text. They stay at 512 serialized bytes, where they could reach 3,072.
 
 ### A7. A submitted escalation on a write's checkpoint is checked for room (owner: option 3)
 
-- **The check.** When a `ResolveCheckpoint` carrying `Escalate` is applied to a checkpoint bound to a promotion, claim append or goal evaluation, the run checks for room as the three commands do (§3, `run-state-no-room`), after applying it. If there is no room, the escalation is refused and records nothing; it can be sent again.
+- **The check.** When a `ResolveCheckpoint` carrying `Escalate` is applied to a checkpoint bound to a promotion, claim append or goal evaluation, the run checks for room as the three commands do (§3, `run-state-no-room`). The check runs after `checkpoint.resolve` has applied the escalation, and must not move before it: it measures the record with the new key and decision. If there is no room, the escalation is refused, and it records nothing because the host commits only a transition that succeeds.
+- **What the refusal means.** A parked write holds a live run in `waiting-for-reconciliation`, so no turn is recorded and the record does not shrink while it waits; an ended run never shrinks. A refused escalation therefore leaves the checkpoint open, and the operator's way forward is to confirm, compensate or abandon. The SLA timer's own escalation is not affected.
 - **What is never refused for room:**
   - every other decision, because confirming, abandoning and approving shrink the record or are counted in advance;
-  - an escalation on any other checkpoint, which the reserve covers.
+  - an escalation on any other checkpoint. It is not checked here, and C8 in A5 is that open gap.
 
 ### What changes in the tests and docs
 

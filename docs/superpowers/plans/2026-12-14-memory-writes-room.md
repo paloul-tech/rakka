@@ -341,8 +341,13 @@
       2. Grow its evidence to 16 items with 2,048-byte artifacts.
       3. `serde_json::from_value::<AgentGoalEvaluationRecord>` is `Ok`.
   - `run.rs`:
-    - `an_oversized_evaluation_result_from_a_dispatcher_is_recorded_as_its_failure`: apply `RecordEffectResult` with an over-budget record built as a struct literal, which bypasses `new` like an older build. The effect is `Failed` with `last_error_code == Some("evaluation-record-invalid")`.
-    - `an_oversized_evaluation_record_in_a_confirmation_is_refused`: a parked evaluation, then `ConfirmedExecuted` carrying the over-budget record, is `Err`, and the state equals its clone from before.
+    - `an_oversized_evaluation_result_from_a_dispatcher_is_recorded_as_its_failure`:
+      - Build the over-budget record as an older build would: a valid record from `new`, then push items onto its public `evidence`. The private `schema_version` rules out a struct literal.
+      - Apply it with `RecordEffectResult`. The effect is `Failed`, with `last_error_code == Some("evaluation-record-invalid")`.
+      - The size check sits after `check_outcome` (run.rs ~5460), so a record naming another generation is still refused as it is today.
+    - `an_oversized_evaluation_record_in_a_confirmation_is_refused`: a parked evaluation, then `ConfirmedExecuted` carrying the over-budget record, is `Err`.
+      - The test asserts the error code only. These free functions change the state before they refuse; "records nothing" holds at the entity, which commits only a transition that succeeds.
+      - Prove it there: add `an_oversized_record_in_a_confirmation_records_nothing` to `tests/evidence_reference_bounds.rs`. The stored record and its revision are identical before and after.
 
 - [ ] **Step 2: Run them.**
   Run: `cargo test -p rakka-agent --lib -- record_budget evaluation_record oversized_evaluation reserve_covers over_the_budget_still_decodes`
@@ -377,7 +382,7 @@
   - the constant, and a new `AgentRunError` variant with its `code()` and `Display` arms;
   - the cap check at the start of `resolve_checkpoint` (~7227);
   - the grant drop at the reconciliation re-send (~6705, beside `effect.begin_next_generation`);
-  - `bounded_detail` (~1932).
+  - a new helper beside `bounded_detail` (~1932), used at the effect's error-code sites (~5836, 5856, 6155, 7494) and the evaluation cell's refusal (~3427). `bounded_detail` itself and its other call sites do not change.
 - Modify: `crates/rakka-agent/src/loop_runtime.rs`:
   - `drop_superseded_grants` and `record_grant` (~1702);
   - a `pub(crate) fn checkpoint_grants(&self) -> &[AgentCheckpointGrant]` accessor.
@@ -391,20 +396,23 @@
   - `AgentRunError::CheckpointOperationIdTooLong { bytes: usize, maximum: usize }`, with code `"run-checkpoint-operation-id-too-long"`. The check is the first thing `resolve_checkpoint` does, on every checkpoint, live or ended.
   - `pub(crate) fn drop_superseded_grants(&mut self, effect_id: &AgentEffectId, generation: AgentEffectGeneration)` removes the effect's grants of any generation other than `generation`. The re-send calls it with the new generation, right after `begin_next_generation`.
   - `record_grant` removes the effect's grants of every other generation before it pushes, as well as the same generation's.
-  - `bounded_detail` holds a string to `AGENT_RUN_DETAIL_MAX_LENGTH` bytes of its JSON escape (`serde_json::to_string(&s)` length less the two quotes), cutting on a character boundary, so it never splits an escape.
-  - The escalation target stored on a checkpoint is held the same way, to 512 bytes of its JSON escape.
+  - `pub(crate) fn bounded_escaped(value: impl Into<String>, max: usize) -> String`. It keeps the longest prefix, in whole characters, whose JSON-escaped length (`serde_json::to_string` less the two quotes) is at most `max`, so it never splits an escape.
+    - It is used with `AGENT_RUN_DETAIL_MAX_LENGTH` at the error-code and cell-refusal sites.
+    - It is used with `AGENT_CHECKPOINT_DETAIL_MAX_LENGTH` where the escalation target is stored. The denial reason keeps `bounded`.
+    - Add a sentence to `AGENT_CHECKPOINT_DETAIL_MAX_LENGTH`'s rustdoc saying the escalation target is held by escaped bytes.
 
 - [ ] **Step 1: Write the failing tests.**
   - `run.rs`: `a_checkpoint_decision_key_past_its_byte_bound_is_refused`.
     - Use a run waiting on a gated tool call's approval; follow the fixture of `resolve_checkpoint_refuses_an_ended_runs_checkpoint_on_another_kind`, near run.rs 15861.
     - An operation id of exactly 1,025 bytes is `Err` with code `run-checkpoint-operation-id-too-long`, and the state equals its clone from before.
     - One of exactly 1,024 bytes is applied.
-  - `run.rs`: `a_detail_is_held_to_its_bound_as_it_serializes`:
+  - `run.rs`: `bounded_escaped_holds_a_string_to_its_bound_as_it_serializes`, at 512:
     - 600 ASCII letters → 512 letters;
     - 600 `"` → 256 `"`;
     - 600 `\u{1}` → 85 characters (85 × 6 = 510);
     - a 512-letter string is unchanged.
-  - `checkpoints.rs`: `an_escalation_target_is_held_to_its_bound_as_it_serializes`: the same cases at 512.
+  - `run.rs`: `a_stored_error_code_is_held_by_its_escaped_size`: answer an effect `Failed` with a 600-character code made of `"`. Its `last_error_code` holds 256 characters.
+  - `checkpoints.rs`: `an_escalation_target_is_held_to_its_bound_as_it_serializes`: an SLA target of 600 `"` is stored as 256.
   - `loop_runtime.rs`: `recording_a_grant_drops_the_effects_other_generations`: with grants for generations 1 and 2 held, recording generation 3 leaves one grant, at generation 3.
   - Re-send test `a_resent_effect_holds_only_its_current_generations_grant`:
     1. Take a gated claim append (spec with `checkpoint_required: true`, set through `with_claim_append_spec`).
@@ -423,7 +431,7 @@
 - [ ] **Step 3: Implement.** Rustdoc:
   - the constant: what it bounds and why (A3);
   - `drop_superseded_grants` and `record_grant`: a grant binds only its own generation (A4);
-  - `bounded_detail` and the escalation target: the serialized measure (A6).
+  - `bounded_escaped`: the serialized measure, and the three sites that use it (A6).
 
 - [ ] **Step 4: Run them again,** then the suites that touch details, checkpoints and reconciliation.
   Run: `cargo test -p rakka-agent`
@@ -465,14 +473,23 @@ This replaces Task 4's per-kind constants. Keep Task 4's test helpers where they
     It carries `#[cfg_attr(not(test), expect(dead_code, reason = ...))]` until Task 5 calls it.
 
 - [ ] **Step 1: Write the failing test** `a_writes_growth_bound_covers_its_widest_future` in `run.rs`.
-  - It covers the six shapes in A1. Each starts on a run whose identifiers are at their maximal length and made of `\`, so known strings carry escaping too.
+  - It covers the seven shapes in A1. Each starts on a run whose identifiers are at their maximal length and made of `\`, so known strings carry escaping too.
+  - Use A1's fixture exactly:
+    - 20-digit timestamps from the start;
+    - no deadline, and the active limit at `u64::MAX`;
+    - SLA policies with a 512-byte target, passed to every command, including the step-2 result;
+    - the generation patch right after acceptance, at `u32::MAX − 16`;
+    - no patch of the budget counters.
   - For each shape:
-    1. Patch, before acceptance, only the numbers no walk can reach (a generation near `u32::MAX`, the budget counters). Name each in a comment.
-    2. Accept the write through its real command, and record `start = materialized_size_bytes()` and `g = pending_growth()`.
-    3. Walk A1's steps through real commands, with every not-yet-known string at its widest filler. Use resolvers at `AGENT_IDENTITY_MAX_LENGTH`, decision keys at `AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES`, and SLA policies with a 512-byte escalation target.
+    1. Accept the write through its real command, and apply the generation patch.
+    2. Record `start` and `g = pending_growth()`. Measure `start` like every later measure: a clone with the decision outbox emptied, since accepting a gated write queues an event.
+    3. Walk A1's steps through real commands, with every not-yet-known string at its widest filler and resolvers at `AGENT_IDENTITY_MAX_LENGTH`.
+       - Assert each step's progress, as A1 lists it, so a step that is refused or does nothing fails the test instead of leaving the maximum low.
+       - For the evaluation shapes, settle the cell's exchange with a 512-byte refusal as the last step (`settle_goal_evaluation_exchange`, run.rs ~3403).
+       - For the seventh shape, submit one escalation with a key at `AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES` after the first park, read `g` again, and continue against it.
     4. Measure after **every** step, and keep the maximum.
     5. Assert `maximum − start <= g`, with a message naming the shape, the step, and both figures.
-  - Owed decision events are left out of every measurement, as Task 5's room measure leaves them out: measure a clone with the outbox emptied.
+    6. Assert `start + g <= AGENT_RUN_MATERIALIZED_MAX_BYTES - AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`, and record `start + g` per shape in the report.
 
 - [ ] **Step 2: Write the failing tests** `small_default_writes_leave_room_for_several` and `pending_growth_counts_each_unfinished_write_the_unreported_cell_and_the_receipt_lists_free_room`.
   - `small_default_writes_leave_room_for_several`:
@@ -533,7 +550,7 @@ This replaces Task 4's per-kind constants. Keep Task 4's test helpers where they
   - Each of the three commands ends with:
     `let run = state.run_mut()?; run.loop_state.trim_memory_promotions(); run.check_room()?;`
     It sits after the effect is recorded and any gate is opened, and before `state.updated_at = now`.
-  - **Amendment A7.** In `resolve_checkpoint`, when the outcome is `Escalated` and the checkpoint's bound effect is a promotion, claim append or goal evaluation, the run calls `check_room()?` after applying the escalation. No other decision, and no escalation on any other checkpoint, is checked for room.
+  - **Amendment A7.** In `resolve_checkpoint`, when the outcome is `Escalated` and the checkpoint's bound effect is a promotion, claim append or goal evaluation, the run calls `check_room()?` in the `Escalated` arm (~7409). That is after `checkpoint.resolve` has applied the escalation, and the check must not move before it. No other decision, and no escalation on any other checkpoint, is checked for room.
 
 - [ ] **Step 1: Write the failing unit tests** in `run.rs`.
   - `the_room_measure_leaves_out_only_the_owed_decision_events`:
@@ -559,8 +576,9 @@ This replaces Task 4's per-kind constants. Keep Task 4's test helpers where they
   - `an_escalation_on_a_writes_checkpoint_is_refused_when_it_leaves_no_room` (A7):
     1. Park a claim append, so it has its reconciliation checkpoint.
     2. Pad the run with `Succeeded` claim appends until one more cap-length escalation would not fit.
-    3. Assert the escalation is `Err` with code `run-state-no-room`, and the state equals its clone from before.
-    4. `ConfirmedNotExecuted` on the same checkpoint is applied.
+    3. Assert the escalation is `Err` with code `run-state-no-room`. Assert the code only: the free function changes the state before A7's check refuses, and the entity commits only a transition that succeeds.
+    4. On a fresh copy of the padded state, `ConfirmedNotExecuted` on the same checkpoint is applied.
+  - Integration test `a_refused_escalation_records_nothing`, in `tests/memory_writes_room.rs`: through the entity, the stored record and its revision are identical before and after the refused escalation.
   - `an_escalation_on_a_tool_calls_checkpoint_is_not_checked_for_room` (A7): the same padding, with a parked tool call; its escalation is applied.
 
 - [ ] **Step 2: Write the failing integration tests** in `tests/memory_writes_room.rs`.
@@ -656,7 +674,7 @@ This replaces Task 4's per-kind constants. Keep Task 4's test helpers where they
     - for evaluations, at the request and at the built result.
   - The evaluation result's 16 KiB budget, at the request, the build and both result doors.
   - The 1,024-byte cap on a checkpoint decision's operation id.
-  - The escalation room refusal (A7).
+  - The escalation room refusal (A7): the checkpoint stays open, and the operator confirms, compensates or abandons instead.
   - A re-sent effect keeps only its current generation's grant.
 
 - [ ] **Step 2: Write the compatibility entry**, following the `Issue #264` entry's style.
@@ -670,8 +688,8 @@ This replaces Task 4's per-kind constants. Keep Task 4's test helpers where they
     - a checkpoint decision's operation id is capped at `AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES` (1,024, `run-checkpoint-operation-id-too-long`), on every checkpoint;
     - a re-sent effect drops the grants of its earlier generations;
     - each write is counted by what it can really add, every write including a possible reconciliation park;
-    - an escalation on a write's checkpoint is refused `run-state-no-room` when the run has no room (A7); every other decision never is;
-    - a stored error code, a cell refusal and a checkpoint's escalation target are held to their bound as they serialize (A6);
+    - an escalation on a write's checkpoint is refused `run-state-no-room` when the run has no room (A7). The checkpoint stays open, and the operator's way forward is to confirm, compensate or abandon. No other decision is ever refused for room;
+    - an effect's stored error code, the evaluation cell's refusal and a checkpoint's escalation target are held to 512 bytes of their JSON escape (A6). No other stored detail changes;
     - `evaluation-record-too-large` is a cause: callers see it through `run-goal-evaluation-invalid` or `evaluation-record-invalid`, and an operator confirmation carrying an oversized record is refused;
     - an over-long escalation key stored by an older build and replayed after the operation log forgot it is now refused, not deduplicated (A3);
     - a delegation near the limit is refused sooner while writes are unfinished.
