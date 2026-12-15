@@ -1388,6 +1388,53 @@ impl AgentRun {
         Ok(())
     }
 
+    /// The record's serialized size as the room check measures it: as if
+    /// every owed decision event had been flushed (issue #259, design §3).
+    ///
+    /// The growth reserve already holds room for a full decision outbox, so
+    /// counting the owed events again would let a sink outage refuse writes.
+    /// A copy is measured with its outbox emptied through the same call a
+    /// flush makes, rather than the events' bytes subtracted: the record
+    /// omits the outbox's field when it is empty, so a subtraction would
+    /// still count the field's name. Every other part of the record counts.
+    pub(crate) fn room_measure(&self) -> usize {
+        let owed: Vec<AgentOperationId> = self
+            .loop_state
+            .decision_outbox()
+            .iter()
+            .map(|event| event.operation_id.clone())
+            .collect();
+        if owed.is_empty() {
+            return self.materialized_size_bytes();
+        }
+        let mut flushed = self.clone();
+        flushed.loop_state.clear_flushed_decisions(&owed);
+        flushed.materialized_size_bytes()
+    }
+
+    /// Refuses `run-state-no-room` unless the record, less its owed decision
+    /// events ([`Self::room_measure`]), plus the growth its unfinished writes
+    /// can still bring ([`Self::pending_growth`]) fits within
+    /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`] less
+    /// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`] (issue #259, design §3).
+    ///
+    /// A memory promotion, a claim append and a goal evaluation each end
+    /// their command with it, and so does a person's escalation of such a
+    /// write's checkpoint (Amendment A7). A live run and an ended one are
+    /// held to the same bound. What the reserve covers is the rest of the
+    /// turn's working set and a full outbox; the growth of unfinished writes
+    /// is counted here instead, so every accepted command leaves the record
+    /// room for all of it.
+    fn check_room(&self) -> AgentRunResult<()> {
+        let bytes = self.room_measure().saturating_add(self.pending_growth());
+        let maximum =
+            AGENT_RUN_MATERIALIZED_MAX_BYTES.saturating_sub(AGENT_RUN_STATE_GROWTH_RESERVE_BYTES);
+        if bytes > maximum {
+            return Err(AgentRunError::NoRoom { bytes, maximum });
+        }
+        Ok(())
+    }
+
     /// The bytes the interception door may commit to this turn's delegations
     /// and workflow invocations: what the record has left below
     /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`], less the owed decision outbox's
@@ -1535,13 +1582,6 @@ impl AgentRun {
     ///   past its budget however many promotions land.
     ///
     /// Saturating throughout.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the three commands' room check reads it once it lands (issue #259)"
-        )
-    )]
     pub(crate) fn pending_growth(&self) -> usize {
         let mut growth = 0_usize;
         let mut write_unfinished = false;
@@ -8028,6 +8068,13 @@ fn checkpoint_decision_draft(
 /// never a `Compensate`; every other decision is refused `Terminal`, before the
 /// checkpoint is resolved. An accepted decision leaves the run's terminal
 /// status, reason and stamp as they were.
+///
+/// An `Escalate` on a checkpoint bound to a memory promotion, a claim append
+/// or a goal evaluation is checked for room once it is applied, as those
+/// three commands are ([`AgentRun::check_room`]), and refused
+/// `run-state-no-room` when it leaves none (issue #259, Amendment A7): the
+/// write's growth bound does not reserve the key and decision it stores. No
+/// other decision, and no escalation on any other checkpoint, is checked.
 #[allow(clippy::too_many_arguments)]
 fn resolve_checkpoint(
     state: &mut AgentRunState,
@@ -8224,6 +8271,22 @@ fn resolve_checkpoint(
         AgentCheckpointOutcome::Escalated => {
             // The checkpoint stays open and the run stays parked; the escalation
             // target now owns the decision. Nothing else changes.
+            //
+            // A write's checkpoint keeps the escalation's key and decision,
+            // which its growth bound does not reserve, so the record is
+            // checked for room with them applied (issue #259, Amendment A7).
+            // The check must follow `resolve`, which applied them; the
+            // entity commits only a transition that succeeds, so a refusal
+            // records nothing. A parked write holds a live run on its park,
+            // so no turn frees room while it waits: the way forward is to
+            // confirm, compensate or abandon, none of which is checked.
+            let run = state.run_mut()?;
+            let bound_to_a_write = run.loop_state.effects().iter().any(|effect| {
+                effect.effect_id == bound_effect_id && counts_toward_room(effect.kind())
+            });
+            if bound_to_a_write {
+                run.check_room()?;
+            }
             state.updated_at = now;
         }
         other => {
@@ -8474,6 +8537,12 @@ fn open_commanded_gate(
 /// it is never refused for the run's attempts, on a live run or inside the
 /// post-terminal window (issue #257); the task's escrow settlement, folded at
 /// the terminal transition, is not re-taken for it.
+///
+/// Its last step trims the receipt list to its bounds and checks the record
+/// for room ([`AgentRun::check_room`]), on a live run and an ended one alike:
+/// a promotion that would leave no room for the growth the run's unfinished
+/// writes can still bring is refused `run-state-no-room`, and its whole
+/// transition is discarded (issue #259).
 fn promote_memory(
     state: &mut AgentRunState,
     promotion: AgentMemoryPromotionRequest,
@@ -8543,6 +8612,9 @@ fn promote_memory(
     let effect_id = effect.effect_id.clone();
     run.loop_state.record_effect(effect)?;
     open_commanded_gate(state, policies, &effect_id, now)?;
+    let run = state.run_mut()?;
+    run.loop_state.trim_memory_promotions();
+    run.check_room()?;
     state.updated_at = now;
     Ok(())
 }
@@ -8567,6 +8639,12 @@ fn promote_memory(
 /// ([`check_post_terminal_memory_window`]). For the same reason its
 /// reservation is never refused for the run's attempts, on a live run or
 /// inside that window (issue #257).
+///
+/// Its last step trims the receipt list to its bounds and checks the record
+/// for room ([`AgentRun::check_room`]), on a live run and an ended one alike:
+/// an append that would leave no room for the growth the run's unfinished
+/// writes can still bring is refused `run-state-no-room`, and its whole
+/// transition is discarded (issue #259).
 fn append_claim(
     state: &mut AgentRunState,
     append: crate::effect::AgentClaimAppendRequest,
@@ -8624,6 +8702,9 @@ fn append_claim(
     let effect_id = effect.effect_id.clone();
     run.loop_state.record_effect(effect)?;
     open_commanded_gate(state, policies, &effect_id, now)?;
+    let run = state.run_mut()?;
+    run.loop_state.trim_memory_promotions();
+    run.check_room()?;
     state.updated_at = now;
     Ok(())
 }
@@ -8653,6 +8734,12 @@ fn append_claim(
 /// (`run-goal-evaluation-workflow-deferred`); and one evaluation is open at a
 /// time (`run-goal-evaluation-outstanding`) — the goal's decision door is
 /// serial, so a second in-flight evaluation could only race the first.
+///
+/// Its last step, after the effect is recorded and any gate opened, trims the
+/// receipt list to its bounds and checks the record for room
+/// ([`AgentRun::check_room`]): an evaluation that would leave no room for the
+/// growth it and the run's other unfinished writes can still bring is refused
+/// `run-state-no-room`, and its whole transition is discarded (issue #259).
 fn evaluate_goal(
     state: &mut AgentRunState,
     evaluation: crate::evaluation::AgentGoalEvaluationRequest,
@@ -8731,6 +8818,9 @@ fn evaluate_goal(
     if let Some((effect_id, kind)) = gate_owed {
         open_effect_checkpoint(state, policies, &effect_id, kind, now)?;
     }
+    let run = state.run_mut()?;
+    run.loop_state.trim_memory_promotions();
+    run.check_room()?;
     state.updated_at = now;
     Ok(())
 }
@@ -13501,6 +13591,24 @@ pub enum AgentRunError {
         /// The maximum accepted size, in bytes.
         maximum: usize,
     },
+    /// A memory promotion, claim append or goal evaluation, or a person's
+    /// escalation of such a write's checkpoint, would leave the record no
+    /// room for the growth its unfinished writes can still bring (issue
+    /// #259).
+    ///
+    /// The command was not recorded. It can be sent again, under the same
+    /// operation id, once the run has room: when a live run records its next
+    /// turn and its finished writes leave, or when unfinished writes finish
+    /// and their growth stops counting.
+    NoRoom {
+        /// The record's size less its owed decision events, plus the growth
+        /// its unfinished writes can still bring, in bytes.
+        bytes: usize,
+        /// The most those bytes may be:
+        /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`] less
+        /// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`].
+        maximum: usize,
+    },
     /// A session-memory append or context-snapshot persist failed.
     ///
     /// Memory is application-domain context, never the correctness source
@@ -13663,6 +13771,7 @@ impl AgentRunError {
             Self::RedispatchUnaffordable { .. } => "run-redispatch-unaffordable",
             Self::RedispatchPastDeadline { .. } => "run-redispatch-past-deadline",
             Self::MaterializedStateTooLarge { .. } => "run-state-too-large",
+            Self::NoRoom { .. } => "run-state-no-room",
             Self::Memory(error) => error.code(),
             Self::SessionMemoryUnwired => "run-session-memory-unwired",
             Self::MemoryPromotionFenced { .. } => "run-memory-promotion-fenced",
@@ -13759,6 +13868,12 @@ impl Display for AgentRunError {
             Self::MaterializedStateTooLarge { bytes, maximum } => write!(
                 f,
                 "the materialized run record is {bytes} bytes, which exceeds the {maximum} byte limit"
+            ),
+            Self::NoRoom { bytes, maximum } => write!(
+                f,
+                "the run record and the growth its unfinished writes can still bring need \
+                 {bytes} bytes, past the {maximum} it keeps for them; the command was not \
+                 recorded, and can be sent again once the run has room"
             ),
             Self::Memory(error) => Display::fmt(error, f),
             Self::SessionMemoryUnwired => write!(
@@ -16987,6 +17102,477 @@ mod tests {
         run.loop_state.settle_goal_evaluation(None);
         assert_eq!(run.evaluation_settle_growth(), 0);
         assert_eq!(run.pending_growth(), expected);
+    }
+
+    /// Records a claim append of [`small_claim`] at `step` straight onto the
+    /// run, as `append_claim` records one but past no door and no room check,
+    /// and sets its status to `status`.
+    fn hold_claim_append(
+        state: &mut AgentRunState,
+        step: usize,
+        status: AgentRunEffectStatus,
+    ) -> AgentEffectId {
+        let now = AgentTimestampMillis::new(1);
+        let scope = state.scope.clone();
+        let run = state.run_mut().expect("the run is held");
+        let provenance = crate::effect::AgentClaimAppendProvenance {
+            agent: scope.agent().clone(),
+            goal: run.loop_state.goal().cloned(),
+            task: run.task().clone(),
+            run: scope.run().clone(),
+            delegation: None,
+        };
+        let request = AgentRunEffectRequest::ClaimAppend {
+            append: Box::new(small_claim(step)),
+            provenance: Box::new(provenance),
+        };
+        let spec = AgentEffectPolicies::default().spec_for(&request).clone();
+        let mut effect = AgentRunEffect::new(
+            &scope,
+            run.loop_state.turn(),
+            run.loop_state.next_effect_slot(),
+            request,
+            &spec,
+            run.loop_state.agent_settings_revision(),
+            now,
+        )
+        .expect("the append derives");
+        effect.status = status;
+        let effect_id = effect.effect_id.clone();
+        run.loop_state
+            .record_effect(effect)
+            .expect("the append records");
+        effect_id
+    }
+
+    /// What the room check holds against [`WRITES_ROOM_BYTES`]: the record
+    /// less its owed decision events, plus its pending growth.
+    fn room_needed(state: &AgentRunState) -> usize {
+        let run = state.run().expect("the run is held");
+        run.room_measure() + run.pending_growth()
+    }
+
+    /// The room check measures the record as if its owed decision events had
+    /// been flushed, and leaves out nothing else (issue #259, design §3). A
+    /// copy flushed through `clear_flushed_decisions` measures the same: the
+    /// outbox's field leaves with its events, since the record omits it when
+    /// empty, and the decision counters stay.
+    #[test]
+    fn the_room_measure_leaves_out_only_the_owed_decision_events() {
+        let mut state = small_run_state();
+        let scope = state.scope.clone();
+        let run = state.run_mut().expect("the run is held");
+        for slot in ["owed-a", "owed-b", "owed-c"] {
+            queue(
+                &mut run.loop_state,
+                &scope,
+                AgentDecisionKind::Continue,
+                slot,
+            );
+        }
+        run.loop_state
+            .commit_decisions(AgentDecisionEventVocabulary::Version1);
+        assert!(
+            run.loop_state.decision_outbox().len() >= 3,
+            "the run owes at least three decision events"
+        );
+
+        let mut flushed = run.clone();
+        let owed: Vec<AgentOperationId> = flushed
+            .loop_state
+            .decision_outbox()
+            .iter()
+            .map(|event| event.operation_id.clone())
+            .collect();
+        flushed.loop_state.clear_flushed_decisions(&owed);
+        assert!(flushed.loop_state.decision_outbox().is_empty());
+        assert_eq!(
+            flushed.loop_state.decision_sequence(),
+            run.loop_state.decision_sequence(),
+            "flushing keeps the counters"
+        );
+
+        assert_eq!(run.room_measure(), flushed.materialized_size_bytes());
+        assert!(
+            run.room_measure() < run.materialized_size_bytes(),
+            "the owed events are left out"
+        );
+    }
+
+    /// A run whose sink is down owes a full outbox, which the reserve already
+    /// holds room for, so a write that fits without the owed events is not
+    /// refused for them (issue #259, design §3).
+    #[test]
+    fn owed_decision_events_do_not_count_against_the_room() {
+        let mut state = small_run_state();
+        let scope = state.scope.clone();
+        let run = state.run_mut().expect("the run is held");
+        for slot in 0..crate::loop_runtime::AGENT_RUN_DECISION_OUTBOX_CAPACITY {
+            queue(
+                &mut run.loop_state,
+                &scope,
+                AgentDecisionKind::Continue,
+                &format!("owed-{slot}"),
+            );
+        }
+        run.loop_state
+            .commit_decisions(AgentDecisionEventVocabulary::Version1);
+        hold_claim_append(&mut state, 0, AgentRunEffectStatus::Pending);
+        let with_the_outbox = |state: &AgentRunState| {
+            let run = state.run().expect("the run is held");
+            run.materialized_size_bytes() + run.pending_growth()
+        };
+        let mut step = 1;
+        while with_the_outbox(&state) <= WRITES_ROOM_BYTES {
+            assert!(step < 256, "the padding never filled the room");
+            hold_claim_append(&mut state, step, AgentRunEffectStatus::Succeeded);
+            step += 1;
+        }
+        assert!(
+            room_needed(&state) <= WRITES_ROOM_BYTES,
+            "the padding passed the room without the owed events too: {} bytes",
+            room_needed(&state)
+        );
+        assert_eq!(
+            state.run().expect("the run is held").check_room(),
+            Ok(()),
+            "the owed events are not counted"
+        );
+    }
+
+    /// Pending growth counts against the room: a run whose record alone fits
+    /// is refused while its unfinished writes' growth would pass the room,
+    /// and has room again once they finish (issue #259, design §3). An ended
+    /// run is held to the same bound. The writes are `Indeterminate`, which
+    /// the cap on outstanding effects does not count, so more of them than
+    /// the cap can be held.
+    #[test]
+    fn the_room_check_counts_pending_growth() {
+        for ended in [false, true] {
+            let mut state = small_run_state();
+            if ended {
+                let run = state.run_mut().expect("the run is held");
+                run.status = AgentRunStatus::Completed;
+                run.terminal_at = Some(AgentTimestampMillis::new(1));
+            }
+            let mut held = Vec::new();
+            while room_needed(&state) <= WRITES_ROOM_BYTES {
+                assert!(held.len() < 64, "the writes never filled the room");
+                held.push(hold_claim_append(
+                    &mut state,
+                    held.len(),
+                    AgentRunEffectStatus::Indeterminate,
+                ));
+            }
+            let run = state.run().expect("the run is held");
+            let (measured, pending) = (run.room_measure(), run.pending_growth());
+            assert!(
+                measured <= WRITES_ROOM_BYTES && WRITES_ROOM_BYTES < measured + pending,
+                "ended {ended}: the record ({measured} bytes) fits the room and its pending \
+                 growth ({pending} bytes) does not"
+            );
+            assert!(
+                held.len() > crate::effect::AGENT_RUN_MAX_PENDING_EFFECTS,
+                "ended {ended}: {} unfinished writes, past the cap on outstanding effects",
+                held.len()
+            );
+            assert_eq!(
+                run.check_room(),
+                Err(AgentRunError::NoRoom {
+                    bytes: measured + pending,
+                    maximum: WRITES_ROOM_BYTES,
+                }),
+                "ended {ended}"
+            );
+
+            let run = state.run_mut().expect("the run is held");
+            for effect_id in &held {
+                run.loop_state
+                    .effect_mut(effect_id)
+                    .expect("the write is held")
+                    .status = AgentRunEffectStatus::Succeeded;
+            }
+            assert_eq!(run.pending_growth(), 0, "ended {ended}");
+            assert_eq!(run.check_room(), Ok(()), "ended {ended}");
+        }
+    }
+
+    /// An open goal evaluation's growth holds room against writes: a write
+    /// that would fit beside a finished evaluation is refused while the
+    /// evaluation is open (issue #259).
+    #[test]
+    fn an_open_evaluation_holds_room_against_writes() {
+        let now = AgentTimestampMillis::new(1);
+        let mut state = small_run_state();
+        evaluate_goal(
+            &mut state,
+            small_evaluation(),
+            &AgentEffectPolicies::default(),
+            now,
+        )
+        .expect("the command records the evaluation");
+        let evaluation = state
+            .run()
+            .expect("the run is held")
+            .loop_state
+            .effects()
+            .iter()
+            .find(|effect| effect.kind() == AgentRunEffectKind::GoalEvaluationCall)
+            .expect("the evaluation is held")
+            .effect_id
+            .clone();
+        let growth_of_evaluation = |state: &AgentRunState| {
+            let run = state.run().expect("the run is held");
+            let effect = run
+                .loop_state
+                .effects()
+                .iter()
+                .find(|effect| effect.effect_id == evaluation)
+                .expect("the evaluation is held");
+            assert!(effect.is_pending());
+            run.growth_of(effect)
+        };
+
+        let mut step = 0;
+        let mut with_a_write = loop {
+            assert!(step < 256, "the padding never reached the window");
+            hold_claim_append(&mut state, step, AgentRunEffectStatus::Succeeded);
+            let mut clone = state.clone();
+            hold_claim_append(&mut clone, step + 1_000, AgentRunEffectStatus::Pending);
+            let needed = room_needed(&clone);
+            // 64 bytes of slack for the evaluation's longer status label.
+            if needed - growth_of_evaluation(&clone) + 64 <= WRITES_ROOM_BYTES
+                && WRITES_ROOM_BYTES < needed
+            {
+                break clone;
+            }
+            assert!(
+                needed <= WRITES_ROOM_BYTES,
+                "step {step}: the padding passed the window: {needed} bytes"
+            );
+            step += 1;
+        };
+
+        assert!(matches!(
+            with_a_write.run().expect("the run is held").check_room(),
+            Err(AgentRunError::NoRoom { .. })
+        ));
+        with_a_write
+            .run_mut()
+            .expect("the run is held")
+            .loop_state
+            .effect_mut(&evaluation)
+            .expect("the evaluation is held")
+            .status = AgentRunEffectStatus::Succeeded;
+        assert_eq!(
+            with_a_write.run().expect("the run is held").check_room(),
+            Ok(()),
+            "the write fits beside a finished evaluation"
+        );
+    }
+
+    /// A small run holding one claim append parked behind its reconciliation
+    /// checkpoint, and that checkpoint's id.
+    fn parked_claim_append() -> (AgentRunState, HumanCheckpointId) {
+        let now = AgentTimestampMillis::new(1);
+        let policies = AgentEffectPolicies::default();
+        let mut state = small_run_state();
+        append_claim(&mut state, small_claim(0), &policies, now)
+            .expect("the command records the append");
+        let effect = state
+            .run()
+            .expect("the run is held")
+            .loop_state
+            .effects()
+            .iter()
+            .find(|effect| effect.kind() == AgentRunEffectKind::ClaimAppendCall)
+            .expect("the append is held")
+            .clone();
+        park_effect(state, &effect)
+    }
+
+    /// Sends `effect` and answers it `Indeterminate`, returning the state and
+    /// the reconciliation checkpoint the park opens.
+    fn park_effect(
+        mut state: AgentRunState,
+        effect: &AgentRunEffect,
+    ) -> (AgentRunState, HumanCheckpointId) {
+        let now = AgentTimestampMillis::new(1);
+        state
+            .run_mut()
+            .expect("the run is held")
+            .loop_state
+            .effect_mut(&effect.effect_id)
+            .expect("the effect is held")
+            .mark_ready(now);
+        record_effect_result(
+            &mut state,
+            &effect.effect_id,
+            effect.generation,
+            1,
+            0,
+            AgentRunEffectOutcome::indeterminate("outcome-unknown", "the call did not answer"),
+            &AgentSchemaPolicy::default(),
+            &AgentEffectPolicies::default(),
+            now,
+        )
+        .expect("the park records");
+        let checkpoint = state
+            .run()
+            .expect("the run is held")
+            .loop_state
+            .open_checkpoints()
+            .iter()
+            .find(|checkpoint| {
+                checkpoint.bound_effect.effect_id == effect.effect_id
+                    && checkpoint.kind == AgentCheckpointKind::IndeterminateEffectReconciliation
+            })
+            .expect("the park opens its checkpoint")
+            .checkpoint_id
+            .clone();
+        (state, checkpoint)
+    }
+
+    /// Submits a person's escalation of `checkpoint` under `key`.
+    fn escalate(
+        state: &mut AgentRunState,
+        checkpoint: &HumanCheckpointId,
+        key: AgentOperationId,
+    ) -> AgentRunResult<()> {
+        resolve_checkpoint(
+            state,
+            checkpoint,
+            control_principal(),
+            AgentCheckpointDecision::Reconciliation(
+                crate::checkpoints::AgentReconciliationDecision::Escalate,
+            ),
+            key,
+            &AgentSchemaPolicy::default(),
+            &AgentEffectPolicies::default(),
+            AgentTimestampMillis::new(2),
+        )
+    }
+
+    /// Pads `state` with finished claim appends until one more escalation of
+    /// `checkpoint` under `key` would leave no room, measuring what one adds
+    /// on a copy where it fits; asserts the padded run itself has room.
+    fn pad_until_an_escalation_would_not_fit(
+        state: &AgentRunState,
+        checkpoint: &HumanCheckpointId,
+        key: &AgentOperationId,
+    ) -> AgentRunState {
+        let mut escalated = state.clone();
+        escalate(&mut escalated, checkpoint, key.clone()).expect("the escalation fits a small run");
+        let adds = room_needed(&escalated) - room_needed(state);
+        assert!(adds > 0, "an escalation adds to what the room check counts");
+        let mut padded = state.clone();
+        let mut step = 1;
+        while room_needed(&padded) + adds <= WRITES_ROOM_BYTES {
+            assert!(step < 256, "the padding never filled the room");
+            hold_claim_append(&mut padded, step, AgentRunEffectStatus::Succeeded);
+            step += 1;
+        }
+        assert!(
+            room_needed(&padded) <= WRITES_ROOM_BYTES,
+            "the padded run itself has room: {} bytes",
+            room_needed(&padded)
+        );
+        padded
+    }
+
+    /// A person's escalation of a write's reconciliation checkpoint is checked
+    /// for room after it is applied, and refused `run-state-no-room` when it
+    /// leaves none (issue #259, Amendment A7). A decision that confirms the
+    /// write is never checked. The refusal is asserted by its code alone: the
+    /// free function has already applied the escalation when the check
+    /// refuses it, and the entity commits only a transition that succeeds.
+    #[test]
+    fn an_escalation_on_a_writes_checkpoint_is_refused_when_it_leaves_no_room() {
+        let (state, checkpoint) = parked_claim_append();
+        let key = escaped_decision_key(AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES);
+        let padded = pad_until_an_escalation_would_not_fit(&state, &checkpoint, &key);
+
+        let error = escalate(&mut padded.clone(), &checkpoint, key.clone())
+            .expect_err("the escalation leaves no room");
+        assert_eq!(error.code(), "run-state-no-room");
+
+        let mut confirmed = padded.clone();
+        resolve_checkpoint(
+            &mut confirmed,
+            &checkpoint,
+            control_principal(),
+            AgentCheckpointDecision::Reconciliation(
+                crate::checkpoints::AgentReconciliationDecision::ConfirmedNotExecuted,
+            ),
+            key,
+            &AgentSchemaPolicy::default(),
+            &AgentEffectPolicies::default(),
+            AgentTimestampMillis::new(2),
+        )
+        .expect("a confirmation is not checked for room");
+        assert!(
+            confirmed
+                .run()
+                .expect("the run is held")
+                .loop_state
+                .open_checkpoints()
+                .iter()
+                .all(|held| held.checkpoint_id != checkpoint),
+            "the confirmation resolved the checkpoint"
+        );
+    }
+
+    /// An escalation of a checkpoint bound to anything but a memory write or
+    /// a goal evaluation is not checked for room (issue #259, Amendment A7):
+    /// a parked tool call's escalation is applied on a run padded as full as
+    /// the refused write's.
+    #[test]
+    fn an_escalation_on_a_tool_calls_checkpoint_is_not_checked_for_room() {
+        let now = AgentTimestampMillis::new(1);
+        let mut state = small_run_state();
+        let scope = state.scope.clone();
+        let run = state.run_mut().expect("the run is held");
+        let tool = AgentRunEffect::new(
+            &scope,
+            run.loop_state.turn(),
+            run.loop_state.next_effect_slot(),
+            AgentRunEffectRequest::Tool {
+                call: Box::new(
+                    AgentToolCallRequest::new(
+                        AgentToolCallId::new("call-1").expect("the call id is valid"),
+                        AgentToolId::new("charge-card").expect("the tool id is valid"),
+                        serde_json::json!({}),
+                    )
+                    .expect("the call is bounded"),
+                ),
+            },
+            &AgentEffectSpec::non_idempotent(),
+            AgentRevisionNumber::INITIAL,
+            now,
+        )
+        .expect("the effect derives");
+        run.loop_state
+            .record_effect(tool.clone())
+            .expect("the tool call records");
+        let (state, checkpoint) = park_effect(state, &tool);
+        let key = escaped_decision_key(AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES);
+        let mut padded = pad_until_an_escalation_would_not_fit(&state, &checkpoint, &key);
+
+        escalate(&mut padded, &checkpoint, key).expect("a tool call's escalation is applied");
+        let escalated = padded
+            .run()
+            .expect("the run is held")
+            .loop_state
+            .open_checkpoints()
+            .iter()
+            .find(|held| held.checkpoint_id == checkpoint)
+            .expect("the checkpoint stays open")
+            .status;
+        assert_eq!(escalated, AgentCheckpointStatus::Escalated);
+        assert!(
+            room_needed(&padded) > WRITES_ROOM_BYTES,
+            "the escalation was applied past the room"
+        );
     }
 
     /// The sharded factory's per-entity builder installs the settings'

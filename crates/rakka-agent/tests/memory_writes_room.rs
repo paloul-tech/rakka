@@ -7,6 +7,11 @@
 //! live run's record does not fill with them until it can never record again.
 //! A run resting on its proposal records no turn, and an ended run records
 //! none, so both keep the writes they finished.
+//!
+//! A memory promotion, a claim append, a goal evaluation and a person's
+//! escalation of such a write's checkpoint are refused `run-state-no-room`,
+//! recording nothing, when they would leave the record no room for the growth
+//! its unfinished writes can still bring.
 
 mod common;
 
@@ -15,15 +20,17 @@ use std::sync::{Arc, Mutex};
 use common::{goal_spec, goal_spec_draft, goal_task_creation_command, task_definition};
 use rakka_agent::testkit::{DeterministicModelAdapter, ExchangeFault, ScriptedDispatcher};
 use rakka_agent::{
-    claim_append_operation_id, AgentClaimAppendExecutor, AgentClaimAppendFinding,
+    claim_append_operation_id, evaluation_operation_id, AgentCheckpointDecision,
+    AgentCheckpointKind, AgentClaimAppendExecutor, AgentClaimAppendFinding,
     AgentClaimAppendProvenance, AgentClaimAppendRequest, AgentClaimObjectRequest,
     AgentCommunalClaimId, AgentDispatchFuture, AgentLoopPhase, AgentModelTurn, AgentModelUsage,
-    AgentOperationId, AgentOperationKind, AgentOperationalSnapshot, AgentRunEffect,
-    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand,
-    AgentRunEntityReply, AgentRunScope, AgentRunStatus, AgentTaskContent, AgentTaskDefinition,
-    AgentToolCallId, AgentToolCallRequest, AgentToolId, KnowledgeSpaceId,
-    AGENT_CLAIM_APPEND_MAX_EVIDENCE, AGENT_RUN_MATERIALIZED_MAX_BYTES,
-    AGENT_RUN_STATE_GROWTH_RESERVE_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentOperationId, AgentOperationKind, AgentOperationalSnapshot, AgentReconciliationDecision,
+    AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus,
+    AgentRunEntityCommand, AgentRunEntityReply, AgentRunScope, AgentRunStatus, AgentTaskContent,
+    AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId, KnowledgeSpaceId,
+    AGENT_CLAIM_APPEND_MAX_EVIDENCE, AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES,
+    AGENT_RUN_MATERIALIZED_MAX_BYTES, AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent::{
     promotion_operation_id, AgentMemoryPromotionRequest, AgentPrivateMemoryId,
@@ -32,7 +39,8 @@ use rakka_agent::{
     MemoryEntryId, MemorySequence, SessionMemoryPromotionExecutor, AGENT_IDENTITY_MAX_LENGTH,
 };
 use rakka_agent_workflow::{
-    AgentAttributes, AgentTimestampMillis, ArtifactKind, ArtifactRef, PrincipalRef, RedactionStatus,
+    AgentAttributes, AgentTelemetryContext, AgentTimestampMillis, ArtifactKind, ArtifactRef,
+    PrincipalRef, RedactionStatus,
 };
 use rakka_persistence::DurableStateStore;
 use serde_json::json;
@@ -857,4 +865,373 @@ async fn an_oversized_promotion_receipt_is_not_kept_and_the_promotion_still_succ
             .all(|receipt| receipt.effect_id != effect.effect_id),
         "the oversized receipt is not kept"
     );
+}
+
+/// A claim whose statement differs at each `step`, carrying an inline object
+/// of 512 serialized bytes and no evidence.
+fn small_claim(step: usize) -> AgentClaimAppendRequest {
+    let envelope = serde_json::to_vec(&json!({ "note": "" }))
+        .expect("the object encodes")
+        .len();
+    let object = json!({ "note": "n".repeat(512 - envelope) });
+    AgentClaimAppendRequest {
+        object: AgentClaimObjectRequest::Value(
+            AgentTaskContent::inline(object).expect("the object is inline-bounded"),
+        ),
+        evidence: Vec::new(),
+        ..large_claim("space-alpha", step, 0)
+    }
+}
+
+/// Applies claim appends `make(step)` under operation ids `{prefix}-{step}`,
+/// resolving each one `Succeeded`, until one is refused. Asserts the refusal
+/// is `run-state-no-room` and recorded nothing, record and revision alike,
+/// and returns how many were accepted before it and the refused step.
+async fn append_until_refused(
+    fx: &Fixture,
+    prefix: &str,
+    make: impl Fn(usize) -> AgentClaimAppendRequest,
+) -> (usize, usize) {
+    for step in 1..=128 {
+        let before = stored(fx).await;
+        match apply_append(fx, &format!("{prefix}-{step}"), make(step)).await {
+            Ok(reply) => assert!(
+                matches!(reply, AgentRunEntityReply::Applied { .. }),
+                "{prefix}-{step}: the append applies, got {reply:?}"
+            ),
+            Err(error) => {
+                assert_eq!(
+                    error.code(),
+                    "run-state-no-room",
+                    "{prefix}-{step}: the append is refused for room: {error}"
+                );
+                let after = stored(fx).await;
+                assert_eq!(
+                    after.revision, before.revision,
+                    "{prefix}-{step}: the refusal moved no revision"
+                );
+                assert!(
+                    after.state == before.state,
+                    "{prefix}-{step}: the refusal recorded nothing"
+                );
+                return (step - 1, step);
+            }
+        }
+        let finished = resolve_claim_append(fx, appended(step)).await;
+        assert_eq!(finished.status, AgentRunEffectStatus::Succeeded);
+    }
+    panic!("{prefix}: no append was refused");
+}
+
+/// Issue #259's reproduction inside one turn. While a live run waits on its
+/// tool, every claim append it accepts finishes inside that turn, so no
+/// recorded turn drops it. Before the fix no append was refused: five of
+/// these 37 KiB appends finished, the sixth was accepted but its own result
+/// was refused `run-state-too-large`, and so was the turn's tool result
+/// (227,800 bytes against the 212,992 byte bound), so the run could never
+/// record its turn.
+///
+/// Now the append that would leave no room is refused `run-state-no-room`
+/// and records nothing (measured on 2026-12-15: the second, at 85,799 bytes
+/// against the 81,920 byte room). The tool result records the turn, which
+/// drops the finished appends, and the refused command, sent again under its
+/// own operation id, is accepted.
+#[tokio::test]
+async fn writes_inside_one_turn_are_refused_once_they_leave_no_room() {
+    let fx = tool_turns_world(2, common::unbounded_task_definition()).await;
+    drive_to_tools(&fx, 1).await;
+
+    let (accepted, refused) = append_until_refused(&fx, "in-turn", |step| {
+        large_claim("space-alpha", step, AGENT_CLAIM_APPEND_MAX_EVIDENCE)
+    })
+    .await;
+    assert!(accepted >= 1, "at least one large append fits");
+    assert_eq!(held_appends(&fx).await.len(), accepted);
+
+    record_the_turn(&fx, 1).await;
+    assert!(
+        held_appends(&fx).await.is_empty(),
+        "recording the turn dropped the finished appends"
+    );
+
+    let reply = apply_append(
+        &fx,
+        &format!("in-turn-{refused}"),
+        large_claim("space-alpha", refused, AGENT_CLAIM_APPEND_MAX_EVIDENCE),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the refused append applies once there is room: {error}"));
+    assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+}
+
+/// An ended run records no turn, so its finished writes stay, and it is
+/// held to the same room: the write that would leave none is refused
+/// `run-state-no-room`, records nothing, and every write it finished before
+/// is still held.
+#[tokio::test]
+async fn an_ended_run_refuses_a_write_past_the_bound() {
+    let fx = ended_goal_world(Ending::Completed, RecordingClaimAppendExecutor::new()).await;
+    let (accepted, _) = append_until_refused(&fx, "ended", |step| {
+        large_claim("space-alpha", step, AGENT_CLAIM_APPEND_MAX_EVIDENCE)
+    })
+    .await;
+    assert!(accepted >= 1, "at least one large append fits");
+
+    let held: Vec<_> = held_appends(&fx)
+        .await
+        .into_iter()
+        .map(|effect| effect.status)
+        .collect();
+    assert_eq!(
+        held,
+        vec![AgentRunEffectStatus::Succeeded; accepted],
+        "every finished append is still held"
+    );
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Completed, "the run stays ended");
+}
+
+/// `EvaluateGoal` is held to the same room as a write.
+///
+/// The run is padded with small appends, each finished within one turn,
+/// until one is refused. The evaluation is then refused too, because it adds
+/// more than the refused small append did. The inequality this rests on, at
+/// ordinary identifiers on a traced run (measured for issue #259): an
+/// evaluation's request, held in its entry of about 950 bytes, plus its
+/// 21,847 bytes of growth exceeds a small append's entry of about 1,600 bytes
+/// plus its 4,800 bytes of growth. The run-level term counts once for either.
+/// Measured here on 2026-12-15: the small append was refused at 83,338 bytes,
+/// and the evaluation at 99,742, against the 81,920 byte room.
+#[tokio::test]
+async fn evaluate_goal_is_refused_when_it_leaves_no_room() {
+    let fx = tool_turns_world(1, common::unbounded_task_definition()).await;
+    drive_to_tools(&fx, 1).await;
+    let (accepted, _) = append_until_refused(&fx, "small", small_claim).await;
+    assert!(accepted >= 1, "small appends fit before the room runs out");
+
+    let before = stored(&fx).await;
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    let error = Box::pin(
+        run.apply(
+            AgentRunEntityCommand::EvaluateGoal {
+                operation_id: evaluation_operation_id(&common::run_scope(), "no-room")
+                    .expect("the operation id derives"),
+                evaluation: Box::new(common::goal_evaluation_request(
+                    AgentRevisionNumber::INITIAL,
+                )),
+            },
+            &fx.router,
+            fx.now(),
+        ),
+    )
+    .await
+    .expect_err("the evaluation leaves no room");
+    assert_eq!(error.code(), "run-state-no-room", "{error}");
+    let after = stored(&fx).await;
+    assert_eq!(after.revision, before.revision);
+    assert!(after.state == before.state, "the refusal recorded nothing");
+}
+
+/// A checkpoint decision key of exactly
+/// [`AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES`], made of `\` after a
+/// first segment naming `index`.
+fn escalation_key(index: usize) -> AgentOperationId {
+    let first = format!("escalation-{index}");
+    let base = AgentOperationId::new(AgentOperationKind::CheckpointResolution, [first.as_str()])
+        .expect("the base derives")
+        .as_str()
+        .len();
+    let mut segments = vec![first];
+    let mut remaining = AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES - base;
+    while remaining > 0 {
+        let take = if remaining > 201 { 100 } else { remaining - 1 };
+        segments.push("\\".repeat(take));
+        remaining -= take + 1;
+    }
+    let key = AgentOperationId::new(AgentOperationKind::CheckpointResolution, segments)
+        .expect("the key derives");
+    assert_eq!(
+        key.as_str().len(),
+        AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES
+    );
+    key
+}
+
+/// A person's escalation of a write's reconciliation checkpoint that would
+/// leave no room is refused `run-state-no-room`, and through the entity it
+/// records nothing: the stored record and its revision are as they were
+/// (issue #259, Amendment A7).
+///
+/// A claim append is parked, and the run padded with appends until one is
+/// refused. Each escalation stores its key, so escalations under fresh keys
+/// at the cap are sent until one is refused.
+#[tokio::test]
+async fn a_refused_escalation_records_nothing() {
+    let fx = tool_turns_world(1, common::unbounded_task_definition()).await;
+    drive_to_tools(&fx, 1).await;
+    apply_append(&fx, "parked", small_claim(0))
+        .await
+        .expect("the append applies");
+    let parked = resolve_claim_append(
+        &fx,
+        AgentRunEffectOutcome::indeterminate("outcome-unknown", "the store did not answer"),
+    )
+    .await;
+    assert_eq!(parked.status, AgentRunEffectStatus::Indeterminate);
+    let checkpoint = stored(&fx)
+        .await
+        .state
+        .loop_state()
+        .expect("the loop is started")
+        .open_checkpoints()
+        .iter()
+        .find(|checkpoint| {
+            checkpoint.bound_effect.effect_id == parked.effect_id
+                && checkpoint.kind == AgentCheckpointKind::IndeterminateEffectReconciliation
+        })
+        .expect("the park opens its checkpoint")
+        .checkpoint_id
+        .clone();
+
+    append_until_refused(&fx, "large", |step| {
+        large_claim("space-alpha", step, AGENT_CLAIM_APPEND_MAX_EVIDENCE)
+    })
+    .await;
+    append_until_refused(&fx, "small", |step| small_claim(1_000 + step)).await;
+
+    for index in 0..=8 {
+        let before = stored(&fx).await;
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        let reply = Box::pin(run.apply(
+            AgentRunEntityCommand::ResolveCheckpoint {
+                operation_id: escalation_key(index),
+                checkpoint_id: checkpoint.clone(),
+                resolver: PrincipalRef {
+                    principal_type: "user".to_string(),
+                    principal_id: "operator".to_string(),
+                    display_name: None,
+                },
+                decision: Box::new(AgentCheckpointDecision::Reconciliation(
+                    AgentReconciliationDecision::Escalate,
+                )),
+                telemetry: AgentTelemetryContext::default(),
+            },
+            &fx.router,
+            fx.now(),
+        ))
+        .await;
+        match reply {
+            Ok(reply) => assert!(
+                matches!(reply, AgentRunEntityReply::Applied { .. }),
+                "escalation {index} applies, got {reply:?}"
+            ),
+            Err(error) => {
+                assert_eq!(error.code(), "run-state-no-room", "{error}");
+                let after = stored(&fx).await;
+                assert_eq!(after.revision, before.revision, "no revision moved");
+                assert!(after.state == before.state, "the refusal recorded nothing");
+                return;
+            }
+        }
+    }
+    panic!("no escalation was refused");
+}
+
+/// A goal world with session memory, a private store and the recording
+/// claim executor wired, whose model calls `lookup` on turn 1 and proposes
+/// on turn 2.
+async fn memory_tool_world() -> Fixture {
+    let session = Arc::new(InMemorySessionMemoryStore::new());
+    let snapshots = Arc::new(InMemoryContextSnapshotStore::new());
+    let private = Arc::new(InMemoryAgentPrivateMemoryStore::new());
+    let dispatcher = ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, tool_calling_turn("lookup"))
+            .with_turn_for(2, common::proposing_turn()),
+    )
+    .with_claim_append_executor(RecordingClaimAppendExecutor::new())
+    .with_memory_promotion_executor(Arc::new(SessionMemoryPromotionExecutor::new(
+        session.clone(),
+        private.clone(),
+    )));
+    let fx = Fixture::new(dispatcher)
+        .with_memory(AgentRunMemory::new(session, snapshots).with_private_store(private));
+    fx.instantiate_agent().await;
+    let mut spec = goal_spec();
+    spec.knowledge_spaces.insert(space("space-alpha"));
+    fx.apply_task_command(goal_task_creation_command(
+        common::unbounded_task_definition(),
+        goal_spec_draft(spec, true),
+    ))
+    .await
+    .expect("the goal task creates");
+    fx
+}
+
+/// Applies a memory promotion of the run's first session entry under the
+/// operation id `discriminator` names.
+async fn apply_promotion(
+    fx: &Fixture,
+    discriminator: &str,
+) -> Result<AgentRunEntityReply, rakka_agent::AgentRunError> {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    Box::pin(
+        run.apply(
+            AgentRunEntityCommand::PromoteMemory {
+                operation_id: promotion_operation_id(&common::run_scope(), discriminator)
+                    .expect("the operation id derives"),
+                promotion: Box::new(AgentMemoryPromotionRequest {
+                    from_sequence: MemorySequence::new(1),
+                    to_sequence: MemorySequence::new(1),
+                    kind: AgentPrivateMemoryKind::Semantic,
+                    target: None,
+                    confidence_bps: 9_000,
+                    requested_by: PrincipalRef {
+                        principal_type: "service".to_string(),
+                        principal_id: "memory-curator".to_string(),
+                        display_name: None,
+                    },
+                    roles: None,
+                }),
+            },
+            &fx.router,
+            fx.now(),
+        ),
+    )
+    .await
+}
+
+/// A memory promotion is held to the same room as a claim append, inside one
+/// turn: once the run is padded with appends until one is refused, a
+/// promotion, whose growth also counts the receipt list's free room, is
+/// refused `run-state-no-room` and records nothing. Once the tool result
+/// records the turn and the finished appends leave, the same promotion is
+/// accepted.
+#[tokio::test]
+async fn a_promotion_is_refused_when_it_leaves_no_room() {
+    let fx = memory_tool_world().await;
+    drive_to_tools(&fx, 1).await;
+    append_until_refused(&fx, "large", |step| {
+        large_claim("space-alpha", step, AGENT_CLAIM_APPEND_MAX_EVIDENCE)
+    })
+    .await;
+    append_until_refused(&fx, "small", |step| small_claim(1_000 + step)).await;
+
+    let before = stored(&fx).await;
+    let error = apply_promotion(&fx, "no-room")
+        .await
+        .expect_err("the promotion leaves no room");
+    assert_eq!(error.code(), "run-state-no-room", "{error}");
+    let after = stored(&fx).await;
+    assert_eq!(after.revision, before.revision, "no revision moved");
+    assert!(after.state == before.state, "the refusal recorded nothing");
+
+    record_the_turn(&fx, 1).await;
+    let reply = apply_promotion(&fx, "no-room")
+        .await
+        .unwrap_or_else(|error| panic!("the promotion applies once there is room: {error}"));
+    assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
 }
