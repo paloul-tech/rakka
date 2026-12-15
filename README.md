@@ -153,6 +153,7 @@ for advanced wiring.
 - [Rakka Agents overview](docs/rakka-agents.md) and the [agent specification and plan](docs/plans/rakka-agent/)
 - Validation: [recovery scenarios](docs/rakka-agent-recovery-scenarios.md), [fault injection](docs/rakka-agent-fault-injection-matrix.md), [security](docs/rakka-agent-security-validation-matrix.md), [telemetry](docs/rakka-agent-telemetry-validation-matrix.md), [observability catalogue](docs/rakka-agent-observability-catalogue.md)
 - [Agent workflow plans](docs/plans/agentic-workflow/): spec, Kubernetes topology, runbooks, and production-candidate support material
+- Upgrading: memory writes and goal evaluations now need room in a run's record. If your application sends them, or re-sends writes by reading a run's records, read the [note for applications](docs/rakka-agent-memory-writes-upgrade.md)
 
 ## Contributing
 
