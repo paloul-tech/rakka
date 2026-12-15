@@ -1497,14 +1497,15 @@ impl AgentRun {
     ///
     /// | Write | Ordinary | Maximal |
     /// |---|---|---|
-    /// | claim append, default spec | 4,800 | 19,316 |
-    /// | memory promotion, default spec | 4,810 | 18,819 |
-    /// | claim append, gated | 11,104 | 33,015 |
+    /// | claim append, default spec | 4,800 | 19,298 |
+    /// | memory promotion, default spec | 4,810 | 18,801 |
+    /// | claim append, gated | 11,104 | 32,988 |
     /// | goal evaluation, default spec | 21,847 | 40,779 |
-    /// | goal evaluation, human review | 28,153 | 51,106 |
+    /// | goal evaluation, human review | 28,153 | 51,079 |
     ///
-    /// The run-level term adds about 3,400 bytes once (3,379 to 3,399
-    /// measured), 3,072 of them the terminal reason.
+    /// The run-level term adds about 3,460 bytes once (3,458 to 3,478
+    /// measured), 3,072 of them the terminal reason and 79 the two decision
+    /// counters.
     ///
     /// A piece that cannot be built answers `usize::MAX`, so a room check
     /// refuses rather than guess.
@@ -1512,7 +1513,8 @@ impl AgentRun {
         if !counts_toward_room(effect.kind()) {
             return 0;
         }
-        self.write_growth(effect).unwrap_or(usize::MAX)
+        self.write_growth(effect)
+            .map_or(usize::MAX, |growth| growth.total())
     }
 
     /// The most bytes the record can still gain from the memory writes and
@@ -1580,8 +1582,12 @@ impl AgentRun {
     ///   count;
     /// - while the run has no terminal reason, the reason the wind-down a
     ///   refused write starts can set (a cancellation, at 512 raw bytes of a
-    ///   control character, which escapes to six), and the end stamp it can
-    ///   reach.
+    ///   control character, which escapes to six);
+    /// - while the run has no end stamp, the stamp at its widest, whatever its
+    ///   reason: a run winding down holds its reason before it is stamped;
+    /// - the loop state's `decision_sequence` and `decision_drops` at 20
+    ///   digits, each with its field while the record omits it at zero: the
+    ///   decisions a write queues advance both.
     fn run_level_growth(&self) -> usize {
         let status = AgentRunStatus::WaitingForReconciliation
             .as_label()
@@ -1595,24 +1601,33 @@ impl AgentRun {
         } else {
             0
         };
-        let (reason, stamp) = if self.terminal_reason.is_none() {
-            let reason = Some(AgentRunTerminalReason::CancellationRequested {
+        let reason = if self.terminal_reason.is_none() {
+            serialized_size(&Some(AgentRunTerminalReason::CancellationRequested {
                 reason: "\u{1}".repeat(AGENT_RUN_DETAIL_MAX_LENGTH),
-            });
-            let stamp = self.terminal_at.is_none().then_some(WIDEST_TIMESTAMP);
-            (
-                serialized_size(&reason).saturating_sub(serialized_size(&self.terminal_reason)),
-                serialized_size(&stamp).saturating_sub(serialized_size(&self.terminal_at)),
-            )
+            }))
+            .saturating_sub(serialized_size(&self.terminal_reason))
         } else {
-            (0, 0)
+            0
         };
+        let stamp = if self.terminal_at.is_none() {
+            serialized_size(&Some(WIDEST_TIMESTAMP))
+                .saturating_sub(serialized_size(&self.terminal_at))
+        } else {
+            0
+        };
+        let counters =
+            decision_counter_growth("decision_sequence", self.loop_state.decision_sequence())
+                .saturating_add(decision_counter_growth(
+                    "decision_drops",
+                    self.loop_state.decision_drops(),
+                ));
         status
             .saturating_add(widest_budget_growth(self.loop_state.budget()))
             .saturating_add(repeatable)
             .saturating_add(receipts)
             .saturating_add(reason)
             .saturating_add(stamp)
+            .saturating_add(counters)
     }
 
     /// What settling the goal-evaluation cell's report can add, while it is
@@ -1630,86 +1645,47 @@ impl AgentRun {
         serialized_size(&settled).saturating_sub(serialized_size(cell))
     }
 
-    /// The per-piece sum [`Self::growth_of`] documents.
-    fn write_growth(&self, effect: &AgentRunEffect) -> AgentRunResult<usize> {
+    /// The pieces [`Self::growth_of`] sums, each at its widest and as held.
+    fn write_growth(&self, effect: &AgentRunEffect) -> AgentRunResult<WriteGrowth> {
         let scope = self.binding.scope();
         let widest = widest_effect(scope, effect);
-        let mut growth = serialized_size(&widest).saturating_sub(serialized_size(effect));
-
-        let reconcile = AgentCheckpointKind::IndeterminateEffectReconciliation;
-        let (reconcile_growth, reconcile_checkpoint) =
-            self.checkpoint_growth(scope, effect, &widest, reconcile)?;
-        growth = growth.saturating_add(reconcile_growth);
-        let mut widest_ids = vec![reconcile_checkpoint.checkpoint_id];
-
+        let mut growth = WriteGrowth {
+            entry: GrowthPiece {
+                widest: serialized_size(&widest),
+                now: serialized_size(effect),
+            },
+            ..WriteGrowth::default()
+        };
+        let (reconciliation, built) = self.checkpoint_growth(
+            scope,
+            effect,
+            &widest,
+            AgentCheckpointKind::IndeterminateEffectReconciliation,
+        )?;
+        growth.reconciliation = reconciliation;
+        let mut built_ids = vec![built.checkpoint_id];
         if let Some(kind) = effect.gate_kind() {
-            let (gate_growth, gate) = self.checkpoint_growth(scope, effect, &widest, kind)?;
-            growth = growth.saturating_add(gate_growth);
-            widest_ids.push(gate.checkpoint_id.clone());
-            let grant = widest_grant(gate)?;
-            // A write keeps one grant (Amendment A4): its current
-            // generation's, or else the one it holds. An absent grant joins
-            // the list with its separator.
-            let (widest_grant_size, held) = self
-                .loop_state
-                .grant_for(effect)
-                .or_else(|| {
-                    self.loop_state
-                        .checkpoint_grants()
-                        .iter()
-                        .find(|grant| grant.effect_id == effect.effect_id)
-                })
-                .map_or_else(
-                    || (serialized_size(&grant).saturating_add(1), 0),
-                    |held| (serialized_size(&grant), serialized_size(held)),
-                );
-            growth = growth.saturating_add(widest_grant_size.saturating_sub(held));
+            let (gate, built) = self.checkpoint_growth(scope, effect, &widest, kind)?;
+            growth.gate = gate;
+            built_ids.push(built.checkpoint_id.clone());
+            growth.grant = self.grant_growth(effect, built)?;
         }
-
-        // The pointer at the checkpoint the run waits on: its widest is the
-        // longest id among this write's checkpoints, built or held.
-        let bound_here =
-            |checkpoint: &&AgentCheckpoint| checkpoint.bound_effect.effect_id == effect.effect_id;
-        let widest_pointer = widest_ids
-            .iter()
-            .chain(
-                self.loop_state
-                    .open_checkpoints()
-                    .iter()
-                    .filter(bound_here)
-                    .map(|checkpoint| &checkpoint.checkpoint_id),
-            )
-            .map(serialized_size)
-            .max()
-            .unwrap_or(0);
-        let pointer = self
-            .loop_state
-            .pending_checkpoint()
-            .filter(|pointed| {
-                self.loop_state
-                    .open_checkpoints()
-                    .iter()
-                    .filter(bound_here)
-                    .any(|checkpoint| &checkpoint.checkpoint_id == *pointed)
-            })
-            .map_or(0, serialized_size);
-        growth = growth.saturating_add(widest_pointer.saturating_sub(pointer));
-
+        growth.pointer = self.pointer_growth(effect, &built_ids);
         if effect.kind() == AgentRunEffectKind::GoalEvaluationCall {
-            growth = growth.saturating_add(self.cell_growth(scope, effect, &widest)?);
+            growth.cell = self.cell_growth(scope, effect, &widest)?;
         }
         Ok(growth)
     }
 
-    /// The growth of the write's checkpoint of `kind`, and the checkpoint
-    /// built at its widest from the rules.
+    /// The write's checkpoint of `kind`, and the checkpoint built at its
+    /// widest from the rules.
     fn checkpoint_growth(
         &self,
         scope: &AgentRunScope,
         effect: &AgentRunEffect,
         widest: &AgentRunEffect,
         kind: AgentCheckpointKind,
-    ) -> AgentRunResult<(usize, AgentCheckpoint)> {
+    ) -> AgentRunResult<(GrowthPiece, AgentCheckpoint)> {
         let mut built =
             effect_checkpoint(self, scope, &widest_sla(), widest, kind, WIDEST_TIMESTAMP)?;
         built.status = AgentCheckpointStatus::Escalated;
@@ -1727,16 +1703,72 @@ impl AgentRun {
             .find(|checkpoint| checkpoint.bound_effect.generation == effect.generation)
             .or_else(|| checkpoints.iter().find(bound));
         // An absent checkpoint joins the list with its separator.
-        let (widest_size, now) = held.map_or_else(
-            || (serialized_size(&built).saturating_add(1), 0),
-            |held| {
-                (
-                    serialized_size(&built).max(serialized_size(&widened_checkpoint(held))),
-                    serialized_size(held),
-                )
+        let piece = held.map_or_else(
+            || GrowthPiece {
+                widest: serialized_size(&built).saturating_add(1),
+                now: 0,
+            },
+            |held| GrowthPiece {
+                widest: serialized_size(&built).max(serialized_size(&widened_checkpoint(held))),
+                now: serialized_size(held),
             },
         );
-        Ok((widest_size.saturating_sub(now), built))
+        Ok((piece, built))
+    }
+
+    /// The write's grant: the one approving `gate`, the widest gate, issues.
+    /// A write keeps one grant (Amendment A4), its current generation's, or
+    /// else the one it holds; an absent grant joins the list with its
+    /// separator.
+    fn grant_growth(
+        &self,
+        effect: &AgentRunEffect,
+        gate: AgentCheckpoint,
+    ) -> AgentRunResult<GrowthPiece> {
+        let grant = serialized_size(&widest_grant(gate)?);
+        let held = self.loop_state.grant_for(effect).or_else(|| {
+            self.loop_state
+                .checkpoint_grants()
+                .iter()
+                .find(|grant| grant.effect_id == effect.effect_id)
+        });
+        Ok(held.map_or_else(
+            || GrowthPiece {
+                widest: grant.saturating_add(1),
+                now: 0,
+            },
+            |held| GrowthPiece {
+                widest: grant,
+                now: serialized_size(held),
+            },
+        ))
+    }
+
+    /// The pointer at the checkpoint the run waits on, while it can name one
+    /// of the write's: at its widest, the longest id among the checkpoints
+    /// `built` names and those the write holds; held, the pointer while it
+    /// names one the write holds.
+    fn pointer_growth(&self, effect: &AgentRunEffect, built: &[HumanCheckpointId]) -> GrowthPiece {
+        let held = || {
+            self.loop_state
+                .open_checkpoints()
+                .iter()
+                .filter(|checkpoint| checkpoint.bound_effect.effect_id == effect.effect_id)
+                .map(|checkpoint| &checkpoint.checkpoint_id)
+        };
+        GrowthPiece {
+            widest: built
+                .iter()
+                .chain(held())
+                .map(serialized_size)
+                .max()
+                .unwrap_or(0),
+            now: self
+                .loop_state
+                .pending_checkpoint()
+                .filter(|pointed| held().any(|id| id == *pointed))
+                .map_or(0, serialized_size),
+        }
     }
 
     /// The growth of an evaluation's cell: a record at its byte budget, its
@@ -1747,9 +1779,9 @@ impl AgentRun {
         scope: &AgentRunScope,
         effect: &AgentRunEffect,
         widest: &AgentRunEffect,
-    ) -> AgentRunResult<usize> {
+    ) -> AgentRunResult<GrowthPiece> {
         let AgentRunEffectRequest::Evaluation { evaluation } = &effect.request else {
-            return Ok(0);
+            return Ok(GrowthPiece::default());
         };
         let generation = widest.generation;
         // A record stands in for the one the cell will hold: the cell is
@@ -1791,8 +1823,60 @@ impl AgentRun {
         let widest_cell = serialized_size(&cell)
             .saturating_sub(serialized_size(&cell.record))
             .saturating_add(crate::evaluation::AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES);
-        let now = self.loop_state.goal_evaluation().map_or(0, serialized_size);
-        Ok(widest_cell.saturating_sub(now))
+        Ok(GrowthPiece {
+            widest: widest_cell,
+            now: self.loop_state.goal_evaluation().map_or(0, serialized_size),
+        })
+    }
+}
+
+/// One piece of a held write, as [`AgentRun::growth_of`] counts it: the
+/// serialized bytes of its widest form, and of the piece the record holds
+/// now, 0 if it holds none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GrowthPiece {
+    widest: usize,
+    now: usize,
+}
+
+impl GrowthPiece {
+    /// What the piece can still add, saturating: a piece held wider than its
+    /// widest form hides no other piece's growth.
+    const fn growth(self) -> usize {
+        self.widest.saturating_sub(self.now)
+    }
+}
+
+/// A held write's pieces (issue #259, Amendment A1). A piece the write
+/// cannot hold, such as an ungated write's gate, is zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WriteGrowth {
+    entry: GrowthPiece,
+    reconciliation: GrowthPiece,
+    gate: GrowthPiece,
+    grant: GrowthPiece,
+    pointer: GrowthPiece,
+    cell: GrowthPiece,
+}
+
+impl WriteGrowth {
+    /// Every piece, named.
+    const fn pieces(&self) -> [(&'static str, GrowthPiece); 6] {
+        [
+            ("effect entry", self.entry),
+            ("reconciliation checkpoint", self.reconciliation),
+            ("gate", self.gate),
+            ("grant", self.grant),
+            ("pending-checkpoint pointer", self.pointer),
+            ("goal-evaluation cell", self.cell),
+        ]
+    }
+
+    /// The sum [`AgentRun::growth_of`] answers.
+    fn total(&self) -> usize {
+        self.pieces().iter().fold(0_usize, |sum, (_, piece)| {
+            sum.saturating_add(piece.growth())
+        })
     }
 }
 
@@ -1806,6 +1890,19 @@ const fn counts_toward_room(kind: AgentRunEffectKind) -> bool {
             | AgentRunEffectKind::ClaimAppendCall
             | AgentRunEffectKind::GoalEvaluationCall
     )
+}
+
+/// What one of the loop state's decision counters can still add: the
+/// counter at 20 digits, with its field and separator while the record omits
+/// it at zero.
+fn decision_counter_growth(field: &str, held: u64) -> usize {
+    let entry = |value: u64| {
+        format!(",\"{field}\":")
+            .len()
+            .saturating_add(serialized_size(&value))
+    };
+    let now = if held == 0 { 0 } else { entry(held) };
+    entry(u64::MAX).saturating_sub(now)
 }
 
 /// The latest stamp a record can hold.
@@ -15685,12 +15782,26 @@ mod tests {
         maximum: usize,
         widest_step: String,
         readings: Vec<(usize, usize)>,
+        /// The write's pieces as `growth_of` counted them at the last bound
+        /// read.
+        pieces: WriteGrowth,
     }
 
     impl GrowthWalk {
         /// Takes over a run whose command just accepted one write of `kind`,
-        /// sets its generation to `u32::MAX - 16` (the counter saturates),
-        /// and reads `start` and the bound.
+        /// moves the write to generation `u32::MAX - 16` (the counter
+        /// saturates), and reads `start` and the bound.
+        ///
+        /// Everything that names the generation agrees after the move, so
+        /// the walk sends only what the run's send step would. The effect's
+        /// keys are derived again there, by the run's own
+        /// `begin_next_generation`, with its acceptance telemetry and stamp
+        /// kept. A gated write's gate is opened again for that generation by
+        /// the run's own builder, which repoints the pending-checkpoint
+        /// pointer; the test asserts nothing else about it changed. The one
+        /// thing left naming the first generation is the decision event the
+        /// command queued: an owed event in the outbox, which the walk never
+        /// measures.
         fn accepted(
             shape: &'static str,
             mut state: AgentRunState,
@@ -15706,10 +15817,63 @@ mod tests {
                 .expect("the command recorded the write")
                 .effect_id
                 .clone();
-            run.loop_state
+            let scope = run.binding.scope().clone();
+            let effect = run
+                .loop_state
                 .effect_mut(&effect_id)
-                .expect("the write is held")
-                .generation = AgentEffectGeneration::new(u32::MAX - 16);
+                .expect("the write is held");
+            assert_eq!(effect.status, AgentRunEffectStatus::Pending);
+            let (telemetry, created_at) = (effect.telemetry.clone(), effect.created_at);
+            effect.generation = AgentEffectGeneration::new(u32::MAX - 17);
+            effect
+                .begin_next_generation(&scope, created_at)
+                .expect("the keys derive at the walk's generation");
+            effect.telemetry = telemetry;
+            assert_eq!(effect.generation, AgentEffectGeneration::new(u32::MAX - 16));
+            let effect = effect.clone();
+            if let Some(kind) = effect.gate_kind() {
+                let held = run
+                    .loop_state
+                    .open_checkpoints()
+                    .iter()
+                    .find(|checkpoint| {
+                        checkpoint.bound_effect.effect_id == effect_id && checkpoint.kind == kind
+                    })
+                    .expect("the command opened the gate")
+                    .clone();
+                let gate = effect_checkpoint(
+                    run,
+                    &scope,
+                    policies.checkpoint_sla(),
+                    &effect,
+                    kind,
+                    held.created_at,
+                )
+                .expect("the gate builds");
+                // The id names the generation, and the gate's span identity
+                // is derived from its id; nothing else moves.
+                let mut expected = held.clone();
+                expected.checkpoint_id = gate.checkpoint_id.clone();
+                expected.bound_effect.generation = effect.generation;
+                expected.telemetry = gate.telemetry.clone();
+                assert!(
+                    gate == expected,
+                    "{shape}: only the gate's generation moves"
+                );
+                assert_eq!(
+                    serialized_size(&gate.telemetry),
+                    serialized_size(&held.telemetry)
+                );
+                run.loop_state.drop_checkpoint(&held.checkpoint_id);
+                assert!(run
+                    .loop_state
+                    .record_checkpoint(gate.clone())
+                    .expect("the gate records"));
+                assert_eq!(
+                    run.loop_state.pending_checkpoint(),
+                    Some(&gate.checkpoint_id)
+                );
+            }
             let mut walk = Self {
                 shape,
                 state,
@@ -15723,6 +15887,7 @@ mod tests {
                 maximum: 0,
                 widest_step: "accepted".to_string(),
                 readings: Vec::new(),
+                pieces: WriteGrowth::default(),
             };
             walk.read_bound("accepted");
             walk
@@ -15761,6 +15926,23 @@ mod tests {
             self.bound = self.run().pending_growth();
             self.maximum = self.start;
             self.readings.push((self.start, self.bound));
+            // `growth_of` is the sum of these pieces, each its widest form
+            // less what is held, so the per-piece check after every step
+            // proves every term of the bound.
+            self.pieces = self
+                .run()
+                .write_growth(self.effect())
+                .expect("the pieces build");
+            assert_eq!(
+                self.run().growth_of(self.effect()),
+                self.pieces
+                    .pieces()
+                    .iter()
+                    .map(|(_, piece)| piece.widest.saturating_sub(piece.now))
+                    .sum::<usize>(),
+                "{}: at {step}, the write's growth is the sum of its pieces",
+                self.shape
+            );
             assert!(
                 self.start + self.bound <= WRITES_ROOM_BYTES,
                 "{}: at {step}, the record ({} bytes) and its pending growth ({} bytes) need {} \
@@ -15786,6 +15968,86 @@ mod tests {
             if size > self.maximum {
                 self.maximum = size;
                 self.widest_step = step.to_string();
+            }
+            self.check_pieces(step);
+        }
+
+        /// Asserts each piece of the write the record holds serializes to no
+        /// more than the widest form `growth_of` counted for it at the last
+        /// bound read, so a piece the bound leaves out fails the walk even
+        /// where other pieces' slack would cover the record's growth.
+        fn check_pieces(&self, step: &str) {
+            let run = self.run();
+            let bound_here =
+                |checkpoint: &&AgentCheckpoint| checkpoint.bound_effect.effect_id == self.effect_id;
+            let checkpoint = |gate: bool| {
+                let mut held = run
+                    .loop_state
+                    .open_checkpoints()
+                    .iter()
+                    .filter(bound_here)
+                    .filter(|checkpoint| {
+                        (checkpoint.kind == AgentCheckpointKind::IndeterminateEffectReconciliation)
+                            != gate
+                    });
+                let first = held.next();
+                assert!(
+                    held.next().is_none(),
+                    "{}: after {step}, the write holds one checkpoint of each kind",
+                    self.shape
+                );
+                first.map_or(0, serialized_size)
+            };
+            let mut grants = run
+                .loop_state
+                .checkpoint_grants()
+                .iter()
+                .filter(|grant| grant.effect_id == self.effect_id);
+            let grant = grants.next().map_or(0, serialized_size);
+            assert!(
+                grants.next().is_none(),
+                "{}: after {step}, the write holds one grant",
+                self.shape
+            );
+            let pointer = run
+                .loop_state
+                .pending_checkpoint()
+                .filter(|pointed| {
+                    run.loop_state
+                        .open_checkpoints()
+                        .iter()
+                        .filter(bound_here)
+                        .any(|checkpoint| &checkpoint.checkpoint_id == *pointed)
+                })
+                .map_or(0, serialized_size);
+            let held = [
+                (
+                    "effect entry",
+                    serialized_size(self.effect()),
+                    self.pieces.entry,
+                ),
+                (
+                    "reconciliation checkpoint",
+                    checkpoint(false),
+                    self.pieces.reconciliation,
+                ),
+                ("gate", checkpoint(true), self.pieces.gate),
+                ("grant", grant, self.pieces.grant),
+                ("pending-checkpoint pointer", pointer, self.pieces.pointer),
+                (
+                    "goal-evaluation cell",
+                    run.loop_state.goal_evaluation().map_or(0, serialized_size),
+                    self.pieces.cell,
+                ),
+            ];
+            for (piece, held, counted) in held {
+                assert!(
+                    held <= counted.widest,
+                    "{}: after {step}, the write's {piece} holds {held} bytes, more than the \
+                     {} bytes of the widest form its growth counted",
+                    self.shape,
+                    counted.widest,
+                );
             }
         }
 
@@ -15879,6 +16141,15 @@ mod tests {
         /// Sends the current generation, then answers it `outcome`.
         fn send(&mut self, outcome: AgentRunEffectOutcome, step: &str) {
             let now = self.now();
+            assert!(
+                self.run()
+                    .loop_state
+                    .send_plan(false, now)
+                    .ready
+                    .contains(&self.effect_id),
+                "{}: {step}: the run's send step would send this generation",
+                self.shape
+            );
             self.state
                 .run_mut()
                 .expect("the run is held")
@@ -15920,12 +16191,37 @@ mod tests {
                 self.shape
             );
             if let Some(key) = escalation {
-                self.decide(
+                // A7 checks room after applying an escalation, so the bound
+                // read before it never promised to cover it: it is read
+                // again, and the step measured against it.
+                self.resolve_reconciliation(
                     crate::checkpoints::AgentReconciliationDecision::Escalate,
-                    key,
-                    &format!("{step}: a person's escalation"),
+                    key.clone(),
+                );
+                let checkpoint = self
+                    .checkpoint(reconcile)
+                    .expect("the reconciliation checkpoint is held");
+                assert_eq!(
+                    checkpoint.status,
+                    AgentCheckpointStatus::Escalated,
+                    "{}: {step}: the person's escalation applies",
+                    self.shape
+                );
+                assert!(
+                    checkpoint.decision.as_ref().is_some_and(|recorded| {
+                        recorded.decision_key == key
+                            && matches!(
+                                recorded.decision,
+                                AgentCheckpointDecision::Reconciliation(
+                                    crate::checkpoints::AgentReconciliationDecision::Escalate
+                                )
+                            )
+                    }),
+                    "{}: {step}: the escalation's key and decision are recorded",
+                    self.shape
                 );
                 self.read_bound("a person's escalation");
+                self.measure(&format!("{step}: a person's escalation"));
             }
             self.fire_timers(&format!("{step}: step 3"));
             assert_eq!(
@@ -15937,12 +16233,23 @@ mod tests {
             );
         }
 
-        /// Applies `decision` to the write's reconciliation checkpoint.
+        /// Applies `decision` to the write's reconciliation checkpoint, and
+        /// measures the record.
         fn decide(
             &mut self,
             decision: crate::checkpoints::AgentReconciliationDecision,
             key: AgentOperationId,
             step: &str,
+        ) {
+            self.resolve_reconciliation(decision, key);
+            self.measure(step);
+        }
+
+        /// Applies `decision` to the write's reconciliation checkpoint.
+        fn resolve_reconciliation(
+            &mut self,
+            decision: crate::checkpoints::AgentReconciliationDecision,
+            key: AgentOperationId,
         ) {
             let checkpoint = self
                 .checkpoint(AgentCheckpointKind::IndeterminateEffectReconciliation)
@@ -15961,7 +16268,6 @@ mod tests {
                 now,
             )
             .expect("the decision is applied");
-            self.measure(step);
         }
 
         /// A1's walk from step 1 on: a gated write's gate escalated and
@@ -16021,6 +16327,24 @@ mod tests {
                 "{}: the write finished",
                 self.shape
             );
+            self
+        }
+
+        /// Asserts step 6 left the evaluation's cell holding a record at its
+        /// byte budget.
+        fn holding_a_record_at_the_budget(self) -> Self {
+            let cell = self
+                .run()
+                .loop_state
+                .goal_evaluation()
+                .expect("the cell is held");
+            assert_eq!(
+                serialized_size(&cell.record),
+                crate::evaluation::AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES,
+                "{}: the cell holds a record at its byte budget",
+                self.shape
+            );
+            assert_eq!(cell.record.effect_id, self.effect_id);
             self
         }
 
@@ -16107,6 +16431,7 @@ mod tests {
         .walk(false, |walk| AgentRunEffectOutcome::Evaluation {
             record: Box::new(record_at_the_budget(&walk.state.scope, walk.effect())),
         })
+        .holding_a_record_at_the_budget()
         .settle_report()
     }
 
@@ -16154,7 +16479,7 @@ mod tests {
                     AgentTimestampMillis::new(WALK_START_MILLIS),
                 )
                 .expect("the command records the promotion");
-                GrowthWalk::accepted(
+                let walk = GrowthWalk::accepted(
                     "a default-spec memory promotion",
                     state,
                     policies,
@@ -16162,7 +16487,18 @@ mod tests {
                 )
                 .walk(false, |walk| AgentRunEffectOutcome::MemoryPromotion {
                     promoted: widest_receipt(&walk.effect_id),
-                })
+                });
+                assert!(
+                    walk.run()
+                        .loop_state
+                        .memory_promotions()
+                        .iter()
+                        .any(|receipt| receipt.effect_id == walk.effect_id
+                            && receipt.promoted == widest_receipt(&walk.effect_id)),
+                    "{}: the widest receipt lands in the receipt list",
+                    walk.shape
+                );
+                walk
             },
             walk_claim(
                 "a gated claim append",
@@ -16433,6 +16769,66 @@ mod tests {
             needed <= WRITES_ROOM_BYTES,
             "a goal evaluation needs {needed} bytes, more than the {WRITES_ROOM_BYTES} byte room"
         );
+    }
+
+    /// Widens a clone of `run` with `widen`, and asserts the record gains
+    /// bytes and the run-level term falls by exactly what it gained: the
+    /// term counted that growth before it happened.
+    fn assert_run_level_term_counts(run: &AgentRun, widen: impl FnOnce(&mut AgentRun), what: &str) {
+        let mut widened = run.clone();
+        widen(&mut widened);
+        let gained = widened
+            .materialized_size_bytes()
+            .saturating_sub(run.materialized_size_bytes());
+        assert!(gained > 0, "{what}: the record grows");
+        assert_eq!(
+            run.run_level_growth()
+                .saturating_sub(widened.run_level_growth()),
+            gained,
+            "{what}: the run-level term counted the bytes the record gained"
+        );
+    }
+
+    /// The loop state omits its two decision counters while they are zero,
+    /// and a write's decisions can bring each in at up to 20 digits, so the
+    /// run-level term counts both, field included (issue #259, Amendment
+    /// A1).
+    #[test]
+    fn the_run_level_term_counts_the_decision_counters() {
+        let state = small_run_state();
+        let run = state.run().expect("the run is held");
+        assert_eq!(run.loop_state.decision_sequence(), 0);
+        assert_eq!(run.loop_state.decision_drops(), 0);
+        assert_run_level_term_counts(
+            run,
+            |run| run.loop_state.set_decision_counters(u64::MAX, u64::MAX),
+            "both counters from zero to their widest",
+        );
+        let mut counted = run.clone();
+        counted.loop_state.set_decision_counters(7, 7);
+        assert_run_level_term_counts(
+            &counted,
+            |run| run.loop_state.set_decision_counters(u64::MAX, u64::MAX),
+            "both counters from one digit to their widest",
+        );
+    }
+
+    /// A run winding down holds its reason before its end is stamped, so the
+    /// run-level term counts the stamp whenever the run has none, whatever its
+    /// reason (issue #259, Amendment A1).
+    #[test]
+    fn the_run_level_term_counts_the_end_stamp_whatever_the_reason() {
+        let state = small_run_state();
+        let run = state.run().expect("the run is held");
+        assert_eq!(run.terminal_reason, None);
+        assert_eq!(run.terminal_at, None);
+        let stamp = |run: &mut AgentRun| run.terminal_at = Some(WIDEST_TIMESTAMP);
+        assert_run_level_term_counts(run, stamp, "the stamp on a live run");
+        let mut ending = run.clone();
+        ending.terminal_reason = Some(AgentRunTerminalReason::CancellationRequested {
+            reason: "stop".to_string(),
+        });
+        assert_run_level_term_counts(&ending, stamp, "the stamp on a run whose reason is set");
     }
 
     /// Pending growth counts each unfinished write by its own growth, the

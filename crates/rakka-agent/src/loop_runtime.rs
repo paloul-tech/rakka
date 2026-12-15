@@ -2678,6 +2678,13 @@ impl AgentLoopState {
         full.decision_drops = u64::MAX;
         encoded(&full) - encoded(&empty) - AGENT_RUN_DECISION_OUTBOX_CAPACITY * encoded_len(event)
     }
+
+    /// Sets the two decision counters, for a test that measures what they add
+    /// to the record.
+    pub(crate) fn set_decision_counters(&mut self, sequence: u64, drops: u64) {
+        self.decision_sequence = sequence;
+        self.decision_drops = drops;
+    }
 }
 
 #[cfg(test)]
