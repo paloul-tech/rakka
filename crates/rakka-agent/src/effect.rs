@@ -1596,6 +1596,21 @@ impl AgentClaimAppendRequest {
                 ),
             });
         }
+        // The communal read path measures each reference the same way and
+        // does not read a claim carrying a larger one, so the append refuses
+        // it here rather than writing a claim nothing can read (issue #259).
+        // Applies to a request arriving at the door, never to stored state.
+        for reference in &self.evidence {
+            let bytes = serde_json::to_vec(reference).map_or(usize::MAX, |bytes| bytes.len());
+            if bytes > crate::communal::AGENT_COMMUNAL_CLAIM_EVIDENCE_REF_MAX_BYTES {
+                return Err(AgentEffectError::InvalidPolicy {
+                    message: format!(
+                        "a claim evidence reference is {bytes} bytes, which exceeds the {} byte bound",
+                        crate::communal::AGENT_COMMUNAL_CLAIM_EVIDENCE_REF_MAX_BYTES
+                    ),
+                });
+            }
+        }
         // Basis points, so the store refuses anything past ten thousand. The
         // check belongs here for the same reason the bounds above do: a
         // request refused at the door costs the caller an error, while one
@@ -3545,6 +3560,59 @@ pub(crate) mod tests {
         let mut at_bound = base();
         at_bound.confidence_bps = AGENT_CLAIM_APPEND_MAX_CONFIDENCE_BPS;
         at_bound.validate().expect("the bound itself is admissible");
+    }
+
+    /// An evidence reference longer than the communal read path's bound is
+    /// refused at the door (issue #259): the claim would otherwise be written
+    /// and then never read.
+    #[test]
+    fn a_claim_evidence_reference_past_its_byte_bound_is_refused() {
+        let reference_of = |target: usize| {
+            let mut reference = rakka_agent_workflow::ArtifactRef {
+                artifact_id: "artifact-1".to_string(),
+                kind: rakka_agent_workflow::ArtifactKind::File,
+                uri: String::new(),
+                checksum: None,
+                content_type: None,
+                byte_len: None,
+                retention_class: None,
+                encryption: None,
+                redaction: rakka_agent_workflow::RedactionStatus::Unredacted,
+                created_at: AgentTimestampMillis::new(1),
+                metadata: rakka_agent_workflow::AgentAttributes::default(),
+            };
+            let base = serde_json::to_vec(&reference).expect("encodes").len();
+            reference.uri = "u".repeat(target - base);
+            assert_eq!(
+                serde_json::to_vec(&reference).expect("encodes").len(),
+                target
+            );
+            reference
+        };
+        let request_with = |reference| AgentClaimAppendRequest {
+            space: crate::identity::KnowledgeSpaceId::new("space").expect("the space id is valid"),
+            subject: "finding".to_string(),
+            predicate: "links".to_string(),
+            object: AgentClaimObjectRequest::Node("evidence".to_string()),
+            confidence_bps: 5_000,
+            classification: MemoryClassification::Unclassified,
+            evidence: vec![reference],
+            requested_by: PrincipalRef {
+                principal_type: "service".to_string(),
+                principal_id: "researcher".to_string(),
+                display_name: None,
+            },
+        };
+        let bound = crate::communal::AGENT_COMMUNAL_CLAIM_EVIDENCE_REF_MAX_BYTES;
+        request_with(reference_of(bound))
+            .validate()
+            .expect("a reference at the bound is admissible");
+        let error = request_with(reference_of(bound + 1))
+            .validate()
+            .expect_err("a reference past the bound is refused");
+        let message = error.to_string();
+        assert!(message.contains(&(bound + 1).to_string()), "{message}");
+        assert!(message.contains(&bound.to_string()), "{message}");
     }
 
     use super::*;

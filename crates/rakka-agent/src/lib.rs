@@ -201,7 +201,7 @@ pub use evaluation::{
     AgentGoalEvaluationRequest, AgentGoalEvaluationResult, AgentGoalEvidenceRef,
     AgentGoalStagnationAction, AgentGoalStagnationPolicy, AgentStagnationTrigger,
     AGENT_GOAL_EVALUATION_DEFAULT_MAX_ATTEMPTS, AGENT_GOAL_EVALUATION_HUMAN_DECISION_CLASS,
-    AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+    AGENT_GOAL_EVALUATION_MAX_EVIDENCE, AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
 };
 pub use events::{
     replay_conversation_coordination_events, replay_run_coordination_events,
