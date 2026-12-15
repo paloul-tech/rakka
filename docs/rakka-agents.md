@@ -1052,8 +1052,8 @@ An evaluation is also checked for room (issue #259): the run needs room for
 the largest result the evaluation's cell can receive, an
 `AgentGoalEvaluationRecord` of at most
 `AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES` (16 KiB), and `EvaluateGoal` is
-refused `run-state-no-room` when it has none. Its evidence references are held
-to 2,048 bytes each. The ways a result over budget is refused, and the room
+refused `run-state-no-room` when it has none. Each evidence item's artifact
+reference is held to 2,048 bytes (`AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES`). The ways a result over budget is refused, and the room
 check itself, are in the Memory section.
 
 **When a finite goal's budget runs out,** its exhaustion policy decides.
@@ -1562,7 +1562,10 @@ incorrectly.
     own record, a possible reconciliation park and re-send, and the gate and
     grant a gated write holds. At ordinary identifiers a default claim append
     counts about 4.8 KB of future growth and a default goal evaluation about
-    21.8 KB. Decision events the run still owes its sink are not counted, so
+    21.8 KB. The check also counts, once while any write is unfinished, a
+    run-level term (about 3.5 KB), and while any promotion is unfinished the
+    receipt list's free room (up to 16 KiB), so fewer writes fit than those
+    figures alone suggest. Decision events the run still owes its sink are not counted, so
     a sink outage never refuses a write. The code is retryable: nothing was
     recorded, so send the command again once the run has room. A live run
     gains room when it records its next turn, and any run gains it when its
@@ -1572,7 +1575,7 @@ incorrectly.
     recorded, whatever turn it was sent in. One that is outstanding,
     `Indeterminate` or gated behind an open checkpoint stays. A run resting
     on its result proposal records no turn, so a write it accepts stays until
-    its next turn or its end. An ended run records no turn, so its finished
+    its next turn, or for good if the run ends first. An ended run records no turn, so its finished
     writes stay for the life of the record, and a write that does not fit is
     refused there too. An application that counts a live run's finished write
     records must not rely on them staying; on an ended run they stay.
@@ -1586,8 +1589,8 @@ incorrectly.
     `AGENT_COMMUNAL_CLAIM_EVIDENCE_REF_MAX_BYTES` (2,048 bytes of its JSON)
     is refused `run-claim-append-invalid` when the run receives it. This is
     new: such a claim used to be appended, and then no read ever returned it.
-    A goal evaluation's evidence artifact references are held to the same
-    2,048 bytes, at the request (`run-goal-evaluation-invalid`, cause
+    A goal evaluation's evidence item's artifact reference is held to
+    `AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES` (2,048 bytes), at the request (`run-goal-evaluation-invalid`, cause
     `evaluation-evidence-artifact-too-large`) and at the result the
     dispatcher builds (`evaluation-record-invalid`).
   - **An evaluation's result.** The record an evaluation's cell receives is
@@ -1606,17 +1609,23 @@ incorrectly.
     current generation's grant.
   - **An escalation can be refused for room.** A parked write's checkpoint
     holds the keys of the escalations submitted to it, and a parked write
-    keeps the run from recording or ending, so the record does not shrink
-    while it waits. An escalation submitted to a promotion's, claim append's
+    holds a live run on its park, so no turn is recorded while it waits, and
+    an ended run's record never shrinks. An escalation submitted to a promotion's, claim append's
     or evaluation's checkpoint is therefore checked for room, and refused
     `run-state-no-room` when there is none. The checkpoint stays open; the
     operator confirms it, abandons the write or, on a live run, compensates
     it. No other decision is refused for room.
   - **Not covered.** A principal string has no length bound anywhere
-    (`requested_by`, a checkpoint resolver, an evaluation's `evaluated_by`).
-    The room check counts each at 256 bytes, the identifier limit, so a
-    longer one is outside what it proves and can leave a command that never
-    fits. Applications send their own principals; keep them within it.
+    (`requested_by`, a checkpoint resolver, an evaluation's `evaluated_by`),
+    and the cases differ. `requested_by` is part of the request and is
+    counted exactly as it serializes, so an over-long one is inside the
+    proof and can be refused `run-state-no-room` for good. A grant's resolver
+    that is not yet known is counted at 256 characters, so a longer one is
+    outside the proof; a submitted escalation's resolver is measured as
+    applied. `evaluated_by` sits inside the evaluation record, which is
+    counted whole at 16 KiB, and a longer one fails the build with
+    `evaluation-record-invalid`. Applications send their own principals; keep
+    them within 256 bytes.
 - **The communal knowledge graph** holds provenance-bearing claims in a
   `(TenantId, KnowledgeSpaceId)` space. Claims are born `Proposed`; trust moves
   through `Verified`, `Disputed`, and `Retracted` by append-only transitions,
