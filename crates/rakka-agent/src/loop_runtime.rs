@@ -2510,12 +2510,23 @@ impl AgentLoopState {
     /// holds only what it is still waiting on — and what it still *owes*: an
     /// indeterminate effect stays until its reconciliation decision, because
     /// dropping it would drop the record that a decision is owed.
+    ///
+    /// Finished memory writes, the kinds held
+    /// [outside the turn](crate::AgentRunEffectKind::outside_the_turn), leave
+    /// at every recorded turn, whatever turn they were stamped with. Such a
+    /// write often finishes after its own turn was recorded, and would
+    /// otherwise stay for the life of the run until the record could hold no
+    /// more (issue #259). A finished effect of any other kind from an earlier
+    /// turn stays as before. An ended run records no turn, so it keeps the
+    /// writes it finished. A run resting on its proposal records none either,
+    /// and keeps the writes it finishes there until its next turn is recorded.
     pub(crate) fn clear_turn(&mut self) {
         self.pending_turn = None;
         self.tool_results.clear();
         let turn = self.turn;
-        self.effects
-            .retain(|effect| effect.turn != turn || effect.blocks_settlement());
+        self.effects.retain(|effect| {
+            effect.blocks_settlement() || (effect.turn != turn && !effect.kind().outside_the_turn())
+        });
         // A grant or checkpoint outlives its effect no longer than the effect
         // itself: once the effect leaves with the turn, the authorization it
         // carried is spent and the checkpoint is history.
@@ -2710,6 +2721,136 @@ mod tests {
             AgentTimestampMillis::new(1),
         )
         .expect("the effect derives")
+    }
+
+    /// A claim append stamped with `turn`, in `slot`.
+    fn claim_append_effect(turn: u64, slot: usize) -> AgentRunEffect {
+        AgentRunEffect::new(
+            &scope(),
+            turn,
+            slot,
+            AgentRunEffectRequest::ClaimAppend {
+                append: Box::new(crate::effect::AgentClaimAppendRequest {
+                    space: crate::identity::KnowledgeSpaceId::new("space-alpha")
+                        .expect("the space id is valid"),
+                    subject: "finding".to_string(),
+                    predicate: "links".to_string(),
+                    object: crate::effect::AgentClaimObjectRequest::Node("evidence".to_string()),
+                    confidence_bps: 5_000,
+                    classification: MemoryClassification::Unclassified,
+                    evidence: Vec::new(),
+                    requested_by: rakka_agent_workflow::PrincipalRef {
+                        principal_type: "service".to_string(),
+                        principal_id: "researcher".to_string(),
+                        display_name: None,
+                    },
+                }),
+                provenance: Box::new(crate::effect::AgentClaimAppendProvenance {
+                    agent: AgentId::new("support-agent").expect("the agent id is valid"),
+                    goal: None,
+                    task: AgentTaskId::new("ticket-1").expect("the task id is valid"),
+                    run: AgentRunId::new("run-1").expect("the run id is valid"),
+                    delegation: None,
+                }),
+            },
+            &AgentEffectSpec::idempotent(3).expect("the spec is valid"),
+            AgentRevisionNumber::INITIAL,
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the effect derives")
+    }
+
+    /// The approval gate of `effect`, opened at `status`.
+    fn approval_gate(
+        effect: &AgentRunEffect,
+        status: crate::checkpoints::AgentCheckpointStatus,
+    ) -> AgentCheckpoint {
+        let kind = crate::checkpoints::AgentCheckpointKind::Approval;
+        let mut gate = AgentCheckpoint::open(
+            AgentCheckpoint::id_for_effect(&effect.effect_id, effect.generation, kind),
+            kind,
+            scope(),
+            effect,
+            "review the write",
+            rakka_agent_workflow::PrincipalRef {
+                principal_type: "service".to_string(),
+                principal_id: "reviewer".to_string(),
+                display_name: None,
+            },
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the gate opens");
+        gate.status = status;
+        gate
+    }
+
+    /// Issue #259: recording a turn drops every finished memory write, whatever
+    /// turn it was stamped with, and nothing else the rule did not drop before.
+    /// A write that blocks settlement stays, and so does the gate bound to it;
+    /// a finished effect of another kind from an earlier turn stays; the gate
+    /// of a write that left goes with it.
+    #[test]
+    fn clear_turn_drops_finished_memory_writes_of_every_turn_and_nothing_else() {
+        use crate::checkpoints::AgentCheckpointStatus as Gate;
+        use crate::effect::AgentRunEffectKind::{ClaimAppendCall, MemoryPromotionCall, ToolCall};
+        use crate::effect::AgentRunEffectStatus::{
+            Exhausted, Failed, Indeterminate, Pending, Ready, Succeeded,
+        };
+        let mut state = state();
+        let with = |mut effect: AgentRunEffect, status| {
+            effect.status = status;
+            effect
+        };
+        let failed_append = with(claim_append_effect(1, 2), Failed);
+        let failed_append_id = failed_append.effect_id.clone();
+        let pending_promotion = with(promotion_effect(5, 3), Pending);
+        let pending_promotion_id = pending_promotion.effect_id.clone();
+        let failed_gate = approval_gate(&failed_append, Gate::Denied);
+        let pending_gate = approval_gate(&pending_promotion, Gate::Open);
+        for effect in [
+            with(promotion_effect(0, 3), Succeeded),
+            with(claim_append_effect(1, 1), Exhausted),
+            failed_append,
+            with(claim_append_effect(1, 3), Indeterminate),
+            with(claim_append_effect(1, 4), Ready),
+            pending_promotion,
+            with(tool_effect(6), Succeeded),
+            with(claim_append_effect(2, 0), Succeeded),
+        ] {
+            state.record_effect(effect).expect("the effect records");
+        }
+        state
+            .record_checkpoint(failed_gate)
+            .expect("the gate records");
+        state
+            .record_checkpoint(pending_gate)
+            .expect("the gate records");
+        state.turn = 2;
+
+        state.clear_turn();
+
+        let kept: Vec<_> = state
+            .effects()
+            .iter()
+            .map(|e| (e.turn, e.kind(), e.status))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (1, ClaimAppendCall, Indeterminate),
+                (1, ClaimAppendCall, Ready),
+                (1, MemoryPromotionCall, Pending),
+                (1, ToolCall, Succeeded),
+            ]
+        );
+        assert!(state
+            .open_checkpoints()
+            .iter()
+            .all(|c| c.bound_effect.effect_id != failed_append_id));
+        assert!(state
+            .open_checkpoints()
+            .iter()
+            .any(|c| c.bound_effect.effect_id == pending_promotion_id));
     }
 
     #[test]
