@@ -185,8 +185,20 @@ pub const AGENT_RUN_DECISION_OUTBOX_MAX_BYTES: usize = 40 * 1024;
 /// source of truth for what a promotion wrote
 /// ([specification 13.3](../../../docs/plans/rakka-agent/spec.md)) — so the
 /// list is a bounded ring: one past the bound drops the oldest receipt rather
-/// than growing the run's durable state.
+/// than growing the run's durable state. The list is also held to a byte
+/// budget, [`AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES`].
 pub const AGENT_RUN_MAX_MEMORY_PROMOTIONS: usize = 16;
+
+/// Most bytes the settled memory-promotion receipt list may serialize to.
+///
+/// The count bound alone left the list's size to the receipts: a receipt
+/// names as many memories as the promotion wrote, so sixteen of them could
+/// fill a run's record. Past this budget the oldest receipts drop first, and
+/// a receipt larger than the whole budget is not kept at all — the private
+/// store, not the list, is the source of truth. The budget applies where a
+/// receipt is recorded or the list is trimmed, never when a stored loop state
+/// decodes.
+pub const AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES: usize = 16 * 1024;
 
 /// The bounded receipt of one settled memory promotion: which effect promoted,
 /// and the identities and revisions the store now holds — never content
@@ -1610,13 +1622,36 @@ impl AgentLoopState {
         Ok(true)
     }
 
-    /// Records the grant a resolved checkpoint issued, replacing any prior grant
-    /// bound to the same effect generation.
+    /// The grants held.
+    pub(crate) fn checkpoint_grants(&self) -> &[AgentCheckpointGrant] {
+        &self.checkpoint_grants
+    }
+
+    /// Records the grant a resolved checkpoint issued.
+    ///
+    /// A grant binds one effect generation exactly, and every reader matches
+    /// the effect's current generation ([`Self::grant_for`]), so the effect
+    /// keeps one grant: this removes its grants of every other generation, and
+    /// the same generation's, before it pushes. A record an older build wrote
+    /// with several converges to one.
     pub(crate) fn record_grant(&mut self, grant: AgentCheckpointGrant) {
-        self.checkpoint_grants.retain(|held| {
-            !(held.effect_id == grant.effect_id && held.generation == grant.generation)
-        });
+        self.checkpoint_grants
+            .retain(|held| held.effect_id != grant.effect_id);
         self.checkpoint_grants.push(grant);
+    }
+
+    /// Removes the effect's grants of every generation other than `generation`.
+    ///
+    /// Called when the effect starts its next generation (the reconciliation
+    /// re-send): a grant binds only the generation it was issued for, so the
+    /// earlier ones can authorize nothing again.
+    pub(crate) fn drop_superseded_grants(
+        &mut self,
+        effect_id: &AgentEffectId,
+        generation: crate::effect::AgentEffectGeneration,
+    ) {
+        self.checkpoint_grants
+            .retain(|held| &held.effect_id != effect_id || held.generation == generation);
     }
 
     /// Drops the resolved (or otherwise terminal) checkpoint from the waiting
@@ -2300,7 +2335,9 @@ impl AgentLoopState {
         }
     }
 
-    /// Bounded receipts of the run's settled memory promotions, newest last.
+    /// Bounded receipts of the run's settled memory promotions, newest last:
+    /// at most [`AGENT_RUN_MAX_MEMORY_PROMOTIONS`] receipts and
+    /// [`AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES`] serialized bytes.
     #[must_use]
     pub fn memory_promotions(&self) -> &[AgentMemoryPromotionRecord] {
         &self.memory_promotions
@@ -2310,9 +2347,10 @@ impl AgentLoopState {
     /// whether it was newly recorded.
     ///
     /// Idempotent on the effect id, so a redelivered result records one
-    /// receipt; a receipt past [`AGENT_RUN_MAX_MEMORY_PROMOTIONS`] drops the
-    /// oldest, because the private store — not this list — is the source of
-    /// truth for what a promotion wrote.
+    /// receipt; a receipt past [`AGENT_RUN_MAX_MEMORY_PROMOTIONS`] or past
+    /// [`AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES`] drops the oldest — a receipt
+    /// larger than the whole budget drops itself — because the private store,
+    /// not this list, is the source of truth for what a promotion wrote.
     pub(crate) fn record_memory_promotion(
         &mut self,
         effect_id: AgentEffectId,
@@ -2331,10 +2369,25 @@ impl AgentLoopState {
             promoted,
             recorded_at: now,
         });
-        if self.memory_promotions.len() > AGENT_RUN_MAX_MEMORY_PROMOTIONS {
+        self.trim_memory_promotions();
+        true
+    }
+
+    /// The serialized size of the receipt list, `usize::MAX` if it cannot be
+    /// encoded.
+    pub(crate) fn memory_promotions_bytes(&self) -> usize {
+        serde_json::to_vec(&self.memory_promotions).map_or(usize::MAX, |bytes| bytes.len())
+    }
+
+    /// Drops the oldest receipts while the list is past its count bound or
+    /// its byte budget.
+    pub(crate) fn trim_memory_promotions(&mut self) {
+        while !self.memory_promotions.is_empty()
+            && (self.memory_promotions.len() > AGENT_RUN_MAX_MEMORY_PROMOTIONS
+                || self.memory_promotions_bytes() > AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES)
+        {
             self.memory_promotions.remove(0);
         }
-        true
     }
 
     /// Records the current turn — the assistant turn and every tool result it
@@ -2510,12 +2563,23 @@ impl AgentLoopState {
     /// holds only what it is still waiting on — and what it still *owes*: an
     /// indeterminate effect stays until its reconciliation decision, because
     /// dropping it would drop the record that a decision is owed.
+    ///
+    /// Finished memory writes, the kinds held
+    /// [outside the turn](crate::AgentRunEffectKind::outside_the_turn), leave
+    /// at every recorded turn, whatever turn they were stamped with. Such a
+    /// write often finishes after its own turn was recorded, and would
+    /// otherwise stay for the life of the run until the record could hold no
+    /// more (issue #259). A finished effect of any other kind from an earlier
+    /// turn stays as before. An ended run records no turn, so it keeps the
+    /// writes it finished. A run resting on its proposal records none either,
+    /// and keeps the writes it finishes there until its next turn is recorded.
     pub(crate) fn clear_turn(&mut self) {
         self.pending_turn = None;
         self.tool_results.clear();
         let turn = self.turn;
-        self.effects
-            .retain(|effect| effect.turn != turn || effect.blocks_settlement());
+        self.effects.retain(|effect| {
+            effect.blocks_settlement() || (effect.turn != turn && !effect.kind().outside_the_turn())
+        });
         // A grant or checkpoint outlives its effect no longer than the effect
         // itself: once the effect leaves with the turn, the authorization it
         // carried is spent and the checkpoint is history.
@@ -2615,6 +2679,13 @@ impl AgentLoopState {
         full.decision_drops = u64::MAX;
         encoded(&full) - encoded(&empty) - AGENT_RUN_DECISION_OUTBOX_CAPACITY * encoded_len(event)
     }
+
+    /// Sets the two decision counters, for a test that measures what they add
+    /// to the record.
+    pub(crate) fn set_decision_counters(&mut self, sequence: u64, drops: u64) {
+        self.decision_sequence = sequence;
+        self.decision_drops = drops;
+    }
 }
 
 #[cfg(test)]
@@ -2712,6 +2783,136 @@ mod tests {
         .expect("the effect derives")
     }
 
+    /// A claim append stamped with `turn`, in `slot`.
+    fn claim_append_effect(turn: u64, slot: usize) -> AgentRunEffect {
+        AgentRunEffect::new(
+            &scope(),
+            turn,
+            slot,
+            AgentRunEffectRequest::ClaimAppend {
+                append: Box::new(crate::effect::AgentClaimAppendRequest {
+                    space: crate::identity::KnowledgeSpaceId::new("space-alpha")
+                        .expect("the space id is valid"),
+                    subject: "finding".to_string(),
+                    predicate: "links".to_string(),
+                    object: crate::effect::AgentClaimObjectRequest::Node("evidence".to_string()),
+                    confidence_bps: 5_000,
+                    classification: MemoryClassification::Unclassified,
+                    evidence: Vec::new(),
+                    requested_by: rakka_agent_workflow::PrincipalRef {
+                        principal_type: "service".to_string(),
+                        principal_id: "researcher".to_string(),
+                        display_name: None,
+                    },
+                }),
+                provenance: Box::new(crate::effect::AgentClaimAppendProvenance {
+                    agent: AgentId::new("support-agent").expect("the agent id is valid"),
+                    goal: None,
+                    task: AgentTaskId::new("ticket-1").expect("the task id is valid"),
+                    run: AgentRunId::new("run-1").expect("the run id is valid"),
+                    delegation: None,
+                }),
+            },
+            &AgentEffectSpec::idempotent(3).expect("the spec is valid"),
+            AgentRevisionNumber::INITIAL,
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the effect derives")
+    }
+
+    /// The approval gate of `effect`, opened at `status`.
+    fn approval_gate(
+        effect: &AgentRunEffect,
+        status: crate::checkpoints::AgentCheckpointStatus,
+    ) -> AgentCheckpoint {
+        let kind = crate::checkpoints::AgentCheckpointKind::Approval;
+        let mut gate = AgentCheckpoint::open(
+            AgentCheckpoint::id_for_effect(&effect.effect_id, effect.generation, kind),
+            kind,
+            scope(),
+            effect,
+            "review the write",
+            rakka_agent_workflow::PrincipalRef {
+                principal_type: "service".to_string(),
+                principal_id: "reviewer".to_string(),
+                display_name: None,
+            },
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the gate opens");
+        gate.status = status;
+        gate
+    }
+
+    /// Issue #259: recording a turn drops every finished memory write, whatever
+    /// turn it was stamped with, and nothing else the rule did not drop before.
+    /// A write that blocks settlement stays, and so does the gate bound to it;
+    /// a finished effect of another kind from an earlier turn stays; the gate
+    /// of a write that left goes with it.
+    #[test]
+    fn clear_turn_drops_finished_memory_writes_of_every_turn_and_nothing_else() {
+        use crate::checkpoints::AgentCheckpointStatus as Gate;
+        use crate::effect::AgentRunEffectKind::{ClaimAppendCall, MemoryPromotionCall, ToolCall};
+        use crate::effect::AgentRunEffectStatus::{
+            Exhausted, Failed, Indeterminate, Pending, Ready, Succeeded,
+        };
+        let mut state = state();
+        let with = |mut effect: AgentRunEffect, status| {
+            effect.status = status;
+            effect
+        };
+        let failed_append = with(claim_append_effect(1, 2), Failed);
+        let failed_append_id = failed_append.effect_id.clone();
+        let pending_promotion = with(promotion_effect(5, 3), Pending);
+        let pending_promotion_id = pending_promotion.effect_id.clone();
+        let failed_gate = approval_gate(&failed_append, Gate::Denied);
+        let pending_gate = approval_gate(&pending_promotion, Gate::Open);
+        for effect in [
+            with(promotion_effect(0, 3), Succeeded),
+            with(claim_append_effect(1, 1), Exhausted),
+            failed_append,
+            with(claim_append_effect(1, 3), Indeterminate),
+            with(claim_append_effect(1, 4), Ready),
+            pending_promotion,
+            with(tool_effect(6), Succeeded),
+            with(claim_append_effect(2, 0), Succeeded),
+        ] {
+            state.record_effect(effect).expect("the effect records");
+        }
+        state
+            .record_checkpoint(failed_gate)
+            .expect("the gate records");
+        state
+            .record_checkpoint(pending_gate)
+            .expect("the gate records");
+        state.turn = 2;
+
+        state.clear_turn();
+
+        let kept: Vec<_> = state
+            .effects()
+            .iter()
+            .map(|e| (e.turn, e.kind(), e.status))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (1, ClaimAppendCall, Indeterminate),
+                (1, ClaimAppendCall, Ready),
+                (1, MemoryPromotionCall, Pending),
+                (1, ToolCall, Succeeded),
+            ]
+        );
+        assert!(state
+            .open_checkpoints()
+            .iter()
+            .all(|c| c.bound_effect.effect_id != failed_append_id));
+        assert!(state
+            .open_checkpoints()
+            .iter()
+            .any(|c| c.bound_effect.effect_id == pending_promotion_id));
+    }
+
     #[test]
     fn only_uncounted_calls_still_out_hold_attempts_uncounted() {
         use crate::effect::AgentRunEffectStatus as Status;
@@ -2789,5 +2990,158 @@ mod tests {
             ..AgentTelemetryContext::default()
         });
         assert_eq!(state.telemetry(), &AgentTelemetryContext::default());
+    }
+
+    fn promoted_refs(count: usize, id_len: usize, seed: usize) -> Vec<AgentPromotedMemoryRef> {
+        (0..count)
+            .map(|index| AgentPromotedMemoryRef {
+                memory_id: crate::memory::AgentPrivateMemoryId::new(format!(
+                    "{:x<id_len$}",
+                    format!("mem-{seed}-{index}-")
+                ))
+                .expect("the memory id is valid"),
+                revision: AgentRevisionNumber::INITIAL,
+                source_entry: MemoryEntryId::new(format!(
+                    "{:e<id_len$}",
+                    format!("entry-{seed}-{index}-")
+                ))
+                .expect("the entry id is valid"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn receipts_past_the_byte_budget_drop_the_oldest_first() {
+        let mut state = state();
+        let mut recorded = 0;
+        // 40 refs of ~45-byte ids are ~5 KiB: a handful pass the 16 KiB budget
+        // well before the 16-receipt count bound.
+        while recorded < 8 {
+            let id = AgentEffectId::new(format!("promotion-{recorded}"));
+            assert!(state.record_memory_promotion(
+                id,
+                promoted_refs(40, 45, recorded),
+                AgentTimestampMillis::new(1),
+            ));
+            assert!(
+                state.memory_promotions_bytes() <= AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+                "the list stays within the byte budget"
+            );
+            recorded += 1;
+        }
+        let held = state.memory_promotions();
+        assert!(held.len() < 8, "the budget, not the count, bound the list");
+        assert_eq!(
+            held.last().expect("the newest receipt is held").effect_id,
+            AgentEffectId::new("promotion-7")
+        );
+        assert!(held
+            .iter()
+            .all(|receipt| receipt.effect_id != AgentEffectId::new("promotion-0")));
+    }
+
+    #[test]
+    fn a_receipt_larger_than_the_whole_budget_is_not_kept() {
+        let mut state = state();
+        let recorded = state.record_memory_promotion(
+            AgentEffectId::new("promotion-big"),
+            promoted_refs(64, crate::identity::AGENT_IDENTITY_MAX_LENGTH, 0),
+            AgentTimestampMillis::new(1),
+        );
+        assert!(recorded, "the effect id was not already held");
+        assert!(state.memory_promotions().is_empty());
+    }
+
+    #[test]
+    fn a_stored_receipt_list_over_budget_decodes_unchanged_and_trims_to_budget() {
+        let mut state = state();
+        for index in 0..AGENT_RUN_MAX_MEMORY_PROMOTIONS {
+            state.memory_promotions.push(AgentMemoryPromotionRecord {
+                effect_id: AgentEffectId::new(format!("promotion-{index}")),
+                promoted: promoted_refs(36, 100, index),
+                recorded_at: AgentTimestampMillis::new(1),
+            });
+        }
+        assert!(state.memory_promotions_bytes() > AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES);
+        let encoded = serde_json::to_vec(&state).expect("the loop state encodes");
+        let decoded: AgentLoopState =
+            serde_json::from_slice(&encoded).expect("an over-budget list still decodes");
+        assert_eq!(decoded, state);
+
+        state.trim_memory_promotions();
+        assert!(state.memory_promotions_bytes() <= AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES);
+        let held = state.memory_promotions();
+        assert!(!held.is_empty() && held.len() < AGENT_RUN_MAX_MEMORY_PROMOTIONS);
+        let first = AGENT_RUN_MAX_MEMORY_PROMOTIONS - held.len();
+        for (offset, receipt) in held.iter().enumerate() {
+            assert_eq!(
+                receipt.effect_id,
+                AgentEffectId::new(format!("promotion-{}", first + offset))
+            );
+        }
+    }
+
+    /// Amendment A4: a grant binds one generation, so recording a new
+    /// generation's grant drops the effect's others.
+    #[test]
+    fn recording_a_grant_drops_the_effects_other_generations() {
+        use crate::checkpoints::{
+            AgentApprovalDecision, AgentCheckpointDecision, AgentCheckpointKind,
+            AgentCheckpointOutcome,
+        };
+        use crate::effect::AgentEffectGeneration;
+        use crate::identity::{AgentOperationId, AgentOperationKind};
+        use rakka_agent_workflow::{HumanCheckpointId, PrincipalRef};
+
+        let principal = || PrincipalRef {
+            principal_type: "user".to_string(),
+            principal_id: "operator".to_string(),
+            display_name: None,
+        };
+        let effect = tool_effect(0);
+        let mut checkpoint = AgentCheckpoint::open(
+            HumanCheckpointId::new("ck-1"),
+            AgentCheckpointKind::Approval,
+            scope(),
+            &effect,
+            "Approve charging the card.",
+            principal(),
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the checkpoint opens");
+        let report = checkpoint
+            .resolve(
+                AgentOperationId::new(
+                    AgentOperationKind::CheckpointResolution,
+                    ["acme", "support", "t-gen-1", "ck-1"],
+                )
+                .expect("the decision key derives"),
+                principal(),
+                AgentCheckpointDecision::Approval(AgentApprovalDecision::Approve {
+                    credential_binding: None,
+                    expires_at: AgentTimestampMillis::new(1_000),
+                    allowed_use_count: 1,
+                }),
+                AgentTimestampMillis::new(2),
+            )
+            .expect("the approval resolves");
+        let AgentCheckpointOutcome::Granted(grant) = report.outcome else {
+            panic!("an approval issues a grant");
+        };
+        let at = |generation: u32| AgentCheckpointGrant {
+            generation: AgentEffectGeneration::new(generation),
+            ..(*grant).clone()
+        };
+
+        let mut state = state();
+        state.record_grant(at(1));
+        state.record_grant(at(2));
+        assert_eq!(state.checkpoint_grants().len(), 1, "one grant per effect");
+        state.record_grant(at(3));
+        assert_eq!(state.checkpoint_grants().len(), 1);
+        assert_eq!(
+            state.checkpoint_grants()[0].generation,
+            AgentEffectGeneration::new(3)
+        );
     }
 }

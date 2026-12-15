@@ -58,6 +58,61 @@ pub type AgentGoalEvaluationResult<T> = Result<T, AgentGoalEvaluationError>;
 /// statically unsatisfiable and refused at spec validation.
 pub const AGENT_GOAL_EVALUATION_MAX_EVIDENCE: usize = 16;
 
+/// Maximum serialized size, in bytes, of one evidence artifact reference.
+///
+/// Measured as `serde_json::to_vec` of the [`ArtifactRef`]. It applies where a
+/// reference arrives — [`AgentGoalEvaluationRequest::validate`] at the
+/// evaluate door, and [`AgentGoalEvaluationRecord::new`] where the dispatcher
+/// builds a record from an executor's finding. It never applies on decode: a
+/// stored record carrying a larger artifact still loads.
+pub const AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES: usize = 2048;
+
+/// Maximum serialized size, in bytes, of one [`AgentGoalEvaluationRecord`].
+///
+/// Measured as `serde_json::to_vec` of the whole record, so it bounds every
+/// string the record holds and every digest its evidence carries: no digest
+/// has a separate limit. Over it, a record is refused
+/// `evaluation-record-too-large` ([`AgentGoalEvaluationError::RecordTooLarge`]),
+/// which a caller sees through the code of the door that refused it. It
+/// applies where a record, or what will become one, arrives:
+/// - [`AgentGoalEvaluationRecord::new`], where the dispatcher builds a record
+///   from an executor's finding or a human grant. The evaluation fails
+///   `evaluation-record-invalid`.
+/// - [`AgentGoalEvaluationRequest::validate`], at the evaluate door. The
+///   request's evidence must leave room for what the dispatcher adds to it,
+///   so a review whose record could never be built is refused
+///   `run-goal-evaluation-invalid` before a person approves it.
+/// - The run's two result doors. A dispatcher's result carrying a record
+///   over the budget is recorded as the failure `evaluation-record-invalid`,
+///   the code this build's dispatcher reports when it cannot build the same
+///   record. An operator's `ConfirmedExecuted` decision carrying one is
+///   refused `effect-policy-invalid`, as an outcome failing validation is,
+///   and records nothing.
+///
+/// It never applies on decode: neither [`AgentGoalEvaluationRecord::validate`]
+/// nor the record's deserialization checks it, so a stored record over the
+/// budget still loads.
+pub const AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES: usize = 16 * 1024;
+
+/// What a record can hold beyond the request's own evidence, in serialized
+/// bytes, held back from [`AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`] at the
+/// evaluate door ([`AgentGoalEvaluationRequest::validate`]).
+///
+/// It is the widest record with no evidence but the dispatcher's
+/// human-decision item:
+/// - every identifier at its longest, made of a character JSON escapes;
+/// - the longest method label and verdict, and every number at its widest;
+/// - the reason code at its bound, filled with a control character;
+/// - `evaluated_by` with each of its three strings at
+///   [`crate::identity::AGENT_IDENTITY_MAX_LENGTH`], filled with a control
+///   character. No door bounds a principal, so by the ruling for issue #259
+///   a principal counts at its longest identifier; a longer one is outside
+///   this bound.
+///
+/// Measured at 10,868 bytes on 2026-12-15 and rounded up to the next 256.
+/// `the_record_reserve_covers_the_widest_non_evidence_record` holds it.
+pub(crate) const AGENT_GOAL_EVALUATION_RECORD_RESERVE_BYTES: usize = 11_008;
+
 /// Default attempt ceiling of the goal-evaluation effect.
 ///
 /// An evaluation is read-only — it judges evidence, it never mutates the world
@@ -320,6 +375,25 @@ fn validate_evidence_with_reserve(
     Ok(())
 }
 
+/// Refuses an evidence artifact reference over
+/// [`AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES`].
+///
+/// Called only where a reference arrives: the request door and a record
+/// build. Never from a decode path, so a stored record with a larger
+/// artifact still loads.
+fn validate_evidence_artifacts(evidence: &[AgentGoalEvidenceRef]) -> AgentGoalEvaluationResult<()> {
+    for artifact in evidence.iter().filter_map(|item| item.artifact.as_ref()) {
+        let bytes = serde_json::to_vec(artifact).map_or(usize::MAX, |bytes| bytes.len());
+        if bytes > AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES {
+            return Err(AgentGoalEvaluationError::EvidenceArtifactTooLarge {
+                bytes,
+                maximum: AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validates one bounded evidence list against the whole bound: what a
 /// completed record — appended items included — must fit inside.
 fn validate_evidence(evidence: &[AgentGoalEvidenceRef]) -> AgentGoalEvaluationResult<()> {
@@ -357,9 +431,23 @@ impl AgentGoalEvaluationRequest {
     /// request must fit inside [`AGENT_GOAL_EVALUATION_MAX_EVIDENCE`] once the
     /// dispatcher has appended its own items
     /// ([`AgentGoalEvaluationMethod::evidence_reserve`]), so the record it
-    /// will build is already known to be constructible here.
+    /// will build is already known to be constructible here. For the same
+    /// reason, the evidence's serialized bytes must leave
+    /// [`AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`] room for everything else
+    /// the record holds (`evaluation-record-too-large`).
     pub fn validate(&self) -> AgentGoalEvaluationResult<()> {
-        validate_evidence_with_reserve(&self.evidence, self.method.evidence_reserve())
+        validate_evidence_with_reserve(&self.evidence, self.method.evidence_reserve())?;
+        validate_evidence_artifacts(&self.evidence)?;
+        let bytes = serde_json::to_vec(&self.evidence)
+            .map_or(usize::MAX, |bytes| bytes.len())
+            .saturating_add(AGENT_GOAL_EVALUATION_RECORD_RESERVE_BYTES);
+        if bytes > AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES {
+            return Err(AgentGoalEvaluationError::RecordTooLarge {
+                bytes,
+                maximum: AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -403,6 +491,10 @@ pub struct AgentGoalEvaluationRecord {
 
 impl AgentGoalEvaluationRecord {
     /// Creates a validated record, truncating the reason code to its bound.
+    ///
+    /// A record whose serialized form is over
+    /// [`AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`] is refused
+    /// `evaluation-record-too-large`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         evaluation_id: crate::identity::AgentOperationId,
@@ -419,7 +511,8 @@ impl AgentGoalEvaluationRecord {
         evaluated_at: AgentTimestampMillis,
     ) -> AgentGoalEvaluationResult<Self> {
         validate_evidence(&evidence)?;
-        Ok(Self {
+        validate_evidence_artifacts(&evidence)?;
+        let record = Self {
             schema_version: CURRENT_AGENT_GOAL_EVALUATION_SCHEMA_VERSION,
             evaluation_id,
             goal,
@@ -433,10 +526,33 @@ impl AgentGoalEvaluationRecord {
             effect_id,
             generation,
             evaluated_at,
-        })
+        };
+        record.check_byte_budget()?;
+        Ok(record)
+    }
+
+    /// Refuses a record whose serialized form is over
+    /// [`AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`].
+    ///
+    /// Called only where a record arrives: [`Self::new`], and the run's two
+    /// result doors. Never from [`Self::validate`] or a decode path, so a
+    /// stored record over the budget still loads.
+    pub(crate) fn check_byte_budget(&self) -> AgentGoalEvaluationResult<()> {
+        let bytes = serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len());
+        if bytes > AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES {
+            return Err(AgentGoalEvaluationError::RecordTooLarge {
+                bytes,
+                maximum: AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES,
+            });
+        }
+        Ok(())
     }
 
     /// Rejects a record that violates a bounded invariant.
+    ///
+    /// It does not apply [`AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`]: the
+    /// record's deserialization calls it, and the budget never applies on
+    /// decode.
     pub fn validate(&self) -> AgentGoalEvaluationResult<()> {
         if self.reason_code.len() > crate::goal::AGENT_GOAL_REASON_MAX_LENGTH {
             return Err(AgentGoalEvaluationError::ReasonCodeTooLong {
@@ -555,6 +671,22 @@ pub enum AgentGoalEvaluationError {
         /// The bound.
         maximum: usize,
     },
+    /// An evidence artifact reference exceeds its serialized byte bound.
+    EvidenceArtifactTooLarge {
+        /// Actual serialized size in bytes.
+        bytes: usize,
+        /// The bound.
+        maximum: usize,
+    },
+    /// The evaluation record is, or could grow to be, over its serialized
+    /// byte budget ([`AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`]).
+    RecordTooLarge {
+        /// The record's serialized size in bytes; at the evaluate door, the
+        /// request's evidence plus what the dispatcher can add to it.
+        bytes: usize,
+        /// The budget.
+        maximum: usize,
+    },
     /// A persisted reason code exceeds its bound.
     ReasonCodeTooLong {
         /// Actual length in bytes.
@@ -576,6 +708,8 @@ impl AgentGoalEvaluationError {
         match self {
             Self::EvidenceTooLarge { .. } => "evaluation-evidence-too-large",
             Self::EvidenceClassInvalid { .. } => "evaluation-evidence-class-invalid",
+            Self::EvidenceArtifactTooLarge { .. } => "evaluation-evidence-artifact-too-large",
+            Self::RecordTooLarge { .. } => "evaluation-record-too-large",
             Self::ReasonCodeTooLong { .. } => "evaluation-reason-code-too-long",
             Self::RecordUnencodable { .. } => "evaluation-record-unencodable",
         }
@@ -592,6 +726,15 @@ impl Display for AgentGoalEvaluationError {
             Self::EvidenceClassInvalid { length, maximum } => write!(
                 f,
                 "an evidence class label of {length} bytes is empty or exceeds the {maximum} byte bound"
+            ),
+            Self::EvidenceArtifactTooLarge { bytes, maximum } => write!(
+                f,
+                "an evidence artifact reference is {bytes} bytes, which exceeds the {maximum} byte bound"
+            ),
+            Self::RecordTooLarge { bytes, maximum } => write!(
+                f,
+                "the evaluation record is, or could grow to, {bytes} serialized bytes, which \
+                 exceeds the {maximum} byte budget"
             ),
             Self::ReasonCodeTooLong { length, maximum } => write!(
                 f,
@@ -756,5 +899,289 @@ impl AgentGoalStagnationPolicy {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artifact_of(target: usize) -> ArtifactRef {
+        let mut artifact = ArtifactRef {
+            artifact_id: "artifact-1".to_string(),
+            kind: rakka_agent_workflow::ArtifactKind::File,
+            uri: String::new(),
+            checksum: None,
+            content_type: None,
+            byte_len: None,
+            retention_class: None,
+            encryption: None,
+            redaction: rakka_agent_workflow::RedactionStatus::Unredacted,
+            created_at: AgentTimestampMillis::new(1),
+            metadata: rakka_agent_workflow::AgentAttributes::default(),
+        };
+        let base = serde_json::to_vec(&artifact).expect("encodes").len();
+        artifact.uri = "u".repeat(target - base);
+        assert_eq!(
+            serde_json::to_vec(&artifact).expect("encodes").len(),
+            target
+        );
+        artifact
+    }
+
+    fn evidence_of(target: usize) -> Vec<AgentGoalEvidenceRef> {
+        vec![AgentGoalEvidenceRef {
+            class: "test-report".to_string(),
+            artifact: Some(artifact_of(target)),
+            digest: None,
+        }]
+    }
+
+    fn principal() -> PrincipalRef {
+        PrincipalRef {
+            principal_type: "service".to_string(),
+            principal_id: "asker".to_string(),
+            display_name: None,
+        }
+    }
+
+    fn request_with(evidence: Vec<AgentGoalEvidenceRef>) -> AgentGoalEvaluationRequest {
+        AgentGoalEvaluationRequest {
+            goal: AgentGoalId::for_root_task(
+                &crate::identity::AgentTaskId::new("ticket-1").expect("task id"),
+            ),
+            evaluator: AgentPolicyRef::new("evaluator").expect("the policy ref is valid"),
+            criteria_revision: AgentRevisionNumber::INITIAL,
+            method: AgentGoalEvaluationMethod::DeterministicAssertion {
+                assertion: AgentPolicyRef::new("assertion").expect("the policy ref is valid"),
+            },
+            evidence,
+            requested_by: principal(),
+        }
+    }
+
+    fn record_with(
+        evidence: Vec<AgentGoalEvidenceRef>,
+    ) -> AgentGoalEvaluationResult<AgentGoalEvaluationRecord> {
+        AgentGoalEvaluationRecord::new(
+            crate::identity::AgentOperationId::new(
+                crate::identity::AgentOperationKind::GoalEvaluation,
+                ["tenant", "agent", "run", "t1", "s0", "g1"],
+            )
+            .expect("the record id derives"),
+            AgentGoalId::for_root_task(
+                &crate::identity::AgentTaskId::new("ticket-1").expect("task id"),
+            ),
+            AgentPolicyRef::new("evaluator").expect("the policy ref is valid"),
+            AgentGoalEvaluationMethodKind::DeterministicAssertion,
+            AgentRevisionNumber::INITIAL,
+            AgentGoalEvaluationOutcome::Satisfied,
+            "ok",
+            evidence,
+            None,
+            AgentEffectId::new("effect-1"),
+            AgentEffectGeneration::new(1),
+            AgentTimestampMillis::new(1),
+        )
+    }
+
+    #[test]
+    fn an_evaluation_request_artifact_past_its_bound_is_refused() {
+        request_with(evidence_of(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES))
+            .validate()
+            .expect("an artifact at the bound is admissible");
+        let error = request_with(evidence_of(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES + 1))
+            .validate()
+            .expect_err("an artifact past the bound is refused");
+        assert_eq!(error.code(), "evaluation-evidence-artifact-too-large");
+    }
+
+    #[test]
+    fn a_built_evaluation_record_refuses_an_artifact_past_its_bound() {
+        record_with(evidence_of(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES))
+            .expect("an artifact at the bound builds");
+        let error = record_with(evidence_of(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES + 1))
+            .expect_err("an artifact past the bound is refused");
+        assert_eq!(error.code(), "evaluation-evidence-artifact-too-large");
+    }
+
+    /// `count` evidence items, each with an artifact at its serialized bound.
+    fn evidence_at_the_artifact_bound(count: usize) -> Vec<AgentGoalEvidenceRef> {
+        (0..count)
+            .map(|_| AgentGoalEvidenceRef {
+                class: "test-report".to_string(),
+                artifact: Some(artifact_of(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES)),
+                digest: None,
+            })
+            .collect()
+    }
+
+    /// An evidence list whose serialized form is exactly `target` bytes:
+    /// items with artifacts at the bound, the overshoot taken back off the
+    /// first artifacts, each by at most half the bound.
+    fn evidence_list_of(target: usize) -> Vec<AgentGoalEvidenceRef> {
+        let size = |evidence: &[AgentGoalEvidenceRef]| {
+            serde_json::to_vec(evidence).expect("encodes").len()
+        };
+        let mut evidence =
+            evidence_at_the_artifact_bound(target.div_ceil(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES));
+        let mut over = size(&evidence) - target;
+        for item in &mut evidence {
+            let take = over.min(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES / 2);
+            item.artifact = Some(artifact_of(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES - take));
+            over -= take;
+        }
+        assert_eq!(over, 0, "the overshoot was taken back");
+        assert_eq!(size(&evidence), target);
+        evidence
+    }
+
+    #[test]
+    fn a_built_evaluation_record_over_its_byte_budget_is_refused() {
+        let error = record_with(evidence_at_the_artifact_bound(
+            AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+        ))
+        .expect_err("a record over its byte budget is refused");
+        assert_eq!(error.code(), "evaluation-record-too-large");
+        let AgentGoalEvaluationError::RecordTooLarge { bytes, maximum } = error else {
+            panic!("the refusal is the record budget's: {error:?}");
+        };
+        assert_eq!(maximum, AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES);
+        assert!(bytes > maximum, "{bytes} bytes is over {maximum}");
+
+        // The figure is the record's own serialized size: the same record,
+        // grown past the budget through its public evidence, measures it.
+        let mut grown = record_with(Vec::new()).expect("an empty record builds");
+        grown.evidence = evidence_at_the_artifact_bound(AGENT_GOAL_EVALUATION_MAX_EVIDENCE);
+        assert_eq!(serde_json::to_vec(&grown).expect("encodes").len(), bytes);
+
+        record_with(evidence_at_the_artifact_bound(4)).expect("four items fit the budget");
+    }
+
+    #[test]
+    fn an_evaluation_request_whose_evidence_leaves_no_room_for_the_reserve_is_refused() {
+        let room =
+            AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES - AGENT_GOAL_EVALUATION_RECORD_RESERVE_BYTES;
+        request_with(evidence_list_of(room))
+            .validate()
+            .expect("evidence that leaves exactly the reserve is admitted");
+        let error = request_with(evidence_list_of(room + 1))
+            .validate()
+            .expect_err("evidence that cuts into the reserve is refused");
+        assert_eq!(error.code(), "evaluation-record-too-large");
+    }
+
+    /// The reserve covers everything a record holds beyond the request's own
+    /// evidence (Amendment A2 of issue #259): the dispatcher's human-decision
+    /// item, every identifier at its longest and made of a character JSON
+    /// escapes, the longest method label and verdict, every number at its
+    /// widest, the reason code at its bound and `evaluated_by` at the
+    /// principal limit, each string filled with a control character.
+    #[test]
+    fn the_record_reserve_covers_the_widest_non_evidence_record() {
+        use crate::identity::{AgentId, AgentRunId, AgentRunScope, TenantId};
+
+        let longest = crate::identity::AGENT_IDENTITY_MAX_LENGTH;
+        let id = "\\".repeat(longest);
+        let control = "\u{1}".repeat(longest);
+        let scope = AgentRunScope::new(
+            TenantId::new(&id),
+            AgentId::new(&id).expect("the agent id is valid"),
+            AgentRunId::new(&id).expect("the run id is valid"),
+        )
+        .expect("the scope is valid");
+        let generation = AgentEffectGeneration::new(u32::MAX);
+        let method = AgentGoalEvaluationMethodKind::DeterministicAssertion;
+        for kind in [
+            AgentGoalEvaluationMethodKind::DeterministicAssertion,
+            AgentGoalEvaluationMethodKind::AuthoritativeQuery,
+            AgentGoalEvaluationMethodKind::VerificationWorkflow,
+            AgentGoalEvaluationMethodKind::EvaluatorModel,
+            AgentGoalEvaluationMethodKind::HumanReview,
+        ] {
+            assert!(kind.as_label().len() <= method.as_label().len());
+        }
+        let record = AgentGoalEvaluationRecord::new(
+            goal_evaluation_record_id(&scope, u64::MAX, usize::MAX, generation)
+                .expect("the record id derives"),
+            AgentGoalId::new(&id).expect("the goal id is valid"),
+            AgentPolicyRef::new(&id).expect("the policy ref is valid"),
+            method,
+            AgentRevisionNumber::new(u64::MAX),
+            AgentGoalEvaluationOutcome::NotSatisfied,
+            "\u{1}".repeat(crate::goal::AGENT_GOAL_REASON_MAX_LENGTH),
+            vec![AgentGoalEvidenceRef {
+                class: AGENT_GOAL_EVALUATION_HUMAN_DECISION_CLASS.to_string(),
+                artifact: None,
+                digest: Some(AgentContentDigest::sha256_of_bytes(b"the approval grant")),
+            }],
+            Some(PrincipalRef {
+                principal_type: control.clone(),
+                principal_id: control.clone(),
+                display_name: Some(control),
+            }),
+            crate::effect::effect_id_for(&scope, u64::MAX, usize::MAX)
+                .expect("the effect id derives"),
+            generation,
+            AgentTimestampMillis::new(u64::MAX),
+        )
+        .expect("the widest non-evidence record builds");
+        assert_eq!(
+            record.reason_code.len(),
+            crate::goal::AGENT_GOAL_REASON_MAX_LENGTH
+        );
+
+        let bytes = serde_json::to_vec(&record).expect("encodes").len();
+        assert!(
+            bytes <= AGENT_GOAL_EVALUATION_RECORD_RESERVE_BYTES,
+            "the widest non-evidence record is {bytes} bytes, more than the \
+             {AGENT_GOAL_EVALUATION_RECORD_RESERVE_BYTES} byte reserve"
+        );
+        assert_eq!(
+            AGENT_GOAL_EVALUATION_RECORD_RESERVE_BYTES,
+            bytes.div_ceil(256) * 256,
+            "the reserve is the widest non-evidence record ({bytes} bytes) rounded up to the \
+             next 256"
+        );
+    }
+
+    /// The budget never applies on decode: a record stored past it still
+    /// loads, and still validates.
+    #[test]
+    fn a_stored_evaluation_record_over_the_budget_still_decodes() {
+        let record = record_with(evidence_of(1_000)).expect("the record builds");
+        let mut value = serde_json::to_value(&record).expect("encodes");
+        value["evidence"] = serde_json::to_value(evidence_at_the_artifact_bound(
+            AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+        ))
+        .expect("encodes");
+        assert!(
+            serde_json::to_vec(&value).expect("encodes").len()
+                > AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES
+        );
+        let decoded = serde_json::from_value::<AgentGoalEvaluationRecord>(value)
+            .expect("a stored record over the budget still decodes");
+        assert_eq!(decoded.evidence.len(), AGENT_GOAL_EVALUATION_MAX_EVIDENCE);
+        decoded
+            .validate()
+            .expect("validation does not apply the budget");
+    }
+
+    /// The bound never applies on decode: a record stored before the bound
+    /// existed still loads.
+    #[test]
+    fn a_stored_evaluation_record_with_a_large_artifact_still_decodes() {
+        let record = record_with(evidence_of(1_000)).expect("the record builds");
+        let mut value = serde_json::to_value(&record).expect("encodes");
+        value["evidence"][0]["artifact"]["uri"] = serde_json::Value::String("u".repeat(3_000));
+        let decoded = serde_json::from_value::<AgentGoalEvaluationRecord>(value)
+            .expect("a stored record with a larger artifact still decodes");
+        assert_eq!(
+            decoded.evidence[0]
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.uri.len()),
+            Some(3_000)
+        );
     }
 }

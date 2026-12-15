@@ -706,7 +706,10 @@ pub struct AgentRunCollaborationView {
     pub workflow_invocations: Vec<AgentGoalWorkflowInvocationView>,
     /// The completed goal evaluation the run holds, when one exists.
     pub evaluation: Option<AgentGoalEvaluationView>,
-    /// The claim-append effects the run still retains.
+    /// The claim-append effects the run still retains. On a live run a
+    /// finished claim append leaves the view when the run next records a turn
+    /// (issue #259), so a count of finished ones is not stable; an outstanding,
+    /// `Indeterminate` or gated one stays, and an ended run keeps them all.
     pub claim_appends: Vec<AgentGoalClaimAppendView>,
     /// The run's one handoff, when it holds one
     /// ([specification 8.9](../../../docs/plans/rakka-agent/spec.md)). Views

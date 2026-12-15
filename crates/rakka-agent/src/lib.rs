@@ -201,7 +201,8 @@ pub use evaluation::{
     AgentGoalEvaluationRequest, AgentGoalEvaluationResult, AgentGoalEvidenceRef,
     AgentGoalStagnationAction, AgentGoalStagnationPolicy, AgentStagnationTrigger,
     AGENT_GOAL_EVALUATION_DEFAULT_MAX_ATTEMPTS, AGENT_GOAL_EVALUATION_HUMAN_DECISION_CLASS,
-    AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+    AGENT_GOAL_EVALUATION_MAX_EVIDENCE, AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES,
+    AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
 };
 pub use events::{
     replay_conversation_coordination_events, replay_run_coordination_events,
@@ -227,7 +228,8 @@ pub use guardrails::{
 pub use loop_runtime::{
     AgentGoalEvaluationCell, AgentLoopPhase, AgentLoopState, AgentMemoryPromotionRecord,
     AgentPendingTopUp, AgentRunProposal, AGENT_RUN_DECISION_OUTBOX_MAX_BYTES,
-    AGENT_RUN_MAX_MEMORY_PROMOTIONS, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AGENT_RUN_MAX_MEMORY_PROMOTIONS, AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 pub use memory::{
     assemble_session_context, check_memory_schema, check_private_memory_schema,
@@ -360,7 +362,8 @@ pub use run::{
     AgentRunEntityStore, AgentRunEntityTypeKey, AgentRunError, AgentRunOperationLog,
     AgentRunOutcome, AgentRunParticipant, AgentRunProgress, AgentRunResult,
     AgentRunSettlementStatus, AgentRunSnapshot, AgentRunState, AgentRunStatus,
-    AgentRunTerminalReason, AGENT_RUN_DETAIL_MAX_LENGTH, AGENT_RUN_MATERIALIZED_MAX_BYTES,
+    AgentRunTerminalReason, AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES,
+    AGENT_RUN_DETAIL_MAX_LENGTH, AGENT_RUN_MATERIALIZED_MAX_BYTES,
     AGENT_RUN_MAX_LOOP_STEPS_PER_PASS, AGENT_RUN_MAX_SETTLE_ROUNDS,
     AGENT_RUN_OPERATION_LOG_CAPACITY, AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
     DEFAULT_AGENT_RUN_ENTITY_TYPE,

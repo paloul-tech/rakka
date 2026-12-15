@@ -1048,6 +1048,14 @@ with or without a checkpoint, else an `Approval`. A human review always opens
 one, and takes its verdict from that gate's grant. The command moves neither
 the run's status nor its phase.
 
+An evaluation is also checked for room (issue #259): the run needs room for
+the largest result the evaluation's cell can receive, an
+`AgentGoalEvaluationRecord` of at most
+`AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES` (16 KiB), and `EvaluateGoal` is
+refused `run-state-no-room` when it has none. Each evidence item's artifact
+reference is held to 2,048 bytes (`AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES`). The ways a result over budget is refused, and the room
+check itself, are in the Memory section.
+
 **When a finite goal's budget runs out,** its exhaustion policy decides.
 `Terminate` ends the goal and its root. Under `Park` or `Escalate` the goal
 waits for a person, and its root lets the spent run go and stays open (issue
@@ -1541,6 +1549,92 @@ incorrectly.
   every ranked identity is resolved through the authoritative store before it
   is admitted, so a foreign or forged record is dropped and counted, and an
   unauthorized read reveals nothing about existence.
+- **Room in the run's record for memory writes** (issue #259). A promotion,
+  a claim append and a goal evaluation are each checked for room as the last
+  step of their command, so none of them can leave a run unable to record
+  again.
+  - **The room check.** A command is refused `run-state-no-room`, before it
+    is recorded, unless the record keeps the run's growth reserve after
+    counting what the command and every other unfinished write or evaluation
+    can still add: `AGENT_RUN_MATERIALIZED_MAX_BYTES` less
+    `AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`, which is 80 KiB. Each unfinished
+    write is counted by what it can really add over the rest of its life: its
+    own record, a possible reconciliation park and re-send, and the gate and
+    grant a gated write holds. At ordinary identifiers a default claim append
+    counts about 4.8 KB of future growth and a default goal evaluation about
+    21.8 KB. The check also counts, once while any write is unfinished, a
+    run-level term (about 3.5 KB), and while any promotion is unfinished the
+    receipt list's free room (up to 16 KiB), so fewer writes fit than those
+    figures alone suggest. Decision events the run still owes its sink are not counted, so
+    a sink outage never refuses a write. The code is retryable: nothing was
+    recorded, so the command can be sent again, but room may never return. A
+    live run regains room only as its finished writes leave the record when
+    it records a turn, and any run regains it when its unfinished writes
+    finish. What else the record holds never leaves: delegation and
+    workflow-tool cells, the run's definition and input, and the finished
+    effects of other kinds from earlier turns. A run whose record rests above
+    the room, less the command's own growth, refuses every `PromoteMemory`,
+    `AppendClaim` and `EvaluateGoal` for the rest of its life, live or ended.
+    A goal evaluation counts about 21.8 KB at ordinary identifiers, so on a
+    run whose record has grown that large its evaluation is refused well
+    before 80 KiB. Applications should bound their retries and treat a
+    lasting refusal as final.
+  - **When a finished write leaves.** On a live run, a promotion or claim
+    append that has finished leaves the record when the next turn is
+    recorded, whatever turn it was sent in. One that is outstanding,
+    `Indeterminate` or gated behind an open checkpoint stays. A run resting
+    on its result proposal records no turn, so a write it accepts stays until
+    its next turn, or for good if the run ends first. An ended run records no turn, so its finished
+    writes stay for the life of the record, and a write that does not fit is
+    refused there too. An application that counts a live run's finished write
+    records must not rely on them staying; on an ended run they stay.
+  - **Receipts.** The run keeps at most `AGENT_RUN_MAX_MEMORY_PROMOTIONS`
+    (16) promotion receipts, and now also at most
+    `AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES` (16 KiB) of them serialized,
+    oldest first. A receipt larger than the whole budget is not kept, but its
+    promotion still succeeds: a receipt is provenance, and the private store
+    is the source of truth.
+  - **Evidence references.** A claim append's evidence reference longer than
+    `AGENT_COMMUNAL_CLAIM_EVIDENCE_REF_MAX_BYTES` (2,048 bytes of its JSON)
+    is refused `run-claim-append-invalid` when the run receives it. This is
+    new: such a claim used to be appended, and then no read ever returned it.
+    A goal evaluation's evidence item's artifact reference is held to
+    `AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES` (2,048 bytes), at the request (`run-goal-evaluation-invalid`, cause
+    `evaluation-evidence-artifact-too-large`) and at the result the
+    dispatcher builds (`evaluation-record-invalid`).
+  - **An evaluation's result.** The record an evaluation's cell receives is
+    held to `AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES` (16 KiB), cause
+    `evaluation-record-too-large`. The request is refused when its evidence
+    alone could not fit, the record is refused when it is built, and both
+    result doors refuse a larger one: a dispatcher's result is recorded as
+    the failure `evaluation-record-invalid`, and an operator's confirmation
+    carrying one is refused. Which status such a failure ends in depends on
+    the door; the code is the stable fact. Nothing stored is checked on
+    decode.
+  - **Checkpoint decisions.** A decision's operation id is capped at
+    `AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES` (1,024 bytes), on every
+    checkpoint of a live or an ended run: a longer one is refused
+    `run-checkpoint-operation-id-too-long`. A re-sent effect keeps only its
+    current generation's grant.
+  - **An escalation can be refused for room.** A parked write's checkpoint
+    holds the keys of the escalations submitted to it, and a parked write
+    holds a live run on its park, so no turn is recorded while it waits, and
+    an ended run's record never shrinks. An escalation submitted to a promotion's, claim append's
+    or evaluation's checkpoint is therefore checked for room, and refused
+    `run-state-no-room` when there is none. The checkpoint stays open; the
+    operator confirms it, abandons the write or, on a live run, compensates
+    it. No other decision is refused for room.
+  - **Not covered.** A principal string has no length bound anywhere
+    (`requested_by`, a checkpoint resolver, an evaluation's `evaluated_by`),
+    and the cases differ. `requested_by` is part of the request and is
+    counted exactly as it serializes, so an over-long one is inside the
+    proof and can be refused `run-state-no-room` for good. A grant's resolver
+    that is not yet known is counted at 256 characters, so a longer one is
+    outside the proof; a submitted escalation's resolver is measured as
+    applied. `evaluated_by` sits inside the evaluation record, which is
+    counted whole at 16 KiB, and a longer one fails the build with
+    `evaluation-record-invalid`. Applications send their own principals; keep
+    them within 256 bytes.
 - **The communal knowledge graph** holds provenance-bearing claims in a
   `(TenantId, KnowledgeSpaceId)` space. Claims are born `Proposed`; trust moves
   through `Verified`, `Disputed`, and `Retracted` by append-only transitions,
