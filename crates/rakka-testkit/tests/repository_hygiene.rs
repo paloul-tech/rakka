@@ -544,6 +544,7 @@ fn readme_links_the_agent_documentation_set() {
         "docs/rakka-agent-security-validation-matrix.md",
         "docs/rakka-agent-telemetry-validation-matrix.md",
         "docs/rakka-agent-observability-catalogue.md",
+        "docs/rakka-agent-memory-writes-upgrade.md",
         "docs/plans/rakka-agent/",
     ] {
         assert!(
