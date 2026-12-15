@@ -25,6 +25,12 @@ use rakka_agent::{
     AGENT_CLAIM_APPEND_MAX_EVIDENCE, AGENT_RUN_MATERIALIZED_MAX_BYTES,
     AGENT_RUN_STATE_GROWTH_RESERVE_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
+use rakka_agent::{
+    promotion_operation_id, AgentMemoryPromotionRequest, AgentPrivateMemoryId,
+    AgentPrivateMemoryKind, AgentPromotedMemoryRef, AgentRevisionNumber, AgentRunMemory,
+    InMemoryAgentPrivateMemoryStore, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
+    MemoryEntryId, MemorySequence, SessionMemoryPromotionExecutor, AGENT_IDENTITY_MAX_LENGTH,
+};
 use rakka_agent_workflow::{
     AgentAttributes, AgentTimestampMillis, ArtifactKind, ArtifactRef, PrincipalRef, RedactionStatus,
 };
@@ -724,4 +730,131 @@ async fn an_ended_run_keeps_its_finished_writes() {
             "{ending:?}: the run stays ended"
         );
     }
+}
+
+/// A promotion whose receipt would be larger than the whole receipt budget
+/// still succeeds: the receipt is provenance, the private store is the
+/// source of truth, so the list simply does not keep it.
+#[tokio::test]
+async fn an_oversized_promotion_receipt_is_not_kept_and_the_promotion_still_succeeds() {
+    let session = Arc::new(InMemorySessionMemoryStore::new());
+    let snapshots = Arc::new(InMemoryContextSnapshotStore::new());
+    let private = Arc::new(InMemoryAgentPrivateMemoryStore::new());
+    let dispatcher = ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, text_turn("thinking"))
+            .with_turn_for(
+                2,
+                AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+                    .with_text("I have an answer.")
+                    .with_proposal(
+                        AgentTaskContent::inline(json!({ "answer": "resolved" }))
+                            .expect("the proposal is inline-bounded"),
+                    )
+                    .with_usage(AgentModelUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        cost_micros: 3,
+                        ..Default::default()
+                    }),
+            ),
+    )
+    .with_memory_promotion_executor(Arc::new(SessionMemoryPromotionExecutor::new(
+        session.clone(),
+        private.clone(),
+    )));
+    let fx = Fixture::new(dispatcher)
+        .with_memory(AgentRunMemory::new(session, snapshots).with_private_store(private));
+    fx.instantiate_agent().await;
+    fx.create_task().await;
+
+    // Crank to the turn-two wait, so the run is live with session entries.
+    settle(&fx).await;
+    drive(&fx).await;
+    settle(&fx).await;
+
+    let command = AgentRunEntityCommand::PromoteMemory {
+        operation_id: promotion_operation_id(&common::run_scope(), "oversized")
+            .expect("operation id"),
+        promotion: Box::new(AgentMemoryPromotionRequest {
+            from_sequence: MemorySequence::new(1),
+            to_sequence: MemorySequence::new(2),
+            kind: AgentPrivateMemoryKind::Semantic,
+            target: None,
+            confidence_bps: 9_000,
+            requested_by: PrincipalRef {
+                principal_type: "service".to_string(),
+                principal_id: "memory-curator".to_string(),
+                display_name: None,
+            },
+            roles: None,
+        }),
+    };
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    Box::pin(run.apply(command, &fx.router, fx.now()))
+        .await
+        .expect("the promotion commits");
+    settle(&fx).await;
+    let effect = dispatched_effect(&fx, AgentRunEffectKind::MemoryPromotionCall).await;
+
+    let promoted = (0..64)
+        .map(|index| AgentPromotedMemoryRef {
+            memory_id: AgentPrivateMemoryId::new(format!(
+                "{:m<width$}",
+                format!("mem-{index}-"),
+                width = AGENT_IDENTITY_MAX_LENGTH
+            ))
+            .expect("the memory id is valid"),
+            revision: AgentRevisionNumber::INITIAL,
+            source_entry: MemoryEntryId::new(format!(
+                "{:e<width$}",
+                format!("entry-{index}-"),
+                width = AGENT_IDENTITY_MAX_LENGTH
+            ))
+            .expect("the entry id is valid"),
+        })
+        .collect();
+    let scope = common::run_scope();
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    let reply = Box::pin(
+        run.apply(
+            AgentRunEntityCommand::RecordEffectResult {
+                operation_id: effect
+                    .result_operation_id(&scope)
+                    .expect("result operation id"),
+                effect_id: effect.effect_id.clone(),
+                generation: effect.generation,
+                attempt: effect.attempts.saturating_add(1),
+                fence: 0,
+                outcome: Box::new(AgentRunEffectOutcome::MemoryPromotion { promoted }),
+            },
+            &fx.router,
+            fx.now(),
+        ),
+    )
+    .await;
+    assert!(
+        matches!(reply, Ok(AgentRunEntityReply::Applied { .. })),
+        "the result is recorded: {reply:?}"
+    );
+
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    let state = run.state().expect("state");
+    let loop_state = state.loop_state().expect("the loop is started");
+    let held = loop_state
+        .effects()
+        .iter()
+        .find(|held| held.effect_id == effect.effect_id)
+        .expect("the effect record survives");
+    assert_eq!(held.status, AgentRunEffectStatus::Succeeded);
+    assert!(
+        loop_state
+            .memory_promotions()
+            .iter()
+            .all(|receipt| receipt.effect_id != effect.effect_id),
+        "the oversized receipt is not kept"
+    );
 }

@@ -188,6 +188,17 @@ pub const AGENT_RUN_DECISION_OUTBOX_MAX_BYTES: usize = 40 * 1024;
 /// than growing the run's durable state.
 pub const AGENT_RUN_MAX_MEMORY_PROMOTIONS: usize = 16;
 
+/// Most bytes the settled memory-promotion receipt list may serialize to.
+///
+/// The count bound alone left the list's size to the receipts: a receipt
+/// names as many memories as the promotion wrote, so sixteen of them could
+/// fill a run's record. Past this budget the oldest receipts drop first, and
+/// a receipt larger than the whole budget is not kept at all — the private
+/// store, not the list, is the source of truth. The budget applies where a
+/// receipt is recorded or the list is trimmed, never when a stored loop state
+/// decodes.
+pub const AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES: usize = 16 * 1024;
+
 /// The bounded receipt of one settled memory promotion: which effect promoted,
 /// and the identities and revisions the store now holds — never content
 /// ([specification 13.3](../../../docs/plans/rakka-agent/spec.md)).
@@ -2300,7 +2311,9 @@ impl AgentLoopState {
         }
     }
 
-    /// Bounded receipts of the run's settled memory promotions, newest last.
+    /// Bounded receipts of the run's settled memory promotions, newest last:
+    /// at most [`AGENT_RUN_MAX_MEMORY_PROMOTIONS`] receipts and
+    /// [`AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES`] serialized bytes.
     #[must_use]
     pub fn memory_promotions(&self) -> &[AgentMemoryPromotionRecord] {
         &self.memory_promotions
@@ -2310,9 +2323,10 @@ impl AgentLoopState {
     /// whether it was newly recorded.
     ///
     /// Idempotent on the effect id, so a redelivered result records one
-    /// receipt; a receipt past [`AGENT_RUN_MAX_MEMORY_PROMOTIONS`] drops the
-    /// oldest, because the private store — not this list — is the source of
-    /// truth for what a promotion wrote.
+    /// receipt; a receipt past [`AGENT_RUN_MAX_MEMORY_PROMOTIONS`] or past
+    /// [`AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES`] drops the oldest — a receipt
+    /// larger than the whole budget drops itself — because the private store,
+    /// not this list, is the source of truth for what a promotion wrote.
     pub(crate) fn record_memory_promotion(
         &mut self,
         effect_id: AgentEffectId,
@@ -2331,10 +2345,25 @@ impl AgentLoopState {
             promoted,
             recorded_at: now,
         });
-        if self.memory_promotions.len() > AGENT_RUN_MAX_MEMORY_PROMOTIONS {
+        self.trim_memory_promotions();
+        true
+    }
+
+    /// The serialized size of the receipt list, `usize::MAX` if it cannot be
+    /// encoded.
+    pub(crate) fn memory_promotions_bytes(&self) -> usize {
+        serde_json::to_vec(&self.memory_promotions).map_or(usize::MAX, |bytes| bytes.len())
+    }
+
+    /// Drops the oldest receipts while the list is past its count bound or
+    /// its byte budget.
+    pub(crate) fn trim_memory_promotions(&mut self) {
+        while !self.memory_promotions.is_empty()
+            && (self.memory_promotions.len() > AGENT_RUN_MAX_MEMORY_PROMOTIONS
+                || self.memory_promotions_bytes() > AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES)
+        {
             self.memory_promotions.remove(0);
         }
-        true
     }
 
     /// Records the current turn — the assistant turn and every tool result it
@@ -2930,5 +2959,94 @@ mod tests {
             ..AgentTelemetryContext::default()
         });
         assert_eq!(state.telemetry(), &AgentTelemetryContext::default());
+    }
+
+    fn promoted_refs(count: usize, id_len: usize, seed: usize) -> Vec<AgentPromotedMemoryRef> {
+        (0..count)
+            .map(|index| AgentPromotedMemoryRef {
+                memory_id: crate::memory::AgentPrivateMemoryId::new(format!(
+                    "{:x<id_len$}",
+                    format!("mem-{seed}-{index}-")
+                ))
+                .expect("the memory id is valid"),
+                revision: AgentRevisionNumber::INITIAL,
+                source_entry: MemoryEntryId::new(format!(
+                    "{:e<id_len$}",
+                    format!("entry-{seed}-{index}-")
+                ))
+                .expect("the entry id is valid"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn receipts_past_the_byte_budget_drop_the_oldest_first() {
+        let mut state = state();
+        let mut recorded = 0;
+        // 40 refs of ~45-byte ids are ~5 KiB: a handful pass the 16 KiB budget
+        // well before the 16-receipt count bound.
+        while recorded < 8 {
+            let id = AgentEffectId::new(format!("promotion-{recorded}"));
+            assert!(state.record_memory_promotion(
+                id,
+                promoted_refs(40, 45, recorded),
+                AgentTimestampMillis::new(1),
+            ));
+            assert!(
+                state.memory_promotions_bytes() <= AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+                "the list stays within the byte budget"
+            );
+            recorded += 1;
+        }
+        let held = state.memory_promotions();
+        assert!(held.len() < 8, "the budget, not the count, bound the list");
+        assert_eq!(
+            held.last().expect("the newest receipt is held").effect_id,
+            AgentEffectId::new("promotion-7")
+        );
+        assert!(held
+            .iter()
+            .all(|receipt| receipt.effect_id != AgentEffectId::new("promotion-0")));
+    }
+
+    #[test]
+    fn a_receipt_larger_than_the_whole_budget_is_not_kept() {
+        let mut state = state();
+        let recorded = state.record_memory_promotion(
+            AgentEffectId::new("promotion-big"),
+            promoted_refs(64, crate::identity::AGENT_IDENTITY_MAX_LENGTH, 0),
+            AgentTimestampMillis::new(1),
+        );
+        assert!(recorded, "the effect id was not already held");
+        assert!(state.memory_promotions().is_empty());
+    }
+
+    #[test]
+    fn a_stored_receipt_list_over_budget_decodes_unchanged_and_trims_to_budget() {
+        let mut state = state();
+        for index in 0..AGENT_RUN_MAX_MEMORY_PROMOTIONS {
+            state.memory_promotions.push(AgentMemoryPromotionRecord {
+                effect_id: AgentEffectId::new(format!("promotion-{index}")),
+                promoted: promoted_refs(36, 100, index),
+                recorded_at: AgentTimestampMillis::new(1),
+            });
+        }
+        assert!(state.memory_promotions_bytes() > AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES);
+        let encoded = serde_json::to_vec(&state).expect("the loop state encodes");
+        let decoded: AgentLoopState =
+            serde_json::from_slice(&encoded).expect("an over-budget list still decodes");
+        assert_eq!(decoded, state);
+
+        state.trim_memory_promotions();
+        assert!(state.memory_promotions_bytes() <= AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES);
+        let held = state.memory_promotions();
+        assert!(!held.is_empty() && held.len() < AGENT_RUN_MAX_MEMORY_PROMOTIONS);
+        let first = AGENT_RUN_MAX_MEMORY_PROMOTIONS - held.len();
+        for (offset, receipt) in held.iter().enumerate() {
+            assert_eq!(
+                receipt.effect_id,
+                AgentEffectId::new(format!("promotion-{}", first + offset))
+            );
+        }
     }
 }

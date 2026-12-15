@@ -227,7 +227,8 @@ pub use guardrails::{
 pub use loop_runtime::{
     AgentGoalEvaluationCell, AgentLoopPhase, AgentLoopState, AgentMemoryPromotionRecord,
     AgentPendingTopUp, AgentRunProposal, AGENT_RUN_DECISION_OUTBOX_MAX_BYTES,
-    AGENT_RUN_MAX_MEMORY_PROMOTIONS, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AGENT_RUN_MAX_MEMORY_PROMOTIONS, AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 pub use memory::{
     assemble_session_context, check_memory_schema, check_private_memory_schema,
