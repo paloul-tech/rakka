@@ -248,6 +248,8 @@ life of the record, as an application reading them expects.
 
 ### 3. The three commands check for room
 
+> **Amended 2026-12-14** (Amendment 1, owner: option A): a write's growth bound is computed from the write itself, not taken as one constant per kind. See Amendment 1 at the end.
+
 `promote_memory`, `append_claim` and `evaluate_goal` each check the record
 once, as their last step: after recording the effect, and for a write after
 opening its gate. A command is refused, and its whole transition discarded,
@@ -474,3 +476,108 @@ guard removed or inverted, a named test fails.
 - How measured size leaves out the owed events, within the rule in §3.
 - Which test files the tests live in, and how the reproduction drives a
   write to finish after its turn.
+
+## Amendment 1 (2026-12-14): growth is counted per write (owner: option A)
+
+### Why
+
+The plan's Task 4 measured one growth constant per kind, with every field at its legal maximum:
+
+| Kind | Growth |
+|---|---|
+| Claim append | 43,015 bytes |
+| Memory promotion | 41,833 bytes, plus up to 16 KiB of receipt-list room |
+| Goal evaluation | 84,971 bytes |
+
+The room §3 leaves is 80 KiB (81,920 bytes). So, as §3 was first written, no goal evaluation could ever be accepted, and a run could hold one unfinished write at a time.
+
+The same measurement found gaps §3 did not count:
+- **C1.** A re-sent gated write keeps every earlier generation's grant, so grants pile up with no count bound.
+- **C2.** A checkpoint decision's operation id (its decision key) has no total length bound, and a checkpoint keeps up to 8 of them (`AGENT_CHECKPOINT_APPLIED_KEY_CAPACITY`).
+- **C3.** An evaluation's evidence digest has no length bound.
+- **C4.** A run with no trace copies its whole telemetry into each checkpoint it opens, and that telemetry has no total bound.
+- **C5.** JSON escaping was not counted: `"` and `\` are accepted in identifiers, codes and trace state, and each serializes to 2 bytes.
+- **C7.** An evaluation's cell gains its refusal and `reported` flag when its exchange settles, after its effect has finished.
+- **C8.** The reserve's own proof counts no checkpoints or grants for gated tool calls.
+
+The owner chose option A on 2026-12-14: count each write by what it can really add, and cap an evaluation's result by bytes. This amendment replaces §3's per-kind constant. Everything else in §1–§8 stands.
+
+### A1. A write's growth bound is computed from the write itself
+
+For each held promotion, claim append or goal evaluation that blocks settlement, its growth bound is
+
+> growth(e) = widest(e) − now(e), never below zero.
+
+**now(e)** is what the record holds for `e` today, as serialized bytes:
+- its effect entry;
+- the checkpoints and grants bound to it;
+- the pending-checkpoint pointer, when it names one of those checkpoints;
+- for an evaluation, the goal-evaluation cell.
+
+**widest(e)** is the same pieces in the widest state `e` can still reach:
+- **Known strings count as they serialize**, so their escaping is exact. These are the effect's identifiers and request, its spec's credential binding and policies, and the run's own telemetry.
+- **Strings not yet known count at their byte limit**, filled with the character whose JSON escape is longest among those their validator accepts:
+  - `"` (2 bytes) where control characters are refused;
+  - a control character (6 bytes) where they are not.
+
+  This covers an error code and reason, unknown-outcome evidence, a checkpoint SLA's escalation target, a resolver and a decision key.
+- **A principal** (a resolver, `evaluated_by`) counts at `AGENT_IDENTITY_MAX_LENGTH` per string, filled the same way. Principals have no length bound of their own; a longer one is outside the proof, and the docs say so.
+- **A decision key** counts at the A3 cap, filled the same way.
+- **Every number** counts at its widest.
+- **Only pieces `e`'s own spec allows:**
+  - a gate checkpoint only if `gate_kind()` is some;
+  - a reconciliation checkpoint, a next generation (its re-derived idempotency key and its span links), and a re-opened gate only if `e`'s safety class can reach reconciliation;
+  - every checkpoint with its applied-key ring full.
+- **Only pieces that can exist together.** One gate, one grant (A4) and one reconciliation checkpoint may be counted together, which is simple and conservative. Never two gates or two grants.
+- **For an evaluation:** the cell holding a record at the A2 budget, plus the cell's own fields (exchange operation id, `reported`, refusal) at their widest.
+
+**When it counts.** An evaluation's growth keeps counting after its effect finishes, while its cell's exchange is still unsettled (C7). The receipt-list term of §3 is unchanged.
+
+**How it is computed.** Pending growth is computed from the run record alone, without running transitions. It moves from the loop state to the run (`AgentRun::pending_growth`), because the widest checkpoint copies the run's telemetry.
+
+**The test that holds it.** For each shape, the test drives the widest future through the real transitions, starting at acceptance with every not-yet-known string at its widest escaped filler. It asserts the record grew by no more than `growth(e)` computed at acceptance. The shapes are:
+- a default-spec write;
+- a gated write;
+- a write whose spec can reach reconciliation;
+- an evaluation.
+
+A second test shows the point of the change: with default policies and ordinary identifiers, at least four small unfinished claim appends are accepted at once, and a goal evaluation is accepted on a small record.
+
+### A2. An evaluation's result has a byte budget
+
+- **Budget.** A new public constant, `AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES` = **16 KiB**: the serialized JSON of one `AgentGoalEvaluationRecord`.
+- **Where it is checked:**
+  - In `AgentGoalEvaluationRecord::new`. An evaluator whose result is over budget fails the evaluation through the build path Task 3 uses (`evaluation-record-invalid`).
+  - At the request. A request whose own evidence list serializes to more than the budget is refused `run-goal-evaluation-invalid`, because its result could never be built.
+- **Never at decode.**
+- **Error.** A new `AgentGoalEvaluationError` variant, code `evaluation-record-too-large`.
+- **No separate digest limit (my call).** The budget bounds every digest the record can hold, so C3 needs none. That is one fewer new refusal than I described to the owner.
+
+### A3. A checkpoint decision's operation id is capped
+
+- **Cap.** A new public constant, `AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES` = **1,024**: the bytes of the id's string, measured as the conversation's cap is (`AGENT_CONVERSATION_OPERATION_ID_MAX_BYTES`).
+- **Refusal.** A `ResolveCheckpoint` whose operation id is longer is refused before anything is recorded, with the new code `run-checkpoint-operation-id-too-long`.
+- **Scope.** It applies to every checkpoint on a run, live or ended, whatever the checkpoint guards.
+
+### A4. A re-sent effect drops its earlier generations' grants
+
+- **Rule.** When an effect starts its next generation (the reconciliation re-send), the grants bound to its earlier generations are removed.
+- **Why it is safe.** A grant binds its own generation, so it can never authorize again.
+- **Scope.** It applies to every effect kind that can be re-sent.
+- **Test.** A gated write that can reach reconciliation, re-sent three times, holds one grant.
+
+### A5. Not fixed here: a follow-up issue, drafted for the owner
+
+These gaps were there before this work. They are drafted as one follow-up issue, which is filed only on the owner's word:
+- **C4.** An untraced run's telemetry has no total bound. A1 counts a run's actual telemetry, so this design's proof is not exposed to it.
+- **C5 for the reserve.** The 128 KiB reserve's proof does not count escaping.
+- **C8.** The reserve's proof counts no checkpoints or grants for gated tool calls.
+
+### What changes in the tests and docs
+
+- **Tests.** Test 11 (growth-bound measurements) is replaced by A1's two tests. A2, A3 and A4 each get a test that the bound or drop holds. A2 and A3 each get a test that a refusal records nothing.
+- **Docs and compatibility entry.** These also name:
+  - the two new codes;
+  - the two new public constants;
+  - the dropped grants;
+  - the principal limit.
