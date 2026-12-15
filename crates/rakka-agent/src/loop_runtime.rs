@@ -1697,13 +1697,37 @@ impl AgentLoopState {
         Ok(true)
     }
 
-    /// Records the grant a resolved checkpoint issued, replacing any prior grant
-    /// bound to the same effect generation.
+    /// The grants held.
+    #[allow(dead_code)]
+    pub(crate) fn checkpoint_grants(&self) -> &[AgentCheckpointGrant] {
+        &self.checkpoint_grants
+    }
+
+    /// Records the grant a resolved checkpoint issued.
+    ///
+    /// A grant binds one effect generation exactly, and every reader matches
+    /// the effect's current generation ([`Self::grant_for`]), so the effect
+    /// keeps one grant: this removes its grants of every other generation, and
+    /// the same generation's, before it pushes. A record an older build wrote
+    /// with several converges to one.
     pub(crate) fn record_grant(&mut self, grant: AgentCheckpointGrant) {
-        self.checkpoint_grants.retain(|held| {
-            !(held.effect_id == grant.effect_id && held.generation == grant.generation)
-        });
+        self.checkpoint_grants
+            .retain(|held| held.effect_id != grant.effect_id);
         self.checkpoint_grants.push(grant);
+    }
+
+    /// Removes the effect's grants of every generation other than `generation`.
+    ///
+    /// Called when the effect starts its next generation (the reconciliation
+    /// re-send): a grant binds only the generation it was issued for, so the
+    /// earlier ones can authorize nothing again.
+    pub(crate) fn drop_superseded_grants(
+        &mut self,
+        effect_id: &AgentEffectId,
+        generation: crate::effect::AgentEffectGeneration,
+    ) {
+        self.checkpoint_grants
+            .retain(|held| &held.effect_id != effect_id || held.generation == generation);
     }
 
     /// Drops the resolved (or otherwise terminal) checkpoint from the waiting
@@ -3231,6 +3255,70 @@ mod tests {
             state.pending_growth(),
             AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES,
             "a finished promotion counts nothing, and neither does the list"
+        );
+    }
+
+    /// Amendment A4: a grant binds one generation, so recording a new
+    /// generation's grant drops the effect's others.
+    #[test]
+    fn recording_a_grant_drops_the_effects_other_generations() {
+        use crate::checkpoints::{
+            AgentApprovalDecision, AgentCheckpointDecision, AgentCheckpointKind,
+            AgentCheckpointOutcome,
+        };
+        use crate::effect::AgentEffectGeneration;
+        use crate::identity::{AgentOperationId, AgentOperationKind};
+        use rakka_agent_workflow::{HumanCheckpointId, PrincipalRef};
+
+        let principal = || PrincipalRef {
+            principal_type: "user".to_string(),
+            principal_id: "operator".to_string(),
+            display_name: None,
+        };
+        let effect = tool_effect(0);
+        let mut checkpoint = AgentCheckpoint::open(
+            HumanCheckpointId::new("ck-1"),
+            AgentCheckpointKind::Approval,
+            scope(),
+            &effect,
+            "Approve charging the card.",
+            principal(),
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the checkpoint opens");
+        let report = checkpoint
+            .resolve(
+                AgentOperationId::new(
+                    AgentOperationKind::CheckpointResolution,
+                    ["acme", "support", "t-gen-1", "ck-1"],
+                )
+                .expect("the decision key derives"),
+                principal(),
+                AgentCheckpointDecision::Approval(AgentApprovalDecision::Approve {
+                    credential_binding: None,
+                    expires_at: AgentTimestampMillis::new(1_000),
+                    allowed_use_count: 1,
+                }),
+                AgentTimestampMillis::new(2),
+            )
+            .expect("the approval resolves");
+        let AgentCheckpointOutcome::Granted(grant) = report.outcome else {
+            panic!("an approval issues a grant");
+        };
+        let at = |generation: u32| AgentCheckpointGrant {
+            generation: AgentEffectGeneration::new(generation),
+            ..(*grant).clone()
+        };
+
+        let mut state = state();
+        state.record_grant(at(1));
+        state.record_grant(at(2));
+        assert_eq!(state.checkpoint_grants().len(), 1, "one grant per effect");
+        state.record_grant(at(3));
+        assert_eq!(state.checkpoint_grants().len(), 1);
+        assert_eq!(
+            state.checkpoint_grants()[0].generation,
+            AgentEffectGeneration::new(3)
         );
     }
 }

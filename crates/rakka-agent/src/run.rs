@@ -257,6 +257,18 @@ pub const AGENT_RUN_MAX_SETTLE_ROUNDS: usize = 4;
 /// proposal returned.
 pub const AGENT_RUN_DETAIL_MAX_LENGTH: usize = 512;
 
+/// The longest checkpoint decision key, in bytes of its string, a run accepts.
+///
+/// A `ResolveCheckpoint` whose operation id is longer is refused before
+/// anything is recorded, with the code `run-checkpoint-operation-id-too-long`,
+/// on every checkpoint, live or ended. A checkpoint keeps the decision keys it
+/// has seen, so an unbounded key would let one decision grow the run's record
+/// past what the run can still write; the cap is what lets the room a write
+/// needs be counted in advance. It is measured as the id's string, as
+/// `AGENT_CONVERSATION_OPERATION_ID_MAX_BYTES` measures a conversation's. It applies where a decision arrives, never when a
+/// stored record is decoded.
+pub const AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES: usize = 1024;
+
 /// What one committed delegation adds to the run's durable record beyond
 /// twice its serialized record bytes: the effect envelope around the payload,
 /// the cell's status fields, the send receipt later recorded as the call's
@@ -1929,6 +1941,35 @@ fn goal_evaluation_exchange_operation_id(
     )
 }
 
+/// Holds a string to `max` bytes of its JSON escape: the longest prefix, in
+/// whole characters, whose escaped length (`serde_json::to_string`, less the
+/// two quotes) is at most `max`.
+///
+/// [`bounded_detail`] counts raw bytes, and a string full of characters JSON
+/// escapes serializes to up to six times that. Three stored strings are held by
+/// what they serialize to instead, so the run's record can be counted in
+/// advance: an effect's error code (`last_error_code`, at the four sites that
+/// store it), the goal-evaluation cell's refusal, and a checkpoint's escalation
+/// target (`AgentCheckpoint::with_deadlines`). Every other detail the run
+/// stores keeps [`bounded_detail`]'s rule. A prefix never ends inside an
+/// escape, because it is cut between characters and each character's escape is
+/// counted whole.
+pub(crate) fn bounded_escaped(value: impl Into<String>, max: usize) -> String {
+    let value = value.into();
+    let mut escaped = 0_usize;
+    for (index, character) in value.char_indices() {
+        escaped += match character {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            other if other < '\u{20}' => 6,
+            other => other.len_utf8(),
+        };
+        if escaped > max {
+            return value[..index].to_string();
+        }
+    }
+    value
+}
+
 fn bounded_detail(detail: impl Into<String>) -> String {
     let mut detail = detail.into();
     if detail.len() > AGENT_RUN_DETAIL_MAX_LENGTH {
@@ -3424,8 +3465,9 @@ fn settle_goal_evaluation_exchange(
     let refusal = if result.is_accepted() {
         None
     } else {
-        Some(bounded_detail(
+        Some(bounded_escaped(
             result.status().rejection_code().unwrap_or("refused"),
+            AGENT_RUN_DETAIL_MAX_LENGTH,
         ))
     };
     run.loop_state.settle_goal_evaluation(refusal);
@@ -5858,7 +5900,8 @@ fn apply_effect_outcome(
         // person.
         AgentRunEffectOutcome::Failed { code, .. } if is_own_lifecycle_refusal(outcome) => {
             effect.status = outcome.resolved_status();
-            effect.last_error_code = Some(bounded_detail(code.clone()));
+            effect.last_error_code =
+                Some(bounded_escaped(code.clone(), AGENT_RUN_DETAIL_MAX_LENGTH));
             effect.last_error_reason = outcome.failure_reason().cloned();
             let run = state.run_mut()?;
             run.loop_state.settle_unsent_cell(
@@ -5878,7 +5921,8 @@ fn apply_effect_outcome(
             // fences new dispatch, unsent effects are cancelled in place, and
             // work already at the dispatch layer settles truthfully.
             effect.status = outcome.resolved_status();
-            effect.last_error_code = Some(bounded_detail(code.clone()));
+            effect.last_error_code =
+                Some(bounded_escaped(code.clone(), AGENT_RUN_DETAIL_MAX_LENGTH));
             effect.last_error_reason = outcome.failure_reason().cloned();
             let failed_kind = effect.kind();
             let (attempts, max_attempts) = (effect.attempts, effect.max_attempts);
@@ -6177,7 +6221,8 @@ fn apply_effect_outcome(
             // is not a failure, and a wind-down reason an operator already
             // recorded is preserved untouched.
             effect.status = AgentRunEffectStatus::Indeterminate;
-            effect.last_error_code = Some(bounded_detail(code.clone()));
+            effect.last_error_code =
+                Some(bounded_escaped(code.clone(), AGENT_RUN_DETAIL_MAX_LENGTH));
             effect.last_error_reason = outcome.failure_reason().cloned();
             effect.unknown_outcome = outcome.unknown_outcome_evidence().cloned();
         }
@@ -6742,6 +6787,16 @@ fn apply_indeterminate_resolution(
                     });
                 };
                 effect.begin_next_generation(&scope, now)?;
+                let generation = effect.generation;
+                // A grant binds its own generation exactly, and every reader
+                // matches the current one, so the earlier generations' grants
+                // authorize nothing again and are dropped here.
+                run.loop_state.drop_superseded_grants(effect_id, generation);
+                let effect = run.loop_state.effect_mut(effect_id).ok_or_else(|| {
+                    AgentRunError::UnknownEffect {
+                        effect_id: effect_id.clone(),
+                    }
+                })?;
                 // A gated effect re-parks: the grant that authorized the
                 // ambiguous generation binds that generation exactly
                 // ([specification 12.3](../../../docs/plans/rakka-agent/spec.md)),
@@ -7273,6 +7328,16 @@ fn resolve_checkpoint(
     policies: &AgentEffectPolicies,
     now: AgentTimestampMillis,
 ) -> AgentRunResult<()> {
+    // First, so a refusal changes nothing, on a live run and an ended one alike.
+    // A checkpoint keeps the decision keys it has seen, so the room a write
+    // needs is counted with each at most this long.
+    let key_bytes = decision_key.as_str().len();
+    if key_bytes > AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES {
+        return Err(AgentRunError::CheckpointOperationIdTooLong {
+            bytes: key_bytes,
+            maximum: AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES,
+        });
+    }
     {
         let run = state.run_mut()?;
         if run.status.is_terminal() {
@@ -7530,7 +7595,10 @@ fn schedule_compensation(
 
     if let Some(effect) = run.loop_state.effect_mut(effect_id) {
         effect.status = AgentRunEffectStatus::Compensated;
-        effect.last_error_code = Some(bounded_detail("compensated".to_string()));
+        effect.last_error_code = Some(bounded_escaped(
+            "compensated".to_string(),
+            AGENT_RUN_DETAIL_MAX_LENGTH,
+        ));
         effect.last_error_reason = None;
     }
     // A compensated handoff send's transfer settles failed in this same
@@ -12618,6 +12686,14 @@ pub enum AgentRunError {
         /// Its terminal status.
         status: AgentRunStatus,
     },
+    /// A checkpoint decision's operation id was longer than
+    /// [`AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES`]; nothing was recorded.
+    CheckpointOperationIdTooLong {
+        /// The bytes the operation id's string held.
+        bytes: usize,
+        /// The most the run accepts.
+        maximum: usize,
+    },
     /// A result arrived for an effect the run does not hold.
     UnknownEffect {
         /// The effect the result named.
@@ -12863,6 +12939,7 @@ impl AgentRunError {
             Self::Task(error) => error.code(),
             Self::NotAccepted { .. } => "run-not-accepted",
             Self::Terminal { .. } => "run-terminal",
+            Self::CheckpointOperationIdTooLong { .. } => "run-checkpoint-operation-id-too-long",
             Self::UnknownEffect { .. } => "run-unknown-effect",
             Self::UnknownDelegation { .. } => "run-unknown-delegation",
             Self::UnknownHandoff { .. } => "run-unknown-handoff",
@@ -12915,6 +12992,10 @@ impl Display for AgentRunError {
             Self::Terminal { status } => write!(
                 f,
                 "the run is {status} and accepts no further transition"
+            ),
+            Self::CheckpointOperationIdTooLong { bytes, maximum } => write!(
+                f,
+                "a checkpoint decision's operation id holds {bytes} bytes, past the {maximum} the run accepts"
             ),
             Self::UnknownEffect { effect_id } => write!(
                 f,
@@ -14725,8 +14806,9 @@ mod tests {
     /// - its generation at the largest the counter holds, and its trace
     ///   context with a superseded-generation link per later generation up to
     ///   [`crate::observability::AGENT_TELEMETRY_MAX_SPAN_LINKS`];
-    /// - an escalated gate and a grant for its first generation and for its
-    ///   last;
+    /// - an escalated gate and a grant for its last generation (an effect
+    ///   holds one grant, the first generation's gone once the next is
+    ///   recorded);
     /// - its reconciliation checkpoint, escalated as many times as the
     ///   checkpoint keeps decision keys, each key at its longest;
     /// - the run-level parts it can move: the run's status at its longest
@@ -14876,8 +14958,8 @@ mod tests {
                 ["checkpoint_grants"]
                 .as_array()
                 .map(Vec::len),
-            Some(2),
-            "a grant for its first generation and for its last"
+            Some(1),
+            "a grant for its last generation alone: recording one drops the effect's others"
         );
         assert!(
             run.loop_state.decision_outbox().is_empty(),
@@ -15980,6 +16062,103 @@ mod tests {
             }
         ));
         assert_eq!(fx.state, before, "a refused decision changes nothing");
+    }
+
+    /// A checkpoint decision key of `bytes` bytes exactly.
+    fn decision_key_of_bytes(bytes: usize) -> crate::AgentOperationId {
+        let base =
+            crate::AgentOperationId::new(crate::AgentOperationKind::CheckpointResolution, ["k"])
+                .expect("the base derives")
+                .as_str()
+                .len();
+        let mut segments = vec!["k".to_string()];
+        let mut remaining = bytes - base;
+        while remaining > 0 {
+            let take = if remaining > 201 { 100 } else { remaining - 1 };
+            segments.push("x".repeat(take));
+            remaining -= take + 1;
+        }
+        let key =
+            crate::AgentOperationId::new(crate::AgentOperationKind::CheckpointResolution, segments)
+                .expect("the key derives");
+        assert_eq!(key.as_str().len(), bytes);
+        key
+    }
+
+    /// Amendment A3: a decision key past 1,024 bytes is refused before anything
+    /// is recorded; one of exactly 1,024 is applied.
+    #[test]
+    fn a_checkpoint_decision_key_past_its_byte_bound_is_refused() {
+        let policy = AgentSchemaPolicy::default();
+        let policies = AgentEffectPolicies::default();
+
+        let mut fx = parked();
+        let checkpoint_id = fx.checkpoint_id();
+        let before = fx.state.clone();
+        let error = resolve_checkpoint(
+            &mut fx.state,
+            &checkpoint_id,
+            operator(),
+            reconcile(crate::checkpoints::AgentReconciliationDecision::AbandonAndFail),
+            decision_key_of_bytes(AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES + 1),
+            &policy,
+            &policies,
+            fx.now,
+        )
+        .expect_err("an over-long key is refused");
+        assert_eq!(error.code(), "run-checkpoint-operation-id-too-long");
+        assert_eq!(fx.state, before, "a refused decision changes nothing");
+
+        let mut fx = parked();
+        let checkpoint_id = fx.checkpoint_id();
+        resolve_checkpoint(
+            &mut fx.state,
+            &checkpoint_id,
+            operator(),
+            reconcile(crate::checkpoints::AgentReconciliationDecision::AbandonAndFail),
+            decision_key_of_bytes(AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES),
+            &policy,
+            &policies,
+            fx.now,
+        )
+        .expect("a key at the bound is applied");
+        assert_eq!(fx.run().status, AgentRunStatus::Failed);
+    }
+
+    /// Amendment A6: the helper holds a string to its bound as it serializes.
+    #[test]
+    fn bounded_escaped_holds_a_string_to_its_bound_as_it_serializes() {
+        let held = |value: String| bounded_escaped(value, 512);
+        assert_eq!(held("a".repeat(600)), "a".repeat(512));
+        assert_eq!(held("\"".repeat(600)), "\"".repeat(256));
+        assert_eq!(held("\u{1}".repeat(600)).chars().count(), 85);
+        assert_eq!(held("a".repeat(512)), "a".repeat(512));
+        // A multi-byte character is never split.
+        let held = held("é".repeat(400));
+        assert_eq!(held.chars().count(), 256);
+    }
+
+    /// Amendment A6: an effect's stored code is held to 512 bytes of its JSON
+    /// escape, not 512 raw bytes.
+    #[test]
+    fn a_stored_error_code_is_held_by_its_escaped_size() {
+        let mut fx = handoff_send_fixture(
+            AgentRunStatus::WaitingForEffect,
+            AgentHandoffStatus::Pending,
+            AgentRunEffectStatus::Ready,
+        );
+        fx.exhaust_with(
+            1,
+            AgentRunEffectOutcome::failed("\"".repeat(600), "the dispatcher failed"),
+            &AgentEffectPolicies::default(),
+        )
+        .expect("the failure records");
+        let code = fx
+            .send()
+            .last_error_code
+            .clone()
+            .expect("the code is stored");
+        assert_eq!(code, "\"".repeat(256));
     }
 
     /// An approval checkpoint a failed run left open on a tool effect, with a

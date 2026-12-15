@@ -1498,6 +1498,133 @@ async fn a_gated_claim_append_by_command_opens_its_gate() {
     }
 }
 
+/// Amendment A4 of the memory-writes-room design: a re-sent effect holds only
+/// its current generation's grant. Each pass parks the gated append, re-sends it
+/// on `ConfirmedNotExecuted`, and approves the re-opened gate; the grants held
+/// never grow past one.
+#[tokio::test]
+async fn a_resent_effect_holds_only_its_current_generations_grant() {
+    let executor = RecordingClaimAppendExecutor::new();
+    let mut fx = ended_goal_world(Ending::Completed, executor.clone()).await;
+    fx.policies = rakka_agent::AgentEffectPolicies::new()
+        .with_claim_append_spec(
+            rakka_agent::AgentEffectSpec::idempotent(3)
+                .expect("the spec is valid")
+                .with_checkpoint_required(),
+        )
+        .expect("the policies are valid");
+    apply_append(&fx, "gated", append_request("space-alpha"))
+        .await
+        .expect("the append applies");
+
+    async fn approve_open_gate(fx: &Fixture, discriminator: &str) {
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        let gate = {
+            let open = run
+                .state()
+                .expect("state")
+                .loop_state()
+                .expect("the loop is started")
+                .open_checkpoints();
+            assert_eq!(open.len(), 1, "one gate is open");
+            open[0].checkpoint_id.clone()
+        };
+        run.apply(
+            AgentRunEntityCommand::ResolveCheckpoint {
+                operation_id: AgentOperationId::for_agent(
+                    AgentOperationKind::CheckpointResolution,
+                    &common::agent_scope(),
+                    discriminator,
+                )
+                .expect("the decision key derives"),
+                checkpoint_id: gate,
+                resolver: PrincipalRef {
+                    principal_type: "service".to_string(),
+                    principal_id: "claims-reviewer".to_string(),
+                    display_name: None,
+                },
+                decision: Box::new(rakka_agent::AgentCheckpointDecision::Approval(
+                    rakka_agent::AgentApprovalDecision::Approve {
+                        credential_binding: None,
+                        expires_at: AgentTimestampMillis::new(u64::MAX / 2),
+                        allowed_use_count: 1,
+                    },
+                )),
+                telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+            },
+            &fx.router,
+            fx.now(),
+        )
+        .await
+        .expect("the gate is approved");
+    }
+
+    async fn grants(fx: &Fixture) -> Vec<(String, u64)> {
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        let loop_state = serde_json::to_value(
+            run.state()
+                .expect("state")
+                .loop_state()
+                .expect("the loop is started"),
+        )
+        .expect("the loop state serializes");
+        loop_state["checkpoint_grants"]
+            .as_array()
+            .expect("the grants serialize as a list")
+            .iter()
+            .map(|grant| {
+                (
+                    grant["effect_id"].to_string(),
+                    grant["generation"].as_u64().expect("a generation"),
+                )
+            })
+            .collect()
+    }
+
+    approve_open_gate(&fx, "approve-g1").await;
+    for generation in 1_u64..4 {
+        let parked = resolve_claim_append(
+            &fx,
+            AgentRunEffectOutcome::indeterminate(
+                "dispatcher-lost-after-started",
+                "the recovery retry was refused",
+            ),
+        )
+        .await;
+        assert_eq!(parked.status, AgentRunEffectStatus::Indeterminate);
+        assert_eq!(parked.generation.get() as u64, generation);
+
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        run.apply(
+            AgentRunEntityCommand::ResolveIndeterminateEffect {
+                operation_id: AgentOperationId::for_agent(
+                    AgentOperationKind::CheckpointResolution,
+                    &common::agent_scope(),
+                    format!("not-executed-g{generation}"),
+                )
+                .expect("the decision key derives"),
+                effect_id: parked.effect_id.clone(),
+                generation: parked.generation,
+                resolution: Box::new(rakka_agent::AgentEffectResolution::ConfirmedNotExecuted),
+                telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+            },
+            &fx.router,
+            fx.now(),
+        )
+        .await
+        .expect("the parked append is re-sent");
+        drop(run);
+        approve_open_gate(&fx, &format!("approve-g{}", generation + 1)).await;
+    }
+
+    let held = grants(&fx).await;
+    assert_eq!(held.len(), 1, "one grant for the effect: {held:?}");
+    assert_eq!(held[0].1, 4, "at its current generation");
+}
+
 /// The claim half of the cancel rule (issue #126): a `Cancel` with a gated
 /// claim append's gate open settles the append `Cancelled` with its gate, in
 /// the cancel's own transition. The gate is cancelled, the append never

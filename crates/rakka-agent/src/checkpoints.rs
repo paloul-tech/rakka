@@ -78,6 +78,9 @@ use crate::task::AgentContentDigest;
 pub const AGENT_CHECKPOINT_SUMMARY_MAX_LENGTH: usize = 1024;
 
 /// Longest bounded reason, comment, or detail string, in characters.
+///
+/// A checkpoint's escalation target is held by escaped bytes instead: the
+/// longest prefix whose JSON escape is at most this many bytes.
 pub const AGENT_CHECKPOINT_DETAIL_MAX_LENGTH: usize = 512;
 
 /// Longest bounded required-role string, in characters.
@@ -950,8 +953,8 @@ impl AgentCheckpoint {
     ) -> Self {
         self.due_at = due_at;
         self.expires_at = expires_at;
-        self.escalation_target =
-            escalation_target.map(|target| bounded(target, AGENT_CHECKPOINT_DETAIL_MAX_LENGTH));
+        self.escalation_target = escalation_target
+            .map(|target| crate::run::bounded_escaped(target, AGENT_CHECKPOINT_DETAIL_MAX_LENGTH));
         self
     }
 
@@ -1647,5 +1650,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Amendment A6: the escalation target is held to 512 bytes of its JSON
+    /// escape, where the denial reason keeps its character rule.
+    #[test]
+    fn an_escalation_target_is_held_to_its_bound_as_it_serializes() {
+        let target = "\"".repeat(600);
+        let held = checkpoint(
+            AgentCheckpointKind::Approval,
+            AgentCheckpointStatus::Open,
+            Some(target.as_str()),
+        );
+        assert_eq!(held.escalation_target, Some("\"".repeat(256)));
     }
 }
