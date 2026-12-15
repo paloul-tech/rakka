@@ -15943,6 +15943,17 @@ mod tests {
                 "{}: at {step}, the write's growth is the sum of its pieces",
                 self.shape
             );
+            // A piece counted as held larger than it is would hide its growth
+            // as surely as a piece left out: each is what the record holds.
+            for ((piece, counted), held) in
+                self.pieces.pieces().into_iter().zip(self.held_pieces(step))
+            {
+                assert_eq!(
+                    counted.now, held,
+                    "{}: at {step}, the write's {piece} counted as held is what the record holds",
+                    self.shape
+                );
+            }
             assert!(
                 self.start + self.bound <= WRITES_ROOM_BYTES,
                 "{}: at {step}, the record ({} bytes) and its pending growth ({} bytes) need {} \
@@ -15977,6 +15988,24 @@ mod tests {
         /// bound read, so a piece the bound leaves out fails the walk even
         /// where other pieces' slack would cover the record's growth.
         fn check_pieces(&self, step: &str) {
+            for ((piece, counted), held) in
+                self.pieces.pieces().into_iter().zip(self.held_pieces(step))
+            {
+                assert!(
+                    held <= counted.widest,
+                    "{}: after {step}, the write's {piece} holds {held} bytes, more than the \
+                     {} bytes of the widest form its growth counted",
+                    self.shape,
+                    counted.widest,
+                );
+            }
+        }
+
+        /// The serialized size of each piece of the write the record holds,
+        /// 0 for one it does not, in the order of `WriteGrowth::pieces`:
+        /// worked out here apart from `growth_of`, so the walk can check what
+        /// it counted as held as well as its widest forms.
+        fn held_pieces(&self, step: &str) -> [usize; 6] {
             let run = self.run();
             let bound_here =
                 |checkpoint: &&AgentCheckpoint| checkpoint.bound_effect.effect_id == self.effect_id;
@@ -16020,35 +16049,14 @@ mod tests {
                         .any(|checkpoint| &checkpoint.checkpoint_id == *pointed)
                 })
                 .map_or(0, serialized_size);
-            let held = [
-                (
-                    "effect entry",
-                    serialized_size(self.effect()),
-                    self.pieces.entry,
-                ),
-                (
-                    "reconciliation checkpoint",
-                    checkpoint(false),
-                    self.pieces.reconciliation,
-                ),
-                ("gate", checkpoint(true), self.pieces.gate),
-                ("grant", grant, self.pieces.grant),
-                ("pending-checkpoint pointer", pointer, self.pieces.pointer),
-                (
-                    "goal-evaluation cell",
-                    run.loop_state.goal_evaluation().map_or(0, serialized_size),
-                    self.pieces.cell,
-                ),
-            ];
-            for (piece, held, counted) in held {
-                assert!(
-                    held <= counted.widest,
-                    "{}: after {step}, the write's {piece} holds {held} bytes, more than the \
-                     {} bytes of the widest form its growth counted",
-                    self.shape,
-                    counted.widest,
-                );
-            }
+            [
+                serialized_size(self.effect()),
+                checkpoint(false),
+                checkpoint(true),
+                grant,
+                pointer,
+                run.loop_state.goal_evaluation().map_or(0, serialized_size),
+            ]
         }
 
         fn checkpoint(&self, kind: AgentCheckpointKind) -> Option<&AgentCheckpoint> {
