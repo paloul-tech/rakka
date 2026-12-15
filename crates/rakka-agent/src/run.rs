@@ -13603,10 +13603,15 @@ pub enum AgentRunError {
     /// #259).
     ///
     /// The command was not recorded. A refused promotion, claim append or
-    /// evaluation can be sent again, under the same operation id, once the
-    /// run has room: when a live run records its next turn and its finished
-    /// writes leave, or when unfinished writes finish and their growth stops
-    /// counting.
+    /// evaluation can be sent again, under the same operation id, but room
+    /// may never return. A live run regains room only as its finished writes
+    /// leave the record when it records a turn, and any run regains it when
+    /// its unfinished writes finish. What else the record holds never
+    /// leaves: delegation and workflow-tool cells, the run's definition and
+    /// input, and the finished effects of other kinds. A run whose record
+    /// rests above the room refuses every such command for the rest of its
+    /// life, so applications should bound their retries and treat a lasting
+    /// refusal as final.
     ///
     /// A refused escalation leaves the checkpoint open, and room need not
     /// return while it waits: the parked write holds a live run on its park,

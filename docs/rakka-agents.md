@@ -1567,9 +1567,18 @@ incorrectly.
     receipt list's free room (up to 16 KiB), so fewer writes fit than those
     figures alone suggest. Decision events the run still owes its sink are not counted, so
     a sink outage never refuses a write. The code is retryable: nothing was
-    recorded, so send the command again once the run has room. A live run
-    gains room when it records its next turn, and any run gains it when its
-    unfinished writes finish.
+    recorded, so the command can be sent again, but room may never return. A
+    live run regains room only as its finished writes leave the record when
+    it records a turn, and any run regains it when its unfinished writes
+    finish. What else the record holds never leaves: delegation and
+    workflow-tool cells, the run's definition and input, and the finished
+    effects of other kinds from earlier turns. A run whose record rests above
+    the room, less the command's own growth, refuses every `PromoteMemory`,
+    `AppendClaim` and `EvaluateGoal` for the rest of its life, live or ended.
+    A goal evaluation counts about 21.8 KB at ordinary identifiers, so on a
+    run whose record has grown that large its evaluation is refused well
+    before 80 KiB. Applications should bound their retries and treat a
+    lasting refusal as final.
   - **When a finished write leaves.** On a live run, a promotion or claim
     append that has finished leaves the record when the next turn is
     recorded, whatever turn it was sent in. One that is outstanding,
@@ -1605,7 +1614,7 @@ incorrectly.
   - **Checkpoint decisions.** A decision's operation id is capped at
     `AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES` (1,024 bytes), on every
     checkpoint of a live or an ended run: a longer one is refused
-    `run-checkpoint-operation-id-too-long`. A re-sent write keeps only its
+    `run-checkpoint-operation-id-too-long`. A re-sent effect keeps only its
     current generation's grant.
   - **An escalation can be refused for room.** A parked write's checkpoint
     holds the keys of the escalations submitted to it, and a parked write
