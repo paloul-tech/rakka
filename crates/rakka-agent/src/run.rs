@@ -14463,6 +14463,614 @@ mod tests {
         );
     }
 
+    /// A principal with every string at its longest identifier. No door
+    /// bounds a principal, so by the plan's ruling for issue #259 the
+    /// growth-bound proofs count each one at
+    /// [`crate::identity::AGENT_IDENTITY_MAX_LENGTH`].
+    fn longest_principal() -> PrincipalRef {
+        let longest = crate::identity::AGENT_IDENTITY_MAX_LENGTH;
+        PrincipalRef {
+            principal_type: "t".repeat(longest),
+            principal_id: "p".repeat(longest),
+            display_name: Some("d".repeat(longest)),
+        }
+    }
+
+    /// The run a growth-bound proof starts from (issue #259): live, holding
+    /// nothing yet, at the maximal identifiers of [`maximal_working_set`].
+    ///
+    /// Its turn and next slot are at their widest, so every identity derived
+    /// from a write's coordinates — the effect, its checkpoints and grants,
+    /// an evaluation's record and exchange — is at its longest. Its trace
+    /// carries a trace state at its 512-byte bound, so every checkpoint
+    /// context and superseded-generation link a write adds is at its widest
+    /// too. Its session has assigned one entry, which a promotion may select.
+    fn growth_bound_state() -> AgentRunState {
+        let now = AgentTimestampMillis::new(1);
+        let long = "a".repeat(crate::identity::AGENT_IDENTITY_MAX_LENGTH);
+        let scope = AgentRunScope::new(
+            TenantId::new(&long),
+            AgentId::new(&long).expect("the agent id is valid"),
+            AgentRunId::new(&long).expect("the run id is valid"),
+        )
+        .expect("the scope is valid");
+        let task = AgentTaskId::new(&long).expect("the task id is valid");
+        let schema = AgentSchemaRef::new(
+            AgentSchemaId::new("result").expect("the schema id is valid"),
+            AgentRevisionNumber::INITIAL,
+        );
+        let definition = AgentTaskDefinition::new(
+            AgentTaskDefinitionId::new("definition").expect("the definition id is valid"),
+            "The growth-bound fixture.",
+            schema.clone(),
+            schema,
+        )
+        .expect("the definition is valid");
+        // Under an active-time limit, so the record carries the clock a park
+        // stops.
+        let budget = AgentRunBudget::allocate(
+            crate::budget::AgentBudgetGrant::from_ceilings(&definition.budgets),
+            now,
+        )
+        .with_active_clock(u64::MAX, 0, now);
+        let mut loop_state = AgentLoopState::started(
+            task.clone(),
+            Some(AgentGoalId::new(&long).expect("the goal id is valid")),
+            AgentRevisionNumber::INITIAL,
+            AgentRevisionNumber::INITIAL,
+            definition.version,
+            budget,
+        );
+        loop_state.record_telemetry(AgentTelemetryContext {
+            trace_parent: Some(
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
+            ),
+            trace_state: Some(format!("a={},b={}", "v".repeat(253), "w".repeat(254))),
+            ..AgentTelemetryContext::default()
+        });
+        assert_eq!(
+            loop_state.telemetry().trace_state.as_ref().map(String::len),
+            Some(512),
+            "the widest trace state is admitted whole"
+        );
+        let run = AgentRun {
+            binding: AgentRunBinding::new(scope.clone(), task),
+            generation: AgentAssignmentGeneration::new(1),
+            definition,
+            input: AgentTaskContent::inline(serde_json::json!({ "input": "x" }))
+                .expect("the input is inline-bounded"),
+            status: AgentRunStatus::Running,
+            loop_state,
+            terminal_reason: None,
+            settlement: AgentRunSettlementStatus::Owed,
+            accepted_at: now,
+            terminal_at: None,
+        };
+        // No transition reaches these figures quickly, so the stored form is
+        // set directly.
+        let mut value = serde_json::to_value(&run).expect("the run encodes");
+        value["loop_state"]["turn"] = serde_json::json!(u64::MAX);
+        value["loop_state"]["next_slot"] = serde_json::json!(usize::MAX);
+        value["loop_state"]["session_sequence"] = serde_json::json!(1);
+        let run: AgentRun = serde_json::from_value(value).expect("the run decodes");
+        let mut state = AgentRunState::unassigned(scope, now);
+        state.run = Some(run);
+        state
+    }
+
+    /// The deployment configuration under which every part a held write adds
+    /// is at its largest (issue #259): its checkpoints carry both deadlines
+    /// and the longest escalation target, and its spec names a credential
+    /// binding at its longest identifier, which each checkpoint and grant
+    /// copies. The spec is ungated, so the command opens nothing; the proofs
+    /// add the gates.
+    fn growth_bound_policies() -> AgentEffectPolicies {
+        let longest = crate::identity::AGENT_IDENTITY_MAX_LENGTH;
+        let spec = AgentEffectSpec::non_idempotent()
+            .with_credential_binding(
+                AgentCredentialBindingRef::new("c".repeat(longest))
+                    .expect("the binding ref is valid"),
+            )
+            .with_execution_policy(
+                crate::definition::AgentExecutionPolicyRef::new("x".repeat(longest))
+                    .expect("the policy ref is valid"),
+            )
+            .with_guardrail_revision(AgentRevisionNumber::new(u64::MAX))
+            .with_timeout_ms(u64::MAX);
+        AgentEffectPolicies::new()
+            .with_checkpoint_sla(crate::checkpoints::AgentCheckpointSla {
+                due_after_ms: Some(u64::MAX),
+                expire_after_ms: Some(u64::MAX),
+                escalation_target: Some(
+                    "e".repeat(crate::checkpoints::AGENT_CHECKPOINT_DETAIL_MAX_LENGTH),
+                ),
+            })
+            .with_memory_promotion_spec(spec.clone())
+            .expect("the promotion spec is valid")
+            .with_claim_append_spec(spec.clone())
+            .expect("the claim-append spec is valid")
+            .with_goal_evaluation_spec(spec)
+            .expect("the evaluation spec is valid")
+    }
+
+    /// The record's size and the id of the one effect of `kind` the command
+    /// just recorded.
+    fn recorded(state: &AgentRunState, kind: AgentRunEffectKind) -> (usize, AgentEffectId) {
+        let run = state.run().expect("the run is held");
+        let effects: Vec<&AgentRunEffect> = run
+            .loop_state
+            .effects()
+            .iter()
+            .filter(|effect| effect.kind() == kind)
+            .collect();
+        assert_eq!(effects.len(), 1, "the command recorded one {kind:?}");
+        assert!(
+            effects[0].is_pending() && run.loop_state.open_checkpoints().is_empty(),
+            "the command left it pending and ungated"
+        );
+        (run.materialized_size_bytes(), effects[0].effect_id.clone())
+    }
+
+    /// Opens the gate of the held effect's current generation as its SLA
+    /// escalated it, and records the widest grant that answered it.
+    fn open_gate_and_grant(
+        state: &mut AgentRunState,
+        policies: &AgentEffectPolicies,
+        effect_id: &AgentEffectId,
+        late: AgentTimestampMillis,
+    ) {
+        let longest = crate::identity::AGENT_IDENTITY_MAX_LENGTH;
+        // An authorization's kind is the longest label a gate and its grant carry.
+        let kind = AgentCheckpointKind::SecurityAuthorization;
+        open_effect_checkpoint(state, policies, effect_id, kind, late).expect("the gate opens");
+        let scope = state.scope.clone();
+        let run = state.run_mut().expect("the run is held");
+        let generation = run
+            .loop_state
+            .effect_mut(effect_id)
+            .expect("the effect is held")
+            .generation;
+        let gate = run
+            .loop_state
+            .open_checkpoint_mut(&AgentCheckpoint::id_for_effect(effect_id, generation, kind))
+            .expect("the gate is held");
+        gate.status = AgentCheckpointStatus::Escalated;
+        gate.updated_at = late;
+        let mut answered = gate.clone();
+        let report = answered
+            .resolve(
+                AgentOperationId::for_agent(
+                    AgentOperationKind::CheckpointResolution,
+                    &scope.agent_scope(),
+                    format!("grant-g{generation}"),
+                )
+                .expect("the decision key derives"),
+                longest_principal(),
+                AgentCheckpointDecision::Approval(
+                    crate::checkpoints::AgentApprovalDecision::Approve {
+                        credential_binding: Some(
+                            AgentCredentialBindingRef::new("g".repeat(longest))
+                                .expect("the binding ref is valid"),
+                        ),
+                        expires_at: late,
+                        allowed_use_count: u32::MAX,
+                    },
+                ),
+                late,
+            )
+            .expect("the gate grants");
+        let AgentCheckpointOutcome::Granted(grant) = report.outcome else {
+            panic!("an approval grants");
+        };
+        run.loop_state.record_grant(*grant);
+    }
+
+    /// Grows the held write or evaluation `effect_id` to a superset of all it
+    /// can add to its run's record before it finishes (issue #259), applies
+    /// `extra` for what its kind adds besides, and answers the growth over
+    /// `before`: the larger of the superset's and that of the superset after
+    /// one more generation.
+    ///
+    /// The superset holds, at once and each at its widest:
+    ///
+    /// - the effect's outcome fields: `Indeterminate`, every count, fence and
+    ///   stamp at its largest figure, the error code at
+    ///   [`AGENT_RUN_DETAIL_MAX_LENGTH`], the largest failure reason (a
+    ///   definitive one with a stage), and the unknown-outcome evidence;
+    /// - its generation at the largest the counter holds, and its trace
+    ///   context with a superseded-generation link per later generation up to
+    ///   [`crate::observability::AGENT_TELEMETRY_MAX_SPAN_LINKS`];
+    /// - an escalated gate and a grant for its first generation and for its
+    ///   last;
+    /// - its reconciliation checkpoint, escalated as many times as the
+    ///   checkpoint keeps decision keys, each key at its longest;
+    /// - the run-level parts it can move: the run's status at its longest
+    ///   label, the pointer at the checkpoint the run waits on, the
+    ///   repeatable flag cleared, and the budget's attempt counts and active
+    ///   clock at their widest (every other figure the ledger counts too,
+    ///   which over-counts by a few bytes).
+    ///
+    /// No reachable state holds all of it at once: a gate is closed before
+    /// its call is sent, a reconciliation checkpoint before the next
+    /// generation begins.
+    fn growth_to_its_widest(
+        state: &mut AgentRunState,
+        policies: &AgentEffectPolicies,
+        effect_id: &AgentEffectId,
+        before: usize,
+        extra: impl FnOnce(&mut AgentRun),
+    ) -> usize {
+        let late = AgentTimestampMillis::new(u64::MAX);
+        let longest = crate::identity::AGENT_IDENTITY_MAX_LENGTH;
+        let links = crate::observability::AGENT_TELEMETRY_MAX_SPAN_LINKS;
+        let scope = state.scope.clone();
+
+        // The first generation, numbered so that the last reaches the widest
+        // generation the counter holds.
+        state
+            .run_mut()
+            .expect("the run is held")
+            .loop_state
+            .effect_mut(effect_id)
+            .expect("the effect is held")
+            .generation = AgentEffectGeneration::new(
+            u32::MAX - u32::try_from(links).expect("the link cap is small"),
+        );
+        open_gate_and_grant(state, policies, effect_id, late);
+
+        // Each later generation links the one it superseded, until the links
+        // reach their cap.
+        {
+            let effect = state
+                .run_mut()
+                .expect("the run is held")
+                .loop_state
+                .effect_mut(effect_id)
+                .expect("the effect is held");
+            for _ in 0..links {
+                effect
+                    .begin_next_generation(&scope, late)
+                    .expect("the next generation begins");
+            }
+            assert_eq!(effect.generation, AgentEffectGeneration::new(u32::MAX));
+            assert_eq!(effect.telemetry.span_links.len(), links);
+        }
+        open_gate_and_grant(state, policies, effect_id, late);
+
+        // Its reconciliation checkpoint, escalated until it holds every
+        // decision key it keeps.
+        let reconcile = AgentCheckpointKind::IndeterminateEffectReconciliation;
+        open_effect_checkpoint(state, policies, effect_id, reconcile, late)
+            .expect("the reconciliation checkpoint opens");
+        {
+            let run = state.run_mut().expect("the run is held");
+            let checkpoint = run
+                .loop_state
+                .open_checkpoint_mut(&AgentCheckpoint::id_for_effect(
+                    effect_id,
+                    AgentEffectGeneration::new(u32::MAX),
+                    reconcile,
+                ))
+                .expect("the reconciliation checkpoint is held");
+            for index in 0..crate::checkpoints::AGENT_CHECKPOINT_APPLIED_KEY_CAPACITY {
+                checkpoint
+                    .resolve(
+                        AgentOperationId::for_agent(
+                            AgentOperationKind::CheckpointResolution,
+                            &scope.agent_scope(),
+                            format!("{index}{}", "k".repeat(longest - 1)),
+                        )
+                        .expect("the decision key derives"),
+                        longest_principal(),
+                        AgentCheckpointDecision::Reconciliation(
+                            crate::checkpoints::AgentReconciliationDecision::Escalate,
+                        ),
+                        late,
+                    )
+                    .expect("the checkpoint escalates");
+            }
+        }
+
+        let run = state.run_mut().expect("the run is held");
+        let effect = run
+            .loop_state
+            .effect_mut(effect_id)
+            .expect("the effect is held");
+        effect.status = AgentRunEffectStatus::Indeterminate;
+        effect.attempts = u32::MAX;
+        effect.last_fence = Some(u64::MAX);
+        effect.dispatched_at = Some(late);
+        effect.last_error_code = Some("c".repeat(AGENT_RUN_DETAIL_MAX_LENGTH));
+        effect.last_error_reason = Some(
+            crate::failure::AgentFailureReason::definitive(
+                "c".repeat(crate::failure::AGENT_FAILURE_REASON_CODE_MAX_LENGTH),
+            )
+            .with_stage(
+                crate::definition::AgentGuardrailStageId::new("s".repeat(longest))
+                    .expect("the stage id is valid"),
+            ),
+        );
+        effect.unknown_outcome = Some(crate::effect::AgentUnknownOutcomeEvidence::new(
+            Some(late),
+            true,
+        ));
+
+        run.status = AgentRunStatus::WaitingForReconciliation;
+        run.loop_state.clear_repeatable();
+        // Every figure the budget's ledger counts, at its widest, though a
+        // write moves only its attempt counts and the active clock.
+        let mut budget = serde_json::to_value(run.loop_state.budget()).expect("the budget encodes");
+        for figure in budget["consumed"]
+            .as_object_mut()
+            .expect("the consumption encodes as an object")
+            .values_mut()
+        {
+            *figure = serde_json::json!(u64::MAX);
+        }
+        budget["reserved_attempts"] = serde_json::json!(u64::MAX);
+        budget["uncounted_attempts"] = serde_json::json!(u64::MAX);
+        budget["active"] = serde_json::json!({
+            "used_millis": u64::MAX,
+            "counted_at": u64::MAX,
+            "stopped": true,
+        });
+        *run.loop_state.budget_mut() = serde_json::from_value(budget).expect("the budget decodes");
+        extra(run);
+        assert_eq!(
+            run.loop_state.pending_checkpoint(),
+            Some(&AgentCheckpoint::id_for_effect(
+                effect_id,
+                AgentEffectGeneration::new(u32::MAX),
+                reconcile,
+            )),
+            "the run points at its longest checkpoint id"
+        );
+        assert_eq!(run.loop_state.open_checkpoints().len(), 3);
+        assert_eq!(
+            serde_json::to_value(&run.loop_state).expect("the loop state encodes")
+                ["checkpoint_grants"]
+                .as_array()
+                .map(Vec::len),
+            Some(2),
+            "a grant for its first generation and for its last"
+        );
+        assert!(
+            run.loop_state.decision_outbox().is_empty(),
+            "no decision event is owed"
+        );
+        let superset = run.materialized_size_bytes();
+
+        let mut regenerated = run.clone();
+        regenerated
+            .loop_state
+            .effect_mut(effect_id)
+            .expect("the effect is held")
+            .begin_next_generation(&scope, late)
+            .expect("the next generation begins");
+        let regenerated = regenerated.materialized_size_bytes();
+
+        superset.max(regenerated) - before
+    }
+
+    /// The growth bound of a claim append covers all it can add to its run's
+    /// record before it finishes (issue #259): measured from the record the
+    /// command leaves, ungated, to the superset [`growth_to_its_widest`]
+    /// builds, at maximal identifiers and every principal at its longest.
+    #[test]
+    fn the_claim_append_growth_bound_covers_its_maximal_growth() {
+        use crate::loop_runtime::AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES;
+
+        let policies = growth_bound_policies();
+        let mut state = growth_bound_state();
+        let append = crate::effect::AgentClaimAppendRequest {
+            space: crate::identity::KnowledgeSpaceId::new(
+                "s".repeat(crate::identity::AGENT_IDENTITY_MAX_LENGTH),
+            )
+            .expect("the space id is valid"),
+            subject: "finding".to_string(),
+            predicate: "links".to_string(),
+            object: crate::effect::AgentClaimObjectRequest::Node("evidence".to_string()),
+            confidence_bps: 5_000,
+            classification: crate::memory::MemoryClassification::Unclassified,
+            evidence: Vec::new(),
+            requested_by: longest_principal(),
+        };
+        append_claim(&mut state, append, &policies, AgentTimestampMillis::new(1))
+            .expect("the command records the append");
+        let (before, effect_id) = recorded(&state, AgentRunEffectKind::ClaimAppendCall);
+
+        let growth = growth_to_its_widest(&mut state, &policies, &effect_id, before, |_| {});
+        assert!(
+            growth <= AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES,
+            "a held claim append can grow its run's record by {growth} bytes, more than its \
+             {AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES} byte growth bound"
+        );
+    }
+
+    /// The growth bound of a memory promotion covers all it can add to its
+    /// run's record before it finishes (issue #259), as for a claim append.
+    ///
+    /// Its receipt is not counted here: the receipt list's free room, which
+    /// pending growth counts once while any promotion is unfinished, covers
+    /// the list's serialized bytes. What that term leaves out is counted
+    /// here: the list's own field, which the record omits while the list is
+    /// empty, and the two bytes of the `[]` the term subtracts for it.
+    #[test]
+    fn the_memory_promotion_growth_bound_covers_its_maximal_growth() {
+        use crate::loop_runtime::AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES;
+
+        let policies = growth_bound_policies();
+        let mut state = growth_bound_state();
+        let promotion = AgentMemoryPromotionRequest {
+            from_sequence: MemorySequence::new(1),
+            to_sequence: MemorySequence::new(1),
+            kind: crate::memory::AgentPrivateMemoryKind::Application,
+            target: None,
+            confidence_bps: 9_000,
+            requested_by: longest_principal(),
+            roles: None,
+        };
+        promote_memory(
+            &mut state,
+            promotion,
+            true,
+            &policies,
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the command records the promotion");
+        let (before, effect_id) = recorded(&state, AgentRunEffectKind::MemoryPromotionCall);
+
+        let unowned = {
+            let mut run = state.run().expect("the run is held").clone();
+            let empty = run.loop_state.memory_promotions_bytes();
+            assert!(run.loop_state.memory_promotions().is_empty());
+            assert!(run.loop_state.record_memory_promotion(
+                AgentEffectId::new("receipt"),
+                Vec::new(),
+                AgentTimestampMillis::new(1),
+            ));
+            let list = run.loop_state.memory_promotions_bytes();
+            run.materialized_size_bytes() - before - (list - empty)
+        };
+
+        let growth =
+            growth_to_its_widest(&mut state, &policies, &effect_id, before, |_| {}) + unowned;
+        assert!(
+            growth <= AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES,
+            "a held memory promotion can grow its run's record by {growth} bytes beyond its \
+             receipt, more than its {AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES} byte growth bound"
+        );
+    }
+
+    /// The growth bound of a goal evaluation covers all it can add to its
+    /// run's record before it finishes (issue #259), as for a claim append,
+    /// plus the record its cell receives at its widest, settled under the
+    /// longest refusal.
+    ///
+    /// The record holds the most evidence an evaluation carries, each item
+    /// with a class at its bound, an artifact of exactly
+    /// [`crate::evaluation::AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES`]
+    /// serialized bytes and a digest, a reason code at its bound, and a
+    /// human resolver at the longest principal. The request carries no
+    /// evidence of its own: the executor may extend it, so all of the
+    /// record's evidence is growth.
+    #[test]
+    fn the_goal_evaluation_growth_bound_covers_its_maximal_growth() {
+        use crate::evaluation::{
+            AgentGoalEvaluationMethod, AgentGoalEvaluationMethodKind, AgentGoalEvaluationOutcome,
+            AgentGoalEvaluationRecord, AgentGoalEvaluationRequest, AgentGoalEvidenceRef,
+            AGENT_GOAL_EVALUATION_MAX_EVIDENCE, AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
+        };
+        use crate::loop_runtime::AGENT_GOAL_EVALUATION_GROWTH_BOUND_BYTES;
+
+        let longest = crate::identity::AGENT_IDENTITY_MAX_LENGTH;
+        let long = "a".repeat(longest);
+        let evaluator = crate::definition::AgentPolicyRef::new("v".repeat(longest))
+            .expect("the evaluator ref is valid");
+        let policies = growth_bound_policies();
+        let mut state = growth_bound_state();
+        let evaluation = AgentGoalEvaluationRequest {
+            goal: AgentGoalId::new(&long).expect("the goal id is valid"),
+            evaluator: evaluator.clone(),
+            criteria_revision: AgentRevisionNumber::INITIAL,
+            method: AgentGoalEvaluationMethod::DeterministicAssertion {
+                assertion: crate::definition::AgentPolicyRef::new("assertion")
+                    .expect("the policy ref is valid"),
+            },
+            evidence: Vec::new(),
+            requested_by: longest_principal(),
+        };
+        evaluate_goal(
+            &mut state,
+            evaluation,
+            &policies,
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the command records the evaluation");
+        let (before, effect_id) = recorded(&state, AgentRunEffectKind::GoalEvaluationCall);
+
+        let artifact = {
+            let mut artifact = ArtifactRef {
+                artifact_id: "artifact".to_string(),
+                kind: rakka_agent_workflow::ArtifactKind::File,
+                uri: String::new(),
+                checksum: None,
+                content_type: None,
+                byte_len: None,
+                retention_class: None,
+                encryption: None,
+                redaction: rakka_agent_workflow::RedactionStatus::Unredacted,
+                created_at: AgentTimestampMillis::new(u64::MAX),
+                metadata: rakka_agent_workflow::AgentAttributes::default(),
+            };
+            let base = serde_json::to_vec(&artifact)
+                .expect("the artifact encodes")
+                .len();
+            artifact.uri = "u".repeat(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES - base);
+            assert_eq!(
+                serde_json::to_vec(&artifact)
+                    .expect("the artifact encodes")
+                    .len(),
+                AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES
+            );
+            artifact
+        };
+        let evidence: Vec<AgentGoalEvidenceRef> = (0..AGENT_GOAL_EVALUATION_MAX_EVIDENCE)
+            .map(|index| AgentGoalEvidenceRef {
+                class: "k".repeat(crate::goal::AGENT_GOAL_EVIDENCE_CLASS_MAX_LENGTH),
+                artifact: Some(artifact.clone()),
+                digest: Some(crate::task::AgentContentDigest::sha256_of_bytes(
+                    index.to_string().as_bytes(),
+                )),
+            })
+            .collect();
+
+        let scope = state.scope.clone();
+        let growth = growth_to_its_widest(&mut state, &policies, &effect_id, before, |run| {
+            let late = AgentTimestampMillis::new(u64::MAX);
+            let effect = run
+                .loop_state
+                .effects()
+                .iter()
+                .find(|effect| effect.effect_id == effect_id)
+                .expect("the effect is held");
+            let (turn, slot, generation) = (effect.turn, effect.slot, effect.generation);
+            let record = AgentGoalEvaluationRecord::new(
+                crate::evaluation::goal_evaluation_record_id(&scope, turn, slot, generation)
+                    .expect("the record id derives"),
+                AgentGoalId::new(&long).expect("the goal id is valid"),
+                evaluator,
+                AgentGoalEvaluationMethodKind::DeterministicAssertion,
+                AgentRevisionNumber::new(u64::MAX),
+                AgentGoalEvaluationOutcome::NotSatisfied,
+                "r".repeat(crate::goal::AGENT_GOAL_REASON_MAX_LENGTH),
+                evidence,
+                Some(longest_principal()),
+                effect_id.clone(),
+                generation,
+                late,
+            )
+            .expect("the widest record is valid");
+            assert_eq!(
+                record.reason_code.len(),
+                crate::goal::AGENT_GOAL_REASON_MAX_LENGTH
+            );
+            run.loop_state.record_goal_evaluation(
+                record,
+                goal_evaluation_exchange_operation_id(&scope, turn, slot, generation)
+                    .expect("the exchange id derives"),
+                late,
+            );
+            run.loop_state
+                .settle_goal_evaluation(Some("r".repeat(AGENT_RUN_DETAIL_MAX_LENGTH)));
+        });
+        assert!(
+            growth <= AGENT_GOAL_EVALUATION_GROWTH_BOUND_BYTES,
+            "a held goal evaluation can grow its run's record by {growth} bytes, more than its \
+             {AGENT_GOAL_EVALUATION_GROWTH_BOUND_BYTES} byte growth bound"
+        );
+    }
+
     /// The sharded factory's per-entity builder installs the settings'
     /// observability wiring onto the hosted run's inner store — both the
     /// metrics recorder and the decision sink — so a clustered run measures its

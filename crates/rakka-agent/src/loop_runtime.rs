@@ -84,7 +84,8 @@ use crate::checkpoints::{AgentCheckpoint, AgentCheckpointGrant};
 use crate::definition::{AgentRevisionNumber, AgentTaskDefinitionId, AgentToolId};
 use crate::delegation::{AgentDelegationCell, AgentDelegationStatus, AgentRunDelegationEnvelope};
 use crate::effect::{
-    AgentEffectError, AgentRunEffect, AgentToolResult, AGENT_RUN_MAX_PENDING_EFFECTS,
+    AgentEffectError, AgentRunEffect, AgentRunEffectKind, AgentToolResult,
+    AGENT_RUN_MAX_PENDING_EFFECTS,
 };
 use crate::identity::{
     AgentDelegationId, AgentGoalId, AgentOperationId, AgentRunScope, AgentTaskId,
@@ -198,6 +199,81 @@ pub const AGENT_RUN_MAX_MEMORY_PROMOTIONS: usize = 16;
 /// receipt is recorded or the list is trimmed, never when a stored loop state
 /// decodes.
 pub const AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES: usize = 16 * 1024;
+
+/// Most bytes one held memory promotion can still add to its run's record
+/// before it finishes, its receipt aside (issue #259).
+///
+/// The growth is everything the promotion can add while it blocks
+/// settlement: its outcome fields at their bounds, its first and last
+/// generation's gate and grant, its reconciliation checkpoint escalated as
+/// often as the checkpoint keeps decision keys, its last generation's
+/// superseded-generation links, and the run-level figures it moves. Its
+/// receipt is not counted here: pending growth counts the receipt list's
+/// free room once while any promotion is unfinished
+/// ([`AgentLoopState::pending_growth`]). What that term leaves out is
+/// counted here: the list's field, which the record omits while the list is
+/// empty, and the two bytes of the empty list the term subtracts.
+///
+/// Measured on 2026-12-14 at the maximal identifiers the growth reserve's
+/// proof uses: 41833 bytes, rounded up to the next KiB. The test
+/// `the_memory_promotion_growth_bound_covers_its_maximal_growth` holds it.
+/// No door bounds a principal, so the proof counts each principal string at
+/// [`crate::identity::AGENT_IDENTITY_MAX_LENGTH`]; a longer principal is
+/// outside it.
+pub(crate) const AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES: usize = 41 * 1024;
+
+/// Most bytes one held claim append can still add to its run's record before
+/// it finishes (issue #259).
+///
+/// The growth is everything the append can add while it blocks settlement,
+/// as for a memory promotion
+/// ([`AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES`]); an append has no receipt.
+///
+/// Measured on 2026-12-14 at the maximal identifiers the growth reserve's
+/// proof uses: 43015 bytes, rounded up to the next KiB. The test
+/// `the_claim_append_growth_bound_covers_its_maximal_growth` holds it. No
+/// door bounds a principal, so the proof counts each principal string at
+/// [`crate::identity::AGENT_IDENTITY_MAX_LENGTH`]; a longer principal is
+/// outside it.
+pub(crate) const AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES: usize = 43 * 1024;
+
+/// Most bytes one held goal evaluation can still add to its run's record
+/// before it finishes, the record its cell receives included (issue #259).
+///
+/// The growth is everything the evaluation can add while it blocks
+/// settlement, as for a memory promotion
+/// ([`AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES`]), plus its cell at its
+/// widest: a record holding the most evidence an evaluation carries, each
+/// item with a class at its bound, an artifact at
+/// [`crate::evaluation::AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES`] and a
+/// SHA-256 digest, a reason code at its bound and a human resolver, settled
+/// under the longest refusal.
+///
+/// Measured on 2026-12-14 at the maximal identifiers the growth reserve's
+/// proof uses: 84971 bytes, rounded up to the next KiB. The test
+/// `the_goal_evaluation_growth_bound_covers_its_maximal_growth` holds it. No
+/// door bounds a principal, so the proof counts each principal string at
+/// [`crate::identity::AGENT_IDENTITY_MAX_LENGTH`]; a longer principal is
+/// outside it.
+pub(crate) const AGENT_GOAL_EVALUATION_GROWTH_BOUND_BYTES: usize = 83 * 1024;
+
+/// The most bytes one held effect of `kind` can still add to its run's
+/// record before it finishes: a growth bound for a memory promotion, a claim
+/// append or a goal evaluation, the three kinds a command records with a
+/// room check (issue #259), and `None` for every other kind.
+pub(crate) const fn growth_bound(kind: AgentRunEffectKind) -> Option<usize> {
+    match kind {
+        AgentRunEffectKind::MemoryPromotionCall => Some(AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES),
+        AgentRunEffectKind::ClaimAppendCall => Some(AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES),
+        AgentRunEffectKind::GoalEvaluationCall => Some(AGENT_GOAL_EVALUATION_GROWTH_BOUND_BYTES),
+        AgentRunEffectKind::ModelCall
+        | AgentRunEffectKind::ToolCall
+        | AgentRunEffectKind::CompensationCall
+        | AgentRunEffectKind::A2aSendCall
+        | AgentRunEffectKind::WorkflowStartCall
+        | AgentRunEffectKind::WorkflowCancelCall => None,
+    }
+}
 
 /// The bounded receipt of one settled memory promotion: which effect promoted,
 /// and the identities and revisions the store now holds — never content
@@ -2355,6 +2431,45 @@ impl AgentLoopState {
         serde_json::to_vec(&self.memory_promotions).map_or(usize::MAX, |bytes| bytes.len())
     }
 
+    /// The most bytes the record can still gain from the memory writes and
+    /// the goal evaluation the run has not finished (issue #259).
+    ///
+    /// Each held memory promotion, claim append or goal evaluation that
+    /// still blocks settlement counts its [`growth_bound`]. While any
+    /// promotion does, the receipt list's free room counts once besides:
+    /// its byte budget, [`AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES`], less what
+    /// it holds, never below zero. Once, because the list cannot grow past
+    /// its budget however many promotions land. Saturating throughout.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the three commands' room check reads it once it lands (issue #259)"
+        )
+    )]
+    pub(crate) fn pending_growth(&self) -> usize {
+        let mut growth = 0_usize;
+        let mut promotion_unfinished = false;
+        for effect in self
+            .effects
+            .iter()
+            .filter(|effect| effect.blocks_settlement())
+        {
+            let kind = effect.kind();
+            if let Some(bound) = growth_bound(kind) {
+                growth = growth.saturating_add(bound);
+                promotion_unfinished |= kind == AgentRunEffectKind::MemoryPromotionCall;
+            }
+        }
+        if promotion_unfinished {
+            growth = growth.saturating_add(
+                AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES
+                    .saturating_sub(self.memory_promotions_bytes()),
+            );
+        }
+        growth
+    }
+
     /// Drops the oldest receipts while the list is past its count bound or
     /// its byte budget.
     pub(crate) fn trim_memory_promotions(&mut self) {
@@ -3048,5 +3163,74 @@ mod tests {
                 AgentEffectId::new(format!("promotion-{}", first + offset))
             );
         }
+    }
+
+    /// Issue #259: what a run holds back for the memory writes and the goal
+    /// evaluation it has not finished. Each held promotion, claim append or
+    /// evaluation that still blocks settlement counts its growth bound; a
+    /// finished one, and a call of any other kind, count nothing. While a
+    /// promotion is unfinished, the receipt list's free room counts once.
+    #[test]
+    fn pending_growth_counts_each_unfinished_write_and_the_receipt_lists_free_room() {
+        use crate::effect::AgentRunEffectStatus::{Indeterminate, Pending, Ready, Succeeded};
+
+        assert_eq!(
+            growth_bound(AgentRunEffectKind::ClaimAppendCall),
+            Some(AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES)
+        );
+        assert_eq!(
+            growth_bound(AgentRunEffectKind::MemoryPromotionCall),
+            Some(AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES)
+        );
+        assert_eq!(
+            growth_bound(AgentRunEffectKind::GoalEvaluationCall),
+            Some(AGENT_GOAL_EVALUATION_GROWTH_BOUND_BYTES)
+        );
+        assert_eq!(growth_bound(AgentRunEffectKind::ToolCall), None);
+
+        let mut state = state();
+        let with = |mut effect: AgentRunEffect, status| {
+            effect.status = status;
+            effect
+        };
+        let promotion = with(promotion_effect(1, 3), Indeterminate);
+        let promotion_id = promotion.effect_id.clone();
+        for effect in [
+            with(claim_append_effect(1, 0), Pending),
+            promotion,
+            with(claim_append_effect(1, 2), Succeeded),
+            with(tool_effect(3), Ready),
+        ] {
+            state.record_effect(effect).expect("the effect records");
+        }
+        // A receipt already held leaves the list less than its whole budget.
+        assert!(state.record_memory_promotion(
+            AgentEffectId::new("earlier-promotion"),
+            promoted_refs(4, 45, 0),
+            AgentTimestampMillis::new(1),
+        ));
+        let free = AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES - state.memory_promotions_bytes();
+        assert!(
+            free + 2 < AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+            "the list holds a receipt"
+        );
+
+        assert_eq!(
+            state.pending_growth(),
+            AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES
+                + AGENT_MEMORY_PROMOTION_GROWTH_BOUND_BYTES
+                + free,
+            "the pending claim, the indeterminate promotion and the list's free room"
+        );
+
+        state
+            .effect_mut(&promotion_id)
+            .expect("the promotion is held")
+            .status = Succeeded;
+        assert_eq!(
+            state.pending_growth(),
+            AGENT_CLAIM_APPEND_GROWTH_BOUND_BYTES,
+            "a finished promotion counts nothing, and neither does the list"
+        );
     }
 }
