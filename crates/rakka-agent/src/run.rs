@@ -5391,7 +5391,9 @@ fn settle_reservation(run: &mut AgentRun, effect_id: &AgentEffectId) {
 /// A result that passes those fences but does not belong to the effect —
 /// another kind's success variant, or one naming another call, cell or
 /// generation — is refused `effect-outcome-mismatch` before anything changes
-/// (issue #125).
+/// (issue #125). One that passes every check but carries an evaluation record
+/// over [`crate::evaluation::AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`] is
+/// recorded as the failure `evaluation-record-invalid` (issue #259).
 #[allow(clippy::too_many_arguments)]
 fn record_effect_result(
     state: &mut AgentRunState,
@@ -5458,6 +5460,12 @@ fn record_effect_result(
     // result would record under another call's id, and a receipt would
     // settle another cell (issue #125).
     effect.check_outcome(&outcome, AgentEffectOutcomeSource::Dispatcher)?;
+    // After the identity check, so a record naming another generation is
+    // refused as it always was. A record over its byte budget is recorded as
+    // a failure, under the code this build's dispatcher reports when it
+    // cannot build the same record. So it never reaches the cell, and a
+    // dispatcher holding it is never refused forever (issue #259).
+    let outcome = over_budget_evaluation_failure(&outcome).unwrap_or(outcome);
     effect.record_attempt(attempt, fence);
 
     apply_effect_outcome(state, effect_id, &outcome, now)?;
@@ -5501,6 +5509,23 @@ fn record_effect_result(
         )?;
     }
     settle_run_disposition(state, now)
+}
+
+/// The failure a dispatcher's evaluation result is recorded as when its record
+/// is over [`crate::evaluation::AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`]:
+/// `evaluation-record-invalid`, the code this build's dispatcher reports when
+/// it cannot build the same record (issue #259). `None` for every other
+/// result.
+fn over_budget_evaluation_failure(
+    outcome: &AgentRunEffectOutcome,
+) -> Option<AgentRunEffectOutcome> {
+    let AgentRunEffectOutcome::Evaluation { record } = outcome else {
+        return None;
+    };
+    record
+        .check_byte_budget()
+        .err()
+        .map(|error| AgentRunEffectOutcome::failed("evaluation-record-invalid", error.to_string()))
 }
 
 /// How the run's handoff cell stands toward one send effect
@@ -6514,6 +6539,9 @@ fn drop_reconciliation_checkpoint(
 /// refused before anything changes, on a live run and an ended one alike.
 /// A confirmation that establishes nothing (`Indeterminate`, `Cancelled`, or
 /// the exhaustion that parked a handoff send) keeps `effect-policy-invalid`.
+/// So does one carrying an evaluation record over
+/// [`crate::evaluation::AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`], refused as
+/// an outcome failing validation is (issue #259).
 ///
 /// An ended run answers only an outside-the-turn effect it holds (a memory
 /// promotion or a claim append, whenever it parked); every other target is
@@ -6533,6 +6561,17 @@ fn apply_indeterminate_resolution(
     now: AgentTimestampMillis,
 ) -> AgentRunResult<()> {
     resolution.validate()?;
+    // Refused where validation refuses, but checked here rather than in it,
+    // because the budget never applies on decode (issue #259).
+    if let AgentEffectResolution::ConfirmedExecuted { outcome } = &resolution {
+        if let AgentRunEffectOutcome::Evaluation { record } = outcome.as_ref() {
+            record
+                .check_byte_budget()
+                .map_err(|error| AgentEffectError::InvalidPolicy {
+                    message: error.to_string(),
+                })?;
+        }
+    }
     let scope = state.scope.clone();
 
     let run = state.run_mut()?;
@@ -9403,7 +9442,13 @@ where
             } => {
                 let policy = *self.host.schema_policy();
                 let policies = self.policies.clone();
-                let outcome_label = outcome.resolved_status().as_label();
+                // An evaluation record over its byte budget is recorded as a
+                // failure, so it is counted as one (issue #259).
+                let outcome_label = over_budget_evaluation_failure(&outcome)
+                    .as_ref()
+                    .unwrap_or(&*outcome)
+                    .resolved_status()
+                    .as_label();
                 // Read before the transition, because the resolution may
                 // retire the generation: the timestamps are the effect's own
                 // durable ones, so the durations below are the same figures
@@ -15035,7 +15080,7 @@ mod tests {
                 .find(|effect| effect.effect_id == effect_id)
                 .expect("the effect is held");
             let (turn, slot, generation) = (effect.turn, effect.slot, effect.generation);
-            let record = AgentGoalEvaluationRecord::new(
+            let mut record = AgentGoalEvaluationRecord::new(
                 crate::evaluation::goal_evaluation_record_id(&scope, turn, slot, generation)
                     .expect("the record id derives"),
                 AgentGoalId::new(&long).expect("the goal id is valid"),
@@ -15044,13 +15089,17 @@ mod tests {
                 AgentRevisionNumber::new(u64::MAX),
                 AgentGoalEvaluationOutcome::NotSatisfied,
                 "r".repeat(crate::goal::AGENT_GOAL_REASON_MAX_LENGTH),
-                evidence,
+                Vec::new(),
                 Some(longest_principal()),
                 effect_id.clone(),
                 generation,
                 late,
             )
             .expect("the widest record is valid");
+            // Past the record budget (Amendment A2), so the evidence is set
+            // after `new`, as an older build could have stored it. This
+            // measures the same record as before the budget existed.
+            record.evidence = evidence;
             assert_eq!(
                 record.reason_code.len(),
                 crate::goal::AGENT_GOAL_REASON_MAX_LENGTH
@@ -18023,5 +18072,279 @@ mod tests {
             matches!(refusal, AgentRunError::Effect(_)),
             "the validation error answers, not NotAccepted: {refusal:?}"
         );
+    }
+
+    /// A live run bound to a goal, holding the one goal evaluation its
+    /// command just recorded (issue #259).
+    fn goal_evaluation_held() -> (AgentRunState, AgentEffectId) {
+        use crate::evaluation::{AgentGoalEvaluationMethod, AgentGoalEvaluationRequest};
+
+        let now = AgentTimestampMillis::new(1);
+        let scope = AgentRunScope::new(
+            TenantId::new("tenant"),
+            AgentId::new("agent").expect("the agent id is valid"),
+            AgentRunId::new("run").expect("the run id is valid"),
+        )
+        .expect("the scope is valid");
+        let task = AgentTaskId::new("task").expect("the task id is valid");
+        let goal = AgentGoalId::for_root_task(&task);
+        let schema = AgentSchemaRef::new(
+            AgentSchemaId::new("result").expect("the schema id is valid"),
+            AgentRevisionNumber::INITIAL,
+        );
+        let definition = AgentTaskDefinition::new(
+            AgentTaskDefinitionId::new("definition").expect("the definition id is valid"),
+            "The evaluation record budget fixture.",
+            schema.clone(),
+            schema,
+        )
+        .expect("the definition is valid");
+        let budget = AgentRunBudget::allocate(
+            crate::budget::AgentBudgetGrant::from_ceilings(&definition.budgets),
+            now,
+        );
+        let loop_state = AgentLoopState::started(
+            task.clone(),
+            Some(goal.clone()),
+            AgentRevisionNumber::INITIAL,
+            AgentRevisionNumber::INITIAL,
+            definition.version,
+            budget,
+        );
+        let mut state = AgentRunState::unassigned(scope.clone(), now);
+        state.run = Some(AgentRun {
+            binding: AgentRunBinding::new(scope, task),
+            generation: AgentAssignmentGeneration::new(1),
+            definition,
+            input: AgentTaskContent::inline(serde_json::json!({ "input": "x" }))
+                .expect("the input is inline-bounded"),
+            status: AgentRunStatus::Running,
+            loop_state,
+            terminal_reason: None,
+            settlement: AgentRunSettlementStatus::Owed,
+            accepted_at: now,
+            terminal_at: None,
+        });
+        evaluate_goal(
+            &mut state,
+            AgentGoalEvaluationRequest {
+                goal,
+                evaluator: crate::definition::AgentPolicyRef::new("evaluator")
+                    .expect("the policy ref is valid"),
+                criteria_revision: AgentRevisionNumber::INITIAL,
+                method: AgentGoalEvaluationMethod::DeterministicAssertion {
+                    assertion: crate::definition::AgentPolicyRef::new("assertion")
+                        .expect("the policy ref is valid"),
+                },
+                evidence: Vec::new(),
+                requested_by: operator(),
+            },
+            &AgentEffectPolicies::default(),
+            now,
+        )
+        .expect("the command records the evaluation");
+        let effect_id = held_evaluation(&state).effect_id.clone();
+        (state, effect_id)
+    }
+
+    /// The goal evaluation the run holds.
+    fn held_evaluation(state: &AgentRunState) -> &AgentRunEffect {
+        state
+            .run()
+            .expect("the run is held")
+            .loop_state
+            .effects()
+            .iter()
+            .find(|effect| effect.kind() == AgentRunEffectKind::GoalEvaluationCall)
+            .expect("the evaluation is held")
+    }
+
+    /// A result for the held evaluation whose record names `generation` and
+    /// serializes past
+    /// [`crate::evaluation::AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES`], built as
+    /// an older build could have: a valid record, then items pushed onto its
+    /// public evidence.
+    fn over_budget_result(
+        state: &AgentRunState,
+        generation: AgentEffectGeneration,
+    ) -> AgentRunEffectOutcome {
+        use crate::evaluation::{
+            goal_evaluation_record_id, AgentGoalEvaluationOutcome, AgentGoalEvaluationRecord,
+            AgentGoalEvidenceRef, AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+            AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES, AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
+        };
+
+        let effect = held_evaluation(state);
+        let AgentRunEffectRequest::Evaluation { evaluation } = &effect.request else {
+            panic!("the effect carries an evaluation request");
+        };
+        let mut record = AgentGoalEvaluationRecord::new(
+            goal_evaluation_record_id(&state.scope, effect.turn, effect.slot, generation)
+                .expect("the record id derives"),
+            evaluation.goal.clone(),
+            evaluation.evaluator.clone(),
+            evaluation.method.kind(),
+            evaluation.criteria_revision,
+            AgentGoalEvaluationOutcome::Satisfied,
+            "scripted",
+            Vec::new(),
+            None,
+            effect.effect_id.clone(),
+            generation,
+            AgentTimestampMillis::new(2),
+        )
+        .expect("a small record builds");
+        let mut artifact = ArtifactRef {
+            artifact_id: "artifact".to_string(),
+            kind: rakka_agent_workflow::ArtifactKind::File,
+            uri: String::new(),
+            checksum: None,
+            content_type: None,
+            byte_len: None,
+            retention_class: None,
+            encryption: None,
+            redaction: rakka_agent_workflow::RedactionStatus::Unredacted,
+            created_at: AgentTimestampMillis::new(1),
+            metadata: rakka_agent_workflow::AgentAttributes::default(),
+        };
+        let base = serde_json::to_vec(&artifact)
+            .expect("the artifact encodes")
+            .len();
+        artifact.uri = "u".repeat(AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES - base);
+        record.evidence = (0..AGENT_GOAL_EVALUATION_MAX_EVIDENCE)
+            .map(|_| AgentGoalEvidenceRef {
+                class: "test-report".to_string(),
+                artifact: Some(artifact.clone()),
+                digest: None,
+            })
+            .collect();
+        assert!(
+            serde_json::to_vec(&record)
+                .expect("the record encodes")
+                .len()
+                > AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES,
+            "the record is over its budget"
+        );
+        AgentRunEffectOutcome::Evaluation {
+            record: Box::new(record),
+        }
+    }
+
+    /// A dispatcher's evaluation result over the record budget is recorded as
+    /// the failure this build's dispatcher reports for the same result
+    /// (Amendment A2 of issue #259), so it never fills the cell and is never
+    /// refused forever. The identity check runs first, so a record naming
+    /// another generation is refused as it always was.
+    #[test]
+    fn an_oversized_evaluation_result_from_a_dispatcher_is_recorded_as_its_failure() {
+        let policy = AgentSchemaPolicy::default();
+        let policies = AgentEffectPolicies::default();
+        let now = AgentTimestampMillis::new(2);
+        let (mut state, effect_id) = goal_evaluation_held();
+        let generation = held_evaluation(&state).generation;
+
+        let foreign = over_budget_result(&state, generation.next());
+        let error = record_effect_result(
+            &mut state, &effect_id, generation, 1, 0, foreign, &policy, &policies, now,
+        )
+        .expect_err("a record naming another generation is refused");
+        assert_eq!(error.code(), "effect-outcome-mismatch");
+
+        let oversized = over_budget_result(&state, generation);
+        record_effect_result(
+            &mut state, &effect_id, generation, 1, 0, oversized, &policy, &policies, now,
+        )
+        .expect("the oversized result is recorded as a failure");
+        let effect = held_evaluation(&state);
+        assert_eq!(effect.status, AgentRunEffectStatus::Failed);
+        assert_eq!(
+            effect.last_error_code.as_deref(),
+            Some("evaluation-record-invalid")
+        );
+        assert!(
+            state
+                .run()
+                .expect("the run is held")
+                .loop_state
+                .goal_evaluation()
+                .is_none(),
+            "no record reaches the cell"
+        );
+    }
+
+    /// An operator's confirmation carrying an evaluation record over the
+    /// budget is refused as one carrying an outcome that fails validation is
+    /// (Amendment A2 of issue #259), through both paths that carry it. These
+    /// free functions can change the state before they refuse, so only the
+    /// code is asserted here; the entity commits nothing for a refused
+    /// transition (`tests/evidence_reference_bounds.rs`).
+    #[test]
+    fn an_oversized_evaluation_record_in_a_confirmation_is_refused() {
+        let policy = AgentSchemaPolicy::default();
+        let policies = AgentEffectPolicies::default();
+        let now = AgentTimestampMillis::new(2);
+        let parked = || {
+            let (mut state, effect_id) = goal_evaluation_held();
+            let generation = held_evaluation(&state).generation;
+            record_effect_result(
+                &mut state,
+                &effect_id,
+                generation,
+                1,
+                0,
+                AgentRunEffectOutcome::indeterminate(
+                    "dispatcher-lost-after-started",
+                    "the outcome is unknown",
+                ),
+                &AgentSchemaPolicy::default(),
+                &AgentEffectPolicies::default(),
+                now,
+            )
+            .expect("the park applies");
+            let checkpoint_id = state
+                .run()
+                .expect("the run is held")
+                .loop_state
+                .open_checkpoints()
+                .iter()
+                .find(|checkpoint| {
+                    checkpoint.kind == AgentCheckpointKind::IndeterminateEffectReconciliation
+                })
+                .expect("the park opened its reconciliation checkpoint")
+                .checkpoint_id
+                .clone();
+            (state, effect_id, generation, checkpoint_id)
+        };
+
+        let (mut state, effect_id, generation, _) = parked();
+        let resolution = AgentEffectResolution::ConfirmedExecuted {
+            outcome: Box::new(over_budget_result(&state, generation)),
+        };
+        let error = resolve_indeterminate_effect(
+            &mut state, &effect_id, generation, resolution, &policy, &policies, now,
+        )
+        .expect_err("an oversized record in a confirmation is refused");
+        assert_eq!(error.code(), "effect-policy-invalid");
+
+        let (mut state, _, generation, checkpoint_id) = parked();
+        let resolution = AgentEffectResolution::ConfirmedExecuted {
+            outcome: Box::new(over_budget_result(&state, generation)),
+        };
+        let error = resolve_checkpoint(
+            &mut state,
+            &checkpoint_id,
+            operator(),
+            reconcile(
+                crate::checkpoints::AgentReconciliationDecision::ConfirmedCompleted {
+                    resolution: Box::new(resolution),
+                },
+            ),
+            decision_key("oversized"),
+            &policy,
+            &policies,
+            now,
+        )
+        .expect_err("an oversized record in a checkpoint decision is refused");
+        assert_eq!(error.code(), "effect-policy-invalid");
     }
 }

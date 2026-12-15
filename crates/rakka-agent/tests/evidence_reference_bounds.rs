@@ -9,24 +9,26 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    goal_evaluation_request, goal_spec, goal_spec_draft, goal_spec_with_evaluator,
+    agent_scope, goal_evaluation_request, goal_spec, goal_spec_draft, goal_spec_with_evaluator,
     goal_task_creation_command, run_scope, task_definition, Fixture,
 };
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    claim_append_operation_id, evaluation_operation_id, AgentClaimAppendExecutor,
-    AgentClaimAppendFinding, AgentClaimAppendProvenance, AgentClaimAppendRequest,
-    AgentClaimObjectRequest, AgentCommunalClaimId, AgentDispatchFuture,
-    AgentGoalEvaluationExecutor, AgentGoalEvaluationFinding, AgentGoalEvaluationOutcome,
-    AgentGoalEvaluationRequest, AgentGoalEvidenceRef, AgentModelTurn, AgentModelUsage,
-    AgentRevisionNumber, AgentRunEffect, AgentRunEffectKind, AgentRunEffectRequest,
-    AgentRunEffectStatus, AgentRunEntityCommand, AgentRunScope, AgentTaskContent, KnowledgeSpaceId,
-    AGENT_COMMUNAL_CLAIM_EVIDENCE_REF_MAX_BYTES, AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    claim_append_operation_id, evaluation_operation_id, AgentCheckpointDecision,
+    AgentClaimAppendExecutor, AgentClaimAppendFinding, AgentClaimAppendProvenance,
+    AgentClaimAppendRequest, AgentClaimObjectRequest, AgentCommunalClaimId, AgentDispatchFuture,
+    AgentEffectResolution, AgentGoalEvaluationExecutor, AgentGoalEvaluationFinding,
+    AgentGoalEvaluationOutcome, AgentGoalEvaluationRequest, AgentGoalEvidenceRef, AgentModelTurn,
+    AgentModelUsage, AgentOperationId, AgentOperationKind, AgentReconciliationDecision,
+    AgentRevisionNumber, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
+    AgentRunEffectRequest, AgentRunEffectStatus, AgentRunEntityCommand, AgentRunScope,
+    AgentTaskContent, KnowledgeSpaceId, AGENT_COMMUNAL_CLAIM_EVIDENCE_REF_MAX_BYTES,
+    AGENT_GOAL_EVALUATION_MAX_EVIDENCE, AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES,
+    AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{
-    AgentAttributes, AgentEphemeralCredential, AgentTimestampMillis, ArtifactKind, ArtifactRef,
-    PrincipalRef, RedactionStatus,
+    AgentAttributes, AgentEphemeralCredential, AgentTelemetryContext, AgentTimestampMillis,
+    ArtifactKind, ArtifactRef, PrincipalRef, RedactionStatus,
 };
 use serde_json::json;
 
@@ -52,6 +54,18 @@ fn artifact_of(target: usize) -> ArtifactRef {
         target
     );
     artifact
+}
+
+/// `count` evidence items, each with an artifact of exactly `artifact_bytes`
+/// serialized bytes.
+fn evidence_items(count: usize, artifact_bytes: usize) -> Vec<AgentGoalEvidenceRef> {
+    (0..count)
+        .map(|_| AgentGoalEvidenceRef {
+            class: "artifact".to_string(),
+            artifact: Some(artifact_of(artifact_bytes)),
+            digest: None,
+        })
+        .collect()
 }
 
 struct CountingClaimExecutor {
@@ -197,9 +211,11 @@ fn text_turn(text: &str) -> AgentModelTurn {
         })
 }
 
-/// An evaluator whose finding carries one artifact of a fixed size.
+/// An evaluator whose finding carries `items` evidence items, each with one
+/// artifact of a fixed size.
 struct ArtifactEvaluator {
     artifact_bytes: usize,
+    items: usize,
 }
 
 impl AgentGoalEvaluationExecutor for ArtifactEvaluator {
@@ -215,11 +231,7 @@ impl AgentGoalEvaluationExecutor for ArtifactEvaluator {
             Ok(AgentGoalEvaluationFinding::Evaluated {
                 outcome: AgentGoalEvaluationOutcome::Satisfied,
                 reason_code: "scripted".to_string(),
-                evidence: vec![AgentGoalEvidenceRef {
-                    class: "artifact".to_string(),
-                    artifact: Some(artifact_of(self.artifact_bytes)),
-                    digest: None,
-                }],
+                evidence: evidence_items(self.items, self.artifact_bytes),
                 evaluated_by: None,
             })
         })
@@ -297,21 +309,17 @@ async fn evaluate_goal_refuses_an_oversized_evidence_artifact_at_the_door() {
         .expect("an artifact at the bound commits");
 }
 
-#[tokio::test]
-async fn an_evaluator_returning_an_oversized_artifact_fails_the_evaluation() {
-    let fx = evaluation_fixture(Some(Arc::new(ArtifactEvaluator {
-        artifact_bytes: AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES + 1,
-    })));
-    create_goal_task(&fx).await;
+/// Commands one evaluation, and returns the effect it committed with the
+/// outcome the dispatcher produces for it. Nothing is recorded yet.
+async fn dispatcher_answer(fx: &Fixture) -> (AgentRunEffect, AgentRunEffectOutcome) {
     evaluate(
-        &fx,
+        fx,
         "1",
         goal_evaluation_request(AgentRevisionNumber::INITIAL),
     )
     .await
     .expect("the evaluation commits");
-
-    let effect = loop_effects(&fx)
+    let effect = loop_effects(fx)
         .await
         .into_iter()
         .find(|effect| {
@@ -321,12 +329,21 @@ async fn an_evaluator_returning_an_oversized_artifact_fails_the_evaluation() {
     let AgentRunEffectRequest::Evaluation { evaluation } = &effect.request else {
         panic!("the effect carries an evaluation request");
     };
-    let mut run = fx.run();
-    run.recover(fx.now()).await.expect("recover");
     let outcome = fx
         .dispatcher
         .evaluation_outcome(&run_scope(), &effect, evaluation, None, fx.now())
         .await;
+    (effect, outcome)
+}
+
+/// Records `outcome` as the dispatcher's result for `effect`.
+async fn record_result(
+    fx: &Fixture,
+    effect: &AgentRunEffect,
+    outcome: AgentRunEffectOutcome,
+) -> Result<rakka_agent::AgentRunEntityReply, rakka_agent::AgentRunError> {
+    let mut run = fx.run();
+    run.recover(fx.now()).await?;
     run.apply(
         AgentRunEntityCommand::RecordEffectResult {
             operation_id: effect
@@ -342,9 +359,12 @@ async fn an_evaluator_returning_an_oversized_artifact_fails_the_evaluation() {
         fx.now(),
     )
     .await
-    .expect("the failed result applies");
+}
 
-    let failed = loop_effects(&fx)
+/// Asserts the run's evaluation failed with `evaluation-record-invalid`, and
+/// the run is still live.
+async fn assert_the_evaluation_failed_as_invalid(fx: &Fixture) {
+    let failed = loop_effects(fx)
         .await
         .into_iter()
         .find(|effect| effect.kind() == AgentRunEffectKind::GoalEvaluationCall)
@@ -361,5 +381,273 @@ async fn an_evaluator_returning_an_oversized_artifact_fails_the_evaluation() {
             .status
             .is_terminal(),
         "the run stays live"
+    );
+}
+
+#[tokio::test]
+async fn an_evaluator_returning_an_oversized_artifact_fails_the_evaluation() {
+    let fx = evaluation_fixture(Some(Arc::new(ArtifactEvaluator {
+        artifact_bytes: AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES + 1,
+        items: 1,
+    })));
+    create_goal_task(&fx).await;
+    let (effect, outcome) = dispatcher_answer(&fx).await;
+    record_result(&fx, &effect, outcome)
+        .await
+        .expect("the failed result applies");
+    assert_the_evaluation_failed_as_invalid(&fx).await;
+}
+
+/// The run's whole stored record: its state and its revision.
+async fn stored_run(fx: &Fixture) -> rakka_persistence::StateRecord<rakka_agent::AgentRunState> {
+    use rakka_persistence::DurableStateStore;
+    fx.runs
+        .load(&run_scope().persistence_id())
+        .await
+        .expect("the store loads")
+        .expect("the run is stored")
+}
+
+/// An evaluator's finding whose record is over the record budget fails the
+/// evaluation where the dispatcher builds the record (Amendment A2 of issue
+/// #259). Each item is within the count and artifact bounds, so the budget
+/// is what refuses it.
+#[tokio::test]
+async fn an_evaluator_returning_a_result_over_the_record_budget_fails_the_evaluation() {
+    let fx = evaluation_fixture(Some(Arc::new(ArtifactEvaluator {
+        artifact_bytes: AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
+        items: AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+    })));
+    create_goal_task(&fx).await;
+    let (effect, outcome) = dispatcher_answer(&fx).await;
+    match &outcome {
+        AgentRunEffectOutcome::Failed { code, message, .. } => {
+            assert_eq!(code, "evaluation-record-invalid");
+            assert!(
+                message.contains("byte budget"),
+                "the record budget refused the build: {message}"
+            );
+        }
+        other => panic!("the dispatcher cannot build the record: {other:?}"),
+    }
+    record_result(&fx, &effect, outcome)
+        .await
+        .expect("the failed result applies");
+    assert_the_evaluation_failed_as_invalid(&fx).await;
+}
+
+/// A dispatcher's result whose record is over the budget, as an older build
+/// could send it, is recorded as the failure this build's dispatcher reports
+/// for the same result, and counted as one (Amendment A2 of issue #259). It
+/// is never refused, so the dispatcher holding it is not stuck re-sending it.
+#[tokio::test]
+async fn an_oversized_result_from_a_dispatcher_is_recorded_and_counted_as_a_failure() {
+    let metrics = Arc::new(rakka_core::InMemoryMetricsRecorder::new());
+    let fx = evaluation_fixture(Some(Arc::new(ArtifactEvaluator {
+        artifact_bytes: 1_000,
+        items: 1,
+    })))
+    .with_metrics(metrics.clone());
+    create_goal_task(&fx).await;
+    let (effect, outcome) = dispatcher_answer(&fx).await;
+    let AgentRunEffectOutcome::Evaluation { mut record } = outcome else {
+        panic!("the dispatcher built a record: {outcome:?}");
+    };
+    record.evidence = evidence_items(
+        AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+        AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
+    );
+    assert!(
+        serde_json::to_vec(&record).expect("encodes").len()
+            > AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES
+    );
+    record_result(&fx, &effect, AgentRunEffectOutcome::Evaluation { record })
+        .await
+        .expect("the result is recorded, not refused");
+    assert_the_evaluation_failed_as_invalid(&fx).await;
+
+    let counted: Vec<String> = metrics
+        .snapshot()
+        .observations_named(rakka_agent::METRIC_AGENT_EFFECT_OUTCOMES)
+        .iter()
+        .filter(|observation| {
+            observation.attributes().iter().any(|attribute| {
+                attribute.key() == "effect_kind"
+                    && attribute.value() == AgentRunEffectKind::GoalEvaluationCall.as_label()
+            })
+        })
+        .flat_map(|observation| {
+            observation
+                .attributes()
+                .iter()
+                .filter(|attribute| attribute.key() == "outcome")
+                .map(|attribute| attribute.value().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(counted, vec!["failed".to_string()], "counted as a failure");
+}
+
+/// A request whose evidence fits the record budget on its own, but leaves no
+/// room for what the dispatcher adds to it, is refused at the door, and
+/// nothing is recorded (Amendment A2 of issue #259).
+#[tokio::test]
+async fn evaluate_goal_refuses_evidence_that_leaves_no_room_in_the_record_budget() {
+    let fx = evaluation_fixture(None);
+    create_goal_task(&fx).await;
+    let before = stored_run(&fx).await;
+
+    let mut request = goal_evaluation_request(AgentRevisionNumber::INITIAL);
+    request.evidence = evidence_items(3, AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES);
+    assert!(
+        serde_json::to_vec(&request.evidence)
+            .expect("encodes")
+            .len()
+            < AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES,
+        "the evidence fits the budget on its own"
+    );
+    let error = evaluate(&fx, "1", request)
+        .await
+        .expect_err("evidence that leaves no room refuses");
+    assert_eq!(error.code(), "run-goal-evaluation-invalid");
+    assert!(
+        error.to_string().contains("byte budget"),
+        "the record budget refused it: {error}"
+    );
+    assert_eq!(
+        stored_run(&fx).await,
+        before,
+        "the stored record is unchanged"
+    );
+    assert!(
+        loop_effects(&fx)
+            .await
+            .iter()
+            .all(|effect| effect.kind() != AgentRunEffectKind::GoalEvaluationCall),
+        "a refused evaluation commits no effect"
+    );
+
+    let mut fits = goal_evaluation_request(AgentRevisionNumber::INITIAL);
+    fits.evidence = evidence_items(2, AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES);
+    evaluate(&fx, "2", fits)
+        .await
+        .expect("evidence that leaves the room commits");
+}
+
+/// An operator's confirmation carrying an evaluation record over the budget
+/// is refused, through either path that carries it, and the run's stored
+/// record does not move (Amendment A2 of issue #259).
+#[tokio::test]
+async fn an_oversized_record_in_a_confirmation_records_nothing() {
+    let fx = evaluation_fixture(Some(Arc::new(ArtifactEvaluator {
+        artifact_bytes: 1_000,
+        items: 1,
+    })));
+    create_goal_task(&fx).await;
+    let (effect, outcome) = dispatcher_answer(&fx).await;
+    record_result(
+        &fx,
+        &effect,
+        AgentRunEffectOutcome::indeterminate(
+            "dispatcher-lost-after-started",
+            "the outcome is unknown",
+        ),
+    )
+    .await
+    .expect("the park applies");
+    let checkpoint_id = {
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        run.state()
+            .expect("state")
+            .loop_state()
+            .expect("the loop is started")
+            .open_checkpoints()
+            .iter()
+            .find(|checkpoint| {
+                checkpoint.kind
+                    == rakka_agent::AgentCheckpointKind::IndeterminateEffectReconciliation
+            })
+            .expect("the park opened its reconciliation checkpoint")
+            .checkpoint_id
+            .clone()
+    };
+
+    // The dispatcher's own record, grown past the budget as an older build
+    // could have built it.
+    let AgentRunEffectOutcome::Evaluation { mut record } = outcome else {
+        panic!("the dispatcher built a record: {outcome:?}");
+    };
+    record.evidence = evidence_items(
+        AGENT_GOAL_EVALUATION_MAX_EVIDENCE,
+        AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
+    );
+    assert!(
+        serde_json::to_vec(&record).expect("encodes").len()
+            > AGENT_GOAL_EVALUATION_RECORD_MAX_BYTES
+    );
+    let confirmed = || {
+        Box::new(AgentEffectResolution::ConfirmedExecuted {
+            outcome: Box::new(AgentRunEffectOutcome::Evaluation {
+                record: record.clone(),
+            }),
+        })
+    };
+    let decision_key = |step: &str| {
+        AgentOperationId::for_agent(
+            AgentOperationKind::CheckpointResolution,
+            &agent_scope(),
+            step,
+        )
+        .expect("the decision key derives")
+    };
+    let apply = |command: AgentRunEntityCommand| {
+        let fx = &fx;
+        async move {
+            let mut run = fx.run();
+            run.recover(fx.now()).await.expect("recover");
+            run.apply(command, &fx.router, fx.now()).await
+        }
+    };
+    let before = stored_run(&fx).await;
+
+    let error = apply(AgentRunEntityCommand::ResolveIndeterminateEffect {
+        operation_id: decision_key("oversized-resolution"),
+        effect_id: effect.effect_id.clone(),
+        generation: effect.generation,
+        resolution: confirmed(),
+        telemetry: AgentTelemetryContext::default(),
+    })
+    .await
+    .expect_err("an oversized record in a resolution is refused");
+    assert_eq!(error.code(), "effect-policy-invalid");
+    assert_eq!(
+        stored_run(&fx).await,
+        before,
+        "the stored record and its revision are unchanged"
+    );
+
+    let error = apply(AgentRunEntityCommand::ResolveCheckpoint {
+        operation_id: decision_key("oversized-decision"),
+        checkpoint_id,
+        resolver: PrincipalRef {
+            principal_type: "user".to_string(),
+            principal_id: "operator".to_string(),
+            display_name: None,
+        },
+        decision: Box::new(AgentCheckpointDecision::Reconciliation(
+            AgentReconciliationDecision::ConfirmedCompleted {
+                resolution: confirmed(),
+            },
+        )),
+        telemetry: AgentTelemetryContext::default(),
+    })
+    .await
+    .expect_err("an oversized record in a checkpoint decision is refused");
+    assert_eq!(error.code(), "effect-policy-invalid");
+    assert_eq!(
+        stored_run(&fx).await,
+        before,
+        "the stored record and its revision are unchanged"
     );
 }
