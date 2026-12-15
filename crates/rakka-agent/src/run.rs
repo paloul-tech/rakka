@@ -1448,10 +1448,16 @@ impl AgentRun {
     /// landed, and the next transition would be refused over telemetry. Holding
     /// [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`] back keeps a full outbox
     /// affordable whatever the door commits.
+    ///
+    /// The growth of unfinished memory writes ([`Self::pending_growth`]) is
+    /// held back too: a turn's delegations must not spend the room an
+    /// unfinished write's growth was counted on, or the write could finish
+    /// into a record with no room left for it (issue #259).
     fn coordination_door_headroom(&self) -> usize {
         AGENT_RUN_MATERIALIZED_MAX_BYTES
             .saturating_sub(AGENT_RUN_DECISION_OUTBOX_MAX_BYTES)
             .saturating_sub(self.materialized_size_bytes())
+            .saturating_sub(self.pending_growth())
     }
 
     /// The most bytes one held write can still add to this record before it
@@ -17303,6 +17309,57 @@ mod tests {
             assert_eq!(run.pending_growth(), 0, "ended {ended}");
             assert_eq!(run.check_room(), Ok(()), "ended {ended}");
         }
+    }
+
+    /// The interception door leaves unfinished writes' growth free (issue
+    /// #259): the headroom is what the record has left below the bound, less
+    /// the decision outbox's bound and less `pending_growth`, and it rises by
+    /// that growth once the writes finish.
+    #[test]
+    fn the_interception_door_holds_pending_growth_back() {
+        let mut state = small_run_state();
+        let a = hold_claim_append(&mut state, 0, AgentRunEffectStatus::Pending);
+        let b = hold_claim_append(&mut state, 1, AgentRunEffectStatus::Pending);
+        let run = state.run_mut().expect("the run is held");
+        let find = |run: &AgentRun, id: &AgentEffectId| -> AgentRunEffect {
+            run.loop_state
+                .effects()
+                .iter()
+                .find(|effect| &effect.effect_id == id)
+                .expect("the effect is held")
+                .clone()
+        };
+        let own = run.growth_of(&find(run, &a)) + run.growth_of(&find(run, &b));
+        let pending_before = run.pending_growth();
+        let size_before = run.materialized_size_bytes();
+        assert!(own > 0 && pending_before >= own);
+        assert!(
+            size_before + AGENT_RUN_DECISION_OUTBOX_MAX_BYTES + pending_before
+                < AGENT_RUN_MATERIALIZED_MAX_BYTES
+        );
+        let before = run.coordination_door_headroom();
+        assert_eq!(
+            before,
+            AGENT_RUN_MATERIALIZED_MAX_BYTES
+                - AGENT_RUN_DECISION_OUTBOX_MAX_BYTES
+                - size_before
+                - pending_before,
+            "the door holds the unfinished writes' growth back"
+        );
+
+        for id in [&a, &b] {
+            run.loop_state
+                .effect_mut(id)
+                .expect("the write is held")
+                .status = AgentRunEffectStatus::Succeeded;
+        }
+        let size_after = run.materialized_size_bytes();
+        assert_eq!(run.pending_growth(), 0, "finished writes hold nothing back");
+        assert_eq!(
+            run.coordination_door_headroom() - before,
+            pending_before - (size_after - size_before),
+            "the headroom rises by the held growth, less the bytes the status changes add"
+        );
     }
 
     /// An open goal evaluation's growth holds room against writes: a write
