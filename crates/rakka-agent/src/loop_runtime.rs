@@ -185,7 +185,8 @@ pub const AGENT_RUN_DECISION_OUTBOX_MAX_BYTES: usize = 40 * 1024;
 /// source of truth for what a promotion wrote
 /// ([specification 13.3](../../../docs/plans/rakka-agent/spec.md)) — so the
 /// list is a bounded ring: one past the bound drops the oldest receipt rather
-/// than growing the run's durable state.
+/// than growing the run's durable state. The list is also held to a byte
+/// budget, [`AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES`].
 pub const AGENT_RUN_MAX_MEMORY_PROMOTIONS: usize = 16;
 
 /// Most bytes the settled memory-promotion receipt list may serialize to.
