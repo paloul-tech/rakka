@@ -13596,10 +13596,18 @@ pub enum AgentRunError {
     /// room for the growth its unfinished writes can still bring (issue
     /// #259).
     ///
-    /// The command was not recorded. It can be sent again, under the same
-    /// operation id, once the run has room: when a live run records its next
-    /// turn and its finished writes leave, or when unfinished writes finish
-    /// and their growth stops counting.
+    /// The command was not recorded. A refused promotion, claim append or
+    /// evaluation can be sent again, under the same operation id, once the
+    /// run has room: when a live run records its next turn and its finished
+    /// writes leave, or when unfinished writes finish and their growth stops
+    /// counting.
+    ///
+    /// A refused escalation leaves the checkpoint open, and room need not
+    /// return while it waits: the parked write holds a live run on its park,
+    /// so no turn is recorded, and an ended run's record never shrinks. The
+    /// operator's way forward is to answer the checkpoint another way:
+    /// confirm or abandon the write, or, on a live run, compensate it. None
+    /// of those is checked for room (Amendment A7).
     NoRoom {
         /// The record's size less its owed decision events, plus the growth
         /// its unfinished writes can still bring, in bytes.
@@ -13873,7 +13881,7 @@ impl Display for AgentRunError {
                 f,
                 "the run record and the growth its unfinished writes can still bring need \
                  {bytes} bytes, past the {maximum} it keeps for them; the command was not \
-                 recorded, and can be sent again once the run has room"
+                 recorded, because the run has no room for it"
             ),
             Self::Memory(error) => Display::fmt(error, f),
             Self::SessionMemoryUnwired => write!(
@@ -17369,6 +17377,90 @@ mod tests {
             Ok(()),
             "the write fits beside a finished evaluation"
         );
+    }
+
+    /// Each of the three commands trims a receipt list an older build left
+    /// over its byte budget, in its own transition and before it checks for
+    /// room, dropping the oldest receipt first (issue #259, design test 9).
+    #[test]
+    fn each_command_trims_a_stored_receipt_list_over_budget() {
+        use crate::loop_runtime::{
+            AgentMemoryPromotionRecord, AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+        };
+        let now = AgentTimestampMillis::new(1);
+        let receipts: Vec<AgentMemoryPromotionRecord> = ["older-a", "older-b"]
+            .into_iter()
+            .map(|id| {
+                let effect_id = AgentEffectId::new(id);
+                AgentMemoryPromotionRecord {
+                    promoted: widest_receipt(&effect_id),
+                    effect_id,
+                    recorded_at: now,
+                }
+            })
+            .collect();
+        // Decoded as an older build that bounded the list only by count
+        // stored it: decode keeps it as it is.
+        let over_budget = || {
+            let mut state = small_run_state();
+            let run = state.run.take().expect("the run is held");
+            let mut value = serde_json::to_value(&run).expect("the run encodes");
+            value["loop_state"]["memory_promotions"] =
+                serde_json::to_value(&receipts).expect("the receipts encode");
+            let run: AgentRun = serde_json::from_value(value).expect("the run decodes");
+            assert_eq!(run.loop_state.memory_promotions(), receipts.as_slice());
+            assert!(
+                run.loop_state.memory_promotions_bytes() > AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES
+            );
+            state.run = Some(run);
+            state
+        };
+        type Command = fn(&mut AgentRunState) -> AgentRunResult<()>;
+        let commands: [(&str, Command); 3] = [
+            ("promote_memory", |state| {
+                let promotion = AgentMemoryPromotionRequest {
+                    requested_by: small_claim(0).requested_by,
+                    ..walk_promotion()
+                };
+                promote_memory(
+                    state,
+                    promotion,
+                    true,
+                    &AgentEffectPolicies::default(),
+                    AgentTimestampMillis::new(1),
+                )
+            }),
+            ("append_claim", |state| {
+                append_claim(
+                    state,
+                    small_claim(0),
+                    &AgentEffectPolicies::default(),
+                    AgentTimestampMillis::new(1),
+                )
+            }),
+            ("evaluate_goal", |state| {
+                evaluate_goal(
+                    state,
+                    small_evaluation(),
+                    &AgentEffectPolicies::default(),
+                    AgentTimestampMillis::new(1),
+                )
+            }),
+        ];
+        for (command, apply) in commands {
+            let mut state = over_budget();
+            apply(&mut state).unwrap_or_else(|error| panic!("{command}: {error}"));
+            let run = state.run().expect("the run is held");
+            assert!(
+                run.loop_state.memory_promotions_bytes() <= AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+                "{command}: the list is trimmed to its budget"
+            );
+            assert_eq!(
+                run.loop_state.memory_promotions(),
+                &receipts[1..],
+                "{command}: the oldest receipt is dropped first"
+            );
+        }
     }
 
     /// A small run holding one claim append parked behind its reconciliation

@@ -33,14 +33,16 @@ use rakka_agent::{
     CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent::{
-    promotion_operation_id, AgentMemoryPromotionRequest, AgentPrivateMemoryId,
-    AgentPrivateMemoryKind, AgentPromotedMemoryRef, AgentRevisionNumber, AgentRunMemory,
-    InMemoryAgentPrivateMemoryStore, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
-    MemoryEntryId, MemorySequence, SessionMemoryPromotionExecutor, AGENT_IDENTITY_MAX_LENGTH,
+    promotion_operation_id, AgentMemoryPromotionRecord, AgentMemoryPromotionRequest,
+    AgentPrivateMemoryId, AgentPrivateMemoryKind, AgentPromotedMemoryRef, AgentRevisionNumber,
+    AgentRunMemory, InMemoryAgentPrivateMemoryStore, InMemoryContextSnapshotStore,
+    InMemorySessionMemoryStore, MemoryEntryId, MemorySequence, SessionMemoryPromotionExecutor,
+    AGENT_IDENTITY_MAX_LENGTH, AGENT_RUN_MAX_MEMORY_PROMOTIONS,
+    AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
 };
 use rakka_agent_workflow::{
-    AgentAttributes, AgentTelemetryContext, AgentTimestampMillis, ArtifactKind, ArtifactRef,
-    PrincipalRef, RedactionStatus,
+    AgentAttributes, AgentEffectId, AgentTelemetryContext, AgentTimestampMillis, ArtifactKind,
+    ArtifactRef, PrincipalRef, RedactionStatus,
 };
 use rakka_persistence::DurableStateStore;
 use serde_json::json;
@@ -1234,4 +1236,94 @@ async fn a_promotion_is_refused_when_it_leaves_no_room() {
         .await
         .unwrap_or_else(|error| panic!("the promotion applies once there is room: {error}"));
     assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+}
+
+/// Rewrites the run's stored record with `edit`, the way an older build
+/// could have left it.
+async fn rewrite_run(fx: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
+    let id = common::run_scope().persistence_id();
+    let record = stored(fx).await;
+    let mut value = serde_json::to_value(&record.state).expect("the run state serializes");
+    edit(&mut value);
+    let rewritten = serde_json::from_value(value).expect("the rewritten record deserializes");
+    fx.runs
+        .compare_and_set(&id, record.revision, rewritten)
+        .await
+        .expect("the rewritten record persists");
+}
+
+/// The run's stored promotion receipts.
+async fn stored_receipts(fx: &Fixture) -> Vec<AgentMemoryPromotionRecord> {
+    stored(fx)
+        .await
+        .state
+        .loop_state()
+        .expect("the loop is started")
+        .memory_promotions()
+        .to_vec()
+}
+
+/// A receipt list over its byte budget, as an older build that bounded it
+/// only by count could leave it, decodes as stored, and the next accepted
+/// command trims it to the budget, oldest receipts first (issue #259, design
+/// test 9).
+#[tokio::test]
+async fn a_stored_receipt_list_over_budget_is_trimmed_by_the_next_accepted_command() {
+    let fx = tool_turns_world(1, common::unbounded_task_definition()).await;
+    drive_to_tools(&fx, 1).await;
+
+    let wide = |prefix: String| format!("{prefix:m<width$}", width = AGENT_IDENTITY_MAX_LENGTH);
+    let receipts: Vec<AgentMemoryPromotionRecord> = (0..AGENT_RUN_MAX_MEMORY_PROMOTIONS)
+        .map(|index| AgentMemoryPromotionRecord {
+            effect_id: AgentEffectId::new(format!("earlier-promotion-{index}")),
+            promoted: (0..3)
+                .map(|slot| AgentPromotedMemoryRef {
+                    memory_id: AgentPrivateMemoryId::new(wide(format!("mem-{index}-{slot}-")))
+                        .expect("the memory id is valid"),
+                    revision: AgentRevisionNumber::INITIAL,
+                    source_entry: MemoryEntryId::new(wide(format!("entry-{index}-{slot}-")))
+                        .expect("the entry id is valid"),
+                })
+                .collect(),
+            recorded_at: AgentTimestampMillis::new(1),
+        })
+        .collect();
+    let bytes = |receipts: &[AgentMemoryPromotionRecord]| {
+        serde_json::to_vec(receipts)
+            .expect("the receipts encode")
+            .len()
+    };
+    assert!(
+        bytes(&receipts) > AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+        "the list is over its budget: {} bytes",
+        bytes(&receipts)
+    );
+    rewrite_run(&fx, |value| {
+        value["run"]["loop_state"]["memory_promotions"] =
+            serde_json::to_value(&receipts).expect("the receipts encode");
+    })
+    .await;
+    assert_eq!(
+        stored_receipts(&fx).await,
+        receipts,
+        "the list over budget decodes as stored"
+    );
+
+    let reply = apply_append(&fx, "trims-receipts", small_claim(1))
+        .await
+        .expect("the append applies");
+    assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+
+    let held = stored_receipts(&fx).await;
+    assert!(
+        bytes(&held) <= AGENT_RUN_MEMORY_PROMOTIONS_MAX_BYTES,
+        "the accepted command trimmed the list to its budget: {} bytes",
+        bytes(&held)
+    );
+    assert!(!held.is_empty(), "the newest receipts are kept");
+    assert_eq!(
+        held.as_slice(),
+        &receipts[receipts.len() - held.len()..],
+        "the oldest receipts are dropped first"
+    );
 }
