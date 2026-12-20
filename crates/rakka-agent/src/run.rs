@@ -2032,7 +2032,10 @@ const WIDEST_GENERATIONS: [u32; 10] = [
 /// write whose key would pass it at more digits cannot be re-sent there.
 /// Its telemetry is the current one in full plus
 /// [`crate::observability::AGENT_TELEMETRY_MAX_SPAN_LINKS`]
-/// superseded-generation links, the link each re-send adds. Its status is
+/// superseded-generation links, the link each re-send adds. That is an upper
+/// bound: the context gate also holds a context to
+/// [`crate::observability::AGENT_TELEMETRY_CONTEXT_MAX_BYTES`], so a real
+/// effect with a wide `tracestate` carries fewer. Its status is
 /// `indeterminate`, the longest label, and every count, fence and stamp, its
 /// code, its reason and its unknown-outcome evidence are at their widest.
 fn widest_effect(scope: &AgentRunScope, effect: &AgentRunEffect) -> AgentRunEffect {
@@ -14641,10 +14644,11 @@ mod tests {
         );
         loop_state.commit_decisions(AgentDecisionEventVocabulary::Version1);
 
-        // Every event copies the loop's telemetry, and a span link may carry
-        // dozens of kilobyte-long attributes, so the next event outgrows the
-        // bound by itself.
-        loop_state.record_telemetry(rakka_agent_workflow::AgentTelemetryContext {
+        // Every event copies the loop's telemetry. The write gate now holds a
+        // context to `AGENT_TELEMETRY_CONTEXT_MAX_BYTES`, so no new context
+        // can outgrow the bound alone; a record stored before that limit
+        // still can, and a read keeps what it finds. Decode one.
+        let wide = rakka_agent_workflow::AgentTelemetryContext {
             span_links: vec![rakka_agent_workflow::AgentSpanLink {
                 trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
                 span_id: "b7ad6b7169203331".to_string(),
@@ -14654,7 +14658,17 @@ mod tests {
                     .collect(),
             }],
             ..Default::default()
-        });
+        };
+        let mut stored = serde_json::to_value(&loop_state).expect("the state encodes");
+        stored
+            .as_object_mut()
+            .expect("the state is an object")
+            .insert(
+                "telemetry".to_string(),
+                serde_json::to_value(&wide).expect("the context encodes"),
+            );
+        let mut loop_state: AgentLoopState =
+            serde_json::from_value(stored).expect("a wide stored context decodes");
         queue(
             &mut loop_state,
             &scope,
@@ -16676,15 +16690,40 @@ mod tests {
 
         for walk in &walks {
             if walk.run().loop_state.telemetry().trace_parent.is_some() {
-                assert_eq!(
-                    walk.effect().telemetry.span_links.len(),
-                    crate::observability::AGENT_TELEMETRY_MAX_SPAN_LINKS,
-                    "{}: the last generation links the most superseded generations it keeps",
+                // The escaped `tracestate` is wide enough that the byte limit,
+                // not the link count, decides how many links stay; the last
+                // generation's context sits at the limit, and one more link
+                // like its last would pass it.
+                let telemetry = &walk.effect().telemetry;
+                let size = |context: &AgentTelemetryContext| {
+                    serde_json::to_vec(context).expect("encodes").len()
+                };
+                let limit = crate::observability::AGENT_TELEMETRY_CONTEXT_MAX_BYTES;
+                assert!(
+                    size(telemetry) <= limit,
+                    "{}: the last generation's context is within its byte limit",
+                    walk.shape
+                );
+                let mut one_more = telemetry.clone();
+                one_more.span_links.push(
+                    telemetry
+                        .span_links
+                        .last()
+                        .expect("the last generation links its superseded one")
+                        .clone(),
+                );
+                assert!(
+                    size(&one_more) > limit,
+                    "{}: one more link like its last would pass the limit",
                     walk.shape
                 );
             }
+            // Measured from where the write was accepted: a walk that takes
+            // a person's escalation reads its bound again there, and with the
+            // context held to its byte limit the later steps no longer outgrow
+            // the escalation's long key they replace.
             assert!(
-                walk.maximum > walk.start,
+                walk.maximum > walk.readings[0].0,
                 "{}: the walk grew the record",
                 walk.shape
             );

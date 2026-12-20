@@ -216,6 +216,47 @@ fn a_pre_retrofit_loop_state_decodes_to_the_empty_context() {
     assert_eq!(decoded, state, "absent context reads as none recorded");
 }
 
+/// The context limit is enforced where a context is written, never where a
+/// stored one is read: a record written before the limit, or by a build with a
+/// wider one, still decodes with every link, and the next write cuts it.
+#[test]
+fn a_stored_context_over_the_limit_decodes_unchanged() {
+    let trace_state = format!("a={},b={}", "x".repeat(254), "y".repeat(252));
+    let links: Vec<_> = (0..8)
+        .map(|index| AgentSpanLink {
+            trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+            span_id: format!("00f067aa0ba9{index:04x}"),
+            trace_state: Some(trace_state.clone()),
+            attributes: AgentAttributes::new(),
+        })
+        .collect();
+    let wide = AgentTelemetryContext {
+        trace_parent: Some(TRACE_PARENT.to_string()),
+        trace_state: Some(trace_state),
+        span_links: links,
+        ..AgentTelemetryContext::default()
+    };
+    let size = |context: &AgentTelemetryContext| serde_json::to_vec(context).unwrap().len();
+    assert!(size(&wide) > rakka_agent::AGENT_TELEMETRY_CONTEXT_MAX_BYTES);
+
+    let mut value = serde_json::to_value(loop_state()).expect("the state serializes");
+    value
+        .as_object_mut()
+        .expect("the state is an object")
+        .insert(
+            "telemetry".to_string(),
+            serde_json::to_value(&wide).expect("the context serializes"),
+        );
+    let mut decoded: AgentLoopState =
+        serde_json::from_value(value).expect("a wide stored context decodes");
+
+    assert_eq!(decoded.telemetry(), &wide, "a read cuts nothing");
+
+    decoded.record_telemetry(wide.clone());
+    assert!(size(decoded.telemetry()) <= rakka_agent::AGENT_TELEMETRY_CONTEXT_MAX_BYTES);
+    assert!(decoded.telemetry().span_links.len() < wide.span_links.len());
+}
+
 #[test]
 fn the_dispatch_ticket_forwards_the_scheduling_segments_context() {
     let mut effect = tool_effect();
