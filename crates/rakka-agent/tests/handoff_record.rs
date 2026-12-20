@@ -855,6 +855,110 @@ async fn a_blocked_handoff_records_the_deciding_stage_and_the_run_survives() {
     );
 }
 
+/// A failed handoff send is recorded however full the run's record is: the
+/// send went out, and a refusal of its outcome would repeat on every retry.
+///
+/// The run survives the failed send, so the command that records it goes on
+/// into the next turn. The record has no room for that turn's model call, and
+/// the run fails for that, not for the send.
+#[tokio::test]
+async fn a_failed_handoff_send_is_recorded_past_the_limit() {
+    let fixture = handoff_fixture(
+        StubHandoffExecutor::blocked(),
+        vec![handoff_turn(handoff_arguments()), proposing_turn()],
+    );
+    create_goal_task(&fixture).await;
+
+    // Drive to the send: committed, dispatched and unanswered.
+    let send = {
+        let mut found = None;
+        for _ in 0..8 {
+            fixture
+                .settle_task_at(&common::task_scope())
+                .await
+                .expect("the task should settle");
+            let mut run = fixture.run();
+            run.recover(fixture.now()).await.expect("recover");
+            run.settle_side_effects(&fixture.router, fixture.now())
+                .await
+                .expect("the run should settle");
+            found = run
+                .state()
+                .expect("state")
+                .loop_state()
+                .and_then(|loop_state| {
+                    loop_state
+                        .effects()
+                        .iter()
+                        .find(|effect| {
+                            effect.kind() == AgentRunEffectKind::A2aSendCall
+                                && effect.status == AgentRunEffectStatus::Ready
+                        })
+                        .cloned()
+                });
+            if found.is_some() {
+                break;
+            }
+            fixture
+                .dispatcher
+                .drive(&mut run, &fixture.router, fixture.now())
+                .await
+                .expect("the dispatcher should drive");
+        }
+        found.expect("the handoff's send is out")
+    };
+
+    common::fill_to(&fixture, common::OVER).await;
+    let outcome = fixture.dispatcher.answer(&send).await;
+    let mut run = fixture.run();
+    run.recover(fixture.now()).await.expect("recover");
+    let reply = run
+        .apply(
+            rakka_agent::AgentRunEntityCommand::RecordEffectResult {
+                operation_id: send
+                    .result_operation_id(&run_scope())
+                    .expect("the result operation id derives"),
+                effect_id: send.effect_id.clone(),
+                generation: send.generation,
+                attempt: send.attempts.saturating_add(1),
+                fence: 0,
+                outcome: Box::new(outcome),
+            },
+            &fixture.router,
+            fixture.now(),
+        )
+        .await
+        .expect("the outcome applies");
+    assert!(
+        matches!(reply, rakka_agent::AgentRunEntityReply::Applied { .. }),
+        "the outcome is recorded, got {reply:?}"
+    );
+    let record = common::stored(&fixture).await;
+    let state = &record.state;
+    let cell = state
+        .loop_state()
+        .and_then(|loop_state| loop_state.handoff())
+        .expect("the handoff cell is held");
+    assert!(
+        matches!(&cell.status, AgentHandoffStatus::Failed { code, .. } if code == "guardrail-blocked"),
+        "the cell records the refusal, got {:?}",
+        cell.status
+    );
+    let run = state.run().expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Failed);
+    assert_eq!(
+        run.terminal_reason,
+        Some(AgentRunTerminalReason::EffectFailed {
+            effect_id: rakka_agent::effect_id_for(&run_scope(), 2, 0)
+                .expect("the effect id derives"),
+            code: "run-state-too-large".to_string(),
+            reason: None,
+            attempts: None,
+            max_attempts: None,
+        })
+    );
+}
+
 /// Records persisted before this slice decode without the new fields, and a
 /// run holding no handoff serializes byte-identically to one persisted
 /// before the field existed.

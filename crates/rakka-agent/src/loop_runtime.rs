@@ -102,7 +102,10 @@ use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_LOOP_STATE_SCHEMA_VERSION,
 };
-use crate::task::{AgentAcceptedResult, AgentContentDigest, AgentSchemaRef, AgentTaskContent};
+use crate::task::{
+    AgentAcceptedResult, AgentContentDigest, AgentSchemaRef, AgentTaskContent,
+    AGENT_TASK_INLINE_CONTENT_MAX_BYTES,
+};
 
 /// Version of the loop adapter whose turns a loop-state record carries.
 ///
@@ -152,17 +155,18 @@ pub const AGENT_RUN_DECISION_OUTBOX_CAPACITY: usize = 32;
 /// bound on its own is dropped and counted instead, its sequence consumed,
 /// so a replay reader sees the hole.
 ///
-/// The bound lives in the run's growth reserve, not in its admission budget.
-/// A transition checks the run's bounds *before* the participant's seal
-/// commits the decision events it queued, so a persisted record can exceed
-/// what that check measured by the events sealed after it. That is safe
-/// because
+/// The room for it is in the run's growth reserve, not in its admission
+/// budget:
 /// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`](crate::AGENT_RUN_STATE_GROWTH_RESERVE_BYTES)
-/// holds the maximal one-turn working set *and* a full outbox at this bound:
-/// a run admitted at its budget still fits
-/// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`](crate::AGENT_RUN_MATERIALIZED_MAX_BYTES)
-/// with its outbox full, and is never refused a transition over telemetry
-/// ([specification 17.1](../../../docs/plans/rakka-agent/spec.md)).
+/// holds an ordinary turn *and* a full outbox at this bound. A transition's
+/// decision events are sealed into the record after the transition has
+/// measured it, so a stored record can be larger than what was measured by the
+/// events sealed since. No transition is refused over them, however full the
+/// outbox is
+/// ([specification 17.1](../../../docs/plans/rakka-agent/spec.md)): a step that
+/// starts new work and a command that writes memory or evaluates a goal can be
+/// refused for the record's size, and both measure it without the events it
+/// owes.
 ///
 /// Sized by measurement on 2026-11-03, at `f3e7653`, by
 /// `the_growth_reserve_covers_the_working_set_and_a_full_decision_outbox`.
@@ -417,7 +421,8 @@ pub struct AgentLoopState {
     /// - a definitive failure that fails the run;
     /// - a checkpoint that was denied or expired;
     /// - an abandoned reconciliation;
-    /// - a cancel.
+    /// - a cancel;
+    /// - a record too full for the run's next call (issue #266).
     ///
     /// `None` is a record an older build wrote, and reads as not repeatable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,9 +437,11 @@ pub struct AgentLoopState {
     pending_top_up: Option<AgentPendingTopUp>,
     pending_checkpoint: Option<HumanCheckpointId>,
     pending_timer: Option<AgentTimerId>,
-    /// The approval/authorization checkpoints the run has opened and is waiting
-    /// on ([specification 12](../../../docs/plans/rakka-agent/spec.md)). Bounded
-    /// by [`AGENT_RUN_MAX_PENDING_EFFECTS`]: at most one per effect a turn gates.
+    /// The checkpoints the run has opened ([specification 12](../../../docs/plans/rakka-agent/spec.md)).
+    /// The gates still waiting for an answer are bounded by
+    /// [`AGENT_RUN_MAX_PENDING_EFFECTS`]: at most one per effect a turn gates.
+    /// A reconciliation checkpoint is never refused by count, so an unknown
+    /// outcome always gets its checkpoint.
     #[serde(default)]
     open_checkpoints: Vec<AgentCheckpoint>,
     /// The digest-bound grants a resolved checkpoint issued, keyed implicitly by
@@ -1598,13 +1605,17 @@ impl AgentLoopState {
             .find(|checkpoint| &checkpoint.checkpoint_id == checkpoint_id)
     }
 
-    /// Records a newly opened checkpoint, bounded like the effect list, and
-    /// tracks its id in [`Self::pending_checkpoint`]. A checkpoint whose id the
-    /// run already holds is a replay and adds nothing.
+    /// Records a newly opened checkpoint and tracks its id in
+    /// [`Self::pending_checkpoint`]. A checkpoint whose id the run already
+    /// holds is a replay and adds nothing. A reconciliation checkpoint is never
+    /// refused by count: it is how an unknown outcome gets answered. Any other
+    /// kind is refused once the run holds [`AGENT_RUN_MAX_PENDING_EFFECTS`]
+    /// gates still waiting for an answer.
     pub(crate) fn record_checkpoint(
         &mut self,
         checkpoint: AgentCheckpoint,
     ) -> Result<bool, AgentEffectError> {
+        use crate::checkpoints::AgentCheckpointKind::IndeterminateEffectReconciliation as Reconciliation;
         if self
             .open_checkpoints
             .iter()
@@ -1612,7 +1623,14 @@ impl AgentLoopState {
         {
             return Ok(false);
         }
-        if self.open_checkpoints.len() >= AGENT_RUN_MAX_PENDING_EFFECTS {
+        if checkpoint.kind != Reconciliation
+            && self
+                .open_checkpoints
+                .iter()
+                .filter(|held| held.kind != Reconciliation && held.status.is_waiting())
+                .count()
+                >= AGENT_RUN_MAX_PENDING_EFFECTS
+        {
             return Err(AgentEffectError::PendingOverflow {
                 maximum: AGENT_RUN_MAX_PENDING_EFFECTS,
             });
@@ -1872,6 +1890,15 @@ impl AgentLoopState {
             .max()
             .unwrap_or(0);
         self.next_slot.max(held)
+    }
+
+    /// Uses up the slot [`Self::next_effect_slot`] gives and returns it, for a
+    /// call the run names but never commits. No later effect of the turn takes
+    /// that slot, so none takes the id the name derives from it.
+    pub(crate) fn use_up_effect_slot(&mut self) -> usize {
+        let slot = self.next_effect_slot();
+        self.next_slot = slot.saturating_add(1);
+        slot
     }
 
     /// Commits one effect a transition decided.
@@ -2413,15 +2440,48 @@ impl AgentLoopState {
                 .iter()
                 .map(|call| call.tool.to_string())
                 .collect();
+            let has_proposal = model_turn.proposal.is_some();
             let payload = serde_json::json!({
                 "text": model_turn.text,
-                "has_proposal": model_turn.proposal.is_some(),
+                "has_proposal": has_proposal,
                 "tool_calls": tools,
             });
+            let encoding = |error: String| MemoryError::Encoding { message: error };
+            let size = |payload: &serde_json::Value| {
+                serde_json::to_vec(payload)
+                    .map(|bytes| bytes.len())
+                    .map_err(|error| encoding(error.to_string()))
+            };
+            // The entry holds at most the inline bound of its JSON encoding,
+            // and a quote or a control character grows when stored, so a text
+            // that fits the turn can pass it. Then the copy is cut, by its
+            // escaped size and between characters, to what the rest of the
+            // entry leaves, and marked (issue #266). A turn that fits is
+            // stored as it always was. The cut depends on the turn alone, so
+            // a re-driven transition derives the same entry.
+            let payload = match &model_turn.text {
+                Some(text) if size(&payload)? > AGENT_TASK_INLINE_CONTENT_MAX_BYTES => {
+                    let rest = size(&serde_json::json!({
+                        "text": "",
+                        "has_proposal": has_proposal,
+                        "tool_calls": tools,
+                        "text_truncated": true,
+                    }))?;
+                    let cut = crate::run::bounded_escaped(
+                        text.as_str(),
+                        AGENT_TASK_INLINE_CONTENT_MAX_BYTES.saturating_sub(rest),
+                    );
+                    serde_json::json!({
+                        "text": cut,
+                        "has_proposal": has_proposal,
+                        "tool_calls": tools,
+                        "text_truncated": true,
+                    })
+                }
+                _ => payload,
+            };
             let content =
-                AgentTaskContent::inline(payload).map_err(|error| MemoryError::Encoding {
-                    message: error.to_string(),
-                })?;
+                AgentTaskContent::inline(payload).map_err(|error| encoding(error.to_string()))?;
             if self.push_session_entry(
                 scope,
                 turn,
@@ -2573,6 +2633,10 @@ impl AgentLoopState {
     /// turn stays as before. An ended run records no turn, so it keeps the
     /// writes it finished. A run resting on its proposal records none either,
     /// and keeps the writes it finishes there until its next turn is recorded.
+    ///
+    /// A delegation or workflow cell whose send effect has left the record
+    /// has its stored `input` replaced by an inline `null`; while the send is
+    /// held, its outcome may be unknown and the input stays (issue #266).
     pub(crate) fn clear_turn(&mut self) {
         self.pending_turn = None;
         self.tool_results.clear();
@@ -2588,6 +2652,20 @@ impl AgentLoopState {
             .iter()
             .map(|effect| &effect.effect_id)
             .collect();
+        // A delegation or workflow cell keeps the input it sent only while its
+        // send effect is still on the record: nothing reads the cell's copy,
+        // and a re-send after an unknown outcome uses the effect's own copy
+        // (issue #266). A handoff cell is not touched.
+        for cell in self.delegations.values_mut() {
+            if !held.contains(&cell.record.effect) {
+                cell.record.input = AgentTaskContent::Inline(serde_json::Value::Null);
+            }
+        }
+        for cell in self.workflow_invocations.values_mut() {
+            if !held.contains(&cell.record.effect) {
+                cell.record.input = AgentTaskContent::Inline(serde_json::Value::Null);
+            }
+        }
         self.checkpoint_grants
             .retain(|grant| held.contains(&grant.effect_id));
         self.open_checkpoints
@@ -2913,6 +2991,91 @@ mod tests {
             .any(|c| c.bound_effect.effect_id == pending_promotion_id));
     }
 
+    /// A checkpoint of `kind` on the promotion in `slot`, at `status`.
+    fn gate_of_kind(
+        slot: usize,
+        kind: crate::checkpoints::AgentCheckpointKind,
+        status: crate::checkpoints::AgentCheckpointStatus,
+    ) -> AgentCheckpoint {
+        let effect = promotion_effect(slot, 3);
+        let mut gate = AgentCheckpoint::open(
+            AgentCheckpoint::id_for_effect(&effect.effect_id, effect.generation, kind),
+            kind,
+            scope(),
+            &effect,
+            "review the write",
+            rakka_agent_workflow::PrincipalRef {
+                principal_type: "service".to_string(),
+                principal_id: "reviewer".to_string(),
+                display_name: None,
+            },
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the checkpoint opens");
+        gate.status = status;
+        gate
+    }
+
+    /// Issue #266: a reconciliation checkpoint is never refused by count, and
+    /// the cap of eight is on the gates still waiting for an answer.
+    #[test]
+    fn a_reconciliation_checkpoint_is_never_refused_by_count() {
+        use crate::checkpoints::AgentCheckpointKind::{
+            Approval, IndeterminateEffectReconciliation,
+        };
+        use crate::checkpoints::AgentCheckpointStatus::Open;
+        let mut state = state();
+        for slot in 0..AGENT_RUN_MAX_PENDING_EFFECTS {
+            assert!(state
+                .record_checkpoint(gate_of_kind(slot, Approval, Open))
+                .expect("a waiting gate under the cap records"));
+        }
+        for slot in 0..AGENT_RUN_MAX_PENDING_EFFECTS {
+            assert!(state
+                .record_checkpoint(gate_of_kind(
+                    100 + slot,
+                    IndeterminateEffectReconciliation,
+                    Open
+                ))
+                .expect("a reconciliation checkpoint is never refused by count"));
+        }
+        assert_eq!(
+            state.open_checkpoints().len(),
+            2 * AGENT_RUN_MAX_PENDING_EFFECTS
+        );
+        assert_eq!(
+            state.record_checkpoint(gate_of_kind(8, Approval, Open)),
+            Err(AgentEffectError::PendingOverflow {
+                maximum: AGENT_RUN_MAX_PENDING_EFFECTS
+            })
+        );
+        assert_eq!(
+            state.open_checkpoints().len(),
+            2 * AGENT_RUN_MAX_PENDING_EFFECTS
+        );
+    }
+
+    /// Issue #266: a gate already answered or closed does not count toward the
+    /// cap.
+    #[test]
+    fn closed_gates_do_not_count_toward_the_cap() {
+        use crate::checkpoints::AgentCheckpointKind::Approval;
+        use crate::checkpoints::AgentCheckpointStatus::{Cancelled, Open};
+        let mut state = state();
+        for slot in 0..AGENT_RUN_MAX_PENDING_EFFECTS {
+            assert!(state
+                .record_checkpoint(gate_of_kind(slot, Approval, Cancelled))
+                .expect("a closed gate records"));
+        }
+        assert!(state
+            .record_checkpoint(gate_of_kind(8, Approval, Open))
+            .expect("a waiting gate records beside eight closed ones"));
+        assert_eq!(
+            state.open_checkpoints().len(),
+            AGENT_RUN_MAX_PENDING_EFFECTS + 1
+        );
+    }
+
     #[test]
     fn only_uncounted_calls_still_out_hold_attempts_uncounted() {
         use crate::effect::AgentRunEffectStatus as Status;
@@ -3143,5 +3306,289 @@ mod tests {
             state.checkpoint_grants()[0].generation,
             AgentEffectGeneration::new(3)
         );
+    }
+
+    /// A delegation cell in `slot` whose send effect is `effect`, with a real
+    /// input.
+    fn sent_delegation(slot: usize, turn: u64, effect: &AgentEffectId) -> AgentDelegationCell {
+        let delegation = crate::delegation::delegation_id_for(&scope(), turn, slot)
+            .expect("the delegation id derives");
+        AgentDelegationCell::pending(Box::new(crate::delegation::AgentDelegationRecord {
+            environments: Default::default(),
+            knowledge_spaces: Default::default(),
+            read_capabilities: Default::default(),
+            delegation: delegation.clone(),
+            goal: None,
+            parent_task: AgentTaskId::new("ticket-1").expect("the task id is valid"),
+            parent_run: scope(),
+            lineage: Vec::new(),
+            ancestors: Vec::new(),
+            depth: 1,
+            requested_skill: crate::definition::AgentCapabilityId::new("translation")
+                .expect("the capability id is valid"),
+            resolved: crate::delegation::AgentDelegationTarget::new(
+                AgentId::new("translator").expect("the agent id is valid"),
+                crate::definition::AgentTaskDefinitionId::new("translate-document")
+                    .expect("the definition id is valid"),
+            ),
+            a2a_message_id: delegation.as_str().to_string(),
+            deduplication_key: delegation.as_str().to_string(),
+            turn,
+            slot,
+            effect: effect.clone(),
+            call_id: AgentToolCallId::new(format!("delegate-{turn}-{slot}"))
+                .expect("the call id is valid"),
+            input: AgentTaskContent::inline(serde_json::json!({"text": "hello"}))
+                .expect("the input is bounded"),
+            result_schema: None,
+            budget: None,
+            granted_descendants: None,
+            deadline: None,
+            definition_revision: AgentRevisionNumber::INITIAL,
+            settings_revision: AgentRevisionNumber::INITIAL,
+            telemetry: AgentTelemetryContext::default(),
+            created_at: AgentTimestampMillis::new(1),
+        }))
+    }
+
+    /// A workflow cell in `slot` whose start effect is `effect`, with a real
+    /// input.
+    fn started_workflow(
+        slot: usize,
+        turn: u64,
+        effect: &AgentEffectId,
+    ) -> crate::workflow_tool::AgentWorkflowInvocationCell {
+        let invocation = crate::workflow_tool::workflow_invocation_id_for(&scope(), turn, slot)
+            .expect("the invocation id derives");
+        crate::workflow_tool::AgentWorkflowInvocationCell::pending(Box::new(
+            crate::workflow_tool::AgentWorkflowInvocationRecord {
+                invocation: invocation.clone(),
+                goal: None,
+                parent_task: AgentTaskId::new("ticket-1").expect("the task id is valid"),
+                parent_run: scope(),
+                workflow_tool: crate::definition::AgentWorkflowToolId::new("refund-flow")
+                    .expect("the tool id is valid"),
+                descriptor_version: AgentRevisionNumber::new(1),
+                descriptor_digest: AgentContentDigest::sha256_of_bytes(b"descriptor"),
+                workflow_type: "refund".to_string(),
+                definition_version: rakka_agent_workflow::WorkflowDefinitionVersion::new("v1"),
+                required_capabilities: std::collections::BTreeSet::new(),
+                child_run: crate::workflow_tool::child_workflow_run_id(&invocation),
+                deduplication_key: invocation.as_str().to_string(),
+                turn,
+                slot,
+                effect: effect.clone(),
+                call_id: AgentToolCallId::new(format!("start-{turn}-{slot}"))
+                    .expect("the call id is valid"),
+                input: AgentTaskContent::inline(serde_json::json!({"order": "o-1"}))
+                    .expect("the input is bounded"),
+                deadline: None,
+                definition_revision: AgentRevisionNumber::new(1),
+                settings_revision: AgentRevisionNumber::new(1),
+                telemetry: AgentTelemetryContext::default(),
+                created_at: AgentTimestampMillis::new(1),
+            },
+        ))
+    }
+
+    fn dropped_input() -> AgentTaskContent {
+        AgentTaskContent::Inline(serde_json::Value::Null)
+    }
+
+    /// A state with one delegation and one workflow cell, whose send effects
+    /// are real effects of the turn (only their ids matter to the cells),
+    /// recorded at `status`.
+    fn state_with_sends(status: crate::effect::AgentRunEffectStatus) -> AgentLoopState {
+        let mut state = state();
+        let mut send = tool_effect(0);
+        send.status = status;
+        let mut start = tool_effect(1);
+        start.status = status;
+        state.record_delegation(sent_delegation(0, 1, &send.effect_id));
+        state.record_workflow_invocation(started_workflow(1, 1, &start.effect_id));
+        state.record_effect(send).expect("the effect records");
+        state.record_effect(start).expect("the effect records");
+        state.turn = 1;
+        state
+    }
+
+    /// The assistant entry a turn of `text` and `tools` records.
+    fn recorded_assistant(text: Option<&str>, tools: &[String]) -> serde_json::Value {
+        let mut turn = AgentModelTurn::new(crate::CURRENT_AGENT_LOOP_ADAPTER_VERSION);
+        if let Some(text) = text {
+            turn = turn.with_text(text);
+        }
+        for (index, tool) in tools.iter().enumerate() {
+            turn = turn.with_tool_call(
+                AgentToolCallRequest::new(
+                    AgentToolCallId::new(format!("call-{index}")).expect("the call id is valid"),
+                    AgentToolId::new(tool.as_str()).expect("the tool id is valid"),
+                    serde_json::json!({}),
+                )
+                .expect("the call is bounded"),
+            );
+        }
+        let mut state = state();
+        state.turn = 1;
+        state.set_pending_turn(turn);
+        let recorded = state
+            .record_session_turn(&scope(), AgentTimestampMillis::new(1))
+            .expect("the turn records");
+        assert_eq!(recorded, 1);
+        let entry = state.session_outbox().first().expect("one entry").clone();
+        match entry.content {
+            AgentTaskContent::Inline(value) => {
+                assert!(
+                    serde_json::to_vec(&value).expect("encodes").len()
+                        <= AGENT_TASK_INLINE_CONTENT_MAX_BYTES
+                );
+                value
+            }
+            other => panic!("the entry is inline, not {other:?}"),
+        }
+    }
+
+    fn assert_cut(value: &serde_json::Value, original: &str) {
+        let text = value["text"].as_str().expect("text is kept");
+        assert!(!text.is_empty());
+        assert!(text.len() < original.len());
+        assert!(original.starts_with(text));
+        assert_eq!(value["text_truncated"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn text_that_grows_when_stored_is_cut_to_fit() {
+        let quotes = "\"".repeat(4096);
+        let escapes = format!("{}{}", "\u{1b}".repeat(850), "x".repeat(3246));
+        for original in [&quotes, &escapes] {
+            let value = recorded_assistant(Some(original), &[]);
+            assert_cut(&value, original);
+        }
+        let names: Vec<String> = (0..8).map(|_| "\"".repeat(256)).collect();
+        let value = recorded_assistant(Some(&quotes), &names);
+        assert_cut(&value, &quotes);
+        assert_eq!(value["tool_calls"].as_array().expect("names").len(), 8);
+        for name in &names {
+            assert!(value["tool_calls"]
+                .as_array()
+                .expect("names")
+                .contains(&serde_json::json!(name)));
+        }
+    }
+
+    /// The cut keeps as much as fits: the stored entry is within one
+    /// character of the limit.
+    #[test]
+    fn a_cut_fills_the_entry_to_the_limit() {
+        let original = "\"".repeat(4096);
+        let value = recorded_assistant(Some(&original), &[]);
+        let size = serde_json::to_vec(&value).expect("encodes").len();
+        assert!(size <= AGENT_TASK_INLINE_CONTENT_MAX_BYTES);
+        assert!(
+            size + 2 > AGENT_TASK_INLINE_CONTENT_MAX_BYTES,
+            "size {size}"
+        );
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character() {
+        let mut original = "\u{1b}".repeat(900);
+        while original.len() < 900 * 3 + 4096 {
+            original.push_str("\"é");
+        }
+        original.truncate(
+            (0..=900 * 3 + 4096)
+                .rev()
+                .find(|index| original.is_char_boundary(*index))
+                .unwrap_or(0),
+        );
+        let value = recorded_assistant(Some(&original), &[]);
+        assert_cut(&value, &original);
+    }
+
+    #[test]
+    fn a_turn_that_fits_is_stored_as_before() {
+        let original = "x".repeat(4096);
+        let value = recorded_assistant(Some(&original), &[]);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "text": original,
+                "has_proposal": false,
+                "tool_calls": [],
+            })
+        );
+        assert!(value.get("text_truncated").is_none());
+    }
+
+    #[test]
+    fn a_turn_with_no_text_is_stored_as_before() {
+        let value = recorded_assistant(None, &[]);
+        assert_eq!(value["text"], serde_json::Value::Null);
+        assert!(value.get("text_truncated").is_none());
+    }
+
+    #[test]
+    fn a_sent_input_leaves_when_its_turn_closes() {
+        let mut state = state_with_sends(crate::effect::AgentRunEffectStatus::Succeeded);
+        let before = state.clone();
+
+        state.clear_turn();
+
+        let mut want = before;
+        for cell in want.delegations.values_mut() {
+            cell.record.input = dropped_input();
+        }
+        for cell in want.workflow_invocations.values_mut() {
+            cell.record.input = dropped_input();
+        }
+        // Everything else about both cells is as it was; the effects left
+        // with the turn, so compare the cells and not the whole state.
+        assert_eq!(state.delegations, want.delegations);
+        assert_eq!(state.workflow_invocations, want.workflow_invocations);
+        let wire = serde_json::to_vec(&state).expect("the state encodes");
+        let decoded: AgentLoopState = serde_json::from_slice(&wire).expect("the state decodes");
+        assert_eq!(decoded, state);
+        assert!(String::from_utf8(wire)
+            .expect("the wire is text")
+            .contains(r#""input":{"inline":null}"#));
+    }
+
+    #[test]
+    fn an_input_stays_while_its_send_is_held() {
+        let mut state = state_with_sends(crate::effect::AgentRunEffectStatus::Indeterminate);
+        let before = state.clone();
+
+        state.clear_turn();
+
+        assert_eq!(state.delegations, before.delegations);
+        assert_eq!(state.workflow_invocations, before.workflow_invocations);
+        assert!(state
+            .delegations
+            .values()
+            .all(|cell| cell.record.input != dropped_input()));
+    }
+
+    #[test]
+    fn an_older_records_sent_inputs_leave_at_the_next_turn() {
+        let mut state = state();
+        state.record_delegation(sent_delegation(0, 1, &AgentEffectId::new("gone-1")));
+        state.record_delegation(sent_delegation(0, 2, &AgentEffectId::new("gone-2")));
+        state.record_workflow_invocation(started_workflow(1, 1, &AgentEffectId::new("gone-3")));
+        state.record_workflow_invocation(started_workflow(1, 2, &AgentEffectId::new("gone-4")));
+        state.turn = 3;
+
+        state.clear_turn();
+
+        assert_eq!(state.delegations.len(), 2);
+        assert_eq!(state.workflow_invocations.len(), 2);
+        assert!(state
+            .delegations
+            .values()
+            .all(|cell| cell.record.input == dropped_input()));
+        assert!(state
+            .workflow_invocations
+            .values()
+            .all(|cell| cell.record.input == dropped_input()));
     }
 }

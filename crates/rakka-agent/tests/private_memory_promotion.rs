@@ -4964,24 +4964,24 @@ async fn a_re_sent_gated_promotion_on_a_live_run_opens_the_new_generations_gate(
     }
 }
 
-/// A gated promotion commanded on a run that already holds the most open
-/// checkpoints it may is refused `effect-pending-overflow`, whole: no effect is
-/// recorded, no attempt is reserved, no checkpoint opens, and a retry is
-/// refused the same way rather than answered `Duplicate`. The eight held
-/// checkpoints are reconciliation checkpoints on parked promotions, which are
-/// not outstanding, so the effect bound is not reached and the refusal is the
-/// checkpoint bound's.
+/// Issue #266: a call parked with an unknown outcome always gets its
+/// reconciliation checkpoint, whatever the run already holds. Nine parked
+/// promotions hold nine reconciliation checkpoints, none refused by count; a
+/// gated promotion still opens its own gate beside them; and each of the nine
+/// is answered.
 #[tokio::test]
-async fn a_gated_promotion_at_the_checkpoint_bound_is_refused_whole() {
+async fn parked_writes_do_not_use_up_the_gates() {
     let (mut fx, _stores) = live_world(
         Rest::AwaitingModel,
         rakka_agent::AgentEffectPolicies::default(),
     )
     .await;
-    for parked in 0..rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS {
+    let parks = rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS + 1;
+    let mut parked = Vec::new();
+    for index in 0..parks {
         let reply = apply_ok(
             &fx,
-            promote_command(promotion(1, 1), &format!("parked-{parked}")),
+            promote_command(promotion(1, 1), &format!("parked-{index}")),
         )
         .await;
         assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
@@ -4994,18 +4994,82 @@ async fn a_gated_promotion_at_the_checkpoint_bound_is_refused_whole() {
             ),
         )
         .await;
-        assert_eq!(held.status, AgentRunEffectStatus::Indeterminate);
+        assert_eq!(held.status, AgentRunEffectStatus::Indeterminate, "{index}");
         assert_gate_invariant(&fx).await;
+        parked.push(held);
     }
     let held = open_checkpoints(&fx).await;
-    assert_eq!(held.len(), rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS);
+    assert_eq!(held.len(), parks);
     assert!(held.iter().all(
         |checkpoint| checkpoint.kind == AgentCheckpointKind::IndeterminateEffectReconciliation
     ));
+
+    fx.policies = gated_promotion_policies(rakka_agent::AgentCheckpointSla::default());
+    let promotion = promote_gated(&fx, "gated").await;
+    let gate = the_gate_of(&fx, &promotion).await;
+    assert_eq!(gate.kind, AgentCheckpointKind::Approval);
+    assert_eq!(open_checkpoints(&fx).await.len(), parks + 1);
+
+    for (index, effect) in parked.iter().enumerate() {
+        let resolution = if index % 2 == 0 {
+            rakka_agent::AgentEffectResolution::ConfirmedNotExecuted
+        } else {
+            rakka_agent::AgentEffectResolution::ConfirmedExecuted {
+                outcome: Box::new(AgentRunEffectOutcome::MemoryPromotion {
+                    promoted: Vec::new(),
+                }),
+            }
+        };
+        let reply = apply_ok(
+            &fx,
+            resolve_indeterminate(
+                &format!("answer-{index}"),
+                effect,
+                effect.generation,
+                resolution,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(reply, AgentRunEntityReply::Applied { .. }),
+            "{index}: {reply:?}"
+        );
+        assert_gate_invariant(&fx).await;
+    }
+}
+
+/// A gated promotion commanded on a run that already holds the most
+/// outstanding effects it may is refused `effect-pending-overflow`, whole: no
+/// effect is recorded, no attempt is reserved, no checkpoint opens, and a retry
+/// is refused the same way rather than answered `Duplicate`. Eight waiting
+/// gates would mean eight `Pending` effects, so the cap on effects in
+/// `record_effect` refuses before the gate is opened and the gate count in
+/// `record_checkpoint` is a guard behind it. Eight gated promotions do not fit
+/// the run's room for writes (`run-state-no-room`), so the held effects are the
+/// run's model call and seven ungated promotions still outstanding; the next
+/// promotion is gated.
+#[tokio::test]
+async fn a_ninth_gated_promotion_is_refused_whole() {
+    let (mut fx, _stores) = live_world(
+        Rest::AwaitingModel,
+        rakka_agent::AgentEffectPolicies::default(),
+    )
+    .await;
+    // The run's own model call is outstanding too, so seven promotions fill it.
+    for held in 0..rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS - 1 {
+        let reply = apply_ok(
+            &fx,
+            promote_command(promotion(1, 1), &format!("pending-{held}")),
+        )
+        .await;
+        assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+        assert_gate_invariant(&fx).await;
+    }
     let (_, _, _, outstanding) = resting_at(&fx).await;
-    assert!(
-        outstanding < rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS,
-        "the effect bound is not reached: {outstanding} outstanding"
+    assert_eq!(
+        outstanding,
+        rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS,
+        "the effect bound is the one reached"
     );
 
     /// What a refused command must leave as it was: the effects, the
@@ -5031,11 +5095,11 @@ async fn a_gated_promotion_at_the_checkpoint_bound_is_refused_whole() {
     }
     let before = picture(&fx).await;
     fx.policies = gated_promotion_policies(rakka_agent::AgentCheckpointSla::default());
-    let command = promote_command(promotion(1, 1), "gated");
+    let command = promote_command(promotion(1, 1), "gated-ninth");
     for attempt in ["the command", "a retry"] {
         let refusal = apply(&fx, command.clone())
             .await
-            .expect_err("the checkpoint bound refuses the gated promotion");
+            .expect_err("the bound refuses the gated promotion");
         assert_eq!(refusal.code(), "effect-pending-overflow", "{attempt}");
         assert_gate_invariant(&fx).await;
         let after = picture(&fx).await;

@@ -29,8 +29,8 @@ use rakka_agent::{
     AgentGoalDecision, AgentGoalStatus, AgentGoalTerminalReason, AgentModelTurn, AgentOperationId,
     AgentOperationKind, AgentRunCancelReceipt, AgentRunEffect, AgentRunEffectOutcome,
     AgentRunEndReport, AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentSchemaPolicy,
-    AgentTask, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskHistoryKind, AgentTaskLimits,
-    AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId,
+    AgentTask, AgentTaskContent, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskHistoryKind,
+    AgentTaskLimits, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId,
     AgentToolCallRequest, AgentToolId, AgentWakeControllerState, InMemoryAgentRunEffectSink,
     ScheduleRevision, AGENT_RUN_CANCELLED_REASON, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
     AGENT_RUN_END_UNREPORTED_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
@@ -743,6 +743,42 @@ async fn a_definitive_failure_is_not_retried() {
             "effect-failed",
             Some("egress-denied"),
             Some(decided),
+        ),
+    )
+    .await;
+}
+
+/// A run whose record is too full for its next call fails, and the same work
+/// would fill a new run's record the same way (issue #266). Its one call is a
+/// read that succeeded, so nothing else forbids the retry.
+#[tokio::test]
+async fn a_full_record_is_not_retried() {
+    let fx = every_run_fails(AgentEffectSpec::read_only());
+    start(&fx, opted_in(1, 2)).await;
+
+    drive_run(&fx, &run_of(1)).await.expect("the run is driven");
+    let calls = tool_calls_of_the_first_run(&fx).await;
+    assert_eq!(calls.len(), 1, "the tool call is held");
+    fill_to(&fx, OVER).await;
+    land(
+        &fx,
+        &calls[0],
+        AgentRunEffectOutcome::Tool {
+            call_id: AgentToolCallId::new("call-1").expect("the call id is valid"),
+            content: AgentTaskContent::inline(json!({ "found": true }))
+                .expect("the content is inline-bounded"),
+        },
+    )
+    .await;
+
+    assert_not_retried(
+        &fx,
+        Barrier::NotRepeatable,
+        run_failed(
+            &run_scope(),
+            "effect-failed",
+            Some("run-state-too-large"),
+            None,
         ),
     )
     .await;

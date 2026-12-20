@@ -4855,3 +4855,78 @@ pub mod ended_run {
         receipt.end = None;
     }
 }
+
+/// A record size past the limit, which a run cannot reach by recording work.
+pub const OVER: usize = rakka_agent::AGENT_RUN_MATERIALIZED_MAX_BYTES + 8 * 1024;
+
+/// The run's stored record and its revision.
+pub async fn stored(fx: &Fixture) -> rakka_persistence::StateRecord<rakka_agent::AgentRunState> {
+    use rakka_persistence::DurableStateStore as _;
+    fx.runs
+        .load(&run_scope().persistence_id())
+        .await
+        .expect("the run record loads")
+        .expect("the run record exists")
+}
+
+/// Rewrites the run's stored record with `edit`, the way an older build
+/// could have left it.
+pub async fn rewrite_run(fx: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
+    use rakka_persistence::DurableStateStore as _;
+    let id = run_scope().persistence_id();
+    let record = stored(fx).await;
+    let mut value = serde_json::to_value(&record.state).expect("the run state serializes");
+    edit(&mut value);
+    let rewritten = serde_json::from_value(value).expect("the rewritten record deserializes");
+    fx.runs
+        .compare_and_set(&id, record.revision, rewritten)
+        .await
+        .expect("the rewritten record persists");
+}
+
+/// The size of the run's stored record, as the run bounds it.
+pub async fn record_bytes(fx: &Fixture) -> usize {
+    stored(fx)
+        .await
+        .state
+        .run()
+        .expect("the run exists")
+        .materialized_size_bytes()
+}
+
+/// Pads the stored run's input until its record is exactly `bytes`, and
+/// checks the entity still loads and decodes what it left.
+pub async fn fill_to(fx: &Fixture, bytes: usize) {
+    rewrite_run(fx, |value| {
+        value["run"]["input"] = serde_json::json!({ "inline": { "input": "" } });
+    })
+    .await;
+    let bare = record_bytes(fx).await;
+    assert!(
+        bare <= bytes,
+        "the record is {bare} bytes without padding, past the {bytes} asked for"
+    );
+    let padding = "x".repeat(bytes - bare);
+    rewrite_run(fx, |value| {
+        value["run"]["input"] = serde_json::json!({ "inline": { "input": padding } });
+    })
+    .await;
+    assert_eq!(
+        record_bytes(fx).await,
+        bytes,
+        "the record is padded exactly"
+    );
+    let mut run = fx.run();
+    run.recover(fx.now())
+        .await
+        .expect("the entity loads the padded record");
+    assert_eq!(
+        run.state()
+            .expect("state")
+            .run()
+            .expect("the run exists")
+            .materialized_size_bytes(),
+        bytes,
+        "the entity decodes the padded record as it was written"
+    );
+}

@@ -80,6 +80,51 @@ fn stores() -> (
     )
 }
 
+/// A first turn whose text grows past its entry when stored (850 escapes and
+/// a tool call) is cut to fit, so the turn closes and the run completes
+/// (issue #266).
+#[tokio::test]
+async fn a_turn_of_escapes_closes_and_the_run_completes() {
+    let (session, snapshots) = stores();
+    let text = format!("{}{}", "\u{1b}".repeat(850), "x".repeat(3246));
+    let first = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text(text.as_str())
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-1").expect("call id"),
+                AgentToolId::new("lookup").expect("tool id"),
+                serde_json::json!({ "query": "ticket" }),
+            )
+            .expect("the tool call is bounded"),
+        );
+    let dispatcher = ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new()
+            .with_turn_for(1, first)
+            .with_turn_for(2, proposing_turn("resolved")),
+    )
+    .with_tool_result(
+        "lookup",
+        AgentTaskContent::inline(serde_json::json!({ "found": true }))
+            .expect("the tool result is inline-bounded"),
+    );
+    let fx = Fixture::new(dispatcher)
+        .with_memory(AgentRunMemory::new(session.clone(), snapshots.clone()));
+    fx.instantiate_agent().await;
+    fx.create_task().await;
+    fx.pump().await.expect("the loop should run to completion");
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    let page = session
+        .read(&run_scope(), SessionMemoryCursor::start())
+        .await
+        .expect("read the session");
+    let AgentTaskContent::Inline(value) = &page.entries[1].content else {
+        panic!("the assistant entry is inline");
+    };
+    assert_eq!(value["text_truncated"], serde_json::json!(true));
+    assert!(text.starts_with(value["text"].as_str().expect("text")));
+}
+
 /// A run that calls a tool on its first turn and proposes on its second records
 /// every turn to session memory, isolated to its own scope, and persists one
 /// immutable snapshot per model effect — and a re-driven loop never duplicates an

@@ -649,6 +649,19 @@ leaves behind is the same either way.
    - **A cancelled run cancels its task,** with the reason `run-cancelled`.
    - **An earlier reason is kept:** a cancel, a passed goal deadline or a
      terminated agent.
+   - **A run whose record is too full for its next call fails** (issue #266).
+     Before the loop sends the next model call, or the tool calls the model
+     asked for, it measures the run's record. The measure leaves out the
+     decision events and session entries the record only owes their stores.
+     Over `AGENT_RUN_MATERIALIZED_MAX_BYTES` (208 KiB), nothing of the step is
+     kept, and the run ends `Failed` with `EffectFailed` and the code
+     `run-state-too-large`. The effect it names is one the record never held.
+     The run winds down as it does for any failed call, and its task ends with
+     the cause `run-state-too-large`. The failure is not retried, whatever
+     `max_run_retries` says. A store or sink outage never fails a run, and a
+     step that commits nothing is not checked. What has already happened is
+     recorded whatever the size of the record: a call's result, an unknown
+     outcome, a turn's record and a proposal.
    - **Three kinds of task stay open:** one that may retry, described next,
      and, under [Goals](#goals-finite-and-continuous), the root of a goal that
      waits for budget and the root of a continuous goal.
@@ -1459,7 +1472,10 @@ incorrectly.
   with idempotent operation ids, and isolated by both agent and run. A
   tool-result entry names the tool that produced it and the effect whose
   outcome it records — provenance, never authority — so claims and
-  promotions can be derived from durable session memory by tool.
+  promotions can be derived from durable session memory by tool. An entry
+  holds at most 8 KiB once serialized. Text that would not fit is cut, and
+  the entry carries `text_truncated: true`; an entry whose text was not cut
+  does not carry the field.
 - **Context snapshots** are immutable and persisted before every model effect;
   a retry reuses the snapshot, so drift in a store or an index cannot change a
   retried model input.
@@ -1493,8 +1509,11 @@ incorrectly.
   one after a failed effect, leaves the gate open, and the open gate keeps
   the run from ending until it is answered, it expires, or a `Cancel`
   arrives. A run already holding eight `Pending` or `Ready` effects (calls
-  that wait for a slot among them), or at its bound on open checkpoints,
-  refuses the command whole with `effect-pending-overflow`. If a
+  that wait for a slot among them), or at its bound of eight gates still
+  waiting for an answer, refuses the command whole with
+  `effect-pending-overflow`. Only a waiting gate counts toward the eight. A
+  parked call's reconciliation checkpoint is always opened, so a ninth parked
+  write is recorded and can be answered. If a
   promotion's or claim append's attempt may have run and its recovery retry
   is refused (the agent was terminated just after the run ended), the
   generation parks `Indeterminate` behind a reconciliation checkpoint, as a
@@ -1551,8 +1570,9 @@ incorrectly.
   unauthorized read reveals nothing about existence.
 - **Room in the run's record for memory writes** (issue #259). A promotion,
   a claim append and a goal evaluation are each checked for room as the last
-  step of their command, so none of them can leave a run unable to record
-  again.
+  step of their command, so none of them can leave a run without room for an
+  ordinary turn. (A run no longer depends on this check to record what has
+  happened: see step 7 above. The check keeps room for new work.)
   - **The room check.** A command is refused `run-state-no-room`, before it
     is recorded, unless the record keeps the run's growth reserve after
     counting what the command and every other unfinished write or evaluation
@@ -1570,9 +1590,11 @@ incorrectly.
     recorded, so the command can be sent again, but room may never return. A
     live run regains room only as its finished writes leave the record when
     it records a turn, and any run regains it when its unfinished writes
-    finish. What else the record holds never leaves: delegation and
-    workflow-tool cells, the run's definition and input, and the finished
-    effects of other kinds from earlier turns. A run whose record rests above
+    finish. A delegation's or workflow-tool call's stored input leaves once
+    it was sent and its turn closed (issue #266): the cell stays, with a
+    `null` input, and a workflow cancel then carries `null` too. What else the
+    record holds never leaves: the cells themselves, the run's definition and
+    input, and the finished effects of other kinds from earlier turns. A run whose record rests above
     the room, less the command's own growth, refuses every `PromoteMemory`,
     `AppendClaim` and `EvaluateGoal` for the rest of its life, live or ended.
     A goal evaluation counts about 21.8 KB at ordinary identifiers, so on a

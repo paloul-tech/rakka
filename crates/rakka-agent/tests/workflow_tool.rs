@@ -2666,6 +2666,14 @@ async fn a_tool_result_does_not_rest_a_turn_whose_send_or_start_is_unknown() {
 /// awaited it under a deadline; the deadline timed the child out, and the
 /// run chases it with a cancel.
 async fn a_workflow_cancel_out_beside_a_tool_call() -> Fixture {
+    a_workflow_cancel_out_beside_a_tool_call_to(None).await
+}
+
+/// [`a_workflow_cancel_out_beside_a_tool_call`], with `cancels` as the
+/// executor the cancel reaches, where one is given.
+async fn a_workflow_cancel_out_beside_a_tool_call_to(
+    cancels: Option<Arc<dyn rakka_agent::AgentWorkflowCancelExecutor>>,
+) -> Fixture {
     let first_turn = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
         .with_text("Invoking the workflow and awaiting it, with a deadline.")
         .with_tool_call(workflow_call("invoke-1"))
@@ -2680,21 +2688,23 @@ async fn a_workflow_cancel_out_beside_a_tool_call() -> Fixture {
     let second_turn = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
         .with_text("Looking it up.")
         .with_tool_call(common::tool_call("lookup"));
-    let fixture = Fixture::new(
-        ScriptedDispatcher::with_adapter(
-            DeterministicModelAdapter::new()
-                .with_turn(first_turn)
-                .with_turn(second_turn)
-                .with_turn(proposing_turn()),
-        )
-        .with_workflow_start_executor(RecordingWorkflowExecutor::new(StartMode::Started)),
+    let mut dispatcher = ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new()
+            .with_turn(first_turn)
+            .with_turn(second_turn)
+            .with_turn(proposing_turn()),
     )
-    .with_delegation(delegation_config_with_fan_in())
-    .with_workflow_tools(
-        rakka_agent::AgentRunWorkflowConfig::new()
-            .with_descriptor(common::workflow_tool_descriptor().with_cancellation_support())
-            .expect("the workflow configuration should accept the descriptor"),
-    );
+    .with_workflow_start_executor(RecordingWorkflowExecutor::new(StartMode::Started));
+    if let Some(cancels) = cancels {
+        dispatcher = dispatcher.with_workflow_cancel_executor(cancels);
+    }
+    let fixture = Fixture::new(dispatcher)
+        .with_delegation(delegation_config_with_fan_in())
+        .with_workflow_tools(
+            rakka_agent::AgentRunWorkflowConfig::new()
+                .with_descriptor(common::workflow_tool_descriptor().with_cancellation_support())
+                .expect("the workflow configuration should accept the descriptor"),
+        );
     create_workflow_task(&fixture).await;
     settle(&fixture).await;
     drive_model_turn_only(&fixture).await;
@@ -2726,6 +2736,67 @@ async fn a_workflow_cancel_out_beside_a_tool_call() -> Fixture {
         "turn two's look-up is out, and so is the cancel that chases the timed-out child"
     );
     fixture
+}
+
+/// A cancel executor that keeps the record each cancel carried.
+struct RecordingCancels {
+    seen: std::sync::Mutex<Vec<AgentWorkflowInvocationRecord>>,
+}
+
+impl rakka_agent::AgentWorkflowCancelExecutor for RecordingCancels {
+    fn execute<'a>(
+        &'a self,
+        _scope: &'a rakka_agent::AgentRunScope,
+        _intent: &'a AgentRunEffect,
+        invocation: &'a AgentWorkflowInvocationRecord,
+        _reason: &'a str,
+        _credential: Option<&'a rakka_agent_workflow::AgentEphemeralCredential>,
+    ) -> rakka_agent::AgentDispatchFuture<'a, rakka_agent::AgentWorkflowCancelFinding> {
+        self.seen
+            .lock()
+            .expect("the log is not poisoned")
+            .push(invocation.clone());
+        Box::pin(async { Ok(rakka_agent::AgentWorkflowCancelFinding::Requested) })
+    }
+}
+
+/// A cancel for a child started in a turn that has closed carries the cell's
+/// record, and the cell's input left it when its turn closed. The cancel is
+/// identified by its other fields (issue #266).
+#[tokio::test]
+async fn a_workflow_cancel_carries_no_input() {
+    let cancels = Arc::new(RecordingCancels {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let fixture = a_workflow_cancel_out_beside_a_tool_call_to(Some(cancels.clone())).await;
+    let cancel = turn_call_of(
+        &fixture,
+        rakka_agent::AgentRunEffectKind::WorkflowCancelCall,
+    )
+    .await;
+    let cell = {
+        let mut run = fixture.run();
+        run.recover(fixture.now()).await.expect("recover");
+        let state = run.state().expect("state");
+        let cells = state
+            .loop_state()
+            .expect("the loop is started")
+            .workflow_invocations();
+        assert_eq!(cells.len(), 1);
+        cells.values().next().expect("one cell").clone()
+    };
+
+    let _ = fixture.dispatcher.answer(&cancel).await;
+
+    let seen = cancels.seen.lock().expect("the log is not poisoned");
+    assert_eq!(seen.len(), 1, "the cancel reached its executor once");
+    assert_eq!(seen[0].invocation, cell.record.invocation);
+    assert_eq!(seen[0].child_run, cell.record.child_run);
+    assert_eq!(seen[0].workflow_tool, cell.record.workflow_tool);
+    assert_eq!(
+        seen[0].input,
+        AgentTaskContent::Inline(serde_json::Value::Null)
+    );
 }
 
 /// A turn is held for a workflow cancel whose outcome is unknown, as it is

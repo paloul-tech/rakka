@@ -390,6 +390,8 @@ checked against the writers in both directions by
 | `ambiguous-attempt` | the dispatcher's indeterminate `effect-dispatch` close, and the run's reconciliation `checkpoint-open` | the attempt whose outcome could not be established |
 | `reconciliation-decision` | the same two segments | the `checkpoint-resolve` span of the decision the run now waits for — linked forward |
 
+**One trace context is capped at 4 KiB** (`AGENT_TELEMETRY_CONTEXT_MAX_BYTES`, of its serialized form). The `traceparent` and `tracestate` are kept, and the links newest first while they fit, so a regenerated effect can show fewer than eight `superseded-generation` links, the oldest having been dropped.
+
 **A link can point at a span nobody exported.** A `parked-wait` link names
 the identity the park derived, and no span was exported under it when the
 park was committed by a build from before issue #70, while no segment sink was

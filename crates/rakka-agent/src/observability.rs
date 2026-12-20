@@ -54,6 +54,18 @@ use crate::schema::{
 /// walks first.
 pub const AGENT_TELEMETRY_MAX_SPAN_LINKS: usize = 8;
 
+/// Most bytes one persisted telemetry context may take, measured as its
+/// `serde_json` encoding.
+///
+/// A run copies its context into every effect it sends, and the run's record
+/// is itself bounded, so an unbounded context is room every effect pays for.
+/// The count cap alone left a valid context able to reach hundreds of
+/// kilobytes (link attributes and `tracestate` are individually bounded, their
+/// total was not). [`sanitize_agent_telemetry_context`] enforces this by
+/// dropping the oldest links that do not fit; the `traceparent` and
+/// `tracestate` are never dropped for size.
+pub const AGENT_TELEMETRY_CONTEXT_MAX_BYTES: usize = 4 * 1024;
+
 /// Derives the durable span identity of one bounded operation from the trace
 /// context a durable record already holds and the record's own durable
 /// material.
@@ -175,7 +187,14 @@ pub const AGENT_TELEMETRY_LINK_KINDS: &[&str] = &[
 /// - each span link is validated independently, so one malformed link does not
 ///   discard the valid causality next to it;
 /// - links are capped at [`AGENT_TELEMETRY_MAX_SPAN_LINKS`], keeping the
-///   newest; and
+///   newest;
+/// - the whole context is capped at [`AGENT_TELEMETRY_CONTEXT_MAX_BYTES`]:
+///   walking the links newest first, each one that still fits is kept and one
+///   that does not is skipped, so a single oversized link never pushes out the
+///   ordinary ones around it. A run's context is copied into every effect it
+///   sends, which is why its total, not only its parts, is bounded; the
+///   `traceparent` and `tracestate` are placed first and never dropped for
+///   size; and
 /// - baggage is cleared unconditionally: M1 persists no baggage
 ///   ([specification 17.15](../../../docs/plans/rakka-agent/spec.md); slice
 ///   1.13 resolution), and externally received baggage is untrusted.
@@ -217,7 +236,22 @@ pub fn sanitize_agent_telemetry_context(context: AgentTelemetryContext) -> Agent
     if links.len() > AGENT_TELEMETRY_MAX_SPAN_LINKS {
         links.drain(..links.len() - AGENT_TELEMETRY_MAX_SPAN_LINKS);
     }
-    sanitized.span_links = links;
+    // The encoding of `[a,b]` is the empty-array context plus each link plus
+    // the commas between them, so the budget is exact without re-encoding.
+    let mut budget = AGENT_TELEMETRY_CONTEXT_MAX_BYTES
+        .saturating_sub(serde_json::to_vec(&sanitized).map_or(usize::MAX, |bytes| bytes.len()));
+    let mut kept = Vec::with_capacity(links.len());
+    for link in links.into_iter().rev() {
+        let cost = serde_json::to_vec(&link)
+            .map_or(usize::MAX, |bytes| bytes.len())
+            .saturating_add(usize::from(!kept.is_empty()));
+        if cost <= budget {
+            budget -= cost;
+            kept.push(link);
+        }
+    }
+    kept.reverse();
+    sanitized.span_links = kept;
 
     sanitized
 }
@@ -2887,6 +2921,101 @@ mod tests {
             Some(&newest),
             "the newest links are the ones a resume walks first"
         );
+    }
+
+    fn size(context: &AgentTelemetryContext) -> usize {
+        serde_json::to_vec(context).unwrap().len()
+    }
+
+    /// A valid `tracestate` of exactly 512 bytes, the longest W3C allows.
+    fn full_trace_state() -> String {
+        format!("a={},b={}", "x".repeat(254), "y".repeat(252))
+    }
+
+    fn heavy_link(index: usize) -> AgentSpanLink {
+        let mut heavy = link(&format!("00f067aa0ba9{index:04x}"));
+        heavy.trace_state = Some(full_trace_state());
+        heavy
+    }
+
+    fn over_the_limit_context() -> AgentTelemetryContext {
+        AgentTelemetryContext {
+            trace_parent: Some(TRACE_PARENT.to_string()),
+            trace_state: Some(full_trace_state()),
+            span_links: (0..8).map(heavy_link).collect(),
+            ..AgentTelemetryContext::default()
+        }
+    }
+
+    #[test]
+    fn a_context_over_its_byte_limit_drops_its_oldest_links() {
+        let original = over_the_limit_context();
+        assert!(size(&original) > AGENT_TELEMETRY_CONTEXT_MAX_BYTES);
+
+        let sanitized = sanitize_agent_telemetry_context(original.clone());
+
+        assert!(size(&sanitized) <= AGENT_TELEMETRY_CONTEXT_MAX_BYTES);
+        assert_eq!(sanitized.trace_parent, original.trace_parent);
+        assert_eq!(sanitized.trace_state, original.trace_state);
+        let kept = sanitized.span_links.len();
+        assert!(kept > 1 && kept < 8, "kept {kept} links");
+        assert_eq!(sanitized.span_links, original.span_links[8 - kept..]);
+
+        let mut one_more = sanitized.clone();
+        one_more
+            .span_links
+            .insert(0, original.span_links[8 - kept - 1].clone());
+        assert!(size(&one_more) > AGENT_TELEMETRY_CONTEXT_MAX_BYTES);
+    }
+
+    #[test]
+    fn an_oversized_link_does_not_push_out_the_others() {
+        let mut huge = link("00f067aa0ba90003");
+        for index in 0..64 {
+            huge.attributes
+                .insert(format!("key{index:02}"), "v".repeat(1000));
+        }
+        let older = vec![link("00f067aa0ba90001"), link("00f067aa0ba90002")];
+        let mut links = older.clone();
+        links.push(huge);
+        let context = AgentTelemetryContext {
+            span_links: links,
+            ..AgentTelemetryContext::default()
+        };
+
+        let sanitized = sanitize_agent_telemetry_context(context);
+
+        assert_eq!(sanitized.span_links, older);
+    }
+
+    #[test]
+    fn ordinary_links_are_all_kept() {
+        let links: Vec<_> = (0..8)
+            .map(|index| {
+                let mut ordinary = link(&format!("00f067aa0ba9{index:04x}"));
+                ordinary.trace_state = Some(format!("v={}", "x".repeat(98)));
+                ordinary.attributes.insert(
+                    crate::effect::ATTR_AGENT_TELEMETRY_LINK_KIND.to_string(),
+                    LINK_KIND_RESUME_REQUEST.to_string(),
+                );
+                ordinary
+            })
+            .collect();
+        let context = AgentTelemetryContext {
+            trace_parent: Some(TRACE_PARENT.to_string()),
+            span_links: links.clone(),
+            ..AgentTelemetryContext::default()
+        };
+
+        let sanitized = sanitize_agent_telemetry_context(context);
+
+        assert_eq!(sanitized.span_links, links);
+    }
+
+    #[test]
+    fn a_context_at_the_limit_is_a_fixed_point() {
+        let once = sanitize_agent_telemetry_context(over_the_limit_context());
+        assert_eq!(sanitize_agent_telemetry_context(once.clone()), once);
     }
 
     #[test]

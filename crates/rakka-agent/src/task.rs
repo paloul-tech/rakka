@@ -3703,7 +3703,8 @@ pub struct AgentRunEndReport {
     /// only for a run that ended on a failed effect, and only if none of these
     /// happened: a call other than a model call, a goal evaluation or a
     /// read-only tool; a definitive failure that failed the run; a checkpoint
-    /// that was denied or expired; an abandoned reconciliation; a cancel.
+    /// that was denied or expired; an abandoned reconciliation; a cancel; a
+    /// record too full for the run's next call.
     #[serde(default)]
     pub repeatable: bool,
 }
