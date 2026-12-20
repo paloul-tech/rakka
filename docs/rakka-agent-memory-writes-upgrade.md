@@ -12,7 +12,8 @@ A run's record has a limit. Memory promotions, claim appends and goal
 evaluations used to be recorded without a check of it, and finished writes and
 promotion receipts stayed in the record. A live run could fill up until its
 next tool result was refused `run-state-too-large`, and from then on it could
-record nothing.
+record nothing. That is no longer how a full record ends (see the last
+section).
 
 Now:
 
@@ -51,7 +52,8 @@ The command was not recorded, because the run has no room for it.
 - Room comes back in two ways:
   - a live run regains it as its finished writes leave at its recorded turns;
   - any run regains it as its unfinished writes finish.
-- **What never leaves:** delegation and workflow-tool cells, the run's
+- **What never leaves:** delegation and workflow-tool cells (their stored
+  input does leave, once it was sent and its turn closed), the run's
   definition and input, and finished effects of other kinds from earlier
   turns.
 - A run whose record rests above the room refuses these commands for the rest
@@ -59,8 +61,8 @@ The command was not recorded, because the run has no room for it.
 - A goal evaluation counts about 21.8 KB at ordinary identifiers, so on a
   heavy run it is refused well before the record reaches the room.
 - Bound your retries, and treat a lasting refusal as final.
-- Issue [#266](https://github.com/paloul-tech/rakka/issues/266) tracks
-  runs whose record fills this way.
+- A run whose record is too full for its next call now fails with
+  `run-state-too-large` instead of being stuck. See the last section.
 
 **For an escalation on a parked write's checkpoint:**
 - The checkpoint stays open.
@@ -112,3 +114,18 @@ takes about one turn's room. Measured in a single turn, one such claim (about
 
 An older build accepts commands this one refuses, and keeps the finished writes
 and receipts this one drops. The record's shape is the same on both.
+
+## A full record no longer refuses results (issue #266)
+
+A run's record can pass `AGENT_RUN_MATERIALIZED_MAX_BYTES` (208 KiB). The
+result of a call, an unknown outcome, a turn's record and a proposal are
+recorded whatever the size. Only the loop's next model call, or the tool calls
+the model asked for, are held to the bound. A run that is over it when it
+reaches one ends `Failed` with `run-state-too-large`, and its task ends with
+that cause. It is not retried. A session store or a decision sink being down
+never fails a run.
+
+`run-state-no-room` is unchanged: it is still how a memory write or a goal
+evaluation is refused when the room is gone. The compatibility entry for issue
+#266 in [Compatibility and version skew](rakka-compatibility.md) has the
+figures and the mixed-build rules.

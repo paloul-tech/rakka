@@ -353,3 +353,34 @@ The owner did not decide these. They are the choices to check when reading.
 - Which existing tests assert the old refusals, and how they change.
 - The largest record the new rule allows, measured and stated in the constant's
   docs.
+
+## As built
+
+The text above is the approved design. Four things in it changed when the
+branch was built and measured. The code is right where it and this text
+disagree.
+
+- **Two figures.** An ordinary full turn (eight gated calls, UUID-length
+  identifiers, a `traceparent`, a full decision outbox) measures 115,339 bytes
+  of the reserve's 131,072. With a trace context at 4 KiB the same turn grows
+  the record by 159,241 bytes, which the reserve does not cover; a test holds
+  that. The largest run record the tests reach is 1,729,211 bytes. That is the
+  run's materialized record. The operation window, the decision ledger and the
+  exchange journal stored beside it are bounded separately and add about
+  211 KB.
+- **"The record stays finite" has one exception.** A compensation whose
+  outcome is unknown can itself be compensated, about 9,500 bytes each time,
+  and each one takes a person's decision.
+- **Two parts have no limit of their own:** a workflow child's `result_ref`,
+  which the host reports, and a person's identity strings. The tests count
+  them at 2,048 bytes and 256.
+- **The failure's effect id uses up its slot.** Otherwise the next call the
+  run committed in the same turn took the same id, and a run with a live
+  workflow named its own cancel.
+
+Also: "only a step that starts new work" means the loop's next model call or
+tool calls. A compensation, a workflow cancel and a re-send after "it never
+ran" start calls without the size check. An escalation on a memory write's or
+a goal evaluation's checkpoint is refused `run-state-no-room` on a full
+record, so "a person's decision is recorded whatever the size" holds for gates,
+compensations and unknown outcomes only.
