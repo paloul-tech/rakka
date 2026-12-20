@@ -165,7 +165,9 @@ pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 /// Largest run record, in bytes once serialized, from which a run starts new
 /// work. It is not the largest record a run can have.
 ///
-/// A step that starts new work is checked with its call on the record. When
+/// The loop's next model call, and the tool calls the model asked for, are
+/// checked with the call on the record. (A compensation, a workflow cancel and
+/// a re-send after "it never ran" start calls without this check.) When
 /// that is larger than this bound, the call is not made and the run ends
 /// `Failed` with the code `run-state-too-large` (issue #266). The session
 /// entries and the decision events the record only owes their stores do not
@@ -178,17 +180,22 @@ pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 ///
 /// **A record can grow far past this bound.** What has already happened is
 /// recorded whatever the size: a call's result, an unknown outcome and its
-/// checkpoint, a person's decision and the compensation it asks for, a
-/// child's end, and the cancel a run that is ending sends each of its
-/// children. The largest that the test
+/// checkpoint, the decision of a person on a gate, a compensation or an
+/// unknown outcome, a child's end, and the cancel a run that is ending sends
+/// each of its children. (An escalation on a memory write's or a goal
+/// evaluation's checkpoint is the exception: a full record refuses it
+/// `run-state-no-room`.) The largest that the test
 /// `what_a_full_run_still_takes_is_bounded` reaches is 1,729,211 bytes
-/// (measured on 2026-12-20). Its identifiers and its decision keys are as long
-/// as they can be. Eight calls and the cancels of sixteen workflow children
-/// all have unknown outcomes. Each is escalated eight times and then
-/// compensated, and each compensation's outcome is unknown and escalated the
-/// same way.
+/// (measured on 2026-12-20). That is the run's materialized record, which
+/// `materialized_size_bytes` measures, and not everything stored for the run:
+/// the operation window, the decision ledger and the exchange journal kept
+/// beside it are bounded separately and add about 211 KB more. The
+/// identifiers and decision keys are as long as they can be. Eight calls and
+/// the cancels of sixteen workflow children all have unknown outcomes. Each is
+/// escalated eight times and then compensated, and each compensation's
+/// outcome is unknown and escalated the same way.
 ///
-/// Three things in that figure have no limit of their own. A compensation
+/// Three things have no limit of their own. A compensation
 /// whose outcome is unknown can be compensated too, and each one after the
 /// first adds about 9,500 bytes at those identifiers; it takes a person's
 /// decision each time. A workflow child's result reference, which the host
@@ -3157,8 +3164,9 @@ fn accept_assignment(
         accepted_at: now,
         terminal_at: None,
     };
-    // Acceptance reserves growth headroom: a run admitted here must still be able
-    // to hold the turn it was created to take.
+    // Acceptance reserves growth headroom: a run admitted here keeps room for an
+    // ordinary turn. A turn that outgrows it is not stuck: the run fails clearly
+    // when its next call would not fit (issue #266).
     if let Err(error) = run.check_bounds(AGENT_RUN_STATE_GROWTH_RESERVE_BYTES) {
         return refuse(error.code(), error.to_string());
     }
@@ -13726,10 +13734,12 @@ pub enum AgentRunError {
     ///
     /// An assignment is refused under this code when the record it would make
     /// leaves no room for [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`] of growth.
-    /// After that only a step that would start new work is held to
-    /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`], and the run entity then ends the
-    /// run `Failed` under this code instead of returning the error. Recording
-    /// what has already happened is never refused for its size (issue #266).
+    /// After that only the loop's next model call, or the tool calls the model
+    /// asked for, is held to [`AGENT_RUN_MATERIALIZED_MAX_BYTES`], and the run
+    /// entity then ends the run `Failed` under this code instead of returning
+    /// the error. Recording what has already happened is not refused for its
+    /// size, and nor are a compensation, a workflow cancel and a re-send after
+    /// "it never ran", which start calls without this check (issue #266).
     MaterializedStateTooLarge {
         /// The size of the rejected record, in bytes.
         bytes: usize,
@@ -15599,6 +15609,43 @@ mod tests {
     /// gate closes before its call is sent.
     #[test]
     fn the_growth_reserve_covers_an_ordinary_turn_with_gates_a_trace_and_a_full_outbox() {
+        let (turn_growth, outbox) = ordinary_full_turn_growth(AgentTelemetryContext {
+            trace_parent: Some(
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
+            ),
+            ..AgentTelemetryContext::default()
+        });
+        let growth = turn_growth + outbox;
+        assert!(
+            growth <= AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
+            "an ordinary full turn ({turn_growth} bytes) and a full decision outbox ({outbox} \
+             bytes) grow the record by {growth} bytes, more than the \
+             {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve, which exists to cover them"
+        );
+    }
+
+    /// The reserve's docs say what it does not cover: the same ordinary turn,
+    /// with the run's trace context at its 4 KiB limit, which each of the
+    /// eight calls copies, grows the record past it (issue #266). Measured on
+    /// 2026-12-20, with a context of exactly 4,096 bytes, at 159,241 bytes
+    /// against the reserve's 131,072.
+    #[test]
+    fn the_growth_reserve_does_not_cover_an_ordinary_turn_with_a_full_trace_context() {
+        let context = FullRun::trace_of(crate::observability::AGENT_TELEMETRY_CONTEXT_MAX_BYTES);
+        let (turn_growth, outbox) = ordinary_full_turn_growth(context);
+        let growth = turn_growth + outbox;
+        assert!(
+            growth > AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
+            "the turn ({turn_growth} bytes) and a full decision outbox ({outbox} bytes) grow \
+             the record by {growth} bytes, which fits the {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} \
+             byte reserve; its docs say it does not cover a full trace context"
+        );
+    }
+
+    /// The growth of the ordinary full turn of the test above, with `context`
+    /// as the run's trace context: what the turn adds, and what a full decision
+    /// outbox adds.
+    fn ordinary_full_turn_growth(context: AgentTelemetryContext) -> (usize, usize) {
         use crate::effect::AGENT_TOOL_RESULT_MAX_BYTES;
         use crate::model::{
             AGENT_MODEL_MAX_TOOL_CALLS, AGENT_MODEL_TURN_MAX_BYTES, AGENT_TOOL_ARGUMENTS_MAX_BYTES,
@@ -15613,12 +15660,7 @@ mod tests {
         let mut state = small_run_state_named(id);
         let scope = state.scope.clone();
         let run = state.run_mut().expect("the run is held");
-        run.loop_state.record_telemetry(AgentTelemetryContext {
-            trace_parent: Some(
-                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
-            ),
-            ..AgentTelemetryContext::default()
-        });
+        run.loop_state.record_telemetry(context);
         let accepted = run.materialized_size_bytes();
         let size = |state: &AgentRunState| {
             state
@@ -15757,13 +15799,7 @@ mod tests {
 
         let turn_growth = gated - accepted + answered - approved;
         let outbox = full_outbox_bytes(state.run_mut().expect("the run is held"));
-        let growth = turn_growth + outbox;
-        assert!(
-            growth <= AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
-            "an ordinary full turn ({turn_growth} bytes) and a full decision outbox ({outbox} \
-             bytes) grow the record by {growth} bytes, more than the \
-             {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve, which exists to cover them"
-        );
+        (turn_growth, outbox)
     }
 
     /// A principal with every string at its longest identifier. No door
@@ -18034,6 +18070,7 @@ mod tests {
                     Self::committed(turn, *children, AgentTelemetryContext::default()).is_some()
                 })
                 .expect("a run with no children fits");
+            // 7 steps of 256 bytes is the smallest context `trace_of` builds.
             (7..=crate::observability::AGENT_TELEMETRY_CONTEXT_MAX_BYTES / 256)
                 .rev()
                 .find_map(|steps| Self::committed(turn, children, Self::trace_of(steps * 256)))
@@ -18290,7 +18327,11 @@ mod tests {
     }
 
     /// The largest record this build can be shown to write: what still lands
-    /// on a run that is full and may start nothing (issue #266).
+    /// on a run that is full and may start nothing (issue #266). It reaches
+    /// 1,729,211 bytes, the run's materialized record (what
+    /// `materialized_size_bytes` measures). The operation window, the decision
+    /// ledger and the exchange journal stored beside it are bounded separately
+    /// and add about 211 KB.
     ///
     /// Each run starts with its record at [`AGENT_RUN_MATERIALIZED_MAX_BYTES`]
     /// exactly, a turn just committed and its workflow children out. Then
