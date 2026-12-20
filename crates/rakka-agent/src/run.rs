@@ -1379,6 +1379,12 @@ impl AgentRun {
 
     /// Rejects a record that exceeds its bounds, keeping `reserve` bytes below
     /// the materialized maximum.
+    ///
+    /// Only a transition that takes on new work asks this: accepting the
+    /// assignment and preparing a turn's context or evaluating its output.
+    /// A transition that records work already done, such as a result, an
+    /// unknown outcome or a proposal, never does: a refusal would repeat on
+    /// every retry and leave the run stuck.
     fn check_bounds(&self, reserve: usize) -> AgentRunResult<()> {
         let bytes = self.materialized_size_bytes();
         let maximum = AGENT_RUN_MATERIALIZED_MAX_BYTES.saturating_sub(reserve);
@@ -6023,11 +6029,6 @@ fn record_turn(
     run.loop_state
         .set_phase(AgentLoopPhase::DecidingContinuation);
     run.status = AgentRunStatus::Running;
-    if session_memory {
-        // The session-memory outbox grew, so re-check the record's bound; a run
-        // with no session memory records nothing and keeps its prior behavior.
-        run.check_bounds(0)?;
-    }
     state.updated_at = now;
     Ok(())
 }
@@ -6090,7 +6091,6 @@ fn decide_continuation(
     // residency claim ([specification 9.3]) — the entity passivates here like
     // anywhere else.
     run.status = AgentRunStatus::Running;
-    run.check_bounds(0)?;
     state.updated_at = now;
     Ok(vec![envelope])
 }
@@ -6753,8 +6753,6 @@ fn apply_effect_outcome(
                 if first_resolution {
                     settle_reservation(state.run_mut()?, effect_id);
                 }
-                let run = state.run_mut()?;
-                run.check_bounds(0)?;
                 state.updated_at = now;
                 return Ok(());
             }
@@ -7025,8 +7023,6 @@ fn apply_effect_outcome(
         cancel(state, crate::agent::AGENT_TERMINATED_CODE.to_string(), now)?;
     }
 
-    let run = state.run_mut()?;
-    run.check_bounds(0)?;
     state.updated_at = now;
     Ok(())
 }
