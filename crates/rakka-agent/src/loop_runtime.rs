@@ -102,7 +102,10 @@ use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_LOOP_STATE_SCHEMA_VERSION,
 };
-use crate::task::{AgentAcceptedResult, AgentContentDigest, AgentSchemaRef, AgentTaskContent};
+use crate::task::{
+    AgentAcceptedResult, AgentContentDigest, AgentSchemaRef, AgentTaskContent,
+    AGENT_TASK_INLINE_CONTENT_MAX_BYTES,
+};
 
 /// Version of the loop adapter whose turns a loop-state record carries.
 ///
@@ -2436,15 +2439,48 @@ impl AgentLoopState {
                 .iter()
                 .map(|call| call.tool.to_string())
                 .collect();
+            let has_proposal = model_turn.proposal.is_some();
             let payload = serde_json::json!({
                 "text": model_turn.text,
-                "has_proposal": model_turn.proposal.is_some(),
+                "has_proposal": has_proposal,
                 "tool_calls": tools,
             });
+            let encoding = |error: String| MemoryError::Encoding { message: error };
+            let size = |payload: &serde_json::Value| {
+                serde_json::to_vec(payload)
+                    .map(|bytes| bytes.len())
+                    .map_err(|error| encoding(error.to_string()))
+            };
+            // The entry holds at most the inline bound of its JSON encoding,
+            // and a quote or a control character grows when stored, so a text
+            // that fits the turn can pass it. Then the copy is cut, by its
+            // escaped size and between characters, to what the rest of the
+            // entry leaves, and marked (issue #266). A turn that fits is
+            // stored as it always was. The cut depends on the turn alone, so
+            // a re-driven transition derives the same entry.
+            let payload = match &model_turn.text {
+                Some(text) if size(&payload)? > AGENT_TASK_INLINE_CONTENT_MAX_BYTES => {
+                    let rest = size(&serde_json::json!({
+                        "text": "",
+                        "has_proposal": has_proposal,
+                        "tool_calls": tools,
+                        "text_truncated": true,
+                    }))?;
+                    let cut = crate::run::bounded_escaped(
+                        text.as_str(),
+                        AGENT_TASK_INLINE_CONTENT_MAX_BYTES.saturating_sub(rest),
+                    );
+                    serde_json::json!({
+                        "text": cut,
+                        "has_proposal": has_proposal,
+                        "tool_calls": tools,
+                        "text_truncated": true,
+                    })
+                }
+                _ => payload,
+            };
             let content =
-                AgentTaskContent::inline(payload).map_err(|error| MemoryError::Encoding {
-                    message: error.to_string(),
-                })?;
+                AgentTaskContent::inline(payload).map_err(|error| encoding(error.to_string()))?;
             if self.push_session_entry(
                 scope,
                 turn,
@@ -3373,6 +3409,122 @@ mod tests {
         state.record_effect(start).expect("the effect records");
         state.turn = 1;
         state
+    }
+
+    /// The assistant entry a turn of `text` and `tools` records.
+    fn recorded_assistant(text: Option<&str>, tools: &[String]) -> serde_json::Value {
+        let mut turn = AgentModelTurn::new(crate::CURRENT_AGENT_LOOP_ADAPTER_VERSION);
+        if let Some(text) = text {
+            turn = turn.with_text(text);
+        }
+        for (index, tool) in tools.iter().enumerate() {
+            turn = turn.with_tool_call(
+                AgentToolCallRequest::new(
+                    AgentToolCallId::new(format!("call-{index}")).expect("the call id is valid"),
+                    AgentToolId::new(tool.as_str()).expect("the tool id is valid"),
+                    serde_json::json!({}),
+                )
+                .expect("the call is bounded"),
+            );
+        }
+        let mut state = state();
+        state.turn = 1;
+        state.set_pending_turn(turn);
+        let recorded = state
+            .record_session_turn(&scope(), AgentTimestampMillis::new(1))
+            .expect("the turn records");
+        assert_eq!(recorded, 1);
+        let entry = state.session_outbox().first().expect("one entry").clone();
+        match entry.content {
+            AgentTaskContent::Inline(value) => {
+                assert!(
+                    serde_json::to_vec(&value).expect("encodes").len()
+                        <= AGENT_TASK_INLINE_CONTENT_MAX_BYTES
+                );
+                value
+            }
+            other => panic!("the entry is inline, not {other:?}"),
+        }
+    }
+
+    fn assert_cut(value: &serde_json::Value, original: &str) {
+        let text = value["text"].as_str().expect("text is kept");
+        assert!(!text.is_empty());
+        assert!(text.len() < original.len());
+        assert!(original.starts_with(text));
+        assert_eq!(value["text_truncated"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn text_that_grows_when_stored_is_cut_to_fit() {
+        let quotes = "\"".repeat(4096);
+        let escapes = format!("{}{}", "\u{1b}".repeat(850), "x".repeat(3246));
+        for original in [&quotes, &escapes] {
+            let value = recorded_assistant(Some(original), &[]);
+            assert_cut(&value, original);
+        }
+        let names: Vec<String> = (0..8).map(|_| "\"".repeat(256)).collect();
+        let value = recorded_assistant(Some(&quotes), &names);
+        assert_cut(&value, &quotes);
+        assert_eq!(value["tool_calls"].as_array().expect("names").len(), 8);
+        for name in &names {
+            assert!(value["tool_calls"]
+                .as_array()
+                .expect("names")
+                .contains(&serde_json::json!(name)));
+        }
+    }
+
+    /// The cut keeps as much as fits: the stored entry is within one
+    /// character of the limit.
+    #[test]
+    fn a_cut_fills_the_entry_to_the_limit() {
+        let original = "\"".repeat(4096);
+        let value = recorded_assistant(Some(&original), &[]);
+        let size = serde_json::to_vec(&value).expect("encodes").len();
+        assert!(size <= AGENT_TASK_INLINE_CONTENT_MAX_BYTES);
+        assert!(
+            size + 2 > AGENT_TASK_INLINE_CONTENT_MAX_BYTES,
+            "size {size}"
+        );
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character() {
+        let mut original = "\u{1b}".repeat(900);
+        while original.len() < 900 * 3 + 4096 {
+            original.push_str("\"é");
+        }
+        original.truncate(
+            (0..=900 * 3 + 4096)
+                .rev()
+                .find(|index| original.is_char_boundary(*index))
+                .unwrap_or(0),
+        );
+        let value = recorded_assistant(Some(&original), &[]);
+        assert_cut(&value, &original);
+    }
+
+    #[test]
+    fn a_turn_that_fits_is_stored_as_before() {
+        let original = "x".repeat(4096);
+        let value = recorded_assistant(Some(&original), &[]);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "text": original,
+                "has_proposal": false,
+                "tool_calls": [],
+            })
+        );
+        assert!(value.get("text_truncated").is_none());
+    }
+
+    #[test]
+    fn a_turn_with_no_text_is_stored_as_before() {
+        let value = recorded_assistant(None, &[]);
+        assert_eq!(value["text"], serde_json::Value::Null);
+        assert!(value.get("text_truncated").is_none());
     }
 
     #[test]
