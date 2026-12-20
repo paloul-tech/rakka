@@ -803,7 +803,7 @@ async fn a_malformed_digest_is_refused_and_a_corrected_resend_applies() {
     ));
 
     // The same resend, answered from the operation log.
-    let _ = deliver_command(
+    let resend = deliver_command(
         &fixture,
         result_command(
             &invocation,
@@ -813,6 +813,10 @@ async fn a_malformed_digest_is_refused_and_a_corrected_resend_applies() {
         ),
     )
     .await;
+    assert!(matches!(
+        resend,
+        Ok(rakka_agent::AgentRunEntityReply::Duplicate { .. })
+    ));
     // And past the journal window: another operation id reaches the settled cell.
     let mut past_window = result_command(
         &invocation,
