@@ -39,7 +39,8 @@ use rakka_agent::{
     InMemoryContextSnapshotStore, InMemorySessionMemoryStore, KnowledgeSpaceId, MemoryEntryRole,
     MemoryError, MemoryFuture, SessionMemoryCursor, SessionMemoryEntry, SessionMemoryPage,
     SessionMemoryStore, SessionPurgeOutcome, SessionRetentionPolicy, TenantId,
-    AGENT_RUN_MATERIALIZED_MAX_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AGENT_RUN_MATERIALIZED_MAX_BYTES, AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, PrincipalRef};
 use serde_json::json;
@@ -1356,4 +1357,250 @@ async fn a_lost_failing_write_is_made_again_once() {
             .count();
         assert_eq!(ends, 1, "{point:?}: the run fails once");
     }
+}
+
+/// A world like [`two_children_world`], with `executor` as the peer the
+/// sends reach, and the model giving `turns` in order.
+async fn delegating_world(
+    executor: Arc<SkillNamedExecutor>,
+    turns: Vec<AgentModelTurn>,
+    spec: AgentGoalSpec,
+) -> Fixture {
+    let adapter = (1..)
+        .zip(turns)
+        .fold(DeterministicModelAdapter::new(), |adapter, (turn, says)| {
+            adapter.with_turn_for(turn, says)
+        });
+    let fx = Fixture::with_sink(
+        ScriptedDispatcher::with_adapter(adapter).with_a2a_send_executor(executor),
+        InMemoryAgentRunEffectSink::new(),
+        AgentEffectPolicies::default(),
+        Arc::new(std::sync::atomic::AtomicU64::new(1)),
+    )
+    .with_delegation(delegation_config_with_fan_in());
+    fx.instantiate_agent().await;
+    fx.apply_task_command(goal_task_creation_command(
+        task_definition(),
+        goal_spec_draft(spec, true),
+    ))
+    .await
+    .expect("the goal task creates");
+    fx
+}
+
+/// A delegation sent again after its outcome was unknown carries the input
+/// it first carried: the run keeps the input while the send is held, and the
+/// send's own copy is what the peer sees.
+#[tokio::test]
+async fn a_re_sent_delegation_carries_its_input() {
+    let peer = SkillNamedExecutor::new();
+    let delegating_once = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Delegating.")
+        .with_tool_call(delegating("delegate-1", SKILL));
+    let fx = delegating_world(
+        peer.clone(),
+        vec![delegating_once, proposing_turn()],
+        goal_spec_with_fan_out(None, None),
+    )
+    .await;
+    drive_to_tools(&fx, 1).await;
+    let send = dispatched_effect(&fx, AgentRunEffectKind::A2aSendCall).await;
+
+    // The send reaches the peer, and the answer is lost on the way back.
+    let _lost = fx.dispatcher.answer(&send).await;
+    take_outcome(
+        &fx,
+        &send,
+        AgentRunEffectOutcome::indeterminate("connection-lost", "the worker died mid-invocation"),
+    )
+    .await;
+    let held = stored(&fx).await;
+    let cell = held
+        .state
+        .loop_state()
+        .expect("the loop is started")
+        .delegations()
+        .values()
+        .next()
+        .expect("the delegation is held")
+        .clone();
+    assert_eq!(
+        cell.record.input,
+        AgentTaskContent::inline(json!({ "text": "hello" })).expect("bounded"),
+        "the input stays while the send's outcome is unknown"
+    );
+
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    let reply = run
+        .apply(
+            AgentRunEntityCommand::ResolveIndeterminateEffect {
+                operation_id: rakka_agent::AgentOperationId::for_agent(
+                    rakka_agent::AgentOperationKind::CheckpointResolution,
+                    &common::agent_scope(),
+                    "not-executed",
+                )
+                .expect("the decision key derives"),
+                effect_id: send.effect_id.clone(),
+                generation: send.generation,
+                resolution: Box::new(rakka_agent::AgentEffectResolution::ConfirmedNotExecuted),
+                telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+            },
+            &fx.router,
+            fx.now(),
+        )
+        .await
+        .expect("the decision applies");
+    assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+    settle(&fx).await;
+    let again = dispatched_effect(&fx, AgentRunEffectKind::A2aSendCall).await;
+    assert_eq!(again.generation, send.generation.next());
+    let _ = fx.dispatcher.answer(&again).await;
+
+    let seen = peer.seen.lock().expect("the log is not poisoned").clone();
+    assert_eq!(seen.len(), 2, "the peer was sent the delegation twice");
+    assert_eq!(
+        seen[1].input, seen[0].input,
+        "the second send carries the first's input"
+    );
+    assert_eq!(seen[1].input, cell.record.input);
+}
+
+/// What the room for an evaluation comes to: the part of the record's limit
+/// the growth reserve does not hold back.
+const EVALUATION_ROOM: usize =
+    AGENT_RUN_MATERIALIZED_MAX_BYTES - AGENT_RUN_STATE_GROWTH_RESERVE_BYTES;
+
+/// The call that delegates `skill` with an input of `bytes` bytes.
+fn delegating_with(call_id: &str, skill: &str, bytes: usize) -> AgentToolCallRequest {
+    AgentToolCallRequest::new(
+        AgentToolCallId::new(call_id).expect("the call id is valid"),
+        delegation_tool_id(),
+        json!({ "skill": skill, "input": { "text": "x".repeat(bytes) } }),
+    )
+    .expect("the tool call is bounded")
+}
+
+/// A coordinator that has delegated 16 times over two turns, each with a
+/// large input, can still have its goal evaluated: the inputs left the record
+/// when their turns closed. Put back, the same record leaves no room.
+#[tokio::test]
+async fn a_coordinator_with_many_delegations_can_have_its_goal_evaluated() {
+    const INPUT_BYTES: usize = 1_800;
+    let turn_of = |turn: usize| {
+        (0..8).fold(
+            AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION).with_text("Delegating."),
+            |says, slot| {
+                let skill = if slot % 2 == 0 { SKILL } else { SKILL_2 };
+                says.with_tool_call(delegating_with(
+                    &format!("delegate-{turn}-{slot}"),
+                    skill,
+                    INPUT_BYTES,
+                ))
+            },
+        )
+    };
+    let mut spec = goal_spec_with_fan_out(None, None);
+    spec.evaluator = common::goal_spec_with_evaluator().evaluator;
+    spec.required_evidence = common::goal_spec_with_evaluator().required_evidence;
+    let fx = delegating_world(
+        SkillNamedExecutor::new(),
+        vec![turn_of(1), turn_of(2), proposing_turn()],
+        spec,
+    )
+    .await;
+    for turn in 1..=2 {
+        drive_to_tools(&fx, turn).await;
+        drive(&fx).await;
+        settle(&fx).await;
+    }
+    let (_, _, turn, _) = resting_at(&fx).await;
+    assert_eq!(turn, 3, "both delegating turns are closed");
+    report_children(&fx, AgentTaskStatus::Completed).await;
+    // The fixture's identifiers and traces are short. Pad the record to what
+    // a coordinator with real ones holds besides its inputs, so the room left
+    // is what decides whether the evaluation fits.
+    fill_to(&fx, 45_000).await;
+
+    let record = stored(&fx).await;
+    let loop_state = record.state.loop_state().expect("the loop is started");
+    assert_eq!(loop_state.delegation_count(), 16);
+    assert!(
+        loop_state
+            .delegations()
+            .values()
+            .all(|cell| cell.record.input == AgentTaskContent::Inline(serde_json::Value::Null)),
+        "every sent input left its cell"
+    );
+
+    let put_inputs_back = |value: &mut serde_json::Value| {
+        for cell in value["run"]["loop_state"]["delegations"]
+            .as_object_mut()
+            .expect("the delegations are held")
+            .values_mut()
+        {
+            cell["record"]["input"] = json!({ "inline": { "text": "x".repeat(INPUT_BYTES) } });
+        }
+    };
+    let without = record_bytes(&fx).await;
+    common::rewrite_run(&fx, put_inputs_back).await;
+    let with = record_bytes(&fx).await;
+    assert!(
+        with >= without + 16 * INPUT_BYTES,
+        "the inputs are {} bytes of the record",
+        with - without
+    );
+    let before = stored(&fx).await;
+    let refused = evaluate(&fx, "with-inputs")
+        .await
+        .expect_err("the same record with its inputs leaves no room");
+    assert_eq!(refused.code(), "run-state-no-room", "{refused}");
+    let after = stored(&fx).await;
+    assert_eq!(after.revision, before.revision, "the refusal wrote nothing");
+
+    common::rewrite_run(&fx, |value| {
+        for cell in value["run"]["loop_state"]["delegations"]
+            .as_object_mut()
+            .expect("the delegations are held")
+            .values_mut()
+        {
+            cell["record"]["input"] = json!({ "inline": null });
+        }
+    })
+    .await;
+    assert_eq!(record_bytes(&fx).await, without, "the record is as it was");
+    assert!(
+        without <= EVALUATION_ROOM,
+        "the record is {without} bytes, past the {EVALUATION_ROOM} bytes of room"
+    );
+    let reply = evaluate(&fx, "without-inputs")
+        .await
+        .unwrap_or_else(|error| panic!("the evaluation applies: {}: {error}", error.code()));
+    assert!(
+        matches!(reply, AgentRunEntityReply::Applied { .. }),
+        "the evaluation is committed, got {reply:?}"
+    );
+}
+
+/// Commands the evaluation of the goal under `name`.
+async fn evaluate(
+    fx: &Fixture,
+    name: &str,
+) -> Result<AgentRunEntityReply, rakka_agent::AgentRunError> {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    Box::pin(
+        run.apply(
+            AgentRunEntityCommand::EvaluateGoal {
+                operation_id: rakka_agent::evaluation_operation_id(&run_scope(), name)
+                    .expect("the operation id derives"),
+                evaluation: Box::new(common::goal_evaluation_request(
+                    rakka_agent::AgentRevisionNumber::INITIAL,
+                )),
+            },
+            &fx.router,
+            fx.now(),
+        ),
+    )
+    .await
 }

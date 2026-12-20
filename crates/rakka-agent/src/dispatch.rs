@@ -1312,6 +1312,10 @@ pub enum AgentWorkflowCancelFinding {
 /// effect's idempotent attempt bound; a finding is definitive. An absent
 /// executor fails closed at `invoke`.
 ///
+/// The record the cancel carries is a copy of the run's cell, and a cell's
+/// `input` is an inline `null` once its start was sent and its turn closed.
+/// The cancel is identified by its other fields.
+///
 /// # The error text this returns becomes durable state
 ///
 /// A failing attempt's error text is persisted — bounded to

@@ -2596,6 +2596,10 @@ impl AgentLoopState {
     /// turn stays as before. An ended run records no turn, so it keeps the
     /// writes it finished. A run resting on its proposal records none either,
     /// and keeps the writes it finishes there until its next turn is recorded.
+    ///
+    /// A delegation or workflow cell whose send effect has left the record
+    /// has its stored `input` replaced by an inline `null`; while the send is
+    /// held, its outcome may be unknown and the input stays (issue #266).
     pub(crate) fn clear_turn(&mut self) {
         self.pending_turn = None;
         self.tool_results.clear();
@@ -2611,6 +2615,20 @@ impl AgentLoopState {
             .iter()
             .map(|effect| &effect.effect_id)
             .collect();
+        // A delegation or workflow cell keeps the input it sent only while its
+        // send effect is still on the record: nothing reads the cell's copy,
+        // and a re-send after an unknown outcome uses the effect's own copy
+        // (issue #266). A handoff cell is not touched.
+        for cell in self.delegations.values_mut() {
+            if !held.contains(&cell.record.effect) {
+                cell.record.input = AgentTaskContent::Inline(serde_json::Value::Null);
+            }
+        }
+        for cell in self.workflow_invocations.values_mut() {
+            if !held.contains(&cell.record.effect) {
+                cell.record.input = AgentTaskContent::Inline(serde_json::Value::Null);
+            }
+        }
         self.checkpoint_grants
             .retain(|grant| held.contains(&grant.effect_id));
         self.open_checkpoints
@@ -3251,5 +3269,173 @@ mod tests {
             state.checkpoint_grants()[0].generation,
             AgentEffectGeneration::new(3)
         );
+    }
+
+    /// A delegation cell in `slot` whose send effect is `effect`, with a real
+    /// input.
+    fn sent_delegation(slot: usize, turn: u64, effect: &AgentEffectId) -> AgentDelegationCell {
+        let delegation = crate::delegation::delegation_id_for(&scope(), turn, slot)
+            .expect("the delegation id derives");
+        AgentDelegationCell::pending(Box::new(crate::delegation::AgentDelegationRecord {
+            environments: Default::default(),
+            knowledge_spaces: Default::default(),
+            read_capabilities: Default::default(),
+            delegation: delegation.clone(),
+            goal: None,
+            parent_task: AgentTaskId::new("ticket-1").expect("the task id is valid"),
+            parent_run: scope(),
+            lineage: Vec::new(),
+            ancestors: Vec::new(),
+            depth: 1,
+            requested_skill: crate::definition::AgentCapabilityId::new("translation")
+                .expect("the capability id is valid"),
+            resolved: crate::delegation::AgentDelegationTarget::new(
+                AgentId::new("translator").expect("the agent id is valid"),
+                crate::definition::AgentTaskDefinitionId::new("translate-document")
+                    .expect("the definition id is valid"),
+            ),
+            a2a_message_id: delegation.as_str().to_string(),
+            deduplication_key: delegation.as_str().to_string(),
+            turn,
+            slot,
+            effect: effect.clone(),
+            call_id: AgentToolCallId::new(format!("delegate-{turn}-{slot}"))
+                .expect("the call id is valid"),
+            input: AgentTaskContent::inline(serde_json::json!({"text": "hello"}))
+                .expect("the input is bounded"),
+            result_schema: None,
+            budget: None,
+            granted_descendants: None,
+            deadline: None,
+            definition_revision: AgentRevisionNumber::INITIAL,
+            settings_revision: AgentRevisionNumber::INITIAL,
+            telemetry: AgentTelemetryContext::default(),
+            created_at: AgentTimestampMillis::new(1),
+        }))
+    }
+
+    /// A workflow cell in `slot` whose start effect is `effect`, with a real
+    /// input.
+    fn started_workflow(
+        slot: usize,
+        turn: u64,
+        effect: &AgentEffectId,
+    ) -> crate::workflow_tool::AgentWorkflowInvocationCell {
+        let invocation = crate::workflow_tool::workflow_invocation_id_for(&scope(), turn, slot)
+            .expect("the invocation id derives");
+        crate::workflow_tool::AgentWorkflowInvocationCell::pending(Box::new(
+            crate::workflow_tool::AgentWorkflowInvocationRecord {
+                invocation: invocation.clone(),
+                goal: None,
+                parent_task: AgentTaskId::new("ticket-1").expect("the task id is valid"),
+                parent_run: scope(),
+                workflow_tool: crate::definition::AgentWorkflowToolId::new("refund-flow")
+                    .expect("the tool id is valid"),
+                descriptor_version: AgentRevisionNumber::new(1),
+                descriptor_digest: AgentContentDigest::sha256_of_bytes(b"descriptor"),
+                workflow_type: "refund".to_string(),
+                definition_version: rakka_agent_workflow::WorkflowDefinitionVersion::new("v1"),
+                required_capabilities: std::collections::BTreeSet::new(),
+                child_run: crate::workflow_tool::child_workflow_run_id(&invocation),
+                deduplication_key: invocation.as_str().to_string(),
+                turn,
+                slot,
+                effect: effect.clone(),
+                call_id: AgentToolCallId::new(format!("start-{turn}-{slot}"))
+                    .expect("the call id is valid"),
+                input: AgentTaskContent::inline(serde_json::json!({"order": "o-1"}))
+                    .expect("the input is bounded"),
+                deadline: None,
+                definition_revision: AgentRevisionNumber::new(1),
+                settings_revision: AgentRevisionNumber::new(1),
+                telemetry: AgentTelemetryContext::default(),
+                created_at: AgentTimestampMillis::new(1),
+            },
+        ))
+    }
+
+    fn dropped_input() -> AgentTaskContent {
+        AgentTaskContent::Inline(serde_json::Value::Null)
+    }
+
+    /// A state with one delegation and one workflow cell, whose send effects
+    /// are real effects of the turn (only their ids matter to the cells),
+    /// recorded at `status`.
+    fn state_with_sends(status: crate::effect::AgentRunEffectStatus) -> AgentLoopState {
+        let mut state = state();
+        let mut send = tool_effect(0);
+        send.status = status;
+        let mut start = tool_effect(1);
+        start.status = status;
+        state.record_delegation(sent_delegation(0, 1, &send.effect_id));
+        state.record_workflow_invocation(started_workflow(1, 1, &start.effect_id));
+        state.record_effect(send).expect("the effect records");
+        state.record_effect(start).expect("the effect records");
+        state.turn = 1;
+        state
+    }
+
+    #[test]
+    fn a_sent_input_leaves_when_its_turn_closes() {
+        let mut state = state_with_sends(crate::effect::AgentRunEffectStatus::Succeeded);
+        let before = state.clone();
+
+        state.clear_turn();
+
+        let mut want = before;
+        for cell in want.delegations.values_mut() {
+            cell.record.input = dropped_input();
+        }
+        for cell in want.workflow_invocations.values_mut() {
+            cell.record.input = dropped_input();
+        }
+        // Everything else about both cells is as it was; the effects left
+        // with the turn, so compare the cells and not the whole state.
+        assert_eq!(state.delegations, want.delegations);
+        assert_eq!(state.workflow_invocations, want.workflow_invocations);
+        let wire = serde_json::to_vec(&state).expect("the state encodes");
+        let decoded: AgentLoopState = serde_json::from_slice(&wire).expect("the state decodes");
+        assert_eq!(decoded, state);
+        assert!(String::from_utf8(wire)
+            .expect("the wire is text")
+            .contains(r#""input":{"inline":null}"#));
+    }
+
+    #[test]
+    fn an_input_stays_while_its_send_is_held() {
+        let mut state = state_with_sends(crate::effect::AgentRunEffectStatus::Indeterminate);
+        let before = state.clone();
+
+        state.clear_turn();
+
+        assert_eq!(state.delegations, before.delegations);
+        assert_eq!(state.workflow_invocations, before.workflow_invocations);
+        assert!(state
+            .delegations
+            .values()
+            .all(|cell| cell.record.input != dropped_input()));
+    }
+
+    #[test]
+    fn an_older_records_sent_inputs_leave_at_the_next_turn() {
+        let mut state = state();
+        state.record_delegation(sent_delegation(0, 1, &AgentEffectId::new("gone-1")));
+        state.record_delegation(sent_delegation(0, 2, &AgentEffectId::new("gone-2")));
+        state.record_workflow_invocation(started_workflow(1, 1, &AgentEffectId::new("gone-3")));
+        state.record_workflow_invocation(started_workflow(1, 2, &AgentEffectId::new("gone-4")));
+        state.turn = 3;
+
+        state.clear_turn();
+
+        assert_eq!(state.delegations.len(), 2);
+        assert_eq!(state.workflow_invocations.len(), 2);
+        assert!(state
+            .delegations
+            .values()
+            .all(|cell| cell.record.input == dropped_input()));
+        assert!(state
+            .workflow_invocations
+            .values()
+            .all(|cell| cell.record.input == dropped_input()));
     }
 }

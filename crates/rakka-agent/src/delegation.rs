@@ -555,7 +555,9 @@ pub struct AgentDelegationRecord {
     /// outcome transition records the send's bounded confirmation as this
     /// call's tool result, which is how the turn completes.
     pub call_id: crate::model::AgentToolCallId,
-    /// The bounded input the child task is created with.
+    /// The bounded input the child task is created with. The run's own copy
+    /// is an inline `null` once the call was sent and its turn closed; the
+    /// send effect carries the input until then.
     pub input: AgentTaskContent,
     /// The versioned output schema the child's result must satisfy, when the
     /// resolution carries one.

@@ -576,7 +576,9 @@ pub struct AgentWorkflowInvocationRecord {
     /// outcome transition records the start's bounded receipt as this call's
     /// tool result, which is how the turn completes.
     pub call_id: crate::model::AgentToolCallId,
-    /// The bounded input the child workflow run is started with.
+    /// The bounded input the child workflow run is started with. The run's
+    /// own copy is an inline `null` once the call was sent and its turn
+    /// closed; the start effect carries the input until then.
     pub input: AgentTaskContent,
     /// The child's deadline, in epoch milliseconds: the descriptor's default
     /// and the envelope's deadline, min-narrowed at commit.
