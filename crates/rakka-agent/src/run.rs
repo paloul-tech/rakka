@@ -111,7 +111,8 @@ use crate::loop_runtime::{
     AGENT_RUN_DECISION_OUTBOX_MAX_BYTES,
 };
 use crate::memory::{
-    AgentContextSnapshotRef, AgentRunMemory, MemoryError, MemorySequence, SessionMemoryEntry,
+    AgentContextSnapshotRef, AgentRunMemory, MemoryError, MemoryOperationId, MemorySequence,
+    SessionMemoryEntry,
 };
 use crate::model::AgentModelError;
 use crate::observability::{
@@ -177,6 +178,10 @@ pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 /// separators and counters) of at most 131 bytes; and
 /// 89538 + 40960 + 131 = 130629 fits the reserve's 131072.
 pub const AGENT_RUN_MATERIALIZED_MAX_BYTES: usize = 208 * 1024;
+
+/// The code of a run record past [`AGENT_RUN_MATERIALIZED_MAX_BYTES`]: the
+/// refusal's, and the one a run fails under when that refusal ends it.
+const RUN_STATE_TOO_LARGE_CODE: &str = "run-state-too-large";
 
 /// Bytes of growth headroom an accepted run record keeps below
 /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`].
@@ -526,9 +531,15 @@ pub enum AgentRunTerminalReason {
         /// Which ceiling, and what had been consumed.
         exhaustion: AgentBudgetExhaustion,
     },
-    /// A durable effect failed and the run could not continue.
+    /// A durable effect failed and the run could not continue, or the run's
+    /// record was too full to commit its next one.
+    ///
+    /// The second is the code `run-state-too-large`
+    /// ([`AGENT_RUN_MATERIALIZED_MAX_BYTES`], issue #266). `effect_id` then
+    /// names the first effect the run could not commit, which its record never
+    /// held, and `reason`, `attempts` and `max_attempts` are `None`.
     EffectFailed {
-        /// The effect that failed.
+        /// The effect that failed, or the one the run could not commit.
         effect_id: AgentEffectId,
         /// Its stable failure code: the pipeline's.
         code: String,
@@ -1380,11 +1391,11 @@ impl AgentRun {
     /// Rejects a record that exceeds its bounds, keeping `reserve` bytes below
     /// the materialized maximum.
     ///
-    /// Only a transition that takes on new work asks this: accepting the
-    /// assignment and preparing a turn's context or evaluating its output.
-    /// A transition that records work already done, such as a result, an
-    /// unknown outcome or a proposal, never does: a refusal would repeat on
-    /// every retry and leave the run stuck.
+    /// Accepting the assignment asks this, and nothing after it does. The two
+    /// steps that start new work ask [`Self::check_new_work`]. A transition
+    /// that records work already done, such as a result, an unknown outcome or
+    /// a proposal, asks neither: a refusal would repeat on every retry and
+    /// leave the run stuck.
     fn check_bounds(&self, reserve: usize) -> AgentRunResult<()> {
         let bytes = self.materialized_size_bytes();
         let maximum = AGENT_RUN_MATERIALIZED_MAX_BYTES.saturating_sub(reserve);
@@ -1392,6 +1403,55 @@ impl AgentRun {
             return Err(AgentRunError::MaterializedStateTooLarge { bytes, maximum });
         }
         Ok(())
+    }
+
+    /// Refuses `run-state-too-large` unless the record, less what it only owes
+    /// ([`Self::new_work_measure`]), fits within
+    /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`] (issue #266).
+    ///
+    /// A step that commits a call ends with it: preparing a turn, which
+    /// commits its model call, and evaluating the model's output, when that
+    /// commits any. `advance_loop` fails the run whose step it refuses
+    /// (`fail_full_run`).
+    ///
+    /// The whole record is measured first, and one that fits whole passes, so
+    /// the copy the new-work measure makes is made only near the limit.
+    fn check_new_work(&self) -> AgentRunResult<()> {
+        let maximum = AGENT_RUN_MATERIALIZED_MAX_BYTES;
+        if self.materialized_size_bytes() <= maximum {
+            return Ok(());
+        }
+        let bytes = self.new_work_measure();
+        if bytes > maximum {
+            return Err(AgentRunError::MaterializedStateTooLarge { bytes, maximum });
+        }
+        Ok(())
+    }
+
+    /// The record's serialized size as if every owed decision event and every
+    /// owed session entry had been flushed (issue #266).
+    ///
+    /// Both leave by themselves once their sink or store answers, so counting
+    /// them would fail a run over an outage. A copy is measured with both
+    /// outboxes emptied through the calls a flush makes, as
+    /// [`Self::room_measure`] does for the decision events alone.
+    fn new_work_measure(&self) -> usize {
+        let mut flushed = self.clone();
+        let decisions: Vec<AgentOperationId> = self
+            .loop_state
+            .decision_outbox()
+            .iter()
+            .map(|event| event.operation_id.clone())
+            .collect();
+        flushed.loop_state.clear_flushed_decisions(&decisions);
+        let entries: Vec<MemoryOperationId> = self
+            .loop_state
+            .session_outbox()
+            .iter()
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        flushed.loop_state.clear_flushed_session_entries(&entries);
+        flushed.materialized_size_bytes()
     }
 
     /// The record's serialized size as the room check measures it: as if
@@ -1449,11 +1509,11 @@ impl AgentRun {
     /// The door prices its commits against the materialized bound, not
     /// against the growth reserve, so the outbox's share of the reserve does
     /// not protect it here. The seal commits a transition's decision events
-    /// after the bounds check, so a turn that spent the record up to the
+    /// after the size check, so a turn that spent the record up to the
     /// materialized bound would leave the record over it once its events
-    /// landed, and the next transition would be refused over telemetry. Holding
-    /// [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`] back keeps a full outbox
-    /// affordable whatever the door commits.
+    /// landed. No step is refused for owed events ([`Self::check_new_work`]),
+    /// but holding [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`] back keeps a record
+    /// with a full outbox within the bound, whatever the door commits.
     ///
     /// The growth of unfinished memory writes ([`Self::pending_growth`]) is
     /// held back too: a turn's delegations must not spend the room an
@@ -4464,6 +4524,52 @@ fn advance_once(
     Ok(owed)
 }
 
+/// Fails a run whose record is too full for its next call, and returns the
+/// exchanges its end owes (issue #266).
+///
+/// A step that would commit a call to a record past
+/// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`] is refused
+/// ([`AgentRun::check_new_work`]), and trying it again would be refused the
+/// same way. So the run ends instead of staying stuck. `state` is the record
+/// from before that step, whose own transition was discarded: nothing of it
+/// is held or charged, and the tokens of a model turn it was evaluating are
+/// not charged either, as when a person cancels a run there.
+///
+/// The run winds down as it does when a call fails: it cancels what it never
+/// sent, waits for what is out, and cancels its children. Its reason is
+/// [`AgentRunTerminalReason::EffectFailed`] with the code
+/// `run-state-too-large`, and it names the first call the step would have
+/// committed. The failure is not repeatable: the run's earlier calls have
+/// taken effect, and the same work tends to fill the same record.
+///
+/// A run that has ended or is winding down is left as it is.
+fn fail_full_run(
+    state: &mut AgentRunState,
+    now: AgentTimestampMillis,
+) -> AgentRunResult<Vec<AgentExchangeEnvelope>> {
+    let scope = state.scope.clone();
+    let run = state.run_mut()?;
+    if run.status.is_terminal() || run.winding_down() {
+        return Ok(Vec::new());
+    }
+    let refused = effect_id_for(
+        &scope,
+        run.loop_state.turn(),
+        run.loop_state.next_effect_slot(),
+    )?;
+    run.loop_state.clear_repeatable();
+    fence_unsent(run, &scope, false, now);
+    run.terminal_reason = Some(AgentRunTerminalReason::EffectFailed {
+        effect_id: refused,
+        code: RUN_STATE_TOO_LARGE_CODE.to_string(),
+        reason: None,
+        attempts: None,
+        max_attempts: None,
+    });
+    settle_run_disposition(state, now)?;
+    owed_run_exchanges(state, now)
+}
+
 /// Prepares the turn's immutable context and persists the model effect it will
 /// wait on.
 ///
@@ -4548,7 +4654,7 @@ fn prepare_context(
     }
     run.loop_state.set_phase(AgentLoopPhase::AwaitingModel);
     run.status = AgentRunStatus::WaitingForEffect;
-    run.check_bounds(0)?;
+    run.check_new_work()?;
     state.updated_at = now;
     Ok(())
 }
@@ -5168,11 +5274,10 @@ fn evaluate_model_output(
     // cell and the effect payload — so its admission is priced against the
     // materialized bound before anything commits. Refusing here keeps an
     // unaffordable delegation a failed tool result the model corrects course
-    // from; letting it commit would wedge the run afterwards, when the bound
-    // check fails a transition whose model turn is already durably pending
-    // and every re-drive fails the same way. The headroom holds the owed
-    // decision outbox's bound back: the turn's decision events are sealed in
-    // after the bounds check, and must still fit
+    // from; letting it commit would end the run instead, once this step's
+    // size check refused it (`AgentRun::check_new_work`). The headroom holds
+    // the owed decision outbox's bound back: the turn's decision events are
+    // sealed in after that check, and must still fit
     // (`AgentRun::coordination_door_headroom`).
     let mut delegation_headroom = if delegation.is_some() || workflow.is_some() {
         state.run_mut()?.coordination_door_headroom()
@@ -5594,12 +5699,12 @@ fn evaluate_model_output(
     // ([specification 9.7]). Refused calls commit no effect and reserve nothing.
     // The limit on calls at once is not checked here: a fan-out over it is
     // committed whole, and the send step sends its calls as slots free up.
+    let committed_calls = planned
+        .iter()
+        .filter(|call| matches!(call, PlannedCall::Effect(..)))
+        .count();
     {
-        let effects = planned
-            .iter()
-            .filter(|call| matches!(call, PlannedCall::Effect(..)))
-            .count();
-        let count = u64::try_from(effects).unwrap_or(u64::MAX);
+        let count = u64::try_from(committed_calls).unwrap_or(u64::MAX);
         let total_attempts = planned
             .iter()
             .filter_map(|call| match call {
@@ -5795,7 +5900,12 @@ fn evaluate_model_output(
     let (phase, status) = turn_rest(&run.loop_state);
     run.loop_state.set_phase(phase);
     run.status = status;
-    run.check_bounds(0)?;
+    // A turn that commits no call starts nothing: every call was refused at a
+    // door, or it only awaits its children. It is taken however full the
+    // record is, and the next model call is checked instead (issue #266).
+    if committed_calls > 0 {
+        run.check_new_work()?;
+    }
     state.updated_at = now;
     Ok(())
 }
@@ -11275,10 +11385,24 @@ where
                 })
                 .await;
 
-            if let Some(rejection) = rejection {
-                return Err(rejection);
+            match rejection {
+                // The step would have committed a call and the record has no
+                // room for it. Its transition was discarded, so this one
+                // starts from the record before it, and fails the run. Lost,
+                // it is made again by the next pass, whose step is refused
+                // the same way (issue #266).
+                Some(AgentRunError::MaterializedStateTooLarge { .. }) => {
+                    self.host
+                        .initiate(now, |state| {
+                            fail_full_run(state, now).map_err(AgentChoreographyError::from)
+                        })
+                        .await?;
+                }
+                Some(rejection) => return Err(rejection),
+                None => {
+                    committed?;
+                }
             }
-            committed?;
             transitions += 1;
             record_agent_domain_counter(
                 self.metrics.as_ref(),
@@ -13791,7 +13915,7 @@ impl AgentRunError {
             Self::StaleEffectGeneration { .. } => "run-stale-effect-generation",
             Self::RedispatchUnaffordable { .. } => "run-redispatch-unaffordable",
             Self::RedispatchPastDeadline { .. } => "run-redispatch-past-deadline",
-            Self::MaterializedStateTooLarge { .. } => "run-state-too-large",
+            Self::MaterializedStateTooLarge { .. } => RUN_STATE_TOO_LARGE_CODE,
             Self::NoRoom { .. } => "run-state-no-room",
             Self::Memory(error) => error.code(),
             Self::SessionMemoryUnwired => "run-session-memory-unwired",
@@ -17351,6 +17475,132 @@ mod tests {
             }
             assert_eq!(run.pending_growth(), 0, "ended {ended}");
             assert_eq!(run.check_room(), Ok(()), "ended {ended}");
+        }
+    }
+
+    /// Whether a step may start new work is read from the record without the
+    /// decision events and the session entries it only owes (issue #266): one
+    /// that is exactly at the limit without them passes, however far past it
+    /// the owed ones take it, and one byte more of its own is refused.
+    #[test]
+    fn owed_entries_do_not_count_against_new_work() {
+        let mut state = small_run_state();
+        let scope = state.scope.clone();
+        let run = state.run_mut().expect("the run is held");
+        for slot in 0..8 {
+            queue(
+                &mut run.loop_state,
+                &scope,
+                AgentDecisionKind::Continue,
+                &format!("owed-{slot}"),
+            );
+        }
+        run.loop_state
+            .commit_decisions(AgentDecisionEventVocabulary::Version1);
+        let input = run.input.clone();
+        run.loop_state
+            .record_session_input(&scope, &input, AgentTimestampMillis::new(1))
+            .expect("the entry records");
+        assert_eq!(run.loop_state.decision_outbox().len(), 8);
+        assert_eq!(run.loop_state.session_outbox().len(), 1);
+
+        // What the record weighs once both stores have answered.
+        let settled = |run: &AgentRun| {
+            let mut value = serde_json::to_value(run).expect("the run encodes");
+            value["loop_state"]["decision_outbox"] = serde_json::json!([]);
+            value["loop_state"]["session_outbox"] = serde_json::json!([]);
+            serde_json::from_value::<AgentRun>(value)
+                .expect("the run decodes")
+                .materialized_size_bytes()
+        };
+        let pad = |run: &mut AgentRun, bytes: usize| {
+            run.input = AgentTaskContent::Inline(serde_json::json!({ "input": "x".repeat(bytes) }));
+        };
+        pad(run, 0);
+        let room = AGENT_RUN_MATERIALIZED_MAX_BYTES - settled(run);
+
+        pad(run, room);
+        assert_eq!(settled(run), AGENT_RUN_MATERIALIZED_MAX_BYTES);
+        assert!(run.materialized_size_bytes() > AGENT_RUN_MATERIALIZED_MAX_BYTES);
+        assert_eq!(run.check_new_work(), Ok(()));
+
+        pad(run, room + 1);
+        let refused = run
+            .check_new_work()
+            .expect_err("the record's own bytes pass the limit");
+        assert_eq!(
+            refused,
+            AgentRunError::MaterializedStateTooLarge {
+                bytes: AGENT_RUN_MATERIALIZED_MAX_BYTES + 1,
+                maximum: AGENT_RUN_MATERIALIZED_MAX_BYTES,
+            }
+        );
+        assert_eq!(refused.code(), "run-state-too-large");
+    }
+
+    /// The transition that fails a full run cancels the call the run never
+    /// sent and closes its gate, so a run with nothing out ends there, and
+    /// does not wait on an approval that has nothing left to approve (issue
+    /// #266).
+    #[test]
+    fn a_full_run_cancels_what_it_never_sent() {
+        let now = AgentTimestampMillis::new(2);
+        let policies = AgentEffectPolicies::default()
+            .with_goal_evaluation_spec(AgentEffectSpec::read_only().with_checkpoint_required())
+            .expect("the spec is valid");
+        let mut state = small_run_state();
+        evaluate_goal(&mut state, small_evaluation(), &policies, now)
+            .expect("the command records the evaluation");
+        let gated = |state: &AgentRunState| {
+            let run = state.run().expect("the run is held");
+            let [effect] = run.loop_state.effects() else {
+                panic!("the run holds the evaluation alone");
+            };
+            let [gate] = run.loop_state.open_checkpoints() else {
+                panic!("the run holds the evaluation's gate alone");
+            };
+            (effect.status, gate.status.is_waiting())
+        };
+        assert_eq!(gated(&state), (AgentRunEffectStatus::Pending, true));
+
+        let owed = fail_full_run(&mut state, now).expect("the run fails");
+
+        assert_eq!(gated(&state), (AgentRunEffectStatus::Cancelled, false));
+        assert_eq!(state.status(), Some(AgentRunStatus::Failed));
+        assert_eq!(
+            owed.iter()
+                .map(AgentExchangeEnvelope::kind)
+                .collect::<Vec<_>>(),
+            vec![AgentExchangeKind::BudgetSettlement],
+            "the ended run hands its budget back"
+        );
+    }
+
+    /// A run that has ended, or whose end is already decided, is not failed
+    /// for its size: its status and the reason it recorded stand (issue #266).
+    #[test]
+    fn a_run_already_ending_is_not_failed_for_its_size() {
+        let now = AgentTimestampMillis::new(2);
+        let cancelled = || AgentRunTerminalReason::CancellationRequested {
+            reason: "operator".to_string(),
+        };
+        for (status, reason) in [
+            (AgentRunStatus::Cancelling, None),
+            (AgentRunStatus::Cancelling, Some(cancelled())),
+            (AgentRunStatus::WaitingForReconciliation, Some(cancelled())),
+            (AgentRunStatus::Cancelled, Some(cancelled())),
+            (
+                AgentRunStatus::Completed,
+                Some(AgentRunTerminalReason::ResultAccepted),
+            ),
+        ] {
+            let mut state = small_run_state();
+            let run = state.run_mut().expect("the run is held");
+            run.status = status;
+            run.terminal_reason = reason;
+            let before = state.clone();
+            assert_eq!(fail_full_run(&mut state, now), Ok(Vec::new()), "{status}");
+            assert_eq!(state, before, "{status}");
         }
     }
 

@@ -1,27 +1,44 @@
-//! A run whose record is full still records what it already sent (issue #266).
+//! What a run does when its record is full (issue #266).
 //!
-//! A result, an unknown outcome and a proposal record work that has already
-//! been done, so a full record never refuses them. A refusal would repeat on
-//! every retry and leave the run stuck for ever, with a call sent and its
-//! answer unrecorded.
+//! It still records what it already sent. A result, an unknown outcome and a
+//! proposal record work that has already been done, so a full record never
+//! refuses them. A refusal would repeat on every retry and leave the run stuck
+//! for ever, with a call sent and its answer unrecorded.
+//!
+//! It starts nothing new. A step that would commit a call to a record past its
+//! limit ends the run `Failed` with the code `run-state-too-large`, and the
+//! run winds down as it does when a call fails. What the record only owes a
+//! session store or a decision sink does not count, so an outage of either
+//! fails no run.
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{
-    fill_to, goal_spec, goal_spec_draft, goal_task_creation_command, task_definition, OVER,
+    assert_decision_stream_whole, child_result_envelope, committed_children, create_real_child,
+    delegation_config_with_fan_in, delegation_tool_id, fan_in_tool_id, fill_to, goal_spec,
+    goal_spec_draft, goal_spec_with_fan_out, goal_task_creation_command, proposing_turn,
+    record_bytes, run_scope, stored, task_definition, CountingDecisionSink, SkillNamedExecutor,
+    OVER, SKILL, SKILL_2,
 };
-use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
+use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    claim_append_operation_id, AgentCheckpointKind, AgentClaimAppendExecutor,
+    claim_append_operation_id, effect_id_for, AgentCheckpointKind, AgentClaimAppendExecutor,
     AgentClaimAppendFinding, AgentClaimAppendProvenance, AgentClaimAppendRequest,
-    AgentClaimObjectRequest, AgentCommunalClaimId, AgentDispatchFuture, AgentEffectPolicies,
-    AgentEffectSpec, AgentLoopPhase, AgentModelTurn, AgentRunEffect, AgentRunEffectKind,
-    AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply,
-    AgentRunMemory, AgentRunScope, AgentRunStatus, AgentTaskContent, AgentToolCallId,
-    AgentToolCallRequest, AgentToolId, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
-    InMemorySessionMemoryStore, KnowledgeSpaceId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentClaimObjectRequest, AgentCommunalClaimId, AgentDecisionEvent, AgentDecisionEventPage,
+    AgentDecisionEventSink, AgentDecisionKind, AgentDecisionWriteStatus,
+    AgentDelegationCancelOutcome, AgentDispatchFuture, AgentEffectPolicies, AgentEffectSpec,
+    AgentGoalSpec, AgentLoopPhase, AgentModelTurn, AgentObservabilityError,
+    AgentObservabilityFuture, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
+    AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunMemory,
+    AgentRunScope, AgentRunStatus, AgentRunTerminalReason, AgentTaskContent, AgentTaskStatus,
+    AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
+    KnowledgeSpaceId, MemoryEntryRole, MemoryError, MemoryFuture, SessionMemoryCursor,
+    SessionMemoryEntry, SessionMemoryPage, SessionMemoryStore, SessionPurgeOutcome,
+    SessionRetentionPolicy, AGENT_RUN_MATERIALIZED_MAX_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, PrincipalRef};
 use serde_json::json;
@@ -474,4 +491,727 @@ async fn an_ended_run_records_a_late_result_past_the_limit() {
     )
     .await;
     assert_eq!(finished.status, AgentRunEffectStatus::Succeeded);
+}
+
+// --- a run that can't start new work ---------------------------------------
+
+/// The code a run whose record is full fails under.
+const TOO_LARGE: &str = "run-state-too-large";
+
+/// A model turn that makes one call of `tool`, and says what it used.
+fn tool_calling_turn(tool: &str) -> AgentModelTurn {
+    common::calling(tool, json!({ "query": "ticket" })).with_usage(rakka_agent::AgentModelUsage {
+        input_tokens: 8,
+        output_tokens: 4,
+        cost_micros: 2,
+        ..Default::default()
+    })
+}
+
+/// A world whose model gives `turns` in order, under `policies`, with the
+/// goal task created under `spec`. `wire` adds what one test needs wired.
+async fn goal_world(
+    turns: Vec<AgentModelTurn>,
+    policies: AgentEffectPolicies,
+    spec: AgentGoalSpec,
+    wire: impl FnOnce(Fixture) -> Fixture,
+) -> Fixture {
+    let adapter = (1..)
+        .zip(turns)
+        .fold(DeterministicModelAdapter::new(), |adapter, (turn, says)| {
+            adapter.with_turn_for(turn, says)
+        });
+    let fx = wire(Fixture::with_sink(
+        ScriptedDispatcher::with_adapter(adapter)
+            .with_claim_append_executor(RecordingClaimAppendExecutor::new())
+            .with_a2a_send_executor(SkillNamedExecutor::new()),
+        InMemoryAgentRunEffectSink::new(),
+        policies,
+        Arc::new(std::sync::atomic::AtomicU64::new(1)),
+    ));
+    fx.instantiate_agent().await;
+    fx.apply_task_command(goal_task_creation_command(
+        task_definition(),
+        goal_spec_draft(spec, true),
+    ))
+    .await
+    .expect("the goal task creates");
+    fx
+}
+
+/// A goal contract that lets the run append claims to `space-alpha`.
+fn goal_with_a_space() -> AgentGoalSpec {
+    let mut spec = goal_spec();
+    spec.knowledge_spaces.insert(space("space-alpha"));
+    spec
+}
+
+/// A world whose first turn calls a tool and whose second proposes, driven to
+/// its tool wait, with that tool's call.
+async fn tool_out_world(wire: impl FnOnce(Fixture) -> Fixture) -> (Fixture, AgentRunEffect) {
+    let fx = goal_world(
+        vec![tool_calling_turn("lookup"), proposing_turn()],
+        AgentEffectPolicies::default(),
+        goal_with_a_space(),
+        wire,
+    )
+    .await;
+    drive_to_tools(&fx, 1).await;
+    let call = dispatched_effect(&fx, AgentRunEffectKind::ToolCall).await;
+    (fx, call)
+}
+
+/// The one dispatched, still-outstanding effect of `kind` the run holds.
+async fn dispatched_effect(fx: &Fixture, kind: AgentRunEffectKind) -> AgentRunEffect {
+    let effects: Vec<AgentRunEffect> = stored(fx)
+        .await
+        .state
+        .loop_state()
+        .expect("the loop is started")
+        .effects()
+        .iter()
+        .filter(|effect| effect.kind() == kind && effect.status == AgentRunEffectStatus::Ready)
+        .cloned()
+        .collect();
+    assert_eq!(effects.len(), 1, "exactly one dispatched {kind} effect");
+    effects[0].clone()
+}
+
+/// Records the scripted answer to `effect`, which the run must take.
+async fn take_answer(fx: &Fixture, effect: &AgentRunEffect) {
+    let reply = answer_effect(fx, effect)
+        .await
+        .unwrap_or_else(|error| panic!("the result applies: {}: {error}", error.code()));
+    assert!(
+        matches!(reply, AgentRunEntityReply::Applied { .. }),
+        "the result is recorded, got {reply:?}"
+    );
+}
+
+/// The run waits on the model call of `turn`.
+async fn assert_model_call_out(fx: &Fixture, turn: u64) {
+    let (phase, status, at, _) = resting_at(fx).await;
+    assert_eq!(
+        (phase, at),
+        (AgentLoopPhase::AwaitingModel, turn),
+        "turn {turn}'s model call is out (status {status:?})"
+    );
+}
+
+/// Why a run that could not commit its call in `slot` of `turn` failed.
+fn full_at(turn: u64, slot: usize) -> AgentRunTerminalReason {
+    AgentRunTerminalReason::EffectFailed {
+        effect_id: effect_id_for(&run_scope(), turn, slot).expect("the effect id derives"),
+        code: TOO_LARGE.to_string(),
+        reason: None,
+        attempts: None,
+        max_attempts: None,
+    }
+}
+
+/// The run failed because its record is full. It names the first call the
+/// refused step would have committed, in `slot` of `turn`, which the record
+/// does not hold, and a settle pass over it succeeds.
+async fn assert_failed_as_full(fx: &Fixture, turn: u64, slot: usize) {
+    settle(fx).await;
+    let record = stored(fx).await;
+    let run = record.state.run().expect("the run exists");
+    assert_eq!(run.terminal_reason, Some(full_at(turn, slot)));
+    assert_eq!(run.status, AgentRunStatus::Failed);
+    assert_eq!(run.loop_state.turn(), turn);
+    let named = effect_id_for(&run_scope(), turn, slot).expect("the effect id derives");
+    assert!(
+        run.loop_state
+            .effects()
+            .iter()
+            .all(|effect| effect.effect_id != named),
+        "the record never held the call"
+    );
+}
+
+/// The run carries on: it has not ended, and nothing has decided its end.
+async fn assert_carries_on(fx: &Fixture, when: &str) {
+    let record = stored(fx).await;
+    let run = record.state.run().expect("the run exists");
+    assert_eq!(run.terminal_reason, None, "{when}");
+    assert!(
+        !run.status.is_terminal() && run.status != AgentRunStatus::Cancelling,
+        "{when}: the run is {:?}",
+        run.status
+    );
+}
+
+/// The task ends as it does for any failed run, with the run's code as the
+/// cause.
+async fn assert_task_failed_as_full(fx: &Fixture) {
+    for _round in 0..8 {
+        fx.pump().await.expect("the task and its run settle");
+        if fx.task_snapshot().await.status.is_terminal() {
+            break;
+        }
+    }
+    let task = fx.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Failed);
+    assert_eq!(
+        task.terminal_reason,
+        Some(AgentTaskTerminalReason::RunFailed {
+            agent: run_scope().agent().clone(),
+            run: run_scope().run().clone(),
+            code: "effect-failed".to_string(),
+            cause: Some(TOO_LARGE.to_string()),
+            reason: None,
+        })
+    );
+    assert_eq!(task.accepted_result, None);
+}
+
+/// The result of the call that was out is recorded, and the next model call is
+/// not made. Nothing of it stays: the budget is what turn 1 left.
+#[tokio::test]
+async fn a_full_run_fails_instead_of_starting_its_next_model_call() {
+    let (fx, call) = tool_out_world(|fx| fx).await;
+    let after_turn_one = fx.run_snapshot().await.expect("the run exists").budget;
+    assert_eq!(after_turn_one.model_calls(), 1);
+    fill_to(&fx, OVER).await;
+
+    take_answer(&fx, &call).await;
+
+    assert_failed_as_full(&fx, 2, 0).await;
+    let budget = fx.run_snapshot().await.expect("the run exists").budget;
+    assert_eq!(budget.model_calls(), after_turn_one.model_calls());
+    assert_eq!(budget.loop_iterations(), after_turn_one.loop_iterations());
+    assert_eq!(budget.reserved_attempts(), 0, "nothing is reserved");
+    assert_eq!(fx.dispatcher.model_calls(), 1);
+    assert_task_failed_as_full(&fx).await;
+}
+
+/// A model that asks for calls the record has no room for ends the run. The
+/// two calls are gated, and neither the calls nor their gates are committed.
+#[tokio::test]
+async fn a_full_run_fails_instead_of_sending_the_calls_its_model_asked_for() {
+    let policies =
+        ["first", "second"]
+            .into_iter()
+            .fold(AgentEffectPolicies::new(), |policies, tool| {
+                policies
+                    .with_tool_spec(
+                        AgentToolId::new(tool).expect("the tool id is valid"),
+                        AgentEffectSpec::non_idempotent().with_checkpoint_required(),
+                    )
+                    .expect("the tool spec is valid")
+            });
+    let fx = goal_world(
+        vec![two_calls(), proposing_turn()],
+        policies,
+        goal_spec(),
+        |fx| fx,
+    )
+    .await;
+    settle(&fx).await;
+    assert_model_call_out(&fx, 1).await;
+    fill_to(&fx, OVER).await;
+
+    drive(&fx).await;
+
+    // Slot 0 is the model call's, so the first of the two calls takes slot 1.
+    assert_failed_as_full(&fx, 1, 1).await;
+    let record = stored(&fx).await;
+    let loop_state = record.state.loop_state().expect("the loop is started");
+    assert!(
+        loop_state
+            .effects()
+            .iter()
+            .all(|effect| effect.kind() != AgentRunEffectKind::ToolCall),
+        "no tool call is committed"
+    );
+    assert!(loop_state.open_checkpoints().is_empty(), "no gate is open");
+    assert_eq!(loop_state.budget().reserved_attempts(), 0);
+    assert_eq!(loop_state.budget().tool_calls(), 0);
+    assert_eq!(fx.dispatcher.tool_calls(), 0, "no tool is called");
+    assert_eq!(fx.dispatched_effects(), 1, "only the model call was sent");
+}
+
+/// Proposing without the calls would report a result whose work was never
+/// done.
+#[tokio::test]
+async fn a_full_run_with_calls_and_an_answer_proposes_nothing() {
+    let answer = AgentTaskContent::inline(json!({ "answer": "resolved" }))
+        .expect("the proposal is inline-bounded");
+    let fx = goal_world(
+        vec![tool_calling_turn("lookup").with_proposal(answer)],
+        AgentEffectPolicies::default(),
+        goal_spec(),
+        |fx| fx,
+    )
+    .await;
+    settle(&fx).await;
+    assert_model_call_out(&fx, 1).await;
+    fill_to(&fx, OVER).await;
+
+    drive(&fx).await;
+
+    assert_failed_as_full(&fx, 1, 1).await;
+    let record = stored(&fx).await;
+    let loop_state = record.state.loop_state().expect("the loop is started");
+    assert_eq!(loop_state.proposal(), None, "nothing is proposed");
+    assert_task_failed_as_full(&fx).await;
+}
+
+/// The run waits for a call it sent before its record was full, as any failed
+/// run does, and keeps its reason.
+#[tokio::test]
+async fn a_full_run_waits_for_a_call_still_out() {
+    let (fx, call) = tool_out_world(|fx| fx).await;
+    apply_append(&fx, "out", small_claim(1))
+        .await
+        .expect("the append applies");
+    settle(&fx).await;
+    let append = dispatched_effect(&fx, AgentRunEffectKind::ClaimAppendCall).await;
+    fill_to(&fx, OVER).await;
+
+    take_answer(&fx, &call).await;
+    settle(&fx).await;
+
+    let waiting = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(waiting.status, AgentRunStatus::Cancelling);
+    assert_eq!(waiting.terminal_reason, Some(full_at(2, 0)));
+
+    take_answer(&fx, &append).await;
+    assert_failed_as_full(&fx, 2, 0).await;
+}
+
+/// The call that delegates `skill`.
+fn delegating(call_id: &str, skill: &str) -> AgentToolCallRequest {
+    AgentToolCallRequest::new(
+        AgentToolCallId::new(call_id).expect("the call id is valid"),
+        delegation_tool_id(),
+        json!({ "skill": skill, "input": { "text": "hello" } }),
+    )
+    .expect("the tool call is bounded")
+}
+
+/// A world whose first turn delegates twice and awaits neither, and whose
+/// second says `then`, driven to where both sends are out.
+async fn two_children_world(then: AgentModelTurn) -> Fixture {
+    let delegating_twice = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Delegating to both specialists.")
+        .with_tool_call(delegating("delegate-1", SKILL))
+        .with_tool_call(delegating("delegate-2", SKILL_2));
+    let fx = goal_world(
+        vec![delegating_twice, then],
+        AgentEffectPolicies::default(),
+        goal_spec_with_fan_out(None, None),
+        |fx| fx.with_delegation(delegation_config_with_fan_in()),
+    )
+    .await;
+    drive_to_tools(&fx, 1).await;
+    fx
+}
+
+/// Each child's delegation cancel outcome, as the run's cells hold it.
+async fn child_cancels(fx: &Fixture) -> Vec<Option<AgentDelegationCancelOutcome>> {
+    stored(fx)
+        .await
+        .state
+        .loop_state()
+        .expect("the loop is started")
+        .delegations()
+        .values()
+        .map(|cell| cell.cancel.clone())
+        .collect()
+}
+
+/// Delivers each child's terminal report to the run, one at a time.
+async fn report_children(fx: &Fixture, status: AgentTaskStatus) {
+    for (delegation, child_task) in committed_children(fx).await {
+        let envelope = child_result_envelope(fx, &delegation, &child_task, status);
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        let reply = run
+            .accept(&envelope, &fx.router, fx.now())
+            .await
+            .expect("the delivery succeeds");
+        assert!(reply.result().is_accepted(), "the run takes the report");
+    }
+}
+
+/// A run that fails with children at work cancels them, and ends once both
+/// have said how they ended.
+#[tokio::test]
+async fn a_full_coordinator_cancels_its_children() {
+    let fx = two_children_world(proposing_turn()).await;
+    // The children exist before the run hears that its sends went out, as a
+    // peer creates them.
+    let delegated: Vec<_> = stored(&fx)
+        .await
+        .state
+        .loop_state()
+        .expect("the loop is started")
+        .delegations()
+        .iter()
+        .map(|(id, cell)| (id.clone(), cell.record.requested_skill.clone()))
+        .collect();
+    assert_eq!(delegated.len(), 2);
+    for (delegation, skill) in &delegated {
+        create_real_child(
+            &fx,
+            delegation,
+            &common::child_task_for(skill.as_str()),
+            skill.as_str(),
+        )
+        .await;
+    }
+    fill_to(&fx, OVER).await;
+
+    drive(&fx).await;
+    settle(&fx).await;
+
+    let waiting = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(waiting.status, AgentRunStatus::Cancelling);
+    assert_eq!(waiting.terminal_reason, Some(full_at(2, 0)));
+    let cancels = child_cancels(&fx).await;
+    assert!(
+        cancels.len() == 2
+            && cancels.iter().all(|cancel| matches!(
+                cancel,
+                Some(AgentDelegationCancelOutcome::Accepted { .. })
+            )),
+        "each child took its cancel, got {cancels:?}"
+    );
+
+    report_children(&fx, AgentTaskStatus::Cancelled).await;
+    assert_failed_as_full(&fx, 2, 0).await;
+}
+
+/// A turn that commits no call starts nothing, so it is taken however full the
+/// record is: failing there would end the run over an answer to the model. The
+/// next model call is the one that is refused.
+#[tokio::test]
+async fn a_full_run_takes_a_turn_that_starts_nothing() {
+    // The turn only awaits its two live children.
+    let awaiting = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Awaiting both specialists.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("await-1").expect("the call id is valid"),
+                fan_in_tool_id(),
+                json!({}),
+            )
+            .expect("the tool call is bounded"),
+        );
+    let fx = two_children_world(awaiting).await;
+    drive(&fx).await;
+    settle(&fx).await;
+    assert_model_call_out(&fx, 2).await;
+    fill_to(&fx, OVER).await;
+
+    drive(&fx).await;
+    settle(&fx).await;
+
+    assert_carries_on(&fx, "awaiting the children").await;
+    let (phase, status, turn, _) = resting_at(&fx).await;
+    assert_eq!(
+        (phase, status, turn),
+        (AgentLoopPhase::AwaitingChildren, AgentRunStatus::Running, 2)
+    );
+    assert_eq!(
+        child_cancels(&fx).await,
+        vec![None, None],
+        "neither child is cancelled"
+    );
+    report_children(&fx, AgentTaskStatus::Completed).await;
+    assert_failed_as_full(&fx, 3, 0).await;
+
+    // The turn's only call is refused at the door: no target serves the skill.
+    const UNSERVED: &str = "cartography";
+    let refused = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Delegating to a cartographer.")
+        .with_tool_call(delegating("delegate-1", UNSERVED));
+    let session = Arc::new(InMemorySessionMemoryStore::new());
+    let mut spec = goal_spec_with_fan_out(None, None);
+    spec.allowed_skills
+        .insert(rakka_agent::AgentCapabilityId::new(UNSERVED).expect("the capability id is valid"));
+    let fx = goal_world(
+        vec![tool_calling_turn("lookup"), refused],
+        AgentEffectPolicies::default(),
+        spec,
+        |fx| {
+            fx.with_delegation(delegation_config_with_fan_in())
+                .with_memory(AgentRunMemory::new(
+                    session.clone(),
+                    Arc::new(InMemoryContextSnapshotStore::new()),
+                ))
+        },
+    )
+    .await;
+    drive_to_tools(&fx, 1).await;
+    drive(&fx).await;
+    settle(&fx).await;
+    assert_model_call_out(&fx, 2).await;
+    fill_to(&fx, OVER).await;
+
+    drive(&fx).await;
+
+    assert_failed_as_full(&fx, 3, 0).await;
+    let page = session
+        .read(&run_scope(), SessionMemoryCursor::start())
+        .await
+        .expect("the session reads");
+    let answers: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|entry| entry.turn == 2 && entry.role == MemoryEntryRole::ToolResult)
+        .filter_map(|entry| entry.content.inline_value())
+        .map(|content| content["error"].clone())
+        .collect();
+    assert_eq!(
+        answers,
+        vec![json!("delegation-skill-unknown")],
+        "turn 2 closed with the refusal the model reads"
+    );
+}
+
+// --- a store or a sink that is down ----------------------------------------
+
+/// A session-memory store that refuses every append while `down` is set.
+struct OutageSessionStore {
+    inner: InMemorySessionMemoryStore,
+    down: Arc<AtomicBool>,
+}
+
+impl SessionMemoryStore for OutageSessionStore {
+    fn backend_name(&self) -> &'static str {
+        "outage"
+    }
+
+    fn append<'a>(
+        &'a self,
+        scope: &'a AgentRunScope,
+        entry: &'a SessionMemoryEntry,
+    ) -> MemoryFuture<'a, SessionMemoryEntry> {
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(MemoryError::Backend {
+                    backend: "outage".to_string(),
+                    message: "the store is down".to_string(),
+                })
+            });
+        }
+        self.inner.append(scope, entry)
+    }
+
+    fn read<'a>(
+        &'a self,
+        scope: &'a AgentRunScope,
+        cursor: SessionMemoryCursor,
+    ) -> MemoryFuture<'a, SessionMemoryPage> {
+        self.inner.read(scope, cursor)
+    }
+
+    fn purge_run<'a>(
+        &'a self,
+        scope: &'a AgentRunScope,
+        policy: &'a SessionRetentionPolicy,
+        terminal_at: AgentTimestampMillis,
+        now: AgentTimestampMillis,
+    ) -> MemoryFuture<'a, SessionPurgeOutcome> {
+        self.inner.purge_run(scope, policy, terminal_at, now)
+    }
+}
+
+/// A decision sink that always refuses.
+#[derive(Debug)]
+struct UnavailableSink;
+
+fn the_sink_is_down() -> AgentObservabilityError {
+    AgentObservabilityError::Sink {
+        code: "unavailable".to_string(),
+        message: "the backend is down".to_string(),
+    }
+}
+
+impl AgentDecisionEventSink for UnavailableSink {
+    fn backend_name(&self) -> &'static str {
+        "unavailable"
+    }
+
+    fn append<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _event: &'a AgentDecisionEvent,
+    ) -> AgentObservabilityFuture<'a, AgentDecisionWriteStatus> {
+        Box::pin(async { Err(the_sink_is_down()) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _after: u64,
+        _limit: usize,
+    ) -> AgentObservabilityFuture<'a, AgentDecisionEventPage> {
+        Box::pin(async { Err(the_sink_is_down()) })
+    }
+}
+
+/// The size the run's stored record would have if `outbox`, one of its two
+/// lists of owed entries, were empty.
+async fn record_bytes_without(fx: &Fixture, outbox: &str) -> usize {
+    let record = stored(fx).await;
+    let mut run =
+        serde_json::to_value(record.state.run().expect("the run exists")).expect("the run encodes");
+    let owed = run["loop_state"][outbox]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("the record owes entries in {outbox}"));
+    assert!(!owed.is_empty(), "the record owes entries in {outbox}");
+    owed.clear();
+    serde_json::from_value::<rakka_agent::AgentRun>(run)
+        .expect("the run decodes")
+        .materialized_size_bytes()
+}
+
+/// How far below the limit a run near it is left, without what it owes: room
+/// for a few digits, and far less than one owed entry.
+const NEAR: usize = 64;
+
+/// Answers turn 1's tool in two worlds `build` makes the same way. The first
+/// measures the record that starts turn 2. The second is filled so that this
+/// record is [`NEAR`] bytes below the limit without the entries it owes in
+/// `outbox`, and past the limit with them: a byte of filling is a byte of
+/// either record.
+///
+/// Returns the second world and the code its answer's pass failed under.
+async fn answered_near_the_limit<World: std::future::Future<Output = (Fixture, AgentRunEffect)>>(
+    build: impl Fn() -> World,
+    outbox: &str,
+) -> (Fixture, Option<&'static str>) {
+    const MEASURED_AT: usize = 64 * 1024;
+    let (fx, call) = build().await;
+    fill_to(&fx, MEASURED_AT).await;
+    let _measured = answer_effect(&fx, &call).await;
+    assert_carries_on(&fx, "far below the limit").await;
+    let measured = record_bytes_without(&fx, outbox).await;
+
+    let (fx, call) = build().await;
+    let to_go = AGENT_RUN_MATERIALIZED_MAX_BYTES - NEAR - measured;
+    fill_to(&fx, MEASURED_AT + to_go).await;
+    let failed = answer_effect(&fx, &call)
+        .await
+        .err()
+        .map(|error| error.code());
+
+    let (whole, settled) = (
+        record_bytes(&fx).await,
+        record_bytes_without(&fx, outbox).await,
+    );
+    assert!(
+        settled <= AGENT_RUN_MATERIALIZED_MAX_BYTES && AGENT_RUN_MATERIALIZED_MAX_BYTES < whole,
+        "the record is {whole} bytes, and {settled} without what it owes"
+    );
+    (fx, failed)
+}
+
+/// The entries a run owes its session store leave the record once the store
+/// answers, so an outage near the limit fails no run: its passes fail as they
+/// do anywhere else, and it carries on when the store is back.
+#[tokio::test]
+async fn a_session_store_outage_does_not_fail_a_run_near_its_limit() {
+    let down = Arc::new(AtomicBool::new(false));
+    let build = || async {
+        down.store(false, Ordering::SeqCst);
+        let world = tool_out_world(|fx| {
+            fx.with_memory(AgentRunMemory::new(
+                Arc::new(OutageSessionStore {
+                    inner: InMemorySessionMemoryStore::new(),
+                    down: down.clone(),
+                }),
+                Arc::new(InMemoryContextSnapshotStore::new()),
+            ))
+        })
+        .await;
+        down.store(true, Ordering::SeqCst);
+        world
+    };
+    let (fx, failed) = answered_near_the_limit(build, "session_outbox").await;
+    assert_eq!(
+        failed,
+        Some("memory-backend-failed"),
+        "the store's own error ends the pass"
+    );
+
+    for _pass in 0..3 {
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        let error = run
+            .settle_side_effects(&fx.router, fx.now())
+            .await
+            .expect_err("the store is down");
+        assert_eq!(error.code(), "memory-backend-failed");
+        assert_carries_on(&fx, "while the store is down").await;
+    }
+
+    down.store(false, Ordering::SeqCst);
+    fx.pump().await.expect("the store is back");
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Completed);
+}
+
+/// The decision events a run owes its sink don't count either, and a sink that
+/// is down fails no pass.
+#[tokio::test]
+async fn a_sink_outage_does_not_fail_a_run_near_its_limit() {
+    let build = || tool_out_world(|fx| fx.with_decision_events(Arc::new(UnavailableSink)));
+    let (fx, failed) = answered_near_the_limit(build, "decision_outbox").await;
+    assert_eq!(failed, None, "a sink that is down fails no pass");
+    assert_carries_on(&fx, "while the sink is down").await;
+
+    fx.pump().await.expect("the loop runs");
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Completed);
+}
+
+/// The write that fails the run can be lost like any other: to another
+/// writer, or to a crash on either side of it. The next pass reaches the same
+/// end, and the decision stream holds one `fail`.
+#[tokio::test]
+async fn a_lost_failing_write_is_made_again_once() {
+    // The answer, the recorded turn, the next turn's start, the failure.
+    const FAILING_WRITE: usize = 4;
+    for point in [
+        CrashPoint::ConflictBeforeWrite,
+        CrashPoint::BeforeWrite,
+        CrashPoint::AfterWrite,
+    ] {
+        let sink = CountingDecisionSink::new();
+        let (fx, call) = tool_out_world(|fx| fx.with_decision_events(sink.clone())).await;
+        fill_to(&fx, OVER).await;
+
+        fx.runs.crash_at(FAILING_WRITE, point);
+        answer_effect(&fx, &call)
+            .await
+            .expect_err("the armed write fails the pass");
+        fx.runs.assert_crash_fired(FAILING_WRITE, point);
+        fx.runs.survive();
+        let lost = stored(&fx).await;
+        let lost = lost.state.run().expect("the run exists");
+        if point == CrashPoint::AfterWrite {
+            assert_eq!(lost.terminal_reason, Some(full_at(2, 0)), "{point:?}");
+        } else {
+            assert_eq!(lost.terminal_reason, None, "{point:?}");
+            assert_eq!(
+                (lost.loop_state.phase(), lost.loop_state.turn()),
+                (AgentLoopPhase::PreparingContext, 2),
+                "{point:?}: the lost write is the one that fails the run"
+            );
+        }
+
+        assert_failed_as_full(&fx, 2, 0).await;
+        assert_task_failed_as_full(&fx).await;
+        assert_decision_stream_whole(&sink, &run_scope());
+        let ends = sink
+            .events(&run_scope())
+            .iter()
+            .filter(|event| event.kind == AgentDecisionKind::Fail)
+            .count();
+        assert_eq!(ends, 1, "{point:?}: the run fails once");
+    }
 }

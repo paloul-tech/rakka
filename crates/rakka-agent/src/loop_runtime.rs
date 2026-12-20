@@ -417,7 +417,8 @@ pub struct AgentLoopState {
     /// - a definitive failure that fails the run;
     /// - a checkpoint that was denied or expired;
     /// - an abandoned reconciliation;
-    /// - a cancel.
+    /// - a cancel;
+    /// - a record too full for the run's next call (issue #266).
     ///
     /// `None` is a record an older build wrote, and reads as not repeatable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
