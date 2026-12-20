@@ -5038,6 +5038,77 @@ async fn parked_writes_do_not_use_up_the_gates() {
     }
 }
 
+/// A gated promotion commanded on a run that already holds the most
+/// outstanding effects it may is refused `effect-pending-overflow`, whole: no
+/// effect is recorded, no attempt is reserved, no checkpoint opens, and a retry
+/// is refused the same way rather than answered `Duplicate`. Eight waiting
+/// gates would mean eight `Pending` effects, so the cap on effects in
+/// `record_effect` refuses before the gate is opened and the gate count in
+/// `record_checkpoint` is a guard behind it. Eight gated promotions do not fit
+/// the run's room for writes (`run-state-no-room`), so the held effects are the
+/// run's model call and seven ungated promotions still outstanding; the next
+/// promotion is gated.
+#[tokio::test]
+async fn a_ninth_gated_promotion_is_refused_whole() {
+    let (mut fx, _stores) = live_world(
+        Rest::AwaitingModel,
+        rakka_agent::AgentEffectPolicies::default(),
+    )
+    .await;
+    // The run's own model call is outstanding too, so seven promotions fill it.
+    for held in 0..rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS - 1 {
+        let reply = apply_ok(
+            &fx,
+            promote_command(promotion(1, 1), &format!("pending-{held}")),
+        )
+        .await;
+        assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+        assert_gate_invariant(&fx).await;
+    }
+    let (_, _, _, outstanding) = resting_at(&fx).await;
+    assert_eq!(
+        outstanding,
+        rakka_agent::AGENT_RUN_MAX_PENDING_EFFECTS,
+        "the effect bound is the one reached"
+    );
+
+    /// What a refused command must leave as it was: the effects, the
+    /// reserved attempts, the checkpoints and the status.
+    async fn picture(
+        fx: &Fixture,
+    ) -> (
+        Vec<AgentRunEffect>,
+        u64,
+        Vec<AgentCheckpoint>,
+        Option<AgentRunStatus>,
+    ) {
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("recover");
+        let state = run.state().expect("state");
+        let loop_state = state.loop_state().expect("the loop is started");
+        (
+            loop_state.effects().to_vec(),
+            loop_state.budget().reserved_attempts(),
+            loop_state.open_checkpoints().to_vec(),
+            state.status(),
+        )
+    }
+    let before = picture(&fx).await;
+    fx.policies = gated_promotion_policies(rakka_agent::AgentCheckpointSla::default());
+    let command = promote_command(promotion(1, 1), "gated-ninth");
+    for attempt in ["the command", "a retry"] {
+        let refusal = apply(&fx, command.clone())
+            .await
+            .expect_err("the bound refuses the gated promotion");
+        assert_eq!(refusal.code(), "effect-pending-overflow", "{attempt}");
+        assert_gate_invariant(&fx).await;
+        let after = picture(&fx).await;
+        assert_eq!(after.0.len(), before.0.len(), "{attempt}: the effect count");
+        assert_eq!(after.1, before.1, "{attempt}: the reserved attempts");
+        assert_eq!(after, before, "{attempt}: the record is unmoved");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A cancel settles the ungranted gated promotion with its gate (issue #126,
 // section 5.2.4).

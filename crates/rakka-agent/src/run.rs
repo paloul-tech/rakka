@@ -8503,6 +8503,8 @@ fn check_post_terminal_memory_window(
 /// already holding the most gates still waiting for an answer it may (a
 /// reconciliation checkpoint does not count) refuses the command with
 /// `effect-pending-overflow`, and the whole transition is discarded with it.
+/// The cap on effects refuses first, since every waiting gate's effect is
+/// `Pending`; the gate count in `record_checkpoint` is a guard behind it.
 fn open_commanded_gate(
     state: &mut AgentRunState,
     policies: &AgentEffectPolicies,

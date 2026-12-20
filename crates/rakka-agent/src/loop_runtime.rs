@@ -1610,6 +1610,7 @@ impl AgentLoopState {
         &mut self,
         checkpoint: AgentCheckpoint,
     ) -> Result<bool, AgentEffectError> {
+        use crate::checkpoints::AgentCheckpointKind::IndeterminateEffectReconciliation as Reconciliation;
         if self
             .open_checkpoints
             .iter()
@@ -1617,7 +1618,6 @@ impl AgentLoopState {
         {
             return Ok(false);
         }
-        use crate::checkpoints::AgentCheckpointKind::IndeterminateEffectReconciliation as Reconciliation;
         if checkpoint.kind != Reconciliation
             && self
                 .open_checkpoints
