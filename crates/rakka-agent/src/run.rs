@@ -162,84 +162,92 @@ pub const DEFAULT_AGENT_RUN_ENTITY_TYPE: &str = "RakkaAgentRun";
 /// from the run's decision ledger instead, with its original outcome.
 pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 
-/// Largest materialized run record, in bytes, once serialized.
+/// Largest run record, in bytes once serialized, from which a run starts new
+/// work. It is not the largest record a run can have.
 ///
-/// It is the admission budget acceptance enforces, 80 KiB, plus
-/// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`] of post-acceptance growth: the
-/// maximal one-turn working set's growth *and* a full owed decision outbox at
-/// its byte bound, [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`]. Raising the
-/// reserve must raise this bound with it rather than silently shrinking what
-/// a run may be admitted with.
+/// A step that starts new work is checked with its call on the record. When
+/// that is larger than this bound, the call is not made and the run ends
+/// `Failed` with the code `run-state-too-large` (issue #266). The session
+/// entries and the decision events the record only owes their stores do not
+/// count.
 ///
-/// Both rose by 32 KiB together on 2026-11-03, by the owner's ruling, when the
-/// reserve took on the outbox, and the admission budget stayed where it was.
-/// Measured then: the maximal working set grows the record by 89538 bytes;
-/// the outbox holds at most 40960 bytes of events, in a container (its field,
-/// separators and counters) of at most 131 bytes; and
-/// 89538 + 40960 + 131 = 130629 fits the reserve's 131072.
+/// Acceptance holds an assignment's record to 80 KiB, which is this bound less
+/// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`]. Raising the reserve must raise
+/// this bound with it rather than silently shrinking what a run may be
+/// accepted with.
+///
+/// **A record can grow far past this bound.** What has already happened is
+/// recorded whatever the size: a call's result, an unknown outcome and its
+/// checkpoint, a person's decision and the compensation it asks for, a
+/// child's end, and the cancel a run that is ending sends each of its
+/// children. The largest that the test
+/// `what_a_full_run_still_takes_is_bounded` reaches is 1,729,211 bytes
+/// (measured on 2026-12-20). Its identifiers and its decision keys are as long
+/// as they can be. Eight calls and the cancels of sixteen workflow children
+/// all have unknown outcomes. Each is escalated eight times and then
+/// compensated, and each compensation's outcome is unknown and escalated the
+/// same way.
+///
+/// Three things in that figure have no limit of their own. A compensation
+/// whose outcome is unknown can be compensated too, and each one after the
+/// first adds about 9,500 bytes at those identifiers; it takes a person's
+/// decision each time. A workflow child's result reference, which the host
+/// reports, is counted at 2,048 bytes, and each string of a person's identity
+/// at 256.
+///
+/// This bound and the reserve both rose by 32 KiB on 2026-11-03, by the
+/// owner's ruling, when the reserve took on the decision outbox, and the 80
+/// KiB stayed where it was. Measured then, by
+/// `the_growth_reserve_covers_the_working_set_and_a_full_decision_outbox`:
+/// its working set grew the record by 89538 bytes; the outbox holds at most
+/// 40960 bytes of events, in a container (its field, separators and counters)
+/// of at most 131 bytes; and 89538 + 40960 + 131 = 130629 fits the reserve's
+/// 131072.
 pub const AGENT_RUN_MATERIALIZED_MAX_BYTES: usize = 208 * 1024;
 
 /// The code of a run record past [`AGENT_RUN_MATERIALIZED_MAX_BYTES`]: the
 /// refusal's, and the one a run fails under when that refusal ends it.
 const RUN_STATE_TOO_LARGE_CODE: &str = "run-state-too-large";
 
-/// Bytes of growth headroom an accepted run record keeps below
-/// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`].
-///
-/// After acceptance the record may still grow by the whole working set of one
-/// turn, every part of which is individually bounded — so the reserve is the
-/// sum of those bounds, not an estimate: the pending turn
-/// ([`crate::model::AGENT_MODEL_TURN_MAX_BYTES`]); the turn's tool calls copied
-/// into their effects (bounded again by the turn that carried them), plus each
-/// effect's envelope of derived identifiers, which scale with the scope's own
-/// ids ([`crate::identity::AGENT_IDENTITY_MAX_LENGTH`] per segment); one
-/// bounded tool result per effect
-/// ([`crate::effect::AGENT_TOOL_RESULT_MAX_BYTES`]); the result proposal; the
-/// accepted result ([`crate::task::AGENT_TASK_INLINE_CONTENT_MAX_BYTES`] plus
-/// its envelope); the bounded feedback and terminal details
-/// ([`AGENT_RUN_DETAIL_MAX_LENGTH`]); each delegation cell's later-recorded
-/// child terminal result
-/// ([`crate::delegation::AgentDelegationChildResult`], bounded identities and
-/// codes); the fan-in group cell with its full membership, timeout marks, and
-/// resolution ([`crate::fan_in::AgentFanInCell`]); the resolution's bounded
-/// result table recorded as the awaiting call's tool result; and the count of
-/// attempts the run's uncounted calls made
-/// ([`AgentRunBudget::uncounted_attempts`]), one field absent at acceptance
-/// and at most twenty digits wide. The per-delegation share of that growth is
-/// priced at the interception door
-/// (the crate-private `AGENT_DELEGATION_COMMIT_OVERHEAD_BYTES`), and the
-/// reserve covers it again so a result arriving after acceptance can always
-/// be recorded.
-///
-/// The reserve also holds a full owed decision outbox, at
-/// [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`]. A transition checks the run's
-/// bounds before the seal commits the decision events it queued, so the
-/// events land on top of the record that check measured; the outbox's place
-/// in the reserve is what keeps a run whose sink is down from being refused a
-/// transition over telemetry. Measured on 2026-12-11, with that count at its
-/// widest: the maximal working set grows the record by 89581 bytes, and the
-/// outbox adds at most 40960 bytes of events and 131 bytes of container (its
-/// field, separators and counters), so 89581 + 40960 + 131 = 130672 must fit
-/// these 131072 bytes.
-///
-/// Acceptance therefore enforces the materialized bound *minus* this reserve,
-/// so a run the entity admits can never later be unable to record the very turn
-/// it was created to take — a record refused mid-turn would refuse the same
-/// retry forever, exactly the committed-record-bricks-its-own-recovery class
-/// the schema gate exists to prevent. It is the same reservation the task
-/// entity makes for its own lifecycle
-/// ([`crate::task::AGENT_TASK_STATE_GROWTH_RESERVE_BYTES`]).
+/// How far below [`AGENT_RUN_MATERIALIZED_MAX_BYTES`], in bytes, a run's record
+/// must be when its assignment is accepted. It exists so that an ordinary turn
+/// fits.
 ///
 /// The test
-/// `the_growth_reserve_covers_the_working_set_and_a_full_decision_outbox`
-/// holds this constant to the whole claim. Under maximal identifiers it
-/// materializes a superset of every reachable working set, measures its
-/// growth, and asserts that growth plus the outbox's byte bound plus the
-/// outbox's largest container, measured from a serialized full ring, fits
-/// the reserve; it then fills the outbox with maximal events and measures the
-/// record. `the_growth_reserve_covers_the_maximal_working_set` measures the
-/// same working set alone and holds the delegation lifecycle to its door
-/// price; on its own it does not hold the outbox's share.
+/// `the_growth_reserve_covers_an_ordinary_turn_with_gates_a_trace_and_a_full_outbox`
+/// holds the reserve to that. Each identifier is a name and a UUID, the run
+/// has a `traceparent`, and the reserve covers all of these together:
+///
+/// - a model turn at [`crate::model::AGENT_MODEL_TURN_MAX_BYTES`], filled by
+///   the arguments of eight tool calls;
+/// - an approval gate for each call;
+/// - a result for each call, at [`crate::effect::AGENT_TOOL_RESULT_MAX_BYTES`];
+/// - a decision outbox at [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`], with its
+///   container.
+///
+/// Measured on 2026-12-20, the turn takes 74,248 bytes and the outbox 41,091,
+/// so 115,339 of these 131,072.
+///
+/// **It does not cover everything a run may hold.** With a trace context at
+/// its 4 KiB limit ([`crate::observability::AGENT_TELEMETRY_CONTEXT_MAX_BYTES`]),
+/// which each of the eight calls copies, the same turn does not fit. Nor does
+/// it with identifiers at their limits made of characters that are escaped
+/// when stored, nor with every part of a run at its widest at once. A run that
+/// needs more than the reserve is not stuck (issue #266): whatever has already
+/// happened is recorded, and the run ends `Failed` with the code
+/// `run-state-too-large` only when the next call it would make takes its
+/// record past [`AGENT_RUN_MATERIALIZED_MAX_BYTES`].
+///
+/// A memory promotion, a claim append and a goal evaluation keep the same
+/// distance from the bound, so they leave room for a turn too (issue #259).
+///
+/// Two older tests measure another working set, at the longest identifiers
+/// that need no escape but with no gate and no trace context, so that growth
+/// in the record is noticed.
+/// `the_growth_reserve_covers_the_maximal_working_set` takes it alone, and
+/// holds a delegation to the price its door charges.
+/// `the_growth_reserve_covers_the_working_set_and_a_full_decision_outbox` adds
+/// the outbox: 89,718 + 40,960 + 131 = 130,809 bytes on 2026-12-20.
 pub const AGENT_RUN_STATE_GROWTH_RESERVE_BYTES: usize = 128 * 1024;
 
 /// Most bounded loop transitions one settle pass may perform.
@@ -268,10 +276,10 @@ pub const AGENT_RUN_DETAIL_MAX_LENGTH: usize = 512;
 /// anything is recorded, with the code `run-checkpoint-operation-id-too-long`,
 /// on every checkpoint, live or ended. A checkpoint keeps the decision keys it
 /// has seen, so an unbounded key would let one decision grow the run's record
-/// past what the run can still write; the cap is what lets the room a write
-/// needs be counted in advance. It is measured as the id's string, as
-/// `AGENT_CONVERSATION_OPERATION_ID_MAX_BYTES` measures a conversation's. It applies where a decision arrives, never when a
-/// stored record is decoded.
+/// without limit; the cap is also what lets the room a write needs be counted
+/// in advance. It is measured as the id's string, as
+/// `AGENT_CONVERSATION_OPERATION_ID_MAX_BYTES` measures a conversation's. It
+/// applies where a decision arrives, never when a stored record is decoded.
 pub const AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES: usize = 1024;
 
 /// What one committed delegation adds to the run's durable record beyond
@@ -1487,10 +1495,9 @@ impl AgentRun {
     /// A memory promotion, a claim append and a goal evaluation each end
     /// their command with it, and so does a person's escalation of such a
     /// write's checkpoint (Amendment A7). A live run and an ended one are
-    /// held to the same bound. What the reserve covers is the rest of the
-    /// turn's working set and a full outbox; the growth of unfinished writes
-    /// is counted here instead, so every accepted command leaves the record
-    /// room for all of it.
+    /// held to the same bound. The reserve is for an ordinary turn and a full
+    /// outbox; the growth of unfinished writes is counted here instead, so
+    /// every accepted command leaves the record room for all of it.
     fn check_room(&self) -> AgentRunResult<()> {
         let bytes = self.room_measure().saturating_add(self.pending_growth());
         let maximum =
@@ -13715,7 +13722,14 @@ pub enum AgentRunError {
         /// been going, or the active-time limit and the run's active time.
         exhaustion: AgentBudgetExhaustion,
     },
-    /// The materialized run record would exceed its bound.
+    /// The run's record is too large for what was asked of it.
+    ///
+    /// An assignment is refused under this code when the record it would make
+    /// leaves no room for [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`] of growth.
+    /// After that only a step that would start new work is held to
+    /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`], and the run entity then ends the
+    /// run `Failed` under this code instead of returning the error. Recording
+    /// what has already happened is never refused for its size (issue #266).
     MaterializedStateTooLarge {
         /// The size of the rejected record, in bytes.
         bytes: usize,
@@ -15001,17 +15015,17 @@ mod tests {
         );
     }
 
-    /// A superset of every working set one turn can hold, under maximal
-    /// identifiers: the run holding it, the bytes of the record acceptance
-    /// admitted before any of it was recorded, and the maximal scope.
+    /// The working set the two older growth tests measure, under the longest
+    /// identifiers that need no escape: the run holding it, the bytes of the
+    /// record acceptance admitted before any of it was recorded, and the scope.
     ///
-    /// It materializes more than any reachable state carries at once — the
-    /// maximal pending turn, its full effect fan-out, every tool result, the
-    /// proposal, the accepted result, the feedback, the terminal reason, the
-    /// count of attempts uncounted calls made and the active clock at their
-    /// widest together — so the growth it measures over the baseline bounds
-    /// what any admitted run can grow by within one turn. The decision outbox
-    /// is left empty: the proofs that need it fill it themselves.
+    /// It holds parts of a run that no moment of one holds together: the
+    /// pending turn, its full effect fan-out, every tool result, the proposal,
+    /// the accepted result, the feedback, the terminal reason, the count of
+    /// attempts uncounted calls made and the active clock at their widest. It
+    /// is not every working set: it has no gate, no grant, no reconciliation
+    /// checkpoint, no trace context and no escaped character (issue #266). The
+    /// decision outbox is left empty: a test that needs it fills it itself.
     fn maximal_working_set() -> (AgentRun, usize, AgentRunScope) {
         let now = AgentTimestampMillis::new(1);
         let maximal_reason = crate::failure::AgentFailureReason::guardrail(
@@ -15079,8 +15093,7 @@ mod tests {
         // the time counted and the instant it was counted at the largest
         // figures they can hold, and the clock running, the wider of its two
         // states. Acceptance stores the limit and a clock with nothing
-        // counted, so counting the whole of both as growth over-counts it,
-        // which only tightens the bound.
+        // counted, so counting the whole of both as growth over-counts it.
         let widest = run
             .loop_state
             .budget()
@@ -15093,9 +15106,8 @@ mod tests {
             .begin_turn(Some("f".repeat(AGENT_RUN_DETAIL_MAX_LENGTH)));
         let turn = run.loop_state.turn();
 
-        // The spec below is deliberately maximal: a reconciliation protocol, a
-        // credential binding, and a timeout all enlarge the record, and the
-        // reserve must cover the largest intent a deployment can configure.
+        // The spec below is deliberately wide: a reconciliation protocol, a
+        // credential binding, and a timeout all enlarge the record.
         let spec = AgentEffectSpec::reconcileable(
             AgentReconciliationProtocolRef::new("r".repeat(64)).expect("the protocol ref is valid"),
             3,
@@ -15194,8 +15206,8 @@ mod tests {
         }
 
         // The proposal, the accepted result at its inline bound, and the
-        // terminal reason — none of which coexist with a full fan-out in any
-        // reachable state, which is what makes this a superset.
+        // terminal reason, none of which coexist with a full fan-out in any
+        // reachable state. They are measured together all the same.
         let proposal_id = proposal_operation_id(&scope, turn).expect("the proposal id derives");
         let content = AgentTaskContent::inline(serde_json::json!("d".repeat(7900)))
             .expect("the result is inline-bounded");
@@ -15236,19 +15248,15 @@ mod tests {
         (run, baseline, scope)
     }
 
-    /// A superset of every working set one turn can hold, under maximal
-    /// identifiers, must fit the growth reserve.
+    /// The older working set ([`maximal_working_set`]) fits the growth reserve
+    /// by itself, and a delegation's whole lifecycle fits the price its door
+    /// charges.
     ///
-    /// The reserve exists so a run the entity admits can never later be refused
-    /// its own turn: `record_effect_result` checks the full materialized bound,
-    /// a rejected transition never enters the operation log, and the
-    /// dispatcher's retry would be refused identically forever. This test
-    /// measures the working set alone against
-    /// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`]: it materializes more than any
-    /// reachable state carries at once ([`maximal_working_set`]) and measures
-    /// the growth over the record acceptance admitted. The reserve also holds
-    /// the owed decision outbox, so the claim the reserve makes in full — the
-    /// working set and a full outbox together — is held by
+    /// A measurement, kept so that growth in the record is noticed. It does
+    /// not show that everything a run may hold fits the reserve: what the
+    /// reserve is for is shown by
+    /// `the_growth_reserve_covers_an_ordinary_turn_with_gates_a_trace_and_a_full_outbox`.
+    /// The outbox is added by
     /// `the_growth_reserve_covers_the_working_set_and_a_full_decision_outbox`.
     #[test]
     fn the_growth_reserve_covers_the_maximal_working_set() {
@@ -15261,8 +15269,7 @@ mod tests {
         assert!(
             growth <= AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
             "the maximal working set grows the record by {growth} bytes, which exceeds the \
-             {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve: a run admitted at the bound \
-             could be refused its own turn"
+             {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve"
         );
 
         // The delegation lifecycle is priced at the interception door, not on
@@ -15395,26 +15402,19 @@ mod tests {
         assert!(
             delegation_growth <= door_price,
             "the full delegation lifecycle grows the record by {delegation_growth} bytes, which \
-             exceeds the {door_price} bytes the interception door priced for it: a delegation \
-             the door admits could wedge the run it was committed on"
+             exceeds the {door_price} bytes the interception door priced for it"
         );
     }
 
-    /// The maximal working set and a full decision outbox of maximal events
-    /// must fit the growth reserve together.
+    /// The older working set ([`maximal_working_set`]) and a full decision
+    /// outbox of maximal events fit the growth reserve together.
     ///
-    /// A transition checks the run's bounds *before* the participant's seal
-    /// commits the decision events it queued, so a persisted record can exceed
-    /// what the check measured by the events sealed after it, and an outbox
-    /// that grew past what the reserve covers would push the record over
-    /// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`]: every later transition would then
-    /// be refused over telemetry, the anti-goal of specification 17.1. What
-    /// makes the late seal safe is the property this test measures: under
-    /// maximal identifiers, the growth over the record acceptance admitted —
-    /// the maximal working set ([`maximal_working_set`]) *plus* an outbox
-    /// holding all it may at [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`] — stays
-    /// within [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`], so the admission
-    /// budget is unchanged.
+    /// A transition's decision events are sealed into the record after the
+    /// transition has measured it, so a stored record can be larger than what
+    /// was measured by the events sealed since. No step is refused for them
+    /// ([`AgentRun::check_new_work`]); the reserve still holds room for an
+    /// outbox at [`AGENT_RUN_DECISION_OUTBOX_MAX_BYTES`], and this measures
+    /// that room beside the working set.
     ///
     /// The worst case is asserted directly, not only reached: the working
     /// set's measured growth, plus the outbox's whole byte bound, plus the
@@ -15529,8 +15529,7 @@ mod tests {
         assert!(
             growth <= AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
             "the maximal working set and a full decision outbox grow the record by {growth} \
-             bytes, which exceeds the {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve: a \
-             run admitted at the bound could be refused a transition over telemetry"
+             bytes, which exceeds the {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve"
         );
 
         // The worst case the bound admits, which the fill above stops short of.
@@ -15543,8 +15542,7 @@ mod tests {
             "the maximal working set ({working_set_growth} bytes), a full outbox \
              ({AGENT_RUN_DECISION_OUTBOX_MAX_BYTES} bytes) and its largest container \
              ({container_max} bytes) need {worst_case} bytes, more than the \
-             {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve: a run admitted at the bound \
-             could be refused a transition over telemetry"
+             {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve"
         );
     }
 
@@ -15567,6 +15565,204 @@ mod tests {
             run.coordination_door_headroom() + size + AGENT_RUN_DECISION_OUTBOX_MAX_BYTES,
             AGENT_RUN_MATERIALIZED_MAX_BYTES,
             "the door may spend everything below the bound except the outbox's room"
+        );
+    }
+
+    /// The most bytes a full decision outbox adds to `run`'s record: its whole
+    /// byte bound, and the largest container it can be stored in. The container
+    /// is measured on an event the run queued itself.
+    fn full_outbox_bytes(run: &mut AgentRun) -> usize {
+        run.loop_state
+            .commit_decisions(AgentDecisionEventVocabulary::Version2);
+        let event = run
+            .loop_state
+            .decision_outbox()
+            .last()
+            .expect("the run queued a decision")
+            .clone();
+        AGENT_RUN_DECISION_OUTBOX_MAX_BYTES
+            + run.loop_state.decision_outbox_container_max_bytes(&event)
+    }
+
+    /// The growth reserve covers an ordinary turn: the claim
+    /// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`] makes (issue #266).
+    ///
+    /// Every identifier is a name and a UUID, and the run has a `traceparent`.
+    /// The turn fills its 16 KiB with eight gated tool calls, seven of them
+    /// with arguments at [`crate::model::AGENT_TOOL_ARGUMENTS_MAX_BYTES`] and
+    /// the eighth with what that leaves. Each result is at
+    /// [`crate::effect::AGENT_TOOL_RESULT_MAX_BYTES`], and the decision outbox
+    /// counts as full. The run's own transitions commit the calls and their
+    /// gates, take the approvals and record the results.
+    ///
+    /// The eight gates and the eight results are counted together, though a
+    /// gate closes before its call is sent.
+    #[test]
+    fn the_growth_reserve_covers_an_ordinary_turn_with_gates_a_trace_and_a_full_outbox() {
+        use crate::effect::AGENT_TOOL_RESULT_MAX_BYTES;
+        use crate::model::{
+            AGENT_MODEL_MAX_TOOL_CALLS, AGENT_MODEL_TURN_MAX_BYTES, AGENT_TOOL_ARGUMENTS_MAX_BYTES,
+        };
+
+        let now = AgentTimestampMillis::new(1_766_000_000_000);
+        let id = |name: &str| format!("{name}-0af76519-16cd-43dd-8448-eb211c80319c");
+        let schema = AgentSchemaPolicy::default();
+        let policies = AgentEffectPolicies::new()
+            .with_default_tool_spec(AgentEffectSpec::non_idempotent().with_checkpoint_required())
+            .expect("the spec is valid");
+        let mut state = small_run_state_named(id);
+        let scope = state.scope.clone();
+        let run = state.run_mut().expect("the run is held");
+        run.loop_state.record_telemetry(AgentTelemetryContext {
+            trace_parent: Some(
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
+            ),
+            ..AgentTelemetryContext::default()
+        });
+        let accepted = run.materialized_size_bytes();
+        let size = |state: &AgentRunState| {
+            state
+                .run()
+                .expect("the run is held")
+                .materialized_size_bytes()
+        };
+
+        // The model's turn: exactly as large as a turn may be.
+        let call = |ordinal: usize, argument_bytes: usize| {
+            AgentToolCallRequest::new(
+                AgentToolCallId::new(id(&format!("call-{ordinal}"))).expect("the call id is valid"),
+                AgentToolId::new(id(&format!("tool-{ordinal}"))).expect("the tool id is valid"),
+                serde_json::json!("a".repeat(argument_bytes - "\"\"".len())),
+            )
+            .expect("the arguments are bounded")
+        };
+        let turn = |last: usize| {
+            let last_call = AGENT_MODEL_MAX_TOOL_CALLS - 1;
+            (0..last_call)
+                .map(|ordinal| call(ordinal, AGENT_TOOL_ARGUMENTS_MAX_BYTES))
+                .chain([call(last_call, last)])
+                .fold(
+                    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION),
+                    AgentModelTurn::with_tool_call,
+                )
+        };
+        let turn = turn(2 + AGENT_MODEL_TURN_MAX_BYTES - turn(2).size_bytes());
+        assert_eq!(turn.size_bytes(), AGENT_MODEL_TURN_MAX_BYTES);
+
+        let outstanding = |state: &AgentRunState| -> Vec<AgentRunEffect> {
+            let run = state.run().expect("the run is held");
+            run.loop_state.outstanding_effects().cloned().collect()
+        };
+        let answer =
+            |state: &mut AgentRunState, effect: &AgentRunEffect, outcome: AgentRunEffectOutcome| {
+                state
+                    .run_mut()
+                    .expect("the run is held")
+                    .loop_state
+                    .effect_mut(&effect.effect_id)
+                    .expect("the effect is held")
+                    .mark_ready(now);
+                record_effect_result(
+                    state,
+                    &effect.effect_id,
+                    effect.generation,
+                    1,
+                    1,
+                    outcome,
+                    &schema,
+                    &policies,
+                    now,
+                )
+                .expect("the result records");
+            };
+
+        prepare_context(&mut state, &scope, &policies, false, now).expect("the model is called");
+        let [model] = &outstanding(&state)[..] else {
+            panic!("the run waits for its model call alone");
+        };
+        answer(
+            &mut state,
+            model,
+            AgentRunEffectOutcome::Model {
+                turn: Box::new(turn),
+            },
+        );
+        evaluate_model_output(&mut state, &scope, &policies, None, None, now)
+            .expect("the calls commit");
+        let gates = state
+            .run()
+            .expect("the run is held")
+            .loop_state
+            .open_checkpoints()
+            .to_vec();
+        assert_eq!(gates.len(), AGENT_MODEL_MAX_TOOL_CALLS);
+        let gated = size(&state);
+
+        for (ordinal, gate) in gates.iter().enumerate() {
+            resolve_checkpoint(
+                &mut state,
+                &gate.checkpoint_id,
+                operator(),
+                AgentCheckpointDecision::Approval(
+                    crate::checkpoints::AgentApprovalDecision::Approve {
+                        credential_binding: None,
+                        expires_at: AgentTimestampMillis::new(now.as_millis() + 60_000),
+                        allowed_use_count: 1,
+                    },
+                ),
+                decision_key(&format!("approve-{ordinal}")),
+                &schema,
+                &policies,
+                now,
+            )
+            .expect("the approval is taken");
+        }
+        let approved = size(&state);
+        assert!(
+            approved <= gated,
+            "eight grants ({approved} bytes) take no more room than the gates they close \
+             ({gated} bytes)"
+        );
+
+        let result = |bytes: usize| {
+            AgentTaskContent::inline(serde_json::json!("r".repeat(bytes)))
+                .expect("the result is inline-bounded")
+        };
+        let result = result(AGENT_TOOL_RESULT_MAX_BYTES - result(0).size_bytes());
+        assert_eq!(result.size_bytes(), AGENT_TOOL_RESULT_MAX_BYTES);
+        for effect in outstanding(&state) {
+            let call_id = effect
+                .request
+                .tool_call()
+                .expect("the turn holds tool calls alone")
+                .call_id
+                .clone();
+            let content = result.clone();
+            answer(
+                &mut state,
+                &effect,
+                AgentRunEffectOutcome::Tool { call_id, content },
+            );
+        }
+        let answered = size(&state);
+        assert_eq!(
+            state
+                .run()
+                .expect("the run is held")
+                .loop_state
+                .tool_results()
+                .len(),
+            AGENT_MODEL_MAX_TOOL_CALLS
+        );
+
+        let turn_growth = gated - accepted + answered - approved;
+        let outbox = full_outbox_bytes(state.run_mut().expect("the run is held"));
+        let growth = turn_growth + outbox;
+        assert!(
+            growth <= AGENT_RUN_STATE_GROWTH_RESERVE_BYTES,
+            "an ordinary full turn ({turn_growth} bytes) and a full decision outbox ({outbox} \
+             bytes) grow the record by {growth} bytes, more than the \
+             {AGENT_RUN_STATE_GROWTH_RESERVE_BYTES} byte reserve, which exists to cover them"
         );
     }
 
@@ -16016,11 +16212,17 @@ mod tests {
 
     /// A checkpoint decision key of exactly `bytes`, made of `\`.
     fn escaped_decision_key(bytes: usize) -> AgentOperationId {
-        let base = AgentOperationId::new(AgentOperationKind::CheckpointResolution, ["\\"])
+        escaped_decision_key_from("\\", bytes)
+    }
+
+    /// [`escaped_decision_key`] with `first` as its first segment, so a test
+    /// can hold several that differ.
+    fn escaped_decision_key_from(first: &str, bytes: usize) -> AgentOperationId {
+        let base = AgentOperationId::new(AgentOperationKind::CheckpointResolution, [first])
             .expect("the base derives")
             .as_str()
             .len();
-        let mut segments = vec!["\\".to_string()];
+        let mut segments = vec![first.to_string()];
         let mut remaining = bytes - base;
         while remaining > 0 {
             let take = if remaining > 201 { 100 } else { remaining - 1 };
@@ -16934,14 +17136,20 @@ mod tests {
     /// A small run at ordinary identifiers, bound to a goal, whose session
     /// has assigned one entry.
     fn small_run_state() -> AgentRunState {
+        small_run_state_named(str::to_string)
+    }
+
+    /// [`small_run_state`] with each identifier of the run derived from the
+    /// name of what it identifies.
+    fn small_run_state_named(id: impl Fn(&str) -> String) -> AgentRunState {
         let now = AgentTimestampMillis::new(1);
         let scope = AgentRunScope::new(
-            TenantId::new("tenant"),
-            AgentId::new("agent").expect("the agent id is valid"),
-            AgentRunId::new("run").expect("the run id is valid"),
+            TenantId::new(id("tenant")),
+            AgentId::new(id("agent")).expect("the agent id is valid"),
+            AgentRunId::new(id("run")).expect("the run id is valid"),
         )
         .expect("the scope is valid");
-        let task = AgentTaskId::new("task").expect("the task id is valid");
+        let task = AgentTaskId::new(id("task")).expect("the task id is valid");
         let schema = AgentSchemaRef::new(
             AgentSchemaId::new("result").expect("the schema id is valid"),
             AgentRevisionNumber::INITIAL,
@@ -16959,7 +17167,7 @@ mod tests {
         );
         let loop_state = AgentLoopState::started(
             task.clone(),
-            Some(AgentGoalId::new("goal").expect("the goal id is valid")),
+            Some(AgentGoalId::new(id("goal")).expect("the goal id is valid")),
             AgentRevisionNumber::INITIAL,
             AgentRevisionNumber::INITIAL,
             definition.version,
@@ -17572,6 +17780,611 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![AgentExchangeKind::BudgetSettlement],
             "the ended run hands its budget back"
+        );
+    }
+
+    /// How the committed turn of [`FullRun`] is made up.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FullTurn {
+        /// Eight tool calls, each waiting behind an approval gate.
+        Gated,
+        /// Eight tool calls with no gate.
+        Ungated,
+        /// Seven tool calls with no gate, and one that awaits the children.
+        Awaiting,
+    }
+
+    /// A run whose record is at [`AGENT_RUN_MATERIALIZED_MAX_BYTES`] with a
+    /// committed turn and its workflow children out, and what still lands on
+    /// it, taken through the run's own transitions.
+    ///
+    /// Its identifiers are at their limit and made of `\`.
+    struct FullRun {
+        state: AgentRunState,
+        policies: AgentEffectPolicies,
+        clock: u64,
+        /// The calls the committed turn sent.
+        calls: Vec<AgentEffectId>,
+    }
+
+    impl FullRun {
+        /// An effect spec with every reference at the identity limit and made
+        /// of `\`.
+        fn spec() -> AgentEffectSpec {
+            let long = "\\".repeat(crate::identity::AGENT_IDENTITY_MAX_LENGTH);
+            AgentEffectSpec::reconcileable(
+                AgentReconciliationProtocolRef::new(&long).expect("the protocol ref is valid"),
+                u32::MAX,
+            )
+            .expect("the spec is valid")
+            .with_credential_binding(
+                AgentCredentialBindingRef::new(&long).expect("the binding ref is valid"),
+            )
+            .with_execution_policy(
+                crate::definition::AgentExecutionPolicyRef::new(&long)
+                    .expect("the policy ref is valid"),
+            )
+            .with_guardrail_revision(AgentRevisionNumber::new(u64::MAX))
+            .with_timeout_ms(u64::MAX)
+        }
+
+        fn policies(turn: FullTurn) -> AgentEffectPolicies {
+            let call = if turn == FullTurn::Gated {
+                Self::spec().with_checkpoint_required()
+            } else {
+                Self::spec()
+            };
+            walk_policies()
+                .with_default_tool_spec(call)
+                .expect("the call spec is valid")
+                .with_compensation_spec(Self::spec())
+                .expect("the compensation spec is valid")
+                .with_workflow_cancel_spec(Self::spec())
+                .expect("the cancel spec is valid")
+        }
+
+        /// The workflow tool every child was started by. Its name is the
+        /// longest that needs no escape: the table an await records repeats it
+        /// once for each child, and must stay inline-bounded.
+        fn workflow_tool(run: &AgentRun) -> crate::workflow_tool::AgentWorkflowToolDescriptor {
+            crate::workflow_tool::AgentWorkflowToolDescriptor::new(
+                crate::definition::AgentWorkflowToolId::new(
+                    "w".repeat(crate::identity::AGENT_IDENTITY_MAX_LENGTH),
+                )
+                .expect("the workflow tool id is valid"),
+                "workflow",
+                rakka_agent_workflow::WorkflowDefinitionVersion::new("1"),
+                "A workflow child of the full run.",
+                run.definition.input_schema.clone(),
+                run.definition.result_schema.clone(),
+            )
+            .expect("the descriptor is valid")
+            .with_cancellation_support()
+        }
+
+        /// A traced run's context of exactly `bytes`: its trace state at its
+        /// bound, and span links for the rest.
+        fn trace_of(bytes: usize) -> AgentTelemetryContext {
+            let links = |notes: [usize; 4]| AgentTelemetryContext {
+                span_links: notes
+                    .into_iter()
+                    .map(|note| {
+                        let mut attributes = rakka_agent_workflow::AgentAttributes::new();
+                        attributes.insert("note".to_string(), "x".repeat(note));
+                        AgentSpanLink {
+                            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+                            span_id: "00f067aa0ba902b7".to_string(),
+                            trace_state: None,
+                            attributes,
+                        }
+                    })
+                    .collect(),
+                ..escaped_trace()
+            };
+            let spare = bytes - serialized_size(&links([1; 4]));
+            let each = 1 + spare / 4;
+            let context = links([each, each, each, each + spare % 4]);
+            assert_eq!(serialized_size(&context), bytes);
+            context
+        }
+
+        /// The run with `children` started workflow children and `turn`
+        /// committed, the rest of its record filled by its input up to the
+        /// limit exactly. `None` when those don't fit the limit: the run's own
+        /// check refuses the commit.
+        fn committed(
+            turn: FullTurn,
+            children: usize,
+            telemetry: AgentTelemetryContext,
+        ) -> Option<Self> {
+            let now = AgentTimestampMillis::new(WALK_START_MILLIS);
+            let long = "\\".repeat(crate::identity::AGENT_IDENTITY_MAX_LENGTH);
+            let policies = Self::policies(turn);
+            let mut state = escaped_walk_state(&long, telemetry);
+            let scope = state.scope.clone();
+            let run = state.run_mut().expect("the run is held");
+            // As wide as the widest slot, with room for each call the walk
+            // adds to take one of its own.
+            let mut value = serde_json::to_value(&*run).expect("the run encodes");
+            value["loop_state"]["next_slot"] = serde_json::json!(usize::MAX - 128);
+            *run = serde_json::from_value(value).expect("the run decodes");
+
+            let call = |ordinal: usize| {
+                AgentToolCallRequest::new(
+                    AgentToolCallId::new(format!("{ordinal:02}{}", &long[2..]))
+                        .expect("the call id is valid"),
+                    AgentToolId::new(&long).expect("the tool id is valid"),
+                    serde_json::json!({}),
+                )
+                .expect("the call is bounded")
+            };
+
+            // The children, as an earlier turn's calls left them: started, and
+            // their inputs dropped when that turn closed.
+            let earlier = u64::MAX - 1;
+            let descriptor = Self::workflow_tool(run);
+            for ordinal in 0..children {
+                let mut record = plan_workflow_call(
+                    &scope,
+                    &descriptor,
+                    None,
+                    &call(ordinal),
+                    ordinal,
+                    earlier,
+                    usize::MAX - 256 + ordinal,
+                    run.loop_state.goal().cloned(),
+                    run.loop_state.task().clone(),
+                    AgentRevisionNumber::new(u64::MAX),
+                    AgentRevisionNumber::new(u64::MAX),
+                    run.loop_state.telemetry().clone(),
+                    now,
+                )
+                .ok()?;
+                record.input = AgentTaskContent::Inline(serde_json::Value::Null);
+                let member = crate::fan_in::AgentFanInMemberId::from(record.invocation.clone());
+                let mut cell = crate::workflow_tool::AgentWorkflowInvocationCell::pending(record);
+                cell.settle_started(false, now);
+                run.loop_state.record_workflow_invocation(cell);
+                run.loop_state.join_fan_in(
+                    crate::fan_in::AgentFanInPolicy::default(),
+                    member,
+                    earlier,
+                    now,
+                );
+            }
+
+            // The model's turn, answered and waiting to be acted on.
+            let context = AgentContextSnapshotRef::for_turn(&scope, run.loop_state.turn())
+                .expect("the reference derives");
+            run.loop_state.set_context_snapshot(context.clone());
+            let mut model = AgentRunEffect::new(
+                &scope,
+                run.loop_state.turn(),
+                run.loop_state.next_effect_slot(),
+                AgentRunEffectRequest::Model {
+                    context,
+                    profile: None,
+                },
+                &AgentEffectSpec::read_only(),
+                AgentRevisionNumber::new(u64::MAX),
+                now,
+            )
+            .expect("the model call derives");
+            model.status = AgentRunEffectStatus::Succeeded;
+            run.loop_state
+                .record_effect(model)
+                .expect("the model call records");
+            let limit = crate::model::AGENT_MODEL_MAX_TOOL_CALLS;
+            let sends = if turn == FullTurn::Awaiting {
+                limit - 1
+            } else {
+                limit
+            };
+            run.loop_state.set_pending_turn((0..sends).map(call).fold(
+                AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION),
+                AgentModelTurn::with_tool_call,
+            ));
+
+            let commit = |input_bytes: usize| {
+                let mut state = state.clone();
+                let run = state.run_mut().expect("the run is held");
+                run.input = AgentTaskContent::Inline(serde_json::json!("x".repeat(input_bytes)));
+                if turn == FullTurn::Awaiting {
+                    assert!(run.loop_state.close_fan_in(
+                        call(sends).call_id,
+                        Some(now),
+                        run.loop_state.turn()
+                    ));
+                }
+                evaluate_model_output(&mut state, &scope, &policies, None, None, now).map(|()| {
+                    let bytes = state
+                        .run()
+                        .expect("the run is held")
+                        .materialized_size_bytes();
+                    (state, bytes)
+                })
+            };
+            let (_, bytes) = commit(0).ok()?;
+            let (state, bytes) = commit(AGENT_RUN_MATERIALIZED_MAX_BYTES - bytes)
+                .expect("a record at the limit still commits");
+            assert_eq!(bytes, AGENT_RUN_MATERIALIZED_MAX_BYTES);
+            let calls: Vec<AgentEffectId> = state
+                .run()
+                .expect("the run is held")
+                .loop_state
+                .outstanding_effects()
+                .map(|effect| effect.effect_id.clone())
+                .collect();
+            assert_eq!(calls.len(), sends);
+            Some(Self {
+                state,
+                policies,
+                clock: WALK_START_MILLIS,
+                calls,
+            })
+        }
+
+        /// The fullest run of `turn`: as many children as the limit leaves
+        /// room for, up to the most a run may have, and then the largest
+        /// trace context that still fits, to 256 bytes.
+        fn fullest(turn: FullTurn) -> Self {
+            let children = (0..=crate::fan_in::AGENT_RUN_MAX_FAN_IN_MEMBERS)
+                .rev()
+                .find(|children| {
+                    Self::committed(turn, *children, AgentTelemetryContext::default()).is_some()
+                })
+                .expect("a run with no children fits");
+            (7..=crate::observability::AGENT_TELEMETRY_CONTEXT_MAX_BYTES / 256)
+                .rev()
+                .find_map(|steps| Self::committed(turn, children, Self::trace_of(steps * 256)))
+                .or_else(|| Self::committed(turn, children, AgentTelemetryContext::default()))
+                .expect("the children fit without a trace")
+        }
+
+        fn run(&self) -> &AgentRun {
+            self.state.run().expect("the run is held")
+        }
+
+        fn size(&self) -> usize {
+            self.run().materialized_size_bytes()
+        }
+
+        fn now(&mut self) -> AgentTimestampMillis {
+            self.clock += 10;
+            AgentTimestampMillis::new(self.clock)
+        }
+
+        fn decide(
+            &mut self,
+            checkpoint: &HumanCheckpointId,
+            key: AgentOperationId,
+            decision: AgentCheckpointDecision,
+        ) {
+            let now = self.now();
+            resolve_checkpoint(
+                &mut self.state,
+                checkpoint,
+                control_principal(),
+                decision,
+                key,
+                &AgentSchemaPolicy::default(),
+                &self.policies,
+                now,
+            )
+            .expect("the decision is taken");
+        }
+
+        /// Approves every gate with the widest grant.
+        fn approve_the_gates(&mut self) {
+            let binding = FullRun::spec().credential_binding;
+            let gates: Vec<AgentCheckpoint> = self
+                .run()
+                .loop_state
+                .open_checkpoints()
+                .iter()
+                .filter(|checkpoint| checkpoint.kind == AgentCheckpointKind::Approval)
+                .cloned()
+                .collect();
+            for gate in gates {
+                self.decide(
+                    &gate.checkpoint_id,
+                    decision_key("approve"),
+                    AgentCheckpointDecision::Approval(
+                        crate::checkpoints::AgentApprovalDecision::Approve {
+                            credential_binding: binding.clone(),
+                            expires_at: AgentTimestampMillis::new(u64::MAX),
+                            allowed_use_count: u32::MAX,
+                        },
+                    ),
+                );
+            }
+        }
+
+        /// Sends `effect` and records that its outcome is unknown, at its
+        /// widest. Returns the reconciliation checkpoint that opens.
+        fn park(&mut self, effect: &AgentEffectId) -> HumanCheckpointId {
+            let now = self.now();
+            let held = self
+                .state
+                .run_mut()
+                .expect("the run is held")
+                .loop_state
+                .effect_mut(effect)
+                .expect("the effect is held");
+            held.mark_ready(now);
+            let generation = held.generation;
+            record_effect_result(
+                &mut self.state,
+                effect,
+                generation,
+                u32::MAX,
+                u64::MAX,
+                widest_indeterminate(),
+                &AgentSchemaPolicy::default(),
+                &self.policies,
+                now,
+            )
+            .expect("an unknown outcome records on a full run");
+            self.run()
+                .loop_state
+                .open_checkpoints()
+                .iter()
+                .find(|checkpoint| &checkpoint.bound_effect.effect_id == effect)
+                .expect("the park opens its checkpoint")
+                .checkpoint_id
+                .clone()
+        }
+
+        /// Parks `call`, and has a person say it never ran, so that it is sent
+        /// again, until its trace context has no room for one more link to an
+        /// earlier sending. Returns the checkpoint of the last one.
+        fn park_until_its_trace_is_full(&mut self, call: &AgentEffectId) -> HumanCheckpointId {
+            let mut checkpoint = self.park(call);
+            for _ in 0..crate::observability::AGENT_TELEMETRY_MAX_SPAN_LINKS {
+                self.decide(
+                    &checkpoint,
+                    decision_key("never-ran"),
+                    AgentCheckpointDecision::Reconciliation(
+                        crate::checkpoints::AgentReconciliationDecision::ConfirmedNotExecuted,
+                    ),
+                );
+                self.approve_the_gates();
+                checkpoint = self.park(call);
+            }
+            checkpoint
+        }
+
+        /// Escalates `checkpoint` under as many keys as it keeps, each as long
+        /// as a key may be.
+        fn escalate(&mut self, checkpoint: &HumanCheckpointId) {
+            for ordinal in 0..crate::checkpoints::AGENT_CHECKPOINT_APPLIED_KEY_CAPACITY {
+                self.decide(
+                    checkpoint,
+                    escaped_decision_key_from(
+                        &ordinal.to_string(),
+                        AGENT_RUN_CHECKPOINT_OPERATION_ID_MAX_BYTES,
+                    ),
+                    AgentCheckpointDecision::Reconciliation(
+                        crate::checkpoints::AgentReconciliationDecision::Escalate,
+                    ),
+                );
+            }
+        }
+
+        /// Compensates the call behind `checkpoint`. The compensation's own
+        /// outcome is unknown too, and its checkpoint is escalated; returns it.
+        fn compensate(&mut self, checkpoint: &HumanCheckpointId) -> HumanCheckpointId {
+            self.decide(
+                checkpoint,
+                decision_key("compensate"),
+                AgentCheckpointDecision::Reconciliation(
+                    crate::checkpoints::AgentReconciliationDecision::Compensate {
+                        compensation: crate::checkpoints::AgentCompensationRef::new(
+                            "\\".repeat(crate::identity::AGENT_IDENTITY_MAX_LENGTH),
+                        )
+                        .expect("the compensation ref is valid"),
+                    },
+                ),
+            );
+            let compensation = self
+                .run()
+                .loop_state
+                .outstanding_effects()
+                .next()
+                .expect("the decision committed a compensation")
+                .effect_id
+                .clone();
+            let own = self.park(&compensation);
+            self.escalate(&own);
+            own
+        }
+
+        /// Cancels the run and sends each child its cancel, as the settle
+        /// pass does, none of which is heard from. Returns the checkpoints.
+        async fn cancel_the_children(&mut self) -> Vec<HumanCheckpointId> {
+            let now = self.now();
+            cancel(
+                &mut self.state,
+                "\u{1}".repeat(AGENT_RUN_DETAIL_MAX_LENGTH),
+                now,
+            )
+            .expect("the cancel is taken");
+            let tools = crate::workflow_tool::AgentRunWorkflowConfig::new()
+                .with_descriptor(Self::workflow_tool(self.run()))
+                .expect("the workflow tool is accepted");
+            let mut store = AgentRunEntityStore::new(
+                self.state.scope.clone(),
+                rakka_persistence::InMemoryDurableStateStore::<AgentRunState>::new(),
+                crate::effect::InMemoryAgentRunEffectSink::new(),
+            )
+            .with_effect_policies(self.policies.clone())
+            .with_workflow_tools(tools);
+            store.ensure_recovered(now).await.expect("the run recovers");
+            let mut parked = Vec::new();
+            loop {
+                let now = self.now();
+                let held = self.state.clone();
+                store
+                    .host
+                    .initiate(now, move |state| {
+                        *state = held;
+                        Ok(Vec::new())
+                    })
+                    .await
+                    .expect("the store takes the run as it is");
+                // As many as the limit on outstanding effects lets out at once.
+                let committed = store
+                    .commit_workflow_cancels(now)
+                    .await
+                    .expect("the cancels commit on a full run");
+                if committed == 0 {
+                    return parked;
+                }
+                self.state = store.state().expect("the run is held").clone();
+                let sent: Vec<AgentEffectId> = self
+                    .run()
+                    .loop_state
+                    .outstanding_effects()
+                    .map(|effect| effect.effect_id.clone())
+                    .collect();
+                assert_eq!(sent.len(), committed, "each child's cancel is an effect");
+                for effect in &sent {
+                    parked.push(self.park(effect));
+                }
+            }
+        }
+
+        /// Records each child's end, at its widest. No door bounds a
+        /// workflow's result reference, so it counts at the limit a goal's
+        /// evidence holds one to.
+        fn report_the_children(&mut self) {
+            let children: Vec<_> = self
+                .run()
+                .loop_state
+                .workflow_invocations()
+                .values()
+                .map(|cell| {
+                    (
+                        cell.record.invocation.clone(),
+                        cell.record.child_run.clone(),
+                    )
+                })
+                .collect();
+            for (invocation, child_run) in children {
+                let now = self.now();
+                record_workflow_result(
+                    &mut self.state,
+                    &invocation,
+                    &child_run,
+                    crate::workflow_tool::AgentWorkflowTerminalStatus::Cancelled,
+                    Some("\u{1}".repeat(AGENT_RUN_DETAIL_MAX_LENGTH)),
+                    Some(artifact_of(
+                        crate::evaluation::AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
+                    )),
+                    Some(AgentTaskContent::Inline(serde_json::Value::Null).digest()),
+                    now,
+                )
+                .expect("a child's end records on a full run");
+            }
+        }
+    }
+
+    /// The largest record this build can be shown to write: what still lands
+    /// on a run that is full and may start nothing (issue #266).
+    ///
+    /// Each run starts with its record at [`AGENT_RUN_MATERIALIZED_MAX_BYTES`]
+    /// exactly, a turn just committed and its workflow children out. Then
+    /// everything that is recorded without a size check happens to it, each at
+    /// its widest:
+    ///
+    /// - a gated call's approval, for the turn that has gates;
+    /// - the children's await timing out, for the turn that has one, with the
+    ///   result table it records;
+    /// - every call's outcome coming back unknown, with its reconciliation
+    ///   checkpoint, again after each time a person says it never ran and it
+    ///   is sent again;
+    /// - a person's cancel, whose reason each child's cancel copies, and the
+    ///   outcome of each of those cancels coming back unknown too;
+    /// - every child's end;
+    /// - every call's and cancel's checkpoint escalated eight times, then
+    ///   compensated, and each compensation's own outcome unknown and
+    ///   escalated the same way;
+    /// - a full decision outbox, and the budget's figures at their widest.
+    ///
+    /// **Left out, because they can't be there at the same time:**
+    ///
+    /// - *A call's result.* A call has a result or an unknown outcome, not
+    ///   both, and its checkpoint leaves when its result lands. A result is at
+    ///   most 2 KiB, far less than the checkpoint and the compensation.
+    /// - *The turn's session entries.* A turn is recorded only once each of
+    ///   its calls has a result, so they come in place of those calls'
+    ///   checkpoints and compensations: at most nine entries of 8 KiB of
+    ///   content.
+    /// - *An accepted result, a proposal, or the feedback to one.* Each comes
+    ///   after the turn's record has left.
+    /// - *A delegation, for a workflow child.* The two share one limit of
+    ///   sixteen, and a delegation's cancel is an exchange, not an effect.
+    /// - *A handoff.* It excludes any other call and any live child.
+    /// - *A memory write or a goal evaluation.* None is accepted on a record
+    ///   this full. One that was out before takes the place of a call, and
+    ///   gains no more than one: the same checkpoint and compensation, or its
+    ///   result.
+    ///
+    /// **Counted, though nothing limits it:** a person's three strings, at the
+    /// identity limit, and a workflow's result reference, at 2 KiB. A
+    /// compensation is counted once for each unknown outcome, though a person
+    /// may compensate a compensation, again and again: the last step measures
+    /// what each further one adds.
+    #[tokio::test]
+    async fn what_a_full_run_still_takes_is_bounded() {
+        // The next 64 KiB step above the widest measured.
+        const BOUND: usize = 27 * 64 * 1024;
+
+        let mut totals = Vec::new();
+        for turn in [FullTurn::Gated, FullTurn::Ungated, FullTurn::Awaiting] {
+            let mut full = FullRun::fullest(turn);
+            assert_eq!(full.size(), AGENT_RUN_MATERIALIZED_MAX_BYTES);
+            let figures = widest_budget_growth(full.run().loop_state.budget());
+
+            full.approve_the_gates();
+            if turn == FullTurn::Awaiting {
+                let now = full.now();
+                fire_fan_in_deadline(&mut full.state, now).expect("the await times out");
+                assert_eq!(
+                    full.run().loop_state.tool_results().len(),
+                    1,
+                    "the await records its table"
+                );
+            }
+            let mut parked = Vec::new();
+            for call in full.calls.clone() {
+                parked.push(full.park_until_its_trace_is_full(&call));
+            }
+            parked.extend(Box::pin(full.cancel_the_children()).await);
+            full.report_the_children();
+            for checkpoint in &parked {
+                full.escalate(checkpoint);
+            }
+            let compensated: Vec<_> = parked
+                .iter()
+                .map(|checkpoint| full.compensate(checkpoint))
+                .collect();
+            assert!(!full.run().status.is_terminal(), "{turn:?}");
+            let landed = full.size();
+
+            full.compensate(&compensated[0]);
+            let further = full.size() - landed;
+            let outbox = full_outbox_bytes(full.state.run_mut().expect("the run is held"));
+            let children = full.run().loop_state.workflow_invocation_count();
+            totals.push((landed + outbox + figures, turn, children, further));
+        }
+
+        let widest = totals.iter().map(|(total, ..)| *total).max();
+        let widest = widest.expect("three runs were filled");
+        assert!(
+            widest <= BOUND,
+            "a full run's record can reach {widest} bytes, more than {BOUND}; each run's total, \
+             turn, children and further compensation: {totals:?}"
         );
     }
 

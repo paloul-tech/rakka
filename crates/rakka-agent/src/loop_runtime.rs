@@ -155,17 +155,18 @@ pub const AGENT_RUN_DECISION_OUTBOX_CAPACITY: usize = 32;
 /// bound on its own is dropped and counted instead, its sequence consumed,
 /// so a replay reader sees the hole.
 ///
-/// The bound lives in the run's growth reserve, not in its admission budget.
-/// A transition checks the run's bounds *before* the participant's seal
-/// commits the decision events it queued, so a persisted record can exceed
-/// what that check measured by the events sealed after it. That is safe
-/// because
+/// The room for it is in the run's growth reserve, not in its admission
+/// budget:
 /// [`AGENT_RUN_STATE_GROWTH_RESERVE_BYTES`](crate::AGENT_RUN_STATE_GROWTH_RESERVE_BYTES)
-/// holds the maximal one-turn working set *and* a full outbox at this bound:
-/// a run admitted at its budget still fits
-/// [`AGENT_RUN_MATERIALIZED_MAX_BYTES`](crate::AGENT_RUN_MATERIALIZED_MAX_BYTES)
-/// with its outbox full, and is never refused a transition over telemetry
-/// ([specification 17.1](../../../docs/plans/rakka-agent/spec.md)).
+/// holds an ordinary turn *and* a full outbox at this bound. A transition's
+/// decision events are sealed into the record after the transition has
+/// measured it, so a stored record can be larger than what was measured by the
+/// events sealed since. No transition is refused over them, however full the
+/// outbox is
+/// ([specification 17.1](../../../docs/plans/rakka-agent/spec.md)): a step that
+/// starts new work and a command that writes memory or evaluates a goal can be
+/// refused for the record's size, and both measure it without the events it
+/// owes.
 ///
 /// Sized by measurement on 2026-11-03, at `f3e7653`, by
 /// `the_growth_reserve_covers_the_working_set_and_a_full_decision_outbox`.
