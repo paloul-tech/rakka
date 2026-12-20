@@ -180,7 +180,7 @@ pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 ///
 /// **A record can grow far past this bound.** What has already happened is
 /// recorded whatever the size: a call's result, an unknown outcome and its
-/// checkpoint, the decision of a person on a gate, a compensation or an
+/// checkpoint, a person's decision on a gate, on a compensation or on an
 /// unknown outcome, a child's end, and the cancel a run that is ending sends
 /// each of its children. (An escalation on a memory write's or a goal
 /// evaluation's checkpoint is the exception: a full record refuses it
@@ -188,8 +188,9 @@ pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 /// `what_a_full_run_still_takes_is_bounded` reaches is 1,729,211 bytes
 /// (measured on 2026-12-20). That is the run's materialized record, which
 /// `materialized_size_bytes` measures, and not everything stored for the run:
-/// the operation window, the decision ledger and the exchange journal kept
-/// beside it are bounded separately and add about 211 KB more. The
+/// the operation window (`AGENT_RUN_OPERATION_LOG_CAPACITY`), the decision
+/// ledger (`AGENT_DECISION_LEDGER_CAPACITY`) and the exchange journal kept
+/// beside it have limits of their own and are not in that figure. The
 /// identifiers and decision keys are as long as they can be. Eight calls and
 /// the cancels of sixteen workflow children all have unknown outcomes. Each is
 /// escalated eight times and then compensated, and each compensation's
@@ -18330,8 +18331,8 @@ mod tests {
     /// on a run that is full and may start nothing (issue #266). It reaches
     /// 1,729,211 bytes, the run's materialized record (what
     /// `materialized_size_bytes` measures). The operation window, the decision
-    /// ledger and the exchange journal stored beside it are bounded separately
-    /// and add about 211 KB.
+    /// ledger and the exchange journal stored beside it have limits of their
+    /// own and are not in that figure.
     ///
     /// Each run starts with its record at [`AGENT_RUN_MATERIALIZED_MAX_BYTES`]
     /// exactly, a turn just committed and its workflow children out. Then

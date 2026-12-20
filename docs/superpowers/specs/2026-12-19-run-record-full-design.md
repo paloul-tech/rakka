@@ -366,14 +366,24 @@ disagree.
   the record by 159,241 bytes, which the reserve does not cover; a test holds
   that. The largest run record the tests reach is 1,729,211 bytes. That is the
   run's materialized record. The operation window, the decision ledger and the
-  exchange journal stored beside it are bounded separately and add about
-  211 KB.
+  exchange journal stored beside it have limits of their own and are not in
+  that figure.
 - **"The record stays finite" has one exception.** A compensation whose
   outcome is unknown can itself be compensated, about 9,500 bytes each time,
   and each one takes a person's decision.
 - **Two parts have no limit of their own:** a workflow child's `result_ref`,
   which the host reports, and a person's identity strings. The tests count
   them at 2,048 bytes and 256.
+- **An older build's limits are wider than the Constraints paragraph says.**
+  An older build also refuses any new checkpoint once a run holds eight,
+  whatever their kind or state (`record_checkpoint` on `main`). This build
+  writes more than eight in ordinary use (nine parked writes, or eight gates
+  plus one parked write), below 208 KiB. On an older replica such a run is
+  refused an unknown outcome's checkpoint, a turn's gated calls and the gate a
+  re-send opens, until a replica of this build picks it up. After a downgrade
+  that never happens, so a record past 208 KiB or past eight checkpoints stays
+  stuck. The compatibility doc and the CHANGELOG say so and tell an operator
+  to upgrade every replica first and not to roll back while such runs exist.
 - **The failure's effect id uses up its slot.** Otherwise the next call the
   run committed in the same turn took the same id, and a run with a live
   workflow named its own cancel.
