@@ -38,7 +38,7 @@ use crate::delegation::{
 };
 use crate::identity::{AgentDelegationId, AgentWorkflowInvocationId};
 use crate::model::AgentToolCallId;
-use crate::task::AgentTaskStatus;
+use crate::task::{AgentTaskContent, AgentTaskStatus};
 use crate::workflow_tool::{
     AgentWorkflowInvocationCell, AgentWorkflowInvocationStatus, AgentWorkflowTerminalStatus,
     AGENT_WORKFLOW_INVOCATION_ID_PREFIX,
@@ -608,13 +608,80 @@ pub fn unreported_members(
         .collect()
 }
 
-/// Maximum bytes of the terminal-reason code one result-table row repeats.
+/// Maximum escaped bytes of the terminal-reason code one result-table row
+/// repeats.
 ///
 /// The full bounded reason lives on the cell; the table repeats only enough
-/// to steer the model, which is what keeps sixteen rows of maximal
-/// identifiers inside the inline content bound — the growth-reserve test
-/// measures exactly this shape.
+/// to steer the model. The size is the reason's JSON-escaped size, so a
+/// reason made of quotes or control characters cannot widen its row.
 const FAN_IN_TABLE_REASON_MAX_BYTES: usize = 64;
+
+/// Maximum escaped bytes of the workflow tool name one result-table row
+/// repeats. The full name lives on the invocation cell.
+const FAN_IN_TABLE_TOOL_MAX_BYTES: usize = 128;
+
+/// The `resolution` value of a result table.
+fn resolution_value(cell: &AgentFanInCell) -> Option<Value> {
+    cell.resolution.as_ref().map(|resolution| {
+        serde_json::json!({
+            "satisfied": resolution.satisfied,
+            "code": resolution.code,
+        })
+    })
+}
+
+/// The outcome-only table: the group's policy and resolution, built exactly
+/// as the full table builds them, marked truncated, with no rows.
+///
+/// It is built from fixed vocabulary only (a policy label and a resolution
+/// code), so it is far under the inline bound for every policy and code.
+fn fan_in_outcome_table(cell: &AgentFanInCell) -> Value {
+    serde_json::json!({
+        "policy": cell.policy.as_label(),
+        "resolution": resolution_value(cell),
+        "truncated": true,
+    })
+}
+
+/// The content a resolved group records as its awaiting call's result: the
+/// full `table` when it fits the inline bound, otherwise the outcome-only
+/// table, so the call always gets a result.
+///
+/// The `None` case cannot occur, because the outcome table is built from
+/// fixed vocabulary and is always inside the inline bound.
+pub(crate) fn fan_in_result_content(
+    cell: &AgentFanInCell,
+    table: Value,
+) -> Option<AgentTaskContent> {
+    AgentTaskContent::inline(table)
+        .or_else(|_| AgentTaskContent::inline(fan_in_outcome_table(cell)))
+        .ok()
+}
+
+/// Cuts a value to its escaped bound, noting in `cut` when it changed.
+fn cut_to(value: &str, max: usize, cut: &mut bool) -> String {
+    let bounded = crate::run::bounded_escaped(value, max);
+    if bounded.len() != value.len() {
+        *cut = true;
+    }
+    bounded
+}
+
+/// The digest a row repeats: only one in its algorithm's own form, so a
+/// malformed value of any length never reaches the table.
+fn row_digest(
+    result_digest: Option<&crate::task::AgentContentDigest>,
+    cut: &mut bool,
+) -> Option<String> {
+    match result_digest {
+        Some(digest) if digest.is_well_formed() => Some(digest.value.clone()),
+        Some(_) => {
+            *cut = true;
+            None
+        }
+        None => None,
+    }
+}
 
 /// The bounded result table a resolved group records as the awaiting call's
 /// tool result: one row of delegation identity, disposition, terminal status,
@@ -622,33 +689,28 @@ const FAN_IN_TABLE_REASON_MAX_BYTES: usize = 64;
 /// never child content, and never a goal decision
 /// ([specification 8.3 and 14.4](../../../docs/plans/rakka-agent/spec.md)).
 ///
-/// Bounded by construction: at most [`AGENT_RUN_MAX_FAN_IN_MEMBERS`] rows of
-/// digest-length identities and stable codes. The child task ids are *not*
-/// repeated here — each send's receipt already recorded them as that call's
-/// tool result, and the delegation id keys back to the cell that holds them.
+/// Bounded by construction: at most [`AGENT_RUN_MAX_FAN_IN_MEMBERS`] rows.
+/// Identities are digest-length, labels are stable codes, the workflow tool
+/// name and the terminal reason are cut to `FAN_IN_TABLE_TOOL_MAX_BYTES` and
+/// `FAN_IN_TABLE_REASON_MAX_BYTES` escaped bytes, and a digest is repeated
+/// only when it is well formed. A row where any of these changed carries
+/// `"truncated": true`. The widest table is 7,947 bytes, inside the
+/// 8,192-byte inline bound. The child task ids are *not* repeated here — each
+/// send's receipt already recorded them as that call's tool result, and the
+/// delegation id keys back to the cell that holds them.
 #[must_use]
 pub fn fan_in_result_table(
     cell: &AgentFanInCell,
     delegations: &BTreeMap<AgentDelegationId, Box<AgentDelegationCell>>,
     workflow_invocations: &BTreeMap<AgentWorkflowInvocationId, Box<AgentWorkflowInvocationCell>>,
 ) -> Value {
-    let bounded_reason = |reason: &str| {
-        let mut reason = reason.to_string();
-        if reason.len() > FAN_IN_TABLE_REASON_MAX_BYTES {
-            let mut cut = FAN_IN_TABLE_REASON_MAX_BYTES;
-            while !reason.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            reason.truncate(cut);
-        }
-        reason
-    };
     let children: Vec<Value> = cell
         .members
         .iter()
         .map(|member| {
             let disposition = member_disposition(cell, member, delegations, workflow_invocations);
-            match member {
+            let mut cut = false;
+            let mut row = match member {
                 AgentFanInMemberId::Delegation(delegation) => {
                     let result = delegations
                         .get(delegation)
@@ -659,41 +721,47 @@ pub fn fan_in_result_table(
                         "status": result.map(|result| result.status.as_label()),
                         "terminal-reason": result
                             .and_then(|result| result.terminal_reason.as_deref())
-                            .map(bounded_reason),
-                        "result-digest": result
-                            .and_then(|result| result.result_digest.as_ref())
-                            .map(|digest| digest.value.clone()),
+                            .map(|reason| cut_to(reason, FAN_IN_TABLE_REASON_MAX_BYTES, &mut cut)),
+                        "result-digest": row_digest(
+                            result.and_then(|result| result.result_digest.as_ref()),
+                            &mut cut,
+                        ),
                     })
                 }
                 AgentFanInMemberId::WorkflowInvocation(invocation) => {
                     let invocation_cell = workflow_invocations.get(invocation);
                     let result = invocation_cell.and_then(|cell| cell.result.as_ref());
+                    let tool = invocation_cell.map(|cell| {
+                        cut_to(
+                            cell.record.workflow_tool.as_str(),
+                            FAN_IN_TABLE_TOOL_MAX_BYTES,
+                            &mut cut,
+                        )
+                    });
                     serde_json::json!({
                         "workflow-invocation": member.as_str(),
-                        "workflow-tool": invocation_cell
-                            .map(|cell| cell.record.workflow_tool.as_str()),
+                        "workflow-tool": tool,
                         "disposition": disposition.as_label(),
                         "status": result.map(|result| result.status.as_label()),
                         "terminal-reason": result
                             .and_then(|result| result.terminal_reason.as_deref())
-                            .map(bounded_reason),
-                        "result-digest": result
-                            .and_then(|result| result.result_digest.as_ref())
-                            .map(|digest| digest.value.clone()),
+                            .map(|reason| cut_to(reason, FAN_IN_TABLE_REASON_MAX_BYTES, &mut cut)),
+                        "result-digest": row_digest(
+                            result.and_then(|result| result.result_digest.as_ref()),
+                            &mut cut,
+                        ),
                     })
                 }
+            };
+            if cut {
+                row["truncated"] = Value::Bool(true);
             }
+            row
         })
         .collect();
-    let resolution = cell.resolution.as_ref().map(|resolution| {
-        serde_json::json!({
-            "satisfied": resolution.satisfied,
-            "code": resolution.code,
-        })
-    });
     serde_json::json!({
         "policy": cell.policy.as_label(),
-        "resolution": resolution,
+        "resolution": resolution_value(cell),
         "children": children,
     })
 }
@@ -701,12 +769,14 @@ pub fn fan_in_result_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::definition::AgentWorkflowToolId;
     use crate::definition::{AgentCapabilityId, AgentTaskDefinitionId};
     use crate::delegation::{
         delegation_id_for, AgentDelegationChildResult, AgentDelegationRecord, AgentDelegationTarget,
     };
     use crate::identity::{AgentId, AgentRunId, AgentRunScope, AgentTaskId, TenantId};
-    use crate::task::AgentContentDigest;
+    use crate::task::{AgentContentDigest, AgentDigestAlgorithm, AgentTaskContent};
+    use crate::workflow_tool::AgentWorkflowChildResult;
     use rakka_agent_workflow::{AgentEffectId, AgentTelemetryContext};
 
     fn traced() -> AgentTelemetryContext {
@@ -1239,5 +1309,325 @@ mod tests {
             AgentFanInMemberId::WorkflowInvocation(invocation),
             "the workflow prefix selects the workflow member kind"
         );
+    }
+
+    /// Sixteen workflow members, each holding a result. A member that is not
+    /// `started` is a result that arrived before its start receipt (first
+    /// writer wins), so its row reads `unresolved` beside a status.
+    fn workflow_group(
+        policy: AgentFanInPolicy,
+        started: bool,
+        status: AgentWorkflowTerminalStatus,
+        tool: &str,
+        reason: &str,
+        digest: &AgentContentDigest,
+    ) -> Group {
+        let mut group = Group {
+            cell: AgentFanInCell::open(
+                policy,
+                AgentFanInMemberId::from(workflow_cell(0).0),
+                1,
+                AgentTimestampMillis::new(1),
+            ),
+            delegations: BTreeMap::new(),
+            workflow_invocations: BTreeMap::new(),
+        };
+        for slot in 0..AGENT_RUN_MAX_FAN_IN_MEMBERS {
+            let (invocation, mut cell) = workflow_cell(slot);
+            cell.record.workflow_tool =
+                AgentWorkflowToolId::new(tool).expect("the tool id is valid");
+            if started {
+                cell.settle_started(false, AgentTimestampMillis::new(2));
+            }
+            cell.record_child_result(AgentWorkflowChildResult {
+                status,
+                terminal_reason: Some(reason.to_string()),
+                result_ref: None,
+                result_digest: Some(digest.clone()),
+                descendants_created: 0,
+                recorded_at: AgentTimestampMillis::new(3),
+            });
+            group
+                .cell
+                .members
+                .insert(AgentFanInMemberId::from(invocation.clone()));
+            group.workflow_invocations.insert(invocation, cell);
+        }
+        group.cell.closed = true;
+        group.cell.await_call =
+            Some(crate::model::AgentToolCallId::new("await-1").expect("call id"));
+        group.cell.resolution = evaluate(&group);
+        group
+    }
+
+    fn encoded_len(table: &Value) -> usize {
+        serde_json::to_vec(table).expect("the table encodes").len()
+    }
+
+    fn table_of(group: &Group) -> Value {
+        fan_in_result_table(&group.cell, &group.delegations, &group.workflow_invocations)
+    }
+
+    #[test]
+    fn the_widest_table_fits_its_result() {
+        let sha = AgentContentDigest::sha256_of_bytes(b"result");
+        let mut widest = workflow_group(
+            AgentFanInPolicy::Quorum { n: 16 },
+            false,
+            AgentWorkflowTerminalStatus::Cancelled,
+            &"\"".repeat(256),
+            &"\"".repeat(512),
+            &sha,
+        );
+        widest.cell.resolution = Some(AgentFanInResolution {
+            satisfied: false,
+            satisfied_by: Vec::new(),
+            code: resolution_code::QUORUM_SATISFIED.to_string(),
+            resolved_at: AgentTimestampMillis::new(9),
+        });
+        let table = table_of(&widest);
+        assert_eq!(
+            encoded_len(&table),
+            7_947,
+            "every label and value at its longest"
+        );
+        AgentTaskContent::inline(table).expect("the widest table fits");
+        for (tool, reason) in [
+            ("\\".repeat(256), "\u{1}".repeat(512)),
+            ("é".repeat(128), "€".repeat(170)),
+        ] {
+            let group = workflow_group(
+                AgentFanInPolicy::All,
+                true,
+                AgentWorkflowTerminalStatus::Failed,
+                &tool,
+                &reason,
+                &sha,
+            );
+            AgentTaskContent::inline(table_of(&group)).expect("the table fits");
+        }
+    }
+
+    #[test]
+    fn a_reported_digest_of_any_length_is_left_out_of_its_row() {
+        let digest = AgentContentDigest {
+            value: "f".repeat(64 * 1024),
+            ..AgentContentDigest::sha256_of_bytes(b"result")
+        };
+        let group = workflow_group(
+            AgentFanInPolicy::All,
+            true,
+            AgentWorkflowTerminalStatus::Completed,
+            "refund-flow",
+            "done",
+            &digest,
+        );
+        let table = table_of(&group);
+        for row in table["children"].as_array().expect("rows") {
+            assert_eq!(row["result-digest"], Value::Null);
+            assert_eq!(row["truncated"], true);
+        }
+        AgentTaskContent::inline(table).expect("the table fits");
+    }
+
+    #[test]
+    fn a_cut_value_marks_its_row() {
+        let sha = AgentContentDigest::sha256_of_bytes(b"result");
+        for (tool, reason, want_tool, want_reason, cut) in [
+            (
+                "a".repeat(128),
+                "r".repeat(64),
+                "a".repeat(128),
+                "r".repeat(64),
+                false,
+            ),
+            (
+                "a".repeat(129),
+                "r".repeat(64),
+                "a".repeat(128),
+                "r".repeat(64),
+                true,
+            ),
+            (
+                "a".repeat(128),
+                "r".repeat(65),
+                "a".repeat(128),
+                "r".repeat(64),
+                true,
+            ),
+            (
+                "é".repeat(100),
+                "€".repeat(30),
+                "é".repeat(64),
+                "€".repeat(21),
+                true,
+            ),
+        ] {
+            let group = workflow_group(
+                AgentFanInPolicy::All,
+                true,
+                AgentWorkflowTerminalStatus::Completed,
+                &tool,
+                &reason,
+                &sha,
+            );
+            let table = table_of(&group);
+            let row = &table["children"][0];
+            assert_eq!(row["workflow-tool"], want_tool.as_str());
+            assert_eq!(row["terminal-reason"], want_reason.as_str());
+            if cut {
+                assert_eq!(row["truncated"], true);
+            } else {
+                assert!(row.get("truncated").is_none());
+            }
+        }
+
+        let mut group = make_group(AgentFanInPolicy::All, 2);
+        let members = member_ids(&group);
+        for (slot, member) in members.iter().enumerate() {
+            let cell = group.delegations.get_mut(member).expect("cell");
+            child_created(cell, slot);
+            with_result(cell, AgentTaskStatus::Completed);
+        }
+        group
+            .delegations
+            .get_mut(&members[0])
+            .expect("cell")
+            .result
+            .as_mut()
+            .expect("result")
+            .terminal_reason = Some("\"".repeat(40));
+        group
+            .delegations
+            .get_mut(&members[1])
+            .expect("cell")
+            .result
+            .as_mut()
+            .expect("result")
+            .result_digest = Some(AgentContentDigest {
+            algorithm: AgentDigestAlgorithm::Sha256,
+            value: "F".repeat(64),
+        });
+        let table = table_of(&group);
+        let rows = table["children"].as_array().expect("rows");
+        let first = rows
+            .iter()
+            .find(|row| row["delegation"] == members[0].as_str())
+            .expect("first row");
+        assert_eq!(first["terminal-reason"], "\"".repeat(32).as_str());
+        assert_eq!(first["truncated"], true);
+        let second = rows
+            .iter()
+            .find(|row| row["delegation"] == members[1].as_str())
+            .expect("second row");
+        assert_eq!(second["result-digest"], Value::Null);
+        assert_eq!(second["truncated"], true);
+    }
+
+    #[test]
+    fn an_ordinary_table_is_unchanged() {
+        let mut group = make_group(AgentFanInPolicy::All, 1);
+        let members = member_ids(&group);
+        let cell = group.delegations.get_mut(&members[0]).expect("cell");
+        child_created(cell, 0);
+        with_result(cell, AgentTaskStatus::Completed);
+        let (invocation, mut workflow) = workflow_cell(1);
+        workflow.settle_started(false, AgentTimestampMillis::new(2));
+        workflow.record_child_result(AgentWorkflowChildResult {
+            status: AgentWorkflowTerminalStatus::Completed,
+            terminal_reason: Some("done".to_string()),
+            result_ref: None,
+            result_digest: Some(AgentContentDigest::sha256_of_bytes(b"result")),
+            descendants_created: 0,
+            recorded_at: AgentTimestampMillis::new(3),
+        });
+        group
+            .cell
+            .members
+            .insert(AgentFanInMemberId::from(invocation.clone()));
+        group
+            .workflow_invocations
+            .insert(invocation.clone(), workflow);
+        group.cell.resolution = evaluate(&group);
+        let digest = AgentContentDigest::sha256_of_bytes(b"result").value;
+        assert_eq!(
+            table_of(&group),
+            serde_json::json!({
+                "policy": "all",
+                "resolution": {"satisfied": true, "code": "all-settled"},
+                "children": [
+                    {
+                        "delegation": members[0].as_str(),
+                        "disposition": "succeeded",
+                        "status": "completed",
+                        "terminal-reason": null,
+                        "result-digest": digest,
+                    },
+                    {
+                        "workflow-invocation": invocation.as_str(),
+                        "workflow-tool": "refund-flow",
+                        "disposition": "succeeded",
+                        "status": "completed",
+                        "terminal-reason": "done",
+                        "result-digest": digest,
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn the_outcome_table_fits_for_every_policy_and_code() {
+        let codes = [
+            resolution_code::ALL_SETTLED,
+            resolution_code::ANY_SATISFIED,
+            resolution_code::QUORUM_SATISFIED,
+            resolution_code::UNSATISFIABLE,
+            resolution_code::TIMED_OUT,
+        ];
+        for policy in [
+            AgentFanInPolicy::All,
+            AgentFanInPolicy::Any,
+            AgentFanInPolicy::Quorum { n: 16 },
+        ] {
+            let mut group = make_group(policy, 1);
+            for code in codes.iter().map(|code| Some(*code)).chain([None]) {
+                group.cell.resolution = code.map(|code| AgentFanInResolution {
+                    satisfied: true,
+                    satisfied_by: Vec::new(),
+                    code: code.to_string(),
+                    resolved_at: AgentTimestampMillis::new(9),
+                });
+                let table = fan_in_outcome_table(&group.cell);
+                AgentTaskContent::inline(table.clone()).expect("the outcome table fits");
+                assert_eq!(table["truncated"], true);
+                assert!(table.get("children").is_none());
+                assert!(encoded_len(&table) < 128, "{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_too_large_falls_back_to_its_outcome() {
+        let mut group = make_group(AgentFanInPolicy::All, 1);
+        let members = member_ids(&group);
+        let cell = group.delegations.get_mut(&members[0]).expect("cell");
+        child_created(cell, 0);
+        with_result(cell, AgentTaskStatus::Completed);
+        group.cell.resolution = evaluate(&group);
+        let full = table_of(&group);
+        let kept = fan_in_result_content(&group.cell, full.clone()).expect("content");
+        assert_eq!(kept.inline_value(), Some(&full));
+        let fallback = fan_in_result_content(
+            &group.cell,
+            serde_json::json!({"children": "x".repeat(9_000)}),
+        )
+        .expect("the outcome table is content");
+        let fallback = fallback.inline_value().expect("inline");
+        assert_eq!(fallback["policy"], full["policy"]);
+        assert_eq!(fallback["resolution"], full["resolution"]);
+        assert_ne!(fallback["resolution"], Value::Null);
+        assert_eq!(fallback["truncated"], true);
+        assert!(fallback.get("children").is_none());
     }
 }

@@ -3255,22 +3255,22 @@ fn try_resolve_fan_in(run: &mut AgentRun, now: AgentTimestampMillis) -> bool {
             run.loop_state.delegations(),
             run.loop_state.workflow_invocations(),
         );
-        match AgentTaskContent::inline(table) {
-            Ok(content) => run.loop_state.record_tool_result(AgentToolResult {
+        // The table holds itself to the inline bound; if it ever did not, the
+        // outcome-only table stands in, so the awaiting call still gets its
+        // result. The resolution itself is already durable either way.
+        if let Some(content) = crate::fan_in::fan_in_result_content(
+            run.loop_state
+                .fan_in()
+                .expect("the group just resolved and is retained"),
+            table,
+        ) {
+            run.loop_state.record_tool_result(AgentToolResult {
                 call_id,
                 content,
                 recorded_at: now,
                 tool: None,
                 effect_id: None,
-            }),
-            Err(error) => {
-                // Bounded by construction: at most sixteen rows of identities
-                // and stable codes, well inside the inline bound. A failure
-                // here is a construction bug, and the resolution itself is
-                // already durable — the turn completes with the await call
-                // unanswered rather than wedging the accept.
-                debug_assert!(false, "the fan-in result table exceeded its bound: {error}");
-            }
+            });
         }
     }
     true
@@ -17881,8 +17881,8 @@ mod tests {
         }
 
         /// The workflow tool every child was started by. Its name is the
-        /// longest that needs no escape: the table an await records repeats it
-        /// once for each child, and must stay inline-bounded.
+        /// longest that needs no escape; the table an await records repeats it
+        /// once for each child, cut to its own bound.
         fn workflow_tool(run: &AgentRun) -> crate::workflow_tool::AgentWorkflowToolDescriptor {
             crate::workflow_tool::AgentWorkflowToolDescriptor::new(
                 crate::definition::AgentWorkflowToolId::new(

@@ -661,6 +661,26 @@ pub struct AgentContentDigest {
 }
 
 impl AgentContentDigest {
+    /// Whether the value is in its algorithm's own form: lowercase hexadecimal
+    /// of the algorithm's exact width (32 digits for FNV-1a 128, 64 for
+    /// SHA-256).
+    ///
+    /// This is the one rule the fan-in result table and
+    /// `RecordWorkflowResult` share, so a digest either of them accepts is
+    /// one the other can repeat.
+    #[must_use]
+    pub(crate) fn is_well_formed(&self) -> bool {
+        let width = match self.algorithm {
+            AgentDigestAlgorithm::Fnv1a128 => 32,
+            AgentDigestAlgorithm::Sha256 => 64,
+        };
+        self.value.len() == width
+            && self
+                .value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     /// Fingerprints a JSON value over its canonical encoding.
     ///
     /// Canonical means object keys in sorted order, so two structurally equal
@@ -18009,6 +18029,30 @@ mod epoch_result_tests {
 mod digest_tests {
     use super::{AgentContentDigest, AgentDigestAlgorithm};
     use serde_json::json;
+
+    #[test]
+    fn a_digest_is_well_formed_only_in_its_algorithms_hex_form() {
+        let of = |algorithm, value: &str| AgentContentDigest {
+            algorithm,
+            value: value.to_string(),
+        };
+        assert!(AgentContentDigest::sha256_of_bytes(b"x").is_well_formed());
+        assert!(AgentContentDigest::of_bytes(b"x").is_well_formed());
+        for malformed in [
+            of(AgentDigestAlgorithm::Sha256, &"F".repeat(64)),
+            of(AgentDigestAlgorithm::Sha256, &"f".repeat(63)),
+            of(AgentDigestAlgorithm::Sha256, &"f".repeat(65)),
+            of(
+                AgentDigestAlgorithm::Sha256,
+                &format!("{}g", "f".repeat(63)),
+            ),
+            of(AgentDigestAlgorithm::Sha256, ""),
+            of(AgentDigestAlgorithm::Fnv1a128, &"f".repeat(64)),
+            of(AgentDigestAlgorithm::Fnv1a128, &"é".repeat(16)),
+        ] {
+            assert!(!malformed.is_well_formed(), "{malformed}");
+        }
+    }
 
     #[test]
     fn sha256_matches_the_standard_vectors() {
