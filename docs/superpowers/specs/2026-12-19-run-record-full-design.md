@@ -1,6 +1,6 @@
 # What a run does when its record is full (issue #266)
 
-Status: design, 2026-12-19, before the builder check. Branch
+Status: design, 2026-12-19, revised after the builder check. Branch
 `run-record-full`, off `main` at `3a23c0f0`.
 
 ## Why
@@ -22,7 +22,8 @@ The owner's decision is that a run whose record is full must **fail clearly**.
 
 ## Goals
 
-- A run never gets stuck because of its record's size.
+- A run never gets stuck because of its record's size, or because text grew
+  when it was stored.
 - The result of a call the run already sent is always recorded.
 - A run that can't start its next piece of work ends `Failed`, with a stable
   code its task and parent can read.
@@ -45,7 +46,8 @@ The owner's decision is that a run whose record is full must **fail clearly**.
 The change is a failure if any of these can happen:
 
 - A run fails because a session-memory store or a decision sink is down.
-- A run that has its answer is stopped from proposing it.
+- A run whose only step left is to propose its answer is stopped from
+  proposing it.
 - A result is dropped, or a command is refused, over its telemetry.
 - An older build in the same fleet can't read a record this build wrote.
 
@@ -104,6 +106,13 @@ entries it still owes never reaches the flush that would shrink it.
 | 3 | 7,900 B | 1,800 B | 104,423, refused | 75,655 |
 | 8 | 7,900 B | 1,800 B | 114,103, refused | 85,335, refused |
 
+- *Some valid turns can't be closed.* This is not in the issue; the builder
+  check found it. With session memory on, the turn's text is copied into an
+  entry held to 8 KiB *serialized*, while the turn allows 4 KiB of raw text.
+  Text of 4,096 quotes, or 4 KiB with 850 control characters in it, passes the
+  turn's checks and then fails `memory-encoding-failed` on every try. Terminal
+  colour codes are control characters.
+
 **One correction to the issue.** It says an evaluation is refused "for the rest
 of the run's life, live or ended". An ended run never accepts `EvaluateGoal`,
 so for evaluations this concerns live runs only.
@@ -138,7 +147,14 @@ size any more:
 
 ### 2. A run that can't start new work fails (items 2, 3 and 5)
 
-The checks at 4542 and 5789 stay, with two changes.
+The checks at 4542 and 5789 stay, with three changes.
+
+**When they apply.** Only to a step that commits an effect. The step at 5789
+can commit none: every call was refused at a door, or the turn only awaits its
+children. Such a step records answers for the model and starts nothing, so it
+is never refused. The turn closes, which shrinks the record, and the next
+model call is checked instead. Failing there would cancel a coordinator's live
+children for nothing.
 
 **What they measure.** The record *less* the decision events and the session
 entries it still owes. Both leave by themselves once their store answers, so an
@@ -155,14 +171,19 @@ returning an error:
   it never sent, closes the gates of those calls, waits for calls already out,
   and cancels its children.
 - The terminal reason is the existing `EffectFailed`, with the code
-  `run-state-too-large`. `effect_id` is the id the first refused effect would
-  have had; `reason`, `attempts` and `max_attempts` are `None`.
+  `run-state-too-large`. `effect_id` is the id of the first effect the step
+  would have committed, and there always is one. `reason`, `attempts` and
+  `max_attempts` are `None`.
 - The failure is not repeatable (`clear_repeatable`), so a task with opt-in
   retries (#254) does not start another run. The run's earlier calls have
   already taken effect, and the same work tends to fill the same record.
 
 Its task then ends as it does for any failed run, with
 `cause: run-state-too-large`.
+
+A model can ask for calls and propose its result in the same turn. Today the
+calls run first and the proposal follows. If those calls don't fit, the run
+fails: proposing without them would report a result whose work was never done.
 
 A run that is stuck today recovers on its first pass under this build: its
 waiting result is recorded, or it fails with the code.
@@ -186,8 +207,9 @@ The sanitizer is the one gate every durable context passes, so checkpoints,
 effects, tasks and exchanges are covered by the same change. A context already
 stored by an older build is not rewritten.
 
-Acceptance also changes: `record_telemetry` runs after the acceptance check
-(`run.rs:3086`), so a run's context is not counted. It must be counted.
+Acceptance does not change. A run's context is recorded after the size check
+on purpose (`run.rs:3098`, issue #224), so that a trace never decides whether a
+run is accepted. With the limit, what lands after the check is at most 4 KiB.
 
 ### 4. An unknown outcome always gets its checkpoint (item 4)
 
@@ -219,7 +241,18 @@ except delegation depth 8 with an input near its limit, which stays about
 3.4 KB short. That run still works and still ends normally; its memory writes
 and evaluations are refused `run-state-no-room`. This is accepted.
 
-### 6. The reserve says what it proves (items 2 and 3)
+### 6. A turn can always be closed (found by the builder check)
+
+`record_session_turn` (`loop_runtime.rs:2402`) cuts the text it copies into
+session memory so that the entry fits its 8 KiB, and marks an entry it cut with
+a `text_truncated` field. `bounded_escaped` (`run.rs:2699`) already cuts a
+string by its serialized size. Text that fits is stored exactly as today.
+
+The issue doesn't list this. It belongs here because the cause is item 2's,
+characters that grow when stored, and the result is the same: a run stuck for
+good, in a step this design changes.
+
+### 7. The reserve says what it proves (items 2 and 3)
 
 The docs of both constants, and the proof tests, are rewritten to the real
 claim:
@@ -229,6 +262,7 @@ claim:
 - It covers a full turn at its argument and result limits, with ordinary
   (UUID-length) identifiers, a `traceparent`, eight gates, and a full decision
   outbox.
+- It does not cover eight copies of a 4 KiB trace context on top of that.
 - Beyond that, a run fails clearly rather than getting stuck.
 
 The existing maximal-identifier test stays as a measurement, so growth in the
@@ -263,7 +297,9 @@ Each test is written first, and each new guard is shown to fail when removed.
 4. A run over the limit only because of owed session entries, and one only
    because of owed decision events, carries on. With the store down and then
    back, it does not fail.
-5. A run over the limit can still close its turn and propose its result.
+5. A run over the limit can still close its turn and propose its result. It can
+   also take a turn whose calls were all refused at a door, and one that only
+   awaits its children.
 6. Nine parked writes: all nine outcomes are recorded and each can be answered.
    A ninth waiting gate is still refused.
 7. A context over 4 KiB keeps its newest links that fit. One oversized link
@@ -274,14 +310,21 @@ Each test is written first, and each new guard is shown to fail when removed.
 9. A coordinator with 16 delegations of 1,800 bytes is granted a goal
    evaluation.
 10. The reserve's stated claim, measured.
+11. A turn over the limit that carries calls and a proposal fails and proposes
+    nothing.
+12. An assignment is accepted or refused the same way whatever trace context it
+    carries.
+13. Turns of all quotes and of 4 KiB with 850 control characters close with
+    session memory on, and their entries are marked as cut. An ordinary turn's
+    entry is unchanged.
 
 ## Documentation
 
 - `docs/rakka-agents.md`, `docs/rakka-compatibility.md` and `CHANGELOG.md`.
 - `docs/rakka-agent-memory-writes-upgrade.md`, where it describes the limits.
 - The compatibility entry covers the new meaning of 208 KiB, the new failure,
-  the 4 KiB trace limit, and the `null` input a reader of a cell or of a
-  workflow cancel now sees.
+  the 4 KiB trace limit, the `null` input a reader of a cell or of a workflow
+  cancel now sees, and `text_truncated`.
 
 ## My calls
 
@@ -297,6 +340,9 @@ The owner did not decide these. They are the choices to check when reading.
 5. Accepting the remaining case in part 5 instead of having the interception
    door hold room back for an evaluation, which would let such runs delegate
    less.
+6. A turn with both calls and a proposal fails when its calls don't fit, rather
+   than proposing without them.
+7. Adding part 6, which the issue doesn't list.
 
 ## Left to the builder
 
