@@ -8500,7 +8500,8 @@ fn check_post_terminal_memory_window(
 /// gate is never the run's wait, so nothing here writes the status or the
 /// phase. The same code runs on a live run and on one that has ended, where
 /// [`open_effect_checkpoint`] drops the decisions an ended run refuses. A run
-/// already holding the most open checkpoints it may refuses the command with
+/// already holding the most gates still waiting for an answer it may (a
+/// reconciliation checkpoint does not count) refuses the command with
 /// `effect-pending-overflow`, and the whole transition is discarded with it.
 fn open_commanded_gate(
     state: &mut AgentRunState,

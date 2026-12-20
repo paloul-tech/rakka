@@ -432,9 +432,11 @@ pub struct AgentLoopState {
     pending_top_up: Option<AgentPendingTopUp>,
     pending_checkpoint: Option<HumanCheckpointId>,
     pending_timer: Option<AgentTimerId>,
-    /// The approval/authorization checkpoints the run has opened and is waiting
-    /// on ([specification 12](../../../docs/plans/rakka-agent/spec.md)). Bounded
-    /// by [`AGENT_RUN_MAX_PENDING_EFFECTS`]: at most one per effect a turn gates.
+    /// The checkpoints the run has opened ([specification 12](../../../docs/plans/rakka-agent/spec.md)).
+    /// The gates still waiting for an answer are bounded by
+    /// [`AGENT_RUN_MAX_PENDING_EFFECTS`]: at most one per effect a turn gates.
+    /// A reconciliation checkpoint is never refused by count, so an unknown
+    /// outcome always gets its checkpoint.
     #[serde(default)]
     open_checkpoints: Vec<AgentCheckpoint>,
     /// The digest-bound grants a resolved checkpoint issued, keyed implicitly by
@@ -1598,9 +1600,12 @@ impl AgentLoopState {
             .find(|checkpoint| &checkpoint.checkpoint_id == checkpoint_id)
     }
 
-    /// Records a newly opened checkpoint, bounded like the effect list, and
-    /// tracks its id in [`Self::pending_checkpoint`]. A checkpoint whose id the
-    /// run already holds is a replay and adds nothing.
+    /// Records a newly opened checkpoint and tracks its id in
+    /// [`Self::pending_checkpoint`]. A checkpoint whose id the run already
+    /// holds is a replay and adds nothing. A reconciliation checkpoint is never
+    /// refused by count: it is how an unknown outcome gets answered. Any other
+    /// kind is refused once the run holds [`AGENT_RUN_MAX_PENDING_EFFECTS`]
+    /// gates still waiting for an answer.
     pub(crate) fn record_checkpoint(
         &mut self,
         checkpoint: AgentCheckpoint,
@@ -1612,7 +1617,15 @@ impl AgentLoopState {
         {
             return Ok(false);
         }
-        if self.open_checkpoints.len() >= AGENT_RUN_MAX_PENDING_EFFECTS {
+        use crate::checkpoints::AgentCheckpointKind::IndeterminateEffectReconciliation as Reconciliation;
+        if checkpoint.kind != Reconciliation
+            && self
+                .open_checkpoints
+                .iter()
+                .filter(|held| held.kind != Reconciliation && held.status.is_waiting())
+                .count()
+                >= AGENT_RUN_MAX_PENDING_EFFECTS
+        {
             return Err(AgentEffectError::PendingOverflow {
                 maximum: AGENT_RUN_MAX_PENDING_EFFECTS,
             });
@@ -2911,6 +2924,91 @@ mod tests {
             .open_checkpoints()
             .iter()
             .any(|c| c.bound_effect.effect_id == pending_promotion_id));
+    }
+
+    /// A checkpoint of `kind` on the promotion in `slot`, at `status`.
+    fn gate_of_kind(
+        slot: usize,
+        kind: crate::checkpoints::AgentCheckpointKind,
+        status: crate::checkpoints::AgentCheckpointStatus,
+    ) -> AgentCheckpoint {
+        let effect = promotion_effect(slot, 3);
+        let mut gate = AgentCheckpoint::open(
+            AgentCheckpoint::id_for_effect(&effect.effect_id, effect.generation, kind),
+            kind,
+            scope(),
+            &effect,
+            "review the write",
+            rakka_agent_workflow::PrincipalRef {
+                principal_type: "service".to_string(),
+                principal_id: "reviewer".to_string(),
+                display_name: None,
+            },
+            AgentTimestampMillis::new(1),
+        )
+        .expect("the checkpoint opens");
+        gate.status = status;
+        gate
+    }
+
+    /// Issue #266: a reconciliation checkpoint is never refused by count, and
+    /// the cap of eight is on the gates still waiting for an answer.
+    #[test]
+    fn a_reconciliation_checkpoint_is_never_refused_by_count() {
+        use crate::checkpoints::AgentCheckpointKind::{
+            Approval, IndeterminateEffectReconciliation,
+        };
+        use crate::checkpoints::AgentCheckpointStatus::Open;
+        let mut state = state();
+        for slot in 0..AGENT_RUN_MAX_PENDING_EFFECTS {
+            assert!(state
+                .record_checkpoint(gate_of_kind(slot, Approval, Open))
+                .expect("a waiting gate under the cap records"));
+        }
+        for slot in 0..AGENT_RUN_MAX_PENDING_EFFECTS {
+            assert!(state
+                .record_checkpoint(gate_of_kind(
+                    100 + slot,
+                    IndeterminateEffectReconciliation,
+                    Open
+                ))
+                .expect("a reconciliation checkpoint is never refused by count"));
+        }
+        assert_eq!(
+            state.open_checkpoints().len(),
+            2 * AGENT_RUN_MAX_PENDING_EFFECTS
+        );
+        assert_eq!(
+            state.record_checkpoint(gate_of_kind(8, Approval, Open)),
+            Err(AgentEffectError::PendingOverflow {
+                maximum: AGENT_RUN_MAX_PENDING_EFFECTS
+            })
+        );
+        assert_eq!(
+            state.open_checkpoints().len(),
+            2 * AGENT_RUN_MAX_PENDING_EFFECTS
+        );
+    }
+
+    /// Issue #266: a gate already answered or closed does not count toward the
+    /// cap.
+    #[test]
+    fn closed_gates_do_not_count_toward_the_cap() {
+        use crate::checkpoints::AgentCheckpointKind::Approval;
+        use crate::checkpoints::AgentCheckpointStatus::{Cancelled, Open};
+        let mut state = state();
+        for slot in 0..AGENT_RUN_MAX_PENDING_EFFECTS {
+            assert!(state
+                .record_checkpoint(gate_of_kind(slot, Approval, Cancelled))
+                .expect("a closed gate records"));
+        }
+        assert!(state
+            .record_checkpoint(gate_of_kind(8, Approval, Open))
+            .expect("a waiting gate records beside eight closed ones"));
+        assert_eq!(
+            state.open_checkpoints().len(),
+            AGENT_RUN_MAX_PENDING_EFFECTS + 1
+        );
     }
 
     #[test]
