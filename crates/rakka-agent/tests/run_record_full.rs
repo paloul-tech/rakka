@@ -9,7 +9,9 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{goal_spec, goal_spec_draft, goal_task_creation_command, task_definition};
+use common::{
+    fill_to, goal_spec, goal_spec_draft, goal_task_creation_command, task_definition, OVER,
+};
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     claim_append_operation_id, AgentCheckpointKind, AgentClaimAppendExecutor,
@@ -19,17 +21,12 @@ use rakka_agent::{
     AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply,
     AgentRunMemory, AgentRunScope, AgentRunStatus, AgentTaskContent, AgentToolCallId,
     AgentToolCallRequest, AgentToolId, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
-    InMemorySessionMemoryStore, KnowledgeSpaceId, AGENT_RUN_MATERIALIZED_MAX_BYTES,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    InMemorySessionMemoryStore, KnowledgeSpaceId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, PrincipalRef};
-use rakka_persistence::DurableStateStore;
 use serde_json::json;
 
 type Fixture = common::Fixture;
-
-/// A record size past the limit, which a run cannot reach by recording work.
-const OVER: usize = AGENT_RUN_MATERIALIZED_MAX_BYTES + 8 * 1024;
 
 /// An executor double that records every append it was asked to perform and
 /// answers with a derived claim id.
@@ -126,76 +123,6 @@ fn committed_append(fx_state: &rakka_agent::AgentRunState) -> Vec<AgentRunEffect
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The run's stored record and its revision.
-async fn stored(fx: &Fixture) -> rakka_persistence::StateRecord<rakka_agent::AgentRunState> {
-    fx.runs
-        .load(&common::run_scope().persistence_id())
-        .await
-        .expect("the run record loads")
-        .expect("the run record exists")
-}
-
-/// Rewrites the run's stored record with `edit`, the way an older build
-/// could have left it.
-async fn rewrite_run(fx: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
-    let id = common::run_scope().persistence_id();
-    let record = stored(fx).await;
-    let mut value = serde_json::to_value(&record.state).expect("the run state serializes");
-    edit(&mut value);
-    let rewritten = serde_json::from_value(value).expect("the rewritten record deserializes");
-    fx.runs
-        .compare_and_set(&id, record.revision, rewritten)
-        .await
-        .expect("the rewritten record persists");
-}
-
-/// The size of the run's stored record, as the run bounds it.
-async fn record_bytes(fx: &Fixture) -> usize {
-    stored(fx)
-        .await
-        .state
-        .run()
-        .expect("the run exists")
-        .materialized_size_bytes()
-}
-
-/// Pads the stored run's input until its record is exactly `bytes`, and
-/// checks the entity still loads and decodes what it left.
-async fn fill_to(fx: &Fixture, bytes: usize) {
-    rewrite_run(fx, |value| {
-        value["run"]["input"] = json!({ "inline": { "input": "" } });
-    })
-    .await;
-    let bare = record_bytes(fx).await;
-    assert!(
-        bare <= bytes,
-        "the record is {bare} bytes without padding, past the {bytes} asked for"
-    );
-    let padding = "x".repeat(bytes - bare);
-    rewrite_run(fx, |value| {
-        value["run"]["input"] = json!({ "inline": { "input": padding } });
-    })
-    .await;
-    assert_eq!(
-        record_bytes(fx).await,
-        bytes,
-        "the record is padded exactly"
-    );
-    let mut run = fx.run();
-    run.recover(fx.now())
-        .await
-        .expect("the entity loads the padded record");
-    assert_eq!(
-        run.state()
-            .expect("state")
-            .run()
-            .expect("the run exists")
-            .materialized_size_bytes(),
-        bytes,
-        "the entity decodes the padded record as it was written"
-    );
 }
 
 /// Where the run durably rests: phase, status, turn, and how many effects of
