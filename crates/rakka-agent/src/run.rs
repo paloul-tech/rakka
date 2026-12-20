@@ -9223,6 +9223,22 @@ fn record_workflow_result(
         });
     }
     if !cell.child_settled() {
+        // Refused before anything is recorded, so a corrected re-send applies.
+        // A settled cell skips this: a resend after the result landed changes
+        // nothing. The message never echoes the value.
+        if let Some(digest) = result_digest
+            .as_ref()
+            .filter(|digest| !digest.is_well_formed())
+        {
+            return Err(AgentRunError::WorkflowResultRefused {
+                code: "workflow-result-digest-invalid",
+                message: format!(
+                    "the result digest is not well formed for {:?}: {} characters",
+                    digest.algorithm,
+                    digest.value.len()
+                ),
+            });
+        }
         let result = AgentWorkflowChildResult {
             status,
             terminal_reason: terminal_reason.map(bounded_detail),
@@ -12464,7 +12480,10 @@ pub enum AgentRunEntityCommand {
     /// `workflow-result-forged` (a child run the invocation does not own; a
     /// non-terminal status is unrepresentable by construction), and
     /// `workflow-result-not-owned` (a cell settled without reaching a
-    /// child). A terminal or winding-down parent records the result as
+    /// child), and `workflow-result-digest-invalid` (a `result_digest` that
+    /// is not its algorithm's lowercase hex form, refused only while the
+    /// child has no result; a resend after the result landed changes
+    /// nothing). A terminal or winding-down parent records the result as
     /// evidence and resumes nothing.
     ///
     /// **The relay is load-bearing for cancellation.** A started invocation's
@@ -12503,7 +12522,11 @@ pub enum AgentRunEntityCommand {
         /// keep the command enum's variants close in size.
         #[serde(default)]
         result_ref: Option<Box<ArtifactRef>>,
-        /// Content digest of the child's result, when one exists.
+        /// Content digest of the child's result, when one exists. It must be
+        /// well formed (lowercase hex, 32 characters for `Fnv1a128` and 64
+        /// for `Sha256`) or the command is refused with
+        /// `workflow-result-digest-invalid` while the child has no result;
+        /// send none rather than a digest you cannot form.
         #[serde(default)]
         result_digest: Option<crate::task::AgentContentDigest>,
         /// The trace context of the host's span that sent this command, for
@@ -12641,6 +12664,10 @@ impl AgentRunEntityCommand {
     /// operation id, so the relay cannot mis-derive the identity every
     /// re-drive must share. It carries no trace context; set one with
     /// [`Self::with_telemetry`].
+    ///
+    /// A `result_digest` that is not well formed makes the run refuse the
+    /// command with `workflow-result-digest-invalid`, and nothing is
+    /// recorded; the corrected re-send applies.
     #[allow(clippy::too_many_arguments)]
     pub fn record_workflow_result(
         tenant: &TenantId,

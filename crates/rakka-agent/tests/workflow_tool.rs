@@ -26,9 +26,10 @@ use common::{
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     child_workflow_run_id, workflow_invocation_id_for, workflow_start_command,
-    workflow_start_command_id, AgentDispatchFuture, AgentFanInMemberId, AgentLoopPhase,
-    AgentModelTurn, AgentRunEffect, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
-    AgentTaskContent, AgentToolCallId, AgentToolCallRequest, AgentWorkflowInvocationRecord,
+    workflow_start_command_id, AgentContentDigest, AgentDigestAlgorithm, AgentDispatchFuture,
+    AgentFanInMemberId, AgentLoopPhase, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentRunEffect, AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentTaskContent,
+    AgentToolCallId, AgentToolCallRequest, AgentWorkflowInvocationRecord,
     AgentWorkflowInvocationStatus, AgentWorkflowStartExecutor, AgentWorkflowStartFinding,
     AgentWorkflowTerminalStatus, TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
@@ -371,6 +372,35 @@ async fn committed_invocation(
     (id.clone(), cell.status.clone())
 }
 
+/// Builds the child's terminal-result command.
+fn result_command(
+    invocation: &rakka_agent::AgentWorkflowInvocationId,
+    child_run: rakka_agent_workflow::AgentRunId,
+    status: AgentWorkflowTerminalStatus,
+    digest: Option<AgentContentDigest>,
+) -> AgentRunEntityCommand {
+    AgentRunEntityCommand::record_workflow_result(
+        &TenantId::new(TENANT),
+        invocation.clone(),
+        child_run,
+        status,
+        None,
+        None,
+        digest,
+    )
+    .expect("the command derives")
+}
+
+/// Recovers the run and applies one command.
+async fn deliver_command(
+    fixture: &Fixture,
+    command: AgentRunEntityCommand,
+) -> Result<rakka_agent::AgentRunEntityReply, rakka_agent::AgentRunError> {
+    let mut run = fixture.run();
+    run.recover(fixture.now()).await.expect("recover");
+    run.apply(command, &fixture.router, fixture.now()).await
+}
+
 /// Applies the child's terminal result through the application-owed command.
 async fn deliver_result(
     fixture: &Fixture,
@@ -378,19 +408,27 @@ async fn deliver_result(
     child_run: rakka_agent_workflow::AgentRunId,
     status: AgentWorkflowTerminalStatus,
 ) -> Result<rakka_agent::AgentRunEntityReply, rakka_agent::AgentRunError> {
-    let command = AgentRunEntityCommand::record_workflow_result(
-        &TenantId::new(TENANT),
-        invocation.clone(),
+    let command = result_command(
+        invocation,
         child_run,
         status,
-        None,
-        None,
-        Some(rakka_agent::AgentContentDigest::sha256_of_bytes(b"result")),
-    )
-    .expect("the command derives");
+        Some(AgentContentDigest::sha256_of_bytes(b"result")),
+    );
+    deliver_command(fixture, command).await
+}
+
+/// The committed invocation's cell.
+async fn committed_cell(fixture: &Fixture) -> rakka_agent::AgentWorkflowInvocationCell {
     let mut run = fixture.run();
     run.recover(fixture.now()).await.expect("recover");
-    run.apply(command, &fixture.router, fixture.now()).await
+    let state = run.state().expect("state");
+    let loop_state = state.loop_state().expect("loop state");
+    let (_, cell) = loop_state
+        .workflow_invocations()
+        .iter()
+        .next()
+        .expect("the invocation cell exists");
+    (**cell).clone()
 }
 
 /// The invocation, its cell, its membership, and its start effect commit in
@@ -703,6 +741,104 @@ async fn a_re_driven_result_settles_without_a_second_transition() {
     assert_eq!(
         cell.result.expect("the first result stands").status,
         AgentWorkflowTerminalStatus::Completed
+    );
+}
+
+/// A digest that is not its algorithm's hex form is refused while the child
+/// has no result, nothing is recorded, and the corrected resend applies. A
+/// resend after the result landed never changes it, whether it is answered
+/// from the operation log or reaches the settled cell (issue #269).
+#[tokio::test]
+async fn a_malformed_digest_is_refused_and_a_corrected_resend_applies() {
+    let executor = RecordingWorkflowExecutor::new(StartMode::Started);
+    let fixture = workflow_fixture(executor, workflow_await_turn());
+    create_workflow_task(&fixture).await;
+    fixture.pump().await.expect("the loop should converge");
+    let (invocation, _) = committed_invocation(&fixture).await;
+
+    let malformed = || AgentContentDigest {
+        algorithm: AgentDigestAlgorithm::Sha256,
+        value: "F".repeat(64),
+    };
+    let child = child_workflow_run_id(&invocation);
+    for digest in [
+        malformed(),
+        AgentContentDigest {
+            value: "f".repeat(64 * 1024),
+            ..malformed()
+        },
+    ] {
+        let error = deliver_command(
+            &fixture,
+            result_command(
+                &invocation,
+                child.clone(),
+                AgentWorkflowTerminalStatus::Completed,
+                Some(digest),
+            ),
+        )
+        .await
+        .expect_err("refused");
+        assert_eq!(error.code(), "workflow-result-digest-invalid");
+        assert!(
+            error.to_string().len() < 512,
+            "the message never echoes the value"
+        );
+        assert!(
+            committed_cell(&fixture).await.result.is_none(),
+            "nothing was recorded"
+        );
+    }
+    let applied = deliver_result(
+        &fixture,
+        &invocation,
+        child.clone(),
+        AgentWorkflowTerminalStatus::Completed,
+    )
+    .await
+    .expect("the corrected resend applies");
+    assert!(matches!(
+        applied,
+        rakka_agent::AgentRunEntityReply::Applied { .. }
+    ));
+
+    // The same resend, answered from the operation log.
+    let _ = deliver_command(
+        &fixture,
+        result_command(
+            &invocation,
+            child.clone(),
+            AgentWorkflowTerminalStatus::Failed,
+            Some(malformed()),
+        ),
+    )
+    .await;
+    // And past the journal window: another operation id reaches the settled cell.
+    let mut past_window = result_command(
+        &invocation,
+        child.clone(),
+        AgentWorkflowTerminalStatus::Failed,
+        Some(malformed()),
+    );
+    if let AgentRunEntityCommand::RecordWorkflowResult { operation_id, .. } = &mut past_window {
+        *operation_id = AgentOperationId::new(
+            AgentOperationKind::WorkflowResult,
+            [TENANT, "past-the-window"],
+        )
+        .expect("the operation id derives");
+    }
+    deliver_command(&fixture, past_window)
+        .await
+        .expect("a settled cell accepts the resend idempotently");
+
+    let recorded = committed_cell(&fixture)
+        .await
+        .result
+        .expect("the first result stands");
+    assert_eq!(recorded.status, AgentWorkflowTerminalStatus::Completed);
+    assert_eq!(
+        recorded.result_digest,
+        Some(AgentContentDigest::sha256_of_bytes(b"result"))
     );
 }
 
