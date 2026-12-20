@@ -4539,8 +4539,10 @@ fn advance_once(
 /// sent, waits for what is out, and cancels its children. Its reason is
 /// [`AgentRunTerminalReason::EffectFailed`] with the code
 /// `run-state-too-large`, and it names the first call the step would have
-/// committed. The failure is not repeatable: the run's earlier calls have
-/// taken effect, and the same work tends to fill the same record.
+/// committed. That call's slot is used up, so a call the run commits as it
+/// ends, such as a workflow's cancel, takes another id. The failure is not
+/// repeatable: the run's earlier calls have taken effect, and the same work
+/// tends to fill the same record.
 ///
 /// A run that has ended or is winding down is left as it is.
 fn fail_full_run(
@@ -4552,11 +4554,8 @@ fn fail_full_run(
     if run.status.is_terminal() || run.winding_down() {
         return Ok(Vec::new());
     }
-    let refused = effect_id_for(
-        &scope,
-        run.loop_state.turn(),
-        run.loop_state.next_effect_slot(),
-    )?;
+    let slot = run.loop_state.use_up_effect_slot();
+    let refused = effect_id_for(&scope, run.loop_state.turn(), slot)?;
     run.loop_state.clear_repeatable();
     fence_unsent(run, &scope, false, now);
     run.terminal_reason = Some(AgentRunTerminalReason::EffectFailed {
@@ -17602,6 +17601,40 @@ mod tests {
             assert_eq!(fail_full_run(&mut state, now), Ok(Vec::new()), "{status}");
             assert_eq!(state, before, "{status}");
         }
+    }
+
+    /// The call the failure names was never committed, so its slot is used up:
+    /// what the run commits as it winds down takes another id. A run that is
+    /// already ending uses up nothing more (issue #266).
+    #[test]
+    fn a_full_runs_failure_uses_up_the_slot_it_names() {
+        let now = AgentTimestampMillis::new(2);
+        let mut state = small_run_state();
+        // A write that is out keeps the run from ending at once.
+        let _out = hold_claim_append(&mut state, 0, AgentRunEffectStatus::Ready);
+        let slot_of = |state: &AgentRunState| {
+            let run = state.run().expect("the run is held");
+            (run.loop_state.turn(), run.loop_state.next_effect_slot())
+        };
+        let (turn, slot) = slot_of(&state);
+
+        fail_full_run(&mut state, now).expect("the run fails");
+
+        let run = state.run().expect("the run is held");
+        assert_eq!(run.status, AgentRunStatus::Cancelling);
+        let Some(AgentRunTerminalReason::EffectFailed { effect_id, .. }) = &run.terminal_reason
+        else {
+            panic!("the run failed, got {:?}", run.terminal_reason);
+        };
+        assert_eq!(
+            effect_id,
+            &effect_id_for(&state.scope, turn, slot).expect("the effect id derives")
+        );
+        assert_eq!(slot_of(&state), (turn, slot + 1));
+
+        let before = state.clone();
+        assert_eq!(fail_full_run(&mut state, now), Ok(Vec::new()));
+        assert_eq!(state, before, "a second failure changes nothing");
     }
 
     /// The interception door leaves unfinished writes' growth free (issue

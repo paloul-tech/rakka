@@ -1888,6 +1888,15 @@ impl AgentLoopState {
         self.next_slot.max(held)
     }
 
+    /// Uses up the slot [`Self::next_effect_slot`] gives and returns it, for a
+    /// call the run names but never commits. No later effect of the turn takes
+    /// that slot, so none takes the id the name derives from it.
+    pub(crate) fn use_up_effect_slot(&mut self) -> usize {
+        let slot = self.next_effect_slot();
+        self.next_slot = slot.saturating_add(1);
+        slot
+    }
+
     /// Commits one effect a transition decided.
     ///
     /// A run may not hold more outstanding effects than

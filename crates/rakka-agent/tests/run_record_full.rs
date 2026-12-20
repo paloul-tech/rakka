@@ -19,26 +19,27 @@ use std::sync::{Arc, Mutex};
 use common::{
     assert_decision_stream_whole, child_result_envelope, committed_children, create_real_child,
     delegation_config_with_fan_in, delegation_tool_id, fan_in_tool_id, fill_to, goal_spec,
-    goal_spec_draft, goal_spec_with_fan_out, goal_task_creation_command, proposing_turn,
-    record_bytes, run_scope, stored, task_definition, CountingDecisionSink, SkillNamedExecutor,
-    OVER, SKILL, SKILL_2,
+    goal_spec_draft, goal_spec_with_fan_out, goal_spec_with_workflow, goal_task_creation_command,
+    proposing_turn, record_bytes, run_scope, stored, task_definition, workflow_tool_descriptor,
+    CountingDecisionSink, SkillNamedExecutor, OVER, SKILL, SKILL_2, TENANT, WORKFLOW_TOOL,
 };
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    claim_append_operation_id, effect_id_for, AgentCheckpointKind, AgentClaimAppendExecutor,
-    AgentClaimAppendFinding, AgentClaimAppendProvenance, AgentClaimAppendRequest,
-    AgentClaimObjectRequest, AgentCommunalClaimId, AgentDecisionEvent, AgentDecisionEventPage,
-    AgentDecisionEventSink, AgentDecisionKind, AgentDecisionWriteStatus,
+    child_workflow_run_id, claim_append_operation_id, effect_id_for, AgentCheckpointKind,
+    AgentClaimAppendExecutor, AgentClaimAppendFinding, AgentClaimAppendProvenance,
+    AgentClaimAppendRequest, AgentClaimObjectRequest, AgentCommunalClaimId, AgentDecisionEvent,
+    AgentDecisionEventPage, AgentDecisionEventSink, AgentDecisionKind, AgentDecisionWriteStatus,
     AgentDelegationCancelOutcome, AgentDispatchFuture, AgentEffectPolicies, AgentEffectSpec,
     AgentGoalSpec, AgentLoopPhase, AgentModelTurn, AgentObservabilityError,
     AgentObservabilityFuture, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
     AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunMemory,
     AgentRunScope, AgentRunStatus, AgentRunTerminalReason, AgentTaskContent, AgentTaskStatus,
     AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId,
-    InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
-    KnowledgeSpaceId, MemoryEntryRole, MemoryError, MemoryFuture, SessionMemoryCursor,
-    SessionMemoryEntry, SessionMemoryPage, SessionMemoryStore, SessionPurgeOutcome,
-    SessionRetentionPolicy, AGENT_RUN_MATERIALIZED_MAX_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentWorkflowStartReceipt, AgentWorkflowTerminalStatus, InMemoryAgentRunEffectSink,
+    InMemoryContextSnapshotStore, InMemorySessionMemoryStore, KnowledgeSpaceId, MemoryEntryRole,
+    MemoryError, MemoryFuture, SessionMemoryCursor, SessionMemoryEntry, SessionMemoryPage,
+    SessionMemoryStore, SessionPurgeOutcome, SessionRetentionPolicy, TenantId,
+    AGENT_RUN_MATERIALIZED_MAX_BYTES, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, PrincipalRef};
 use serde_json::json;
@@ -579,7 +580,13 @@ async fn dispatched_effect(fx: &Fixture, kind: AgentRunEffectKind) -> AgentRunEf
 
 /// Records the scripted answer to `effect`, which the run must take.
 async fn take_answer(fx: &Fixture, effect: &AgentRunEffect) {
-    let reply = answer_effect(fx, effect)
+    let outcome = fx.dispatcher.answer(effect).await;
+    take_outcome(fx, effect, outcome).await;
+}
+
+/// Records `outcome` against `effect`, which the run must take.
+async fn take_outcome(fx: &Fixture, effect: &AgentRunEffect, outcome: AgentRunEffectOutcome) {
+    let reply = record_outcome(fx, effect, outcome)
         .await
         .unwrap_or_else(|error| panic!("the result applies: {}: {error}", error.code()));
     assert!(
@@ -777,6 +784,141 @@ async fn a_full_run_waits_for_a_call_still_out() {
     assert_eq!(waiting.terminal_reason, Some(full_at(2, 0)));
 
     take_answer(&fx, &append).await;
+    assert_failed_as_full(&fx, 2, 0).await;
+}
+
+/// The same when the step refused is the one that would send the calls the
+/// model asked for: the run waits for the write that is out before it ends.
+#[tokio::test]
+async fn a_full_run_refused_its_models_calls_waits_for_a_call_still_out() {
+    let fx = goal_world(
+        vec![two_calls(), proposing_turn()],
+        AgentEffectPolicies::default(),
+        goal_with_a_space(),
+        |fx| fx,
+    )
+    .await;
+    settle(&fx).await;
+    assert_model_call_out(&fx, 1).await;
+    let model_call = dispatched_effect(&fx, AgentRunEffectKind::ModelCall).await;
+    apply_append(&fx, "out", small_claim(1))
+        .await
+        .expect("the append applies");
+    settle(&fx).await;
+    let append = dispatched_effect(&fx, AgentRunEffectKind::ClaimAppendCall).await;
+    fill_to(&fx, OVER).await;
+
+    take_answer(&fx, &model_call).await;
+    settle(&fx).await;
+
+    // Slot 0 is the model call's and slot 1 the append's.
+    let waiting = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(waiting.status, AgentRunStatus::Cancelling);
+    assert_eq!(waiting.terminal_reason, Some(full_at(1, 2)));
+
+    take_answer(&fx, &append).await;
+    assert_failed_as_full(&fx, 1, 2).await;
+    assert_eq!(fx.dispatcher.tool_calls(), 0, "no tool is called");
+}
+
+/// The run cancels a workflow it started as it winds down. The cancel is a new
+/// call of the turn the run failed in, and it takes another id than the one
+/// the failure names.
+#[tokio::test]
+async fn a_full_run_cancels_its_workflow_under_another_id() {
+    // Turn 1 starts the workflow and does not await it.
+    let starting = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Starting the workflow.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("start-1").expect("the call id is valid"),
+                AgentToolId::new(WORKFLOW_TOOL).expect("the tool id is valid"),
+                json!({ "order": "o-1" }),
+            )
+            .expect("the tool call is bounded"),
+        );
+    let fx = goal_world(
+        vec![starting, proposing_turn()],
+        AgentEffectPolicies::default(),
+        goal_spec_with_workflow(None),
+        |fx| {
+            fx.with_delegation(delegation_config_with_fan_in())
+                .with_workflow_tools(
+                    rakka_agent::AgentRunWorkflowConfig::new()
+                        .with_descriptor(workflow_tool_descriptor().with_cancellation_support())
+                        .expect("the configuration accepts the descriptor"),
+                )
+        },
+    )
+    .await;
+    drive_to_tools(&fx, 1).await;
+    let start = dispatched_effect(&fx, AgentRunEffectKind::WorkflowStartCall).await;
+    let invocation = stored(&fx)
+        .await
+        .state
+        .loop_state()
+        .expect("the loop is started")
+        .workflow_invocations()
+        .keys()
+        .next()
+        .expect("the run holds the workflow's cell")
+        .clone();
+    fill_to(&fx, OVER).await;
+
+    let started = AgentRunEffectOutcome::WorkflowStart {
+        receipt: AgentWorkflowStartReceipt {
+            invocation: invocation.clone(),
+            child_run: child_workflow_run_id(&invocation),
+            adopted: false,
+        },
+    };
+    take_outcome(&fx, &start, started).await;
+    settle(&fx).await;
+
+    let waiting = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(waiting.status, AgentRunStatus::Cancelling);
+    assert_eq!(waiting.terminal_reason, Some(full_at(2, 0)));
+    let cancel = dispatched_effect(&fx, AgentRunEffectKind::WorkflowCancelCall).await;
+    assert_eq!(cancel.turn, 2, "the cancel is a call of the failed turn");
+    assert_ne!(
+        cancel.effect_id,
+        effect_id_for(&run_scope(), 2, 0).expect("the effect id derives"),
+        "the failure names a call the run never committed"
+    );
+
+    take_outcome(
+        &fx,
+        &cancel,
+        AgentRunEffectOutcome::WorkflowCancel {
+            already_finished: false,
+        },
+    )
+    .await;
+    let waiting = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        waiting.status,
+        AgentRunStatus::Cancelling,
+        "the run waits for the workflow's own end"
+    );
+
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    run.apply(
+        AgentRunEntityCommand::record_workflow_result(
+            &TenantId::new(TENANT),
+            invocation.clone(),
+            child_workflow_run_id(&invocation),
+            AgentWorkflowTerminalStatus::Cancelled,
+            None,
+            None,
+            None,
+        )
+        .expect("the command derives"),
+        &fx.router,
+        fx.now(),
+    )
+    .await
+    .expect("the workflow's end is recorded");
     assert_failed_as_full(&fx, 2, 0).await;
 }
 
