@@ -11266,11 +11266,11 @@ fn submission_fingerprint(operation_id: &AgentOperationId) -> String {
 /// fingerprint ring. First-writer-wins — the replay's content is never
 /// re-read, so the probe needs only the operation id.
 ///
-/// Answering it early keeps a full history outbox from refusing the
-/// convergence with `task-history-backlog`. The settle pass still runs before
-/// the echo's answer leaves, as it does for every `Duplicate` (issue #277), so
-/// while the *history sink* is down the echo answers the sink's error. See the
-/// call in [`AgentTaskEntityStore::apply`].
+/// It is probed before any transition, so a replay is recognized as one and
+/// never decided again. Its answer then stands behind the settle pass, as
+/// every `Duplicate` does (issue #277), headroom fence included: while the
+/// *history sink* is down, or the history outbox is full and cannot drain, the
+/// echo answers that error. See the call in [`AgentTaskEntityStore::apply`].
 fn probe_human_submission_echo(
     state: &AgentTaskState,
     operation_id: &AgentOperationId,
@@ -13571,19 +13571,17 @@ where
             ));
         }
 
-        // The past-window submission echo is answered before every other
-        // guard, the history-headroom one included: it commits nothing, so
-        // a full history outbox is no reason to refuse it with
-        // `task-history-backlog`, which would tell a caller whose submission
-        // durably completed the task that nothing happened. Like every
-        // `Duplicate`, though, it then runs the settle pass before it
-        // answers (`settle_after_answer`, issue #277), so the history and
-        // exchanges the task still owes are settled, and while the history
-        // sink is down the echo answers the sink's error, not the decision.
-        // That reverses slice 5.4's rule that the echo converges whatever
-        // the sink does, and the task's echo no longer matches the
-        // conversation ledger's: an ended task has no other way to finish
-        // what it owes.
+        // The past-window submission echo is probed before every other
+        // guard: it commits nothing, and a replay must be recognized as one,
+        // never decided again. Like every `Duplicate`, it then runs the
+        // settle pass before it answers (`settle_after_answer`, issue #277),
+        // headroom fence included, so the history and exchanges the task
+        // still owes are settled. While the history sink is down, or the
+        // history outbox is full and cannot drain, the echo answers that
+        // error, not the decision. That reverses slice 5.4's rule that the
+        // echo converges whatever the sink does, and the task's echo no
+        // longer matches the conversation ledger's: an ended task has no
+        // other way to finish what it owes.
         if let AgentTaskEntityCommand::SubmitHumanResult { operation_id, .. } = &command {
             if let Some(echo) = probe_human_submission_echo(self.state()?, operation_id) {
                 return match echo {
@@ -16908,13 +16906,14 @@ where
 /// Whether a refused command's verdict could have been computed from a stale
 /// cached record, and so must be re-answered against durable state.
 ///
-/// Infrastructure faults are excluded deliberately, and not merely because
-/// re-reading would not change them: a task's settlement runs *after* its
-/// transition commits, so a post-commit history or persistence failure
-/// surfaces from a command that already applied. Re-driving such a command
-/// would answer it `Duplicate` from the operation log and swallow the fault
-/// the caller must see. Only a domain refusal — a verdict derived from the
-/// record's own fences, which by construction wrote nothing — is re-answered.
+/// Infrastructure faults are excluded deliberately. Re-reading would not
+/// change them, and a task's settlement runs *after* its transition commits,
+/// so a post-commit history or persistence failure surfaces from a command
+/// that already applied: re-driving it would answer `Duplicate` from the
+/// operation log and run the same failing pass again in the same call. The
+/// caller sees the fault and retries instead. Only a domain refusal — a
+/// verdict derived from the record's own fences, which by construction wrote
+/// nothing — is re-answered.
 ///
 /// A post-commit fault this list does not name, such as a history sequence
 /// that already holds a different entry or a wake-timer store fault, is

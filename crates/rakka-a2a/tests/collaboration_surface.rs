@@ -71,11 +71,13 @@ type ConversationStore = InMemoryDurableStateStore<rakka_agent::AgentConversatio
 
 /// A task history sink that can be taken down. While it is down every append
 /// fails with a store error, the way a history-sink outage does (issue
-/// #277); reads pass through.
+/// #277); while it conflicts every append is refused as a sequence that
+/// already holds a different entry. Reads pass through.
 #[derive(Clone, Default)]
 struct SwitchableHistory {
     inner: InMemoryAgentTaskHistoryStore,
     down: Arc<AtomicBool>,
+    conflicting: Arc<AtomicBool>,
 }
 
 impl AgentTaskHistoryStore for SwitchableHistory {
@@ -88,6 +90,10 @@ impl AgentTaskHistoryStore for SwitchableHistory {
         scope: &'a AgentTaskScope,
         entry: &'a AgentTaskHistoryEntry,
     ) -> AgentTaskHistoryFuture<'a, ()> {
+        if self.conflicting.load(Ordering::SeqCst) {
+            let sequence = entry.sequence;
+            return Box::pin(async move { Err(AgentTaskError::HistoryConflict { sequence }) });
+        }
         if self.down.load(Ordering::SeqCst) {
             return Box::pin(async {
                 Err(AgentTaskError::Persistence(DurableError::store(
@@ -305,6 +311,14 @@ impl Fixture {
         self.history.down.store(down, Ordering::SeqCst);
     }
 
+    /// Makes the task history sink refuse every append as a conflict, or
+    /// stop refusing.
+    fn history_conflicting(&self, conflicting: bool) {
+        self.history
+            .conflicting
+            .store(conflicting, Ordering::SeqCst);
+    }
+
     async fn instantiate(&self, agent: &AgentId, definition_id: &str, task_definition: &str) {
         let mut envelope = AgentAuthorityEnvelope::empty();
         envelope
@@ -342,6 +356,40 @@ impl Fixture {
             })
             .await
             .expect("the agent should instantiate");
+    }
+
+    /// Terminates `agent`, which must have been instantiated.
+    async fn terminate(&self, agent: &AgentId) {
+        let scope = AgentScope::new(tenant(), agent.clone()).expect("agent scope");
+        let mut store = AgentEntityStore::new(scope.clone(), self.agents.clone());
+        store.recover().await.expect("the agent should recover");
+        let expected_lifecycle_revision = store
+            .state()
+            .expect("the state reads")
+            .expect("the agent exists")
+            .lifecycle_revision();
+        store
+            .apply(AgentEntityCommand::Terminate {
+                operation_id: AgentOperationId::for_agent(
+                    AgentOperationKind::LifecycleCommand,
+                    &scope,
+                    "terminate",
+                )
+                .expect("operation id should be derivable"),
+                expected_lifecycle_revision,
+                provenance: Box::new(AgentRevisionProvenance {
+                    principal: rakka_agent_workflow::PrincipalRef {
+                        principal_type: "user".to_string(),
+                        principal_id: "operator-7".to_string(),
+                        display_name: None,
+                    },
+                    accepted_at: AgentTimestampMillis::new(2),
+                    causation_id: rakka_agent_workflow::AgentCausationId::new("cause-2"),
+                    audit_ref: rakka_agent_workflow::AgentAuditEventId::new("audit-2"),
+                }),
+            })
+            .await
+            .expect("the agent should terminate");
     }
 
     fn task_scope(&self, task_id: &str) -> AgentTaskScope {
@@ -1857,4 +1905,79 @@ async fn an_ambiguous_send_that_created_nothing_stays_retryable() {
         matches!(finding, AgentA2aSendFinding::Sent { .. }),
         "the re-send creates the child, got {finding:?}"
     );
+}
+
+/// The review of issue #277: a first send whose child's create commits and
+/// whose settle pass then meets a history-sequence conflict. The stale
+/// re-check used to answer that send `Duplicate`; it now returns the
+/// conflict, which is no store error. The executor reads the child before it
+/// settles a refusal, so the send converges on the child it created instead
+/// of refusing the delegation beside it.
+#[tokio::test]
+async fn a_delegation_send_whose_child_meets_a_history_conflict_converges() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    fixture.history_conflicting(true);
+    let finding = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the send executes");
+    let AgentA2aSendFinding::Sent { child_task, .. } = finding else {
+        panic!("the send converges on its child, got {finding:?}");
+    };
+    let child_scope = AgentTaskScope::new(tenant(), child_task).expect("the child scope is valid");
+    let held = fixture
+        .tasks
+        .load(&child_scope.persistence_id())
+        .await
+        .expect("the child state loads")
+        .expect("the child exists");
+    assert_eq!(
+        held.state
+            .task()
+            .expect("the child is created")
+            .delegation
+            .as_deref()
+            .map(|provenance| provenance.delegation.clone()),
+        Some(record.delegation.clone())
+    );
+}
+
+/// A definitive refusal with no child behind it is still a refusal: the
+/// read the executor makes first finds nothing, so the refusal stands.
+#[tokio::test]
+async fn a_definitive_refusal_with_no_child_stays_refused() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    // A terminated assignee's creation is refused before anything commits
+    // (issue #231).
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    fixture.terminate(&specialist()).await;
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    let finding = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the send executes");
+    match finding {
+        AgentA2aSendFinding::Refused { code, .. } => assert_eq!(code, "agent-terminated"),
+        other => panic!("the refusal stands, got {other:?}"),
+    }
 }

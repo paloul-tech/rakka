@@ -206,9 +206,10 @@ where
     /// The held task's durable delegation provenance, recorded at its
     /// creation, decides. A child naming this delegation is its own, and the
     /// send converges on it exactly as an answered send would have. A child
-    /// naming another delegation is the conflict of specification 6.6. No
-    /// child is not proof of anything, so the attempt stays retryable with
-    /// `absent`. A read that fails stays retryable with its own error.
+    /// naming another delegation is the conflict of specification 6.6. With
+    /// no child, the answer is `absent`: the caller's own reading of the
+    /// failure. A read that fails stays retryable with its own error, since
+    /// a refusal settled then could strand a child the read could not see.
     ///
     /// The read goes to the durable snapshot directly, never `tasks/get`,
     /// whose deployment authorization gates external callers while this is
@@ -220,7 +221,7 @@ where
         tenant: &str,
         task: &str,
         delegation: &AgentDelegationRecord,
-        absent: AgentDispatchError,
+        absent: Result<AgentA2aSendFinding, AgentDispatchError>,
     ) -> Result<AgentA2aSendFinding, AgentDispatchError> {
         match self.service.authoritative_task_view(tenant, task).await {
             Ok(Some((snapshot, run))) => {
@@ -251,7 +252,7 @@ where
                     peer_status: peer_status.to_string(),
                 })
             }
-            Ok(None) => Err(absent),
+            Ok(None) => absent,
             Err(error) => Err(AgentDispatchError::Invocation {
                 code: error.code(),
                 message: error.to_string(),
@@ -304,11 +305,10 @@ fn echoes_delegation(task: &Task, delegation: &AgentDelegationRecord) -> bool {
 /// this map from the send path: the executor disambiguates it against the
 /// held task's durable delegation provenance first, because the child's
 /// deduplication window is bounded and an aged-out replay of this
-/// delegation's own send earns the same refusal a genuine conflict does. An
-/// ambiguous task error never reaches it from the send path either: the
-/// executor reads the child at the send's derived address first (issue
-/// #277), and falls back to this map's retryable classification only when
-/// no child is there.
+/// delegation's own send earns the same refusal a genuine conflict does. Any
+/// other task error reaches it from the send path only after the executor
+/// has read the child at the send's derived address and found none (issue
+/// #277).
 fn finding_for_error(error: RakkaAgentA2AError) -> Result<AgentA2aSendFinding, AgentDispatchError> {
     match error {
         RakkaAgentA2AError::Unsupported {
@@ -466,42 +466,40 @@ where
                             scope.tenant().as_str(),
                             scope.task().as_str(),
                             delegation,
-                            unreadable,
+                            Err(unreadable),
                         )
                         .await;
                 }
-                Err(RakkaAgentA2AError::Task(error))
-                    if super::handoff::task_error_is_ambiguous(&error) =>
-                {
-                    // The send's outcome is unknown: the store failure may
-                    // have struck after the child's create committed, in the
-                    // settle pass that follows it. A retried send runs that
-                    // pass again before it answers (issue #277), so while the
-                    // child's history sink is down every retry fails the same
-                    // way, and a bounded attempt budget would wind the parent
-                    // down beside a child it durably created. So the
-                    // executor answers from durable state, as the handoff
-                    // executor does: the child at the address the send
-                    // derived decides. Only a recorded child is proof. An
-                    // absent one is not proof of absence, since the write
-                    // that failed may still land, so the attempt stays
-                    // retryable with the send's own error and the
-                    // deduplicated re-send converges.
-                    let retryable = AgentDispatchError::Invocation {
-                        code: error.code(),
-                        message: error.to_string(),
-                    };
+                Err(RakkaAgentA2AError::Task(error)) => {
+                    // Any other task error may have come after the child's
+                    // create committed, in the settle pass that follows it:
+                    // a store failure, or since issue #277 any error that
+                    // pass meets, which a retried send now returns in place
+                    // of `Duplicate` (a history-sequence conflict, an agent
+                    // read that fails). Settling it from the error alone
+                    // would either wind the parent down beside a child it
+                    // durably created, after a bounded number of retries
+                    // that fail the same way while the fault lasts, or
+                    // refuse the delegation outright beside it. So the
+                    // executor reads the child at the address the send
+                    // derived first, as the handoff executor does. Only a
+                    // recorded child is proof. With none, the error's own
+                    // reading stands: a store failure stays retryable, since
+                    // the write that failed may still land and the
+                    // deduplicated re-send converges, and a refusal is
+                    // settled as one.
+                    let unproven = finding_for_error(RakkaAgentA2AError::Task(error));
                     return match self.service.normalized_send(&ServiceParams::new(), &send) {
                         Ok(normalized) => {
                             self.adopt_held_child(
                                 normalized.tenant.as_str(),
                                 normalized.task.as_str(),
                                 delegation,
-                                retryable,
+                                unproven,
                             )
                             .await
                         }
-                        Err(_) => Err(retryable),
+                        Err(_) => unproven,
                     };
                 }
                 Err(error) => return finding_for_error(error),

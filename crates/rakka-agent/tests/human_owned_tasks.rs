@@ -734,9 +734,9 @@ async fn a_replayed_rejection_never_spends_the_budget_twice() {
     // materialized record, budget untouched — and answered with no
     // transition at all.
     //
-    // The echo commits nothing, so it is answered before the command's
-    // history-headroom guard. It still runs the settle pass before it
-    // answers, as every `Duplicate` does (issue #277), so a task that owes
+    // The echo commits nothing, and is recognized before any transition. It
+    // still runs the settle pass before it answers, as every `Duplicate`
+    // does (issue #277), so a task that owes
     // history publishes it here, and a backed-up sink fails the echo with
     // its own error until the rows can be published
     // (`a_past_window_echo_publishes_what_the_task_owes`). This task owes

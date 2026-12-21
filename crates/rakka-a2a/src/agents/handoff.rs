@@ -521,6 +521,32 @@ where
                         }),
                     };
                 }
+                Err(RakkaAgentA2AError::Task(error)) => {
+                    // A task error that is no store failure is a refusal, but
+                    // since issue #277 it may also come after the transfer
+                    // committed: a retried send runs the task's settle pass
+                    // before it answers, and returns any error that pass
+                    // meets (a history-sequence conflict, an agent read that
+                    // fails) in place of `Duplicate`. Settling that as a
+                    // refusal would resume the source beside the transfer it
+                    // recorded. So the task's durable state is read first,
+                    // and a transfer recorded under this handoff answers
+                    // `Recorded`. Anything else leaves the refusal standing,
+                    // and a read that fails stays retryable, since a refusal
+                    // settled then could resume the source beside a transfer
+                    // the read could not see.
+                    let refusal = finding_for_error(RakkaAgentA2AError::Task(error));
+                    return match self.probe(handoff).await {
+                        Ok(Some(recorded @ AgentA2aHandoffFinding::Recorded { .. })) => {
+                            Ok(recorded)
+                        }
+                        Ok(_) => refusal,
+                        Err(probe_error) => Err(AgentDispatchError::Invocation {
+                            code: probe_error.code(),
+                            message: probe_error.to_string(),
+                        }),
+                    };
+                }
                 Err(error) => return finding_for_error(error),
             };
             // The identity check behind the deduplication key: the answering
