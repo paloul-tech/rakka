@@ -6,9 +6,8 @@ An agent-owned continuous root can have a run of its own. When that run fails,
 #254 keeps the root open so it goes on admitting epochs. If the goal is then
 decided on its criteria, the decision retires the wake gate, so no epoch can be
 admitted again. Nothing ends the root: it stays `InProgress` for good, bound to
-a dead run. Its dependents stay `Blocked`, and a parent that delegated the goal
-waits until its deadline. Only a `Cancel`, or terminating the root's own agent,
-ends it.
+a dead run, and its dependents stay `Blocked`. Only a `Cancel`, or terminating
+the root's own agent, ends it.
 
 Measured both ways round on `main` (98bf4bff): the run fails, then
 `RecordGoalDecision { CriteriaSatisfied }` applies; and the decision applies
@@ -32,12 +31,15 @@ root's own run was the only other way to end it.
 
 - An agent-owned continuous root whose goal is decided ends once nothing in its
   budget ledger is still out: its own run has ended (or it never had a live
-  one) and no epoch is running. It ends `Cancelled`, reason `goal-<code>`
-  (`goal-criteria-satisfied`, `goal-criteria-not-met`), and its goal keeps its
-  own decision.
-- It ends on the first pass that finds that true: the decision command's own
-  settle pass when the run already ended, or the pass that takes the last
-  budget home (the run's end, or the last epoch's result).
+  one) and no epoch is running. It ends `Cancelled`, reason `goal-<code>`,
+  whatever the decision was (`goal-criteria-satisfied`, `goal-criteria-not-met`,
+  and for an operator's other decisions, such as `ExecutionFailed`,
+  `goal-execution-failed`). Its goal keeps its own decision.
+- It ends on the first pass or delivery that finds that true: the decision
+  command's own settle pass when the ledger is already empty, or the delivery
+  that takes the last budget home (the run's end, or the last epoch's result).
+  A settle pass whose own later steps empty the ledger (a refused offer, a
+  refused epoch creation) ends it on the next pass.
 
 ## Non-goals
 
@@ -46,6 +48,12 @@ root's own run was the only other way to end it.
 - A continuous root whose goal is not decided is unchanged: its own failed run
   does not end it, and it goes on admitting epochs.
 - A decided root whose own run is live is left to that run, as today.
+- A continuous root handed off after its goal was decided stays open, as
+  today. Its live run hands it to a target a decided goal can never assign, so
+  the run waits for a handoff result that cannot come and keeps its budget out.
+  The finite twin ends (#254), because the finite case asks "no assignment".
+  The owner left this to #274, which asks whether such a handoff should be
+  refused (2026-12-20, after the plan review). A test pins today's behaviour.
 - No durable change: no new field, enum variant, schema version, error code or
   reason code.
 
@@ -98,13 +106,17 @@ root's own run was the only other way to end it.
 
 - Dependents hear the root's end. Under the default `CancelDependents` policy
   they are cancelled, as for a finite root ended by its decided goal. Today
-  they stay `Blocked` for good. `ContinueWithEvidence` dependents proceed.
-- A parent that delegated the goal hears a cancelled child through its
-  delegation result rather than waiting for its deadline.
+  they stay `Blocked` for good. `ContinueWithEvidence` dependents proceed. No
+  root this change ends has a delegating parent: a delegated creation cannot
+  carry a goal spec.
+- An end that lands in a delivery records the root `Cancelled` at once. What it
+  owes for that (the run-cancel, the dependents' outcomes) goes out on its next
+  settle pass, since a delivery makes local progress only.
 - Mixed builds: an older replica leaves such a root open; a newer one ends it on
   its next pass. A root already stuck when the new build is deployed ends on its
   first settle pass after the upgrade, which a host's sweep of open tasks
-  reaches.
+  reaches. The end is one-way: a `Satisfied` goal's root reads `Cancelled`, and
+  its default-policy dependents are cancelled with it.
 
 ## Tests
 
