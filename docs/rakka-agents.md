@@ -1104,11 +1104,25 @@ assigned no new run, so an agent-owned finite root that holds no assignment
 ends `Cancelled`, whatever the decision was. Its reason is `goal-<code>`, such
 as `goal-criteria-not-met`, and the goal keeps its own decision. A root that
 never had a run, or whose spent run was let go, ends on its next settle pass. A
-root handed off after its goal was decided ends too, since its target can never
-be assigned, but only once its source run has wound down and returned its
-budget. A root with a run is left to that run, and a human-owned one to the
+finite root handed off after its goal was decided ends too, since its target
+can never be assigned, but only once its source run has wound down and returned
+its budget. A root with a run is left to that run, and a human-owned one to the
 person who submits its result, unless the goal was cancelled or expired, which
 ends any root.
+
+An agent-owned continuous root ends the same way once nothing is out on its
+ledger (issue #273): its own run, if it had one, has ended, no epoch runs, and
+no assignment is still only offered. The decision retired its gate, so no epoch
+can come, and its own ended run does not end it. When the ledger is already
+empty, the decision command's own settle pass ends it. Otherwise the delivery
+that takes the last budget home does: its run's end, or the last epoch's
+result. What that end owes, the cancel to its run and its dependents'
+outcomes, goes out on the root's next settle pass. A settle pass whose own
+later steps empty the ledger, such as one that settles a refused epoch
+creation, ends it on the next pass. A continuous root handed off after its goal
+was decided stays open: its source run waits for a transfer that cannot come,
+and keeps its budget out (issue #274 asks whether such a handoff should be
+refused).
 
 A continuous goal executes as bounded **epochs**. The wake controller derives
 one `AgentWakeId` per logical occurrence — from a schedule, an event, a
@@ -1132,7 +1146,9 @@ An epoch is a finite task, so it ends with its run (issue #254). One whose run
 failed, with no retry left, reports `Failed`: its place frees, and the failure
 counts toward the backoff and the escalation. One whose run was cancelled only
 frees its place. The goal's root is the exception: if a run of its own fails,
-the root stays open and goes on admitting epochs.
+the root stays open and goes on admitting epochs while its goal is undecided.
+Once the goal is decided, the root ends when nothing is out on its ledger (issue
+#273).
 
 An epoch's definition must be agent-owned (issue #238): an epoch is a child
 task and run, and only an agent-owned definition has a run. Creation refuses
@@ -1181,8 +1197,10 @@ its own settle step.
 
 **A closed gate is left alone.** Once a goal's gate is retired or expired,
 no epoch can be admitted again, so the epoch agent no longer bears on the
-root, and neither way reads it. A goal its criteria decided retires the gate
-and is left to its coordinator's completion.
+root, and neither way reads it. A goal its criteria decided retires the gate.
+A human-owned root is then left to the person who submits its result, and an
+agent-owned one to its own run while that run is live. Once nothing is out on
+an agent-owned root's ledger, the decided goal ends it (issue #273).
 
 So wakes after the terminate are admitted as before until the root cancels
 itself, at its first idle settle or its first accepted cancelled result. A
