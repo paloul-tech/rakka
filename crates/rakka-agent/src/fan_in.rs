@@ -647,15 +647,12 @@ fn fan_in_outcome_table(cell: &AgentFanInCell) -> Value {
 /// full `table` when it fits the inline bound, otherwise the outcome-only
 /// table, so the call always gets a result.
 ///
-/// The `None` case cannot occur, because the outcome table is built from
-/// fixed vocabulary and is always inside the inline bound.
-pub(crate) fn fan_in_result_content(
-    cell: &AgentFanInCell,
-    table: Value,
-) -> Option<AgentTaskContent> {
+/// The await call always gets a result, by type: the outcome table is built
+/// from fixed vocabulary, at most 95 bytes, so it is always inside the inline
+/// bound and is wrapped directly.
+pub(crate) fn fan_in_result_content(cell: &AgentFanInCell, table: Value) -> AgentTaskContent {
     AgentTaskContent::inline(table)
-        .or_else(|_| AgentTaskContent::inline(fan_in_outcome_table(cell)))
-        .ok()
+        .unwrap_or_else(|_| AgentTaskContent::Inline(fan_in_outcome_table(cell)))
 }
 
 /// Cuts a value to its escaped bound, noting in `cut` when it changed.
@@ -1616,13 +1613,12 @@ mod tests {
         with_result(cell, AgentTaskStatus::Completed);
         group.cell.resolution = evaluate(&group);
         let full = table_of(&group);
-        let kept = fan_in_result_content(&group.cell, full.clone()).expect("content");
+        let kept = fan_in_result_content(&group.cell, full.clone());
         assert_eq!(kept.inline_value(), Some(&full));
         let fallback = fan_in_result_content(
             &group.cell,
             serde_json::json!({"children": "x".repeat(9_000)}),
-        )
-        .expect("the outcome table is content");
+        );
         let fallback = fallback.inline_value().expect("inline");
         assert_eq!(fallback["policy"], full["policy"]);
         assert_eq!(fallback["resolution"], full["resolution"]);

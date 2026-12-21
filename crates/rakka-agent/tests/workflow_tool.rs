@@ -774,7 +774,7 @@ async fn a_malformed_digest_is_refused_and_a_corrected_resend_applies() {
                 &invocation,
                 child.clone(),
                 AgentWorkflowTerminalStatus::Completed,
-                Some(digest),
+                Some(digest.clone()),
             ),
         )
         .await
@@ -783,6 +783,10 @@ async fn a_malformed_digest_is_refused_and_a_corrected_resend_applies() {
         assert!(
             error.to_string().len() < 512,
             "the message never echoes the value"
+        );
+        assert!(
+            !error.to_string().contains(&digest.value),
+            "the message never contains the value"
         );
         assert!(
             committed_cell(&fixture).await.result.is_none(),
