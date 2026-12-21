@@ -1190,8 +1190,10 @@ own agent, as every agent-owned task's does. A wake that admits an epoch, or tha
 pends behind a running one, finds an epoch running there, so wakes stay
 read-free while an epoch runs. A wake that commits while none runs, such as
 one a paused gate holds, ends with a settle pass that reads the epoch agent
-once. A wake refused outright, or answered as a duplicate, ends with no
-settle pass and reads nothing. An idle root's settle reads one agent and
+once. A wake an open root refuses outright ends with no settle pass and
+reads nothing. A wake answered as a duplicate, or one an ended root refuses,
+runs the settle pass before it answers (issue #277), and reads what that
+pass reads. An idle root's settle reads one agent and
 writes nothing while that agent is active. An occurrence released by hand
 with `CompleteWakeOccurrence` while its epoch runs empties the running list,
 so the root reads then. A terminated agent's live epoch still ends through

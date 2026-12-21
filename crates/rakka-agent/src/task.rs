@@ -16916,9 +16916,10 @@ where
 /// the caller must see. Only a domain refusal — a verdict derived from the
 /// record's own fences, which by construction wrote nothing — is re-answered.
 ///
-/// A post-commit fault this list does not name, such as a history-sink write
-/// race or a wake-timer store fault, is still re-driven. Since issue #277 the
-/// `Duplicate` that answers the re-drive runs the settle pass again
+/// A post-commit fault this list does not name, such as a history sequence
+/// that already holds a different entry or a wake-timer store fault, is
+/// still re-driven. Since issue #277 the `Duplicate` that answers the
+/// re-drive runs the settle pass again
 /// ([`AgentTaskEntityStore::settle_after_answer`]), so the caller sees that
 /// pass's error, or a `Duplicate` once the pass succeeds, never a swallowed
 /// fault.
@@ -16938,8 +16939,9 @@ fn task_refusal_may_be_stale(error: &AgentTaskError) -> bool {
 ///
 /// It is the refusal kinds of [`task_refusal_may_be_stale`] less the faults
 /// that are not refusals of the command at all: a full history outbox, a
-/// history-sink write race or retention gap, an encoding fault, and the
-/// wake-timer store's faults. A pass after one would meet the same fault, so
+/// history sequence that already holds a different entry, a history read
+/// past what the sink retains, an encoding fault, and the wake-timer store's
+/// faults. A pass after one would meet the same fault, so
 /// the refusal arm never runs one. (Such a fault can still reach a pass
 /// through the stale re-check, as a `Duplicate`.)
 fn task_refusal_settles_an_ended_task(error: &AgentTaskError) -> bool {
