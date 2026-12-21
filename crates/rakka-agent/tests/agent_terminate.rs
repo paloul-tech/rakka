@@ -4556,9 +4556,11 @@ async fn a_control_root_whose_assignee_is_its_epoch_agent_ends() {
     );
 }
 
-/// A goal decided by its criteria retires the gate and leaves the root to
-/// its coordinator's own completion. No epoch can be admitted again, so the
-/// epoch agent's terminate does not cancel it.
+/// A goal decided by its criteria retires the gate. No epoch can be admitted
+/// again, so the epoch agent's terminate does not cancel the root. This root
+/// is human-owned, so a person can still submit its result, and that is why
+/// it is left open: a decided goal ends an agent-owned root with nothing out
+/// on its ledger (issue #273).
 #[tokio::test]
 async fn a_decided_goal_is_left_to_its_coordinator() {
     let fx = proposing_fixture();

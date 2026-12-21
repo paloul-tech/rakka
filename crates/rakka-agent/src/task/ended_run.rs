@@ -65,7 +65,9 @@ const RUN_BUDGET_EXHAUSTED_CODE: &str = "budget-exhausted";
 ///   closed ledger proves the run ended. The whole ledger is asked, not only
 ///   this run's child: a handed-off task can still hold its source run's;
 /// - the task is not a continuous goal's root. Its work is its epochs, and
-///   ending it because its own run failed would stop them.
+///   ending it because its own run failed would stop them. Once its goal is
+///   decided and nothing is out on its ledger, its decided goal ends it
+///   instead (issue #273).
 pub(super) fn ended_run(task: &AgentTask) -> Option<&AgentTaskAssignment> {
     if task.status.is_terminal() || task.cancellation.is_some() {
         return None;

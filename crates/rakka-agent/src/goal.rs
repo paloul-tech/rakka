@@ -380,9 +380,10 @@ impl AgentGoalTerminalReason {
     /// The failure families deliberately answer `false`: budget exhaustion
     /// and stagnation terminate the root task in the same transition that
     /// decided them, and a criteria decision ends the goal without unmaking
-    /// the coordinator's own completion path. A root with no such path left,
-    /// an agent-owned finite one that holds no assignment, is cancelled by its
-    /// settle pass after any decision (issue #254).
+    /// the coordinator's own completion path. A root with no such path left is
+    /// cancelled by its settle pass after any decision: an agent-owned finite
+    /// one that holds no assignment (issue #254), and an agent-owned
+    /// continuous one with nothing out on its ledger (issue #273).
     #[must_use]
     pub const fn requests_root_cancellation(&self) -> bool {
         matches!(

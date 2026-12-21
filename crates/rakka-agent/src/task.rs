@@ -6816,15 +6816,27 @@ fn task_unclaimed_expired(
 ///   never had one, or its run was handing it to an agent that can no longer
 ///   be assigned. That last run is live, and the cancellation winds it down.
 ///
-/// A root that holds an assignment ends the way its run does. A human-owned
-/// one never holds one, and a person can still submit its result. A
-/// continuous one works through its epochs, not through an assignment of its
-/// own.
+/// - the root is agent-owned and continuous, and nothing is out on its
+///   ledger, whatever its goal was decided for (issue #273). The decision
+///   retired the wake gate, so no epoch can come, and a continuous root's own
+///   run ending does not end it (issue #254). An empty ledger is the proof
+///   [`ended_run::ended_run`] relies on: a run holds its budget from the
+///   transition that assigns it and returns it only once it is terminal, and
+///   every epoch holds a share of the same ledger. So its own run, if it had
+///   one, has ended, and no epoch runs. An epoch still running, or an
+///   assignment still only offered, holds a share, and the root waits for it.
+///
+/// A finite root that holds an assignment ends the way its run does, and so
+/// does a continuous one while its run holds its budget. A human-owned root
+/// never holds one, and a person can still submit its result.
 fn goal_decision_ending_root(task: &AgentTask) -> Option<&'static str> {
     let decision = task.goal_state.as_deref()?.terminal()?;
     let nothing_else_ends_it = task.definition.is_agent_owned()
-        && !task.goal_mode.is_continuous()
-        && task.assignment.is_none();
+        && if task.goal_mode.is_continuous() {
+            task.escrow.outstanding().next().is_none()
+        } else {
+            task.assignment.is_none()
+        };
     (nothing_else_ends_it || decision.reason.requests_root_cancellation())
         .then(|| decision.reason.code())
 }
@@ -6862,7 +6874,10 @@ fn task_lifecycle_agent(task: &AgentTask) -> Option<AgentId> {
 /// It names none for a root that is terminal or already carries a
 /// cancellation marker, none for one whose wake gate is retired or expired
 /// (no epoch can be admitted again, so a goal its criteria decided is left to
-/// its coordinator's completion), and none for a task that is not continuous
+/// its own run while that run is live, or to the person who submits a
+/// human-owned root's result; once nothing is out on an agent-owned root's
+/// ledger, the decided goal ends it, issue #273), and none for a task that is
+/// not continuous
 /// or whose goal has no epoch spec. An agent-owned root's own agent is
 /// [`task_lifecycle_agent`]'s, which the settle pass reads instead. A root
 /// with no epoch running is read on its settle pass as well
@@ -6872,8 +6887,9 @@ fn continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
         return None;
     }
     // A retired or expired gate admits no epoch again, so the epoch agent no
-    // longer bears on the root: a goal its criteria decided, say, is left to
-    // the coordinator's own completion (issue #236).
+    // longer bears on the root (issue #236). A goal its criteria decided, say,
+    // is left to the root's own run, a person, or its own ending rule (issue
+    // #273).
     if task
         .wake_controller
         .as_ref()
@@ -14943,8 +14959,10 @@ where
     ///
     /// A root whose gate is retired or expired reads nothing here
     /// ([`continuous_epoch_agent`]): no epoch can be admitted again, so a
-    /// straggler's cancelled result does not cancel a goal its criteria
-    /// decided.
+    /// straggler's cancelled result does not by itself cancel a goal its
+    /// criteria decided. When that result is the last budget out on an
+    /// agent-owned root's ledger, the decided goal ends the root
+    /// ([`goal_decision_ending_root`], issue #273).
     ///
     /// A failed read skips the step, with a warning, as the settle pass's
     /// [`Self::observe_agent_termination`] does: the result's settlement has
@@ -15084,9 +15102,10 @@ where
     /// identically without owning any of it.
     ///
     /// A decision in the cancel or expiry family always ends the root. Any
-    /// other decision ends an agent-owned finite root that holds no
-    /// assignment, because nothing else would (issue #254):
-    /// [`goal_decision_ending_root`] decides both. The marker's reason is
+    /// other decision ends an agent-owned root that nothing else would end:
+    /// a finite one that holds no assignment (issue #254), or a continuous
+    /// one with nothing out on its ledger (issue #273).
+    /// [`goal_decision_ending_root`] decides all three. The marker's reason is
     /// `goal-<code>` either way, and the goal keeps its own decision.
     ///
     /// The write is skipped entirely while nothing would advance, so a sweep
