@@ -1257,18 +1257,19 @@ async fn an_end_its_lost_owner_did_not_publish_is_published_later() {
     }
 }
 
-/// Only a pass that acts on an ended run publishes a second time. The pass
-/// that delivered this assignment leaves the row of its acceptance to the next
-/// one, so no other pass costs a write more.
+/// The pass that delivered this assignment publishes the row of its
+/// acceptance itself, though it acted on no ended run: a pass leaves nothing
+/// for a later one to publish (issue #272).
 #[tokio::test]
-async fn a_pass_with_no_ended_run_publishes_once() {
+async fn the_pass_that_delivers_an_assignment_publishes_its_acceptance() {
     let fx = failing_fixture();
     start(&fx).await;
     let task = fx.task_snapshot().await;
     assert_eq!(task.status, AgentTaskStatus::InProgress);
+    assert_eq!(unpublished(&stored_state(&fx).await), []);
     assert_eq!(
-        unpublished(&stored_state(&fx).await),
-        [AgentTaskHistoryKind::AssignmentAccepted]
+        history_count(&fx, AgentTaskHistoryKind::AssignmentAccepted).await,
+        1
     );
 }
 

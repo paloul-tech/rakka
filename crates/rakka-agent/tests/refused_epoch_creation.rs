@@ -1225,11 +1225,11 @@ async fn more_refusals_than_one_write_may_record_settle_across_passes() {
         .await
         .expect("the first pass settles");
     let state = state_at(&fx, &task_scope()).await.expect("the root exists");
-    let recorded = state
-        .pending_history()
-        .iter()
-        .filter(|entry| entry.detail.starts_with("creation-refused "))
-        .count();
+    assert!(
+        state.pending_history().is_empty(),
+        "the pass publishes the settlements it recorded (issue #272)"
+    );
+    let recorded = refusal_entries(&fx).await.len();
     let root_after = root(&fx).await;
     let settled = bindings
         .iter()
@@ -1250,11 +1250,9 @@ async fn more_refusals_than_one_write_may_record_settle_across_passes() {
         "the step recorded {recorded} entries in one write"
     );
 
-    for _ in 0..2 {
-        fx.settle_task_at(&task_scope())
-            .await
-            .expect("the next pass settles");
-    }
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the next pass settles");
     let root = root(&fx).await;
     for binding in &bindings {
         assert!(root.escrow.child(&epoch_child(binding.wake_id())).is_none());
