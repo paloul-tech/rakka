@@ -142,3 +142,43 @@ the task.
   infrastructure kinds `task_refusal_may_be_stale` already lists and
   `HistoryBacklog`.
 - Keeping `apply`'s boxed future no larger than it is now (issue #162).
+
+## After the plan review
+
+The plan review (Fable 5.2 at Extra High effort, 2026-12-21) found one
+consequence of the "return the error" ruling that needed the owner, and three
+facts the design had not stated.
+
+- **The in-process delegation send (owner's ruling: option 1).**
+  - **Why it breaks:** `A2AAgentDelegationSendExecutor` retries an ambiguous
+    task error under a three-attempt bound, with no backoff. During a
+    sink-only outage it used to converge on attempt 2, because the replay
+    answered `Duplicate` without a pass. Under this design, all three attempts
+    fail, and the parent records the delegation as failed while the child
+    exists.
+  - **The fix:** on an ambiguous error, the executor now reads the child's
+    durable record, as the handoff executor already does. A child whose
+    provenance names the delegation answers `Sent`. Any other child is the
+    existing conflict. No record leaves the attempt retryable with its
+    original error, so there is no new failure code.
+  - **Other callers:** a caller outside Rakka with a fixed number of attempts
+    must outlast the fault. The compatibility entry says so.
+- **`Duplicate` does not mean every exchange arrived.** A delivery fault does
+  not fail the pass: the drive records it and goes on. After a pass that
+  succeeds, every history row is published, and every exchange owed at the
+  drive has been sent once. A lost delivery stays owed for the next pass. So
+  each retry gives an owed exchange one more attempt. The docs say exactly
+  this, and the existing `apply` doc's claim that a delivery fault surfaces as
+  an error is corrected.
+- **A first send can change.** A committed command whose pass fails with an
+  error outside the infrastructure five of `task_refusal_may_be_stale` is
+  re-applied by the stale re-check. Today that re-application answers
+  `Duplicate` and swallows the fault. Under this design it runs the pass again
+  and returns that pass's error.
+- **The refusal list** is derived from `task_refusal_may_be_stale` and also
+  excludes `HistoryBacklog`, `HistoryConflict`, `HistoryWindowExpired`,
+  `Encoding`, `Decoding` and `WakeTimer`. `WakeTimer` is always a
+  post-commit store fault.
+- **Statements that become false**, beyond the ones listed above: the #236
+  compatibility entry's cost line, the #231 entry's replay clause, and three
+  comments in `task.rs`. The plan lists them by line.
