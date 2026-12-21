@@ -13513,7 +13513,8 @@ where
             }
         }
 
-        self.require_history_headroom(now).await?;
+        // The command path reports no progress, so the fence's count goes unused.
+        let _ = self.require_history_headroom(now).await?;
 
         // The agent's durable admission state is read *before* the transition, so
         // a command that makes the task eligible can create it, decide its
@@ -14288,7 +14289,8 @@ where
         // "rejected" would refuse that proposal for good. Failing before the
         // transition leaves the exchange outstanding on its initiator instead,
         // which re-drives it once the sink is back.
-        self.require_history_headroom(now).await?;
+        // The exchange path reports no progress, so the fence's count goes unused.
+        let _ = self.require_history_headroom(now).await?;
         let admitted_before = self.wake_admitted_total();
         let stagnation_before = self.wake_stagnation_totals();
         let lifecycle_before = self.goal_lifecycle_status();
@@ -14344,7 +14346,8 @@ where
         accepted: Option<&AgentExchangeEnvelope>,
         now: AgentTimestampMillis,
     ) -> AgentTaskResult<()> {
-        self.require_history_headroom(now).await?;
+        // This path reports no progress, so neither publish's count is used.
+        let _ = self.require_history_headroom(now).await?;
         self.observe_goal_deadline(now).await?;
         self.observe_unclaimed_expiry(now).await?;
         self.settle_requested_cancellation(now).await?;
@@ -14358,7 +14361,7 @@ where
         self.settle_dependent_notifications(now).await?;
         self.ask_ended_run(now).await?;
         self.decide_assignment(now).await?;
-        self.flush_history(now).await?;
+        let _ = self.flush_history(now).await?;
         self.park_owed_rewakes(now).await?;
         Ok(())
     }
@@ -15172,17 +15175,23 @@ where
 
     /// Flushes whatever history the task owes, and fails closed if the outbox
     /// still cannot hold what the next transition may record.
-    async fn require_history_headroom(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<()> {
+    ///
+    /// Returns how many rows it published, 0 when the outbox had room, so a
+    /// settle pass can count them (issue #272).
+    async fn require_history_headroom(
+        &mut self,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<PublishedRows> {
         if self.state()?.history_headroom() >= AGENT_TASK_MAX_HISTORY_PER_TRANSITION {
-            return Ok(());
+            return Ok(PublishedRows::default());
         }
 
         // The outbox is backed up, so try to drain it before refusing.
-        self.flush_history(now).await?;
+        let flushed = self.flush_history(now).await?;
 
         let state = self.state()?;
         if state.history_headroom() >= AGENT_TASK_MAX_HISTORY_PER_TRANSITION {
-            return Ok(());
+            return Ok(flushed);
         }
         Err(AgentTaskError::HistoryBacklog {
             pending: state.pending_history().len(),
@@ -15190,8 +15199,10 @@ where
         })
     }
 
-    /// Decides the assignment when the task awaits one, flushes the history the
-    /// task owes, and drives the exchanges it owes.
+    /// Decides the assignment when the task awaits one, drives the exchanges
+    /// the task owes, and publishes the task's history before the drive and
+    /// again at its end. A pass that succeeds returns with nothing left to
+    /// publish, and `history_flushed` counts every row it published.
     ///
     /// It is safe to call at any time and from any node: the pass
     /// re-materializes the durable record first, so every step reads what it
@@ -15219,7 +15230,7 @@ where
         // the same headroom fence as every command and exchange: a backlog is
         // refused (after an attempt to drain it) rather than pushed past the
         // pending-history bound.
-        self.require_history_headroom(now).await?;
+        let fenced = self.require_history_headroom(now).await?;
         self.observe_goal_deadline(now).await?;
         self.observe_unclaimed_expiry(now).await?;
         // After the requested-cancellation settle, so a goal decision that
@@ -15239,7 +15250,7 @@ where
         // agent, so each of those keeps its own reason (issue #254).
         self.ask_ended_run(now).await?;
         let assigned = self.decide_assignment(now).await?;
-        let mut flushed = self.flush_history(now).await?;
+        let mut flushed = fenced + self.flush_history(now).await?;
         let mut rewakes_parked = self.park_owed_rewakes(now).await?;
         let resolved_before = self.dependency_outcome_totals();
         // Settling a reply commits too (issue #225: #223's review found this
@@ -15256,14 +15267,15 @@ where
         let (_settled, parked) = self.settle_owed_epoch_ends(now).await?;
         rewakes_parked += parked;
         // After the drive too, so an answer it fetched is acted on at once.
-        // The act may end the task, and nobody has to settle an ended task
-        // again, so its history is published here and not left to a later pass.
-        if self.act_on_ended_run(now).await? {
-            flushed += self.flush_history(now).await?;
-        }
+        flushed += self.act_on_ended_run(now).await?;
+        // The drive's settlements, the epoch ends and the act all commit after
+        // the publish above, and any of them may end the task. Nobody has to
+        // settle an ended task again, so the pass publishes once more and
+        // returns with nothing left to publish (issues #254, #272).
+        flushed += self.flush_history(now).await?;
         Ok(AgentTaskProgress {
             assigned,
-            history_flushed: flushed,
+            history_flushed: flushed.0,
             settled: report.settled,
             failed: report.failed,
             unsettleable: report.unsettleable.len(),
@@ -15369,14 +15381,17 @@ where
     /// and reads the journal, so an answer settled by an earlier pass and not
     /// acted on is found too. A task with nothing to act on writes nothing.
     ///
-    /// Returns whether it committed. The pass has flushed its history by then,
-    /// so the caller flushes what the act recorded.
-    async fn act_on_ended_run(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<bool> {
+    /// Returns how many rows its headroom fence published, for the pass to
+    /// count; the pass's last publish carries what the act itself records.
+    async fn act_on_ended_run(
+        &mut self,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<PublishedRows> {
         if !owes_run_end(self.state()?) {
-            return Ok(false);
+            return Ok(PublishedRows::default());
         }
         // The drive may have recorded history since the pass checked.
-        self.require_history_headroom(now).await?;
+        let fenced = self.require_history_headroom(now).await?;
         let goal_before = self.goal_contract_status();
         let mut rejection = None;
         let committed = self
@@ -15394,7 +15409,7 @@ where
         }
         committed?;
         self.record_goal_status_transition(goal_before);
-        Ok(true)
+        Ok(fenced)
     }
 
     /// Parks the controller-originated re-wakes the controller owes, when a
@@ -15566,10 +15581,10 @@ where
     /// idempotent on the entry's sequence; a crash before the append leaves the
     /// entry owed in durable state. Neither loses an entry, and neither writes one
     /// twice.
-    async fn flush_history(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<usize> {
+    async fn flush_history(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<PublishedRows> {
         let pending = self.state()?.pending_history().to_vec();
         if pending.is_empty() {
-            return Ok(0);
+            return Ok(PublishedRows::default());
         }
 
         let mut flushed = Vec::with_capacity(pending.len());
@@ -15583,7 +15598,7 @@ where
             Ok(Vec::new())
         })
         .await?;
-        Ok(flushed.len())
+        Ok(PublishedRows(flushed.len()))
     }
 
     fn pending_assignment(&self) -> AgentTaskResult<Option<(AgentId, AgentTaskDefinition)>> {
@@ -15899,6 +15914,30 @@ where
             self.recover(now).await?;
         }
         Ok(())
+    }
+}
+
+/// How many history rows one publish appended to the task's sink.
+///
+/// It must be used: a settle pass adds every publish of its own into
+/// `AgentTaskProgress::history_flushed`, and a step that publishes cannot drop
+/// its count without the compiler saying so. A caller that reports no progress
+/// discards it with `let _` (issue #272).
+#[must_use]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PublishedRows(usize);
+
+impl std::ops::Add for PublishedRows {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+impl std::ops::AddAssign for PublishedRows {
+    fn add_assign(&mut self, other: Self) {
+        self.0 += other.0;
     }
 }
 

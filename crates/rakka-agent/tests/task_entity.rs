@@ -672,9 +672,7 @@ async fn a_settlement_is_stamped_when_it_commits_not_when_its_envelope_was_creat
         accepted.updated_at
     );
 
-    // The settlement's history row is recorded by the drive, after the pass's
-    // flush; one more pass carries it to the sink.
-    fx.settle().await;
+    // The pass that settled the acceptance published its row too.
     let entries = fx.history_entries().await;
     let decided = entries
         .iter()
@@ -1467,4 +1465,55 @@ fn a_record_persisted_before_the_goal_mode_field_loads_as_finite() {
     let loaded: AgentTaskCreation =
         serde_json::from_value(value).expect("a record without the field loads");
     assert_eq!(loaded.goal_mode, AgentGoalMode::Finite);
+}
+
+/// A cancel requested while the assignment is offered waits for the run's
+/// answer. The settle pass whose drive gets the refusal ends the task, and
+/// publishes that end before it returns, counting every row it published
+/// (issue #272).
+#[tokio::test]
+async fn the_pass_that_ends_a_task_on_a_refusal_publishes_its_end() {
+    let fx = Fixture::new(RunAcceptanceProbe::refusing());
+    fx.instantiate_agent().await;
+
+    // The assignment never reaches the run, on the creation's pass and on the
+    // cancel's.
+    fx.run_transport.inject(ExchangeFault::LoseEnvelope);
+    applied(fx.apply(create_command(Vec::new())).await);
+    fx.run_transport.inject(ExchangeFault::LoseEnvelope);
+    applied(
+        fx.apply(AgentTaskEntityCommand::Cancel {
+            operation_id: operation(AgentOperationKind::Cancellation, "1"),
+            reason: "the customer withdrew the ticket".to_string(),
+        })
+        .await,
+    );
+    assert!(
+        !fx.snapshot().await.status.is_terminal(),
+        "the cancel waits for the run's answer"
+    );
+
+    let published = fx.history_entries().await.len();
+    let progress = fx.try_settle().await.expect("the task settles");
+    assert_eq!(fx.snapshot().await.status, AgentTaskStatus::Cancelled);
+    let state = load_agent_task_state(&fx.tasks, &task_scope(), &AgentSchemaPolicy::default())
+        .await
+        .expect("the task state loads")
+        .expect("the task exists");
+    assert!(
+        state.pending_history().is_empty(),
+        "the pass that ended the task publishes its rows"
+    );
+    let kinds = fx.history_kinds().await;
+    assert_eq!(
+        progress.history_flushed,
+        kinds.len() - published,
+        "the pass reports the rows it published"
+    );
+    for kind in [
+        AgentTaskHistoryKind::AssignmentReleased,
+        AgentTaskHistoryKind::Terminated,
+    ] {
+        assert!(kinds.contains(&kind), "{kind:?} is published: {kinds:?}");
+    }
 }
