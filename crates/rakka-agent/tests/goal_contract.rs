@@ -910,11 +910,12 @@ async fn a_decided_goal_leaves_a_human_owned_root_open_for_its_person() {
     assert_eq!(outcome.status, AgentTaskStatus::Completed);
 }
 
-/// A continuous root's work is its epochs, so a missing assignment of its own
-/// says nothing about it either. This one is agent-owned and its agent does
-/// not exist: it meets every other condition.
+/// A continuous root's work is its epochs, but a decided goal retires its
+/// gate, so no epoch can come. This one is agent-owned and was never assigned
+/// a run, because its agent does not exist, and nothing is out on its ledger:
+/// nothing else would end it, so the decision does (issues #254, #273).
 #[tokio::test]
-async fn a_decided_goal_leaves_a_continuous_root_open() {
+async fn a_decided_goal_ends_a_continuous_root_that_never_had_a_run() {
     let fx = fixture();
     let mut command =
         goal_task_creation_command(task_definition(), goal_spec_draft(goal_spec(), true));
@@ -926,16 +927,22 @@ async fn a_decided_goal_leaves_a_continuous_root_open() {
     let view = snapshot(&fx).await;
     assert_eq!(view.status, AgentTaskStatus::Created);
     assert!(view.assignment.is_none(), "no run was assigned");
+    assert_eq!(view.outstanding_escrow, 0, "nothing is out on the ledger");
 
     let decision = criteria_decision(&fx, AgentGoalTerminalReason::CriteriaSatisfied).await;
     applied(fx.apply_task_command(decision).await);
+    let view = snapshot(&fx).await;
+    assert_eq!(view.status, AgentTaskStatus::Cancelled);
     assert_eq!(
-        snapshot(&fx)
-            .await
-            .goal_state
-            .expect("the goal view exists")
-            .status,
-        AgentGoalStatus::Satisfied
+        view.terminal_reason,
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "goal-criteria-satisfied".to_string()
+        })
     );
-    assert_left_alone(&fx).await;
+    let goal = view.goal_state.expect("the goal view exists");
+    assert_eq!(goal.status, AgentGoalStatus::Satisfied);
+    assert_eq!(
+        goal.terminal,
+        Some(AgentGoalTerminalReason::CriteriaSatisfied)
+    );
 }

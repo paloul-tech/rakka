@@ -497,3 +497,83 @@ async fn a_task_handed_off_after_its_goal_was_decided_ends_with_the_goal() {
     let source = fixture.run_snapshot().await.expect("the source exists");
     assert_eq!(source.status, AgentRunStatus::Cancelled);
 }
+
+/// The same story on a continuous root stays open, and this test records it.
+/// The decided goal's ending rule waits until nothing is out on a continuous
+/// root's ledger (issue #273), and the fenced source run never returns its
+/// budget, because the target is never offered the task. Issue #274 asks
+/// whether such a handoff should be refused; when that changes, so does this.
+#[tokio::test]
+async fn a_continuous_root_handed_off_after_its_goal_was_decided_stays_open() {
+    let fixture = Fixture::new(ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new().with_turn(handoff_turn()),
+    ))
+    .with_delegation(handoff_config());
+    let executor = ApplyingHandoffExecutor::over(&fixture);
+    let _ = fixture
+        .dispatcher
+        .clone()
+        .with_a2a_handoff_executor(executor);
+    fixture.instantiate_agent().await;
+    let mut command = goal_task_creation_command(
+        handoff_task_definition(),
+        goal_spec_draft(goal_spec_with_handoff(), true),
+    );
+    let AgentTaskEntityCommand::Create { creation, .. } = &mut command else {
+        panic!("the helper builds a creation");
+    };
+    creation.goal_mode = common::continuous_goal_mode(common::wake_policy());
+    fixture
+        .apply_task_command(command)
+        .await
+        .expect("the continuous root creates");
+    fixture.instantiate_agent_at(handoff_target_scope()).await;
+    fixture
+        .apply_task_command(AgentTaskEntityCommand::RecordGoalDecision {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Command,
+                [common::TENANT, common::TASK, "decide"],
+            )
+            .expect("the operation id derives"),
+            decision: Box::new(rakka_agent::AgentGoalDecision {
+                reason: AgentGoalTerminalReason::CriteriaNotMet,
+                evaluation: Some(Box::new(common::goal_evaluation())),
+                provenance: Some(Box::new(common::provenance(30))),
+                expected_status_revision: rakka_agent::AgentRevisionNumber::INITIAL,
+            }),
+        })
+        .await
+        .expect("the decision applies");
+
+    fixture.pump().await.expect("the loop should converge");
+    for _round in 0..8 {
+        fixture
+            .settle_task_at(&common::task_scope())
+            .await
+            .expect("the task should settle");
+        let now = fixture.now();
+        let mut run = fixture.run();
+        run.recover(now).await.expect("the run should recover");
+        run.settle_side_effects(&fixture.router, now)
+            .await
+            .expect("the run should settle");
+    }
+
+    let task = fixture.task_snapshot().await;
+    assert_eq!(task.status, AgentTaskStatus::Created);
+    assert!(task.assignment.is_none(), "the source was handed off");
+    assert!(task.cancellation.is_none(), "{:?}", task.cancellation);
+    let handoff = task.handoff.as_deref().expect("the transfer is recorded");
+    assert_eq!(handoff.target_generation, None, "no target was assigned");
+    assert!(
+        !matches!(handoff.status, AgentTaskHandoffStatus::Refused { .. }),
+        "{:?}",
+        handoff.status
+    );
+    assert_eq!(
+        task.outstanding_escrow, 1,
+        "the source run holds its budget"
+    );
+    let source = fixture.run_snapshot().await.expect("the source exists");
+    assert!(!source.status.is_terminal(), "{:?}", source.status);
+}
