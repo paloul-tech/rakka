@@ -2776,12 +2776,14 @@ fn goal_evaluation_exchange_operation_id(
 /// what they serialize to instead, so the run's record can be counted in
 /// advance: an effect's error code (`last_error_code`, at the four sites that
 /// store it), the goal-evaluation cell's refusal, and a checkpoint's escalation
-/// target (`AgentCheckpoint::with_deadlines`). It also cuts the fan-in result
-/// table's `workflow-tool` and `terminal-reason`, which are not stored on the
-/// record but cut where the table is built. Every other detail the run
-/// stores keeps [`bounded_detail`]'s rule. A prefix never ends inside an
-/// escape, because it is cut between characters and each character's escape is
-/// counted whole.
+/// target (`AgentCheckpoint::with_deadlines`). It also cuts two copies that
+/// the record holds: a session entry's model text, where it is built from a
+/// closed turn, and the fan-in result table's `workflow-tool` and
+/// `terminal-reason`, where the table is built. The table is recorded as the
+/// awaiting call's result; the originals on the cells keep their own rules.
+/// Every other detail the run stores keeps [`bounded_detail`]'s rule. A
+/// prefix never ends inside an escape, because it is cut between characters
+/// and each character's escape is counted whole.
 pub(crate) fn bounded_escaped(value: impl Into<String>, max: usize) -> String {
     let value = value.into();
     let mut escaped = 0_usize;
@@ -12481,9 +12483,9 @@ pub enum AgentRunEntityCommand {
     /// re-send applies rather than replaying the refusal. Refusal codes:
     /// `workflow-result-unknown-run`, `workflow-result-unknown-invocation`,
     /// `workflow-result-forged` (a child run the invocation does not own; a
-    /// non-terminal status is unrepresentable by construction), and
+    /// non-terminal status is unrepresentable by construction),
     /// `workflow-result-not-owned` (a cell settled without reaching a
-    /// child), `workflow-result-digest-invalid` (a `result_digest` that
+    /// child), and `workflow-result-digest-invalid` (a `result_digest` that
     /// is not its algorithm's lowercase hex form, refused only while the
     /// child has no result; a resend after the result landed changes
     /// nothing). A terminal or winding-down parent records the result as
