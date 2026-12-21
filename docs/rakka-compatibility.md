@@ -1954,13 +1954,14 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **Before.** An agent-owned continuous root stays open when a run of its own fails, so it can go on admitting epochs (issue #254). A goal decided on its criteria retires the gate, so no epoch could come, and nothing ended the root. It stayed `InProgress` for good, bound to a dead run, and its dependents stayed `Blocked`. Only a `Cancel`, or terminating its own agent, ended it. A root never assigned a run, because its agent did not exist, stayed open the same way.
   - **Now.** Such a root ends `Cancelled`, reason `goal-<code>`, whatever the decision was: `goal-criteria-satisfied`, `goal-criteria-not-met`, or for an operator's other decisions their own code, such as `goal-execution-failed`. The goal keeps its own decision. This is the path a decided goal already takes to end an agent-owned finite root that holds no assignment.
   - **When.** Once nothing is out on the root's ledger: its own run, if it had one, has ended, no epoch runs, and no assignment is still only offered.
-    - When the ledger is already empty, the decision command's own settle pass ends it.
-    - Otherwise the delivery that takes the last budget home ends it: the run's end, or the last epoch's result. A delivery makes local progress only, so what the end owes, the cancel to its run and its dependents' outcomes, goes out on the root's next settle pass.
+    - When the ledger is already empty, the decision ends it as it is recorded: in the settle pass of the `RecordGoalDecision` command or, when the goal names an evaluator, in the delivery of the run's goal-evaluation report. A run still owes that report after it has ended, so it can arrive after the run's budget is home.
+    - Otherwise the delivery that takes the last budget home ends it: the run's end, or the last epoch's result.
+    - A delivery makes local progress only. So when the end lands in one, what it owes, the cancel to its run and its dependents' outcomes, goes out on the root's next settle pass.
     - A settle pass whose own later steps empty the ledger, such as one that settles a refused epoch creation or a refused offer, ends it on the next pass.
     - A root that no pass, command or delivery reaches stays as it is. A host that settles open tasks until they end reaches it.
   - **The run-cancel.** The cancellation sends the run-cancel an accepted generation is owed. An ended run only answers it, and stays as it ended. So children that run left, delegated tasks or workflow children, are not cancelled by it. The same holds for a finite root ended for its failed run.
   - **Dependents.** Under the default `CancelDependents` policy they are cancelled. Under `ContinueWithEvidence` they go on, with the outcome as evidence. Before, both stayed `Blocked`.
-  - **What a reader sees.** Over A2A the root reads `CANCELED` where it read `WORKING`. In the goal view its node reads `Cancelled` and the view's `cancellation` reads `completed`, while the contract reads `Satisfied` or `Unsatisfied`. Its history rows read `cancellation-requested`; the goal's code is on the task's terminal reason. A finite root ended by its decided goal (issue #254) reads the same.
+  - **What a reader sees.** Over A2A the root reads `CANCELED` where it read `WORKING`, or `SUBMITTED` if it was never assigned a run or was blocked on a dependency of its own. In the goal view its node reads `Cancelled` and the view's `cancellation` reads `completed`, while the contract reads `Satisfied` or `Unsatisfied`. Its history rows read `cancellation-requested`; the goal's code is on the task's terminal reason. A finite root ended by its decided goal (issue #254) reads the same.
   - **Unchanged.**
     - A human-owned continuous root: a person can still submit its result.
     - A continuous root whose goal is undecided: its own failed run does not end it.
@@ -1970,7 +1971,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **Mixed builds.** Nothing durable is added, so every build reads every record. An older build leaves such a root open, and a newer one ends it, so during a rolling upgrade the node that hosts the root decides. The end is one-way: rolling back does not reopen the root or un-cancel its dependents.
   - **Upgrading.** A stuck root ends `Cancelled` on its first settle pass after the upgrade, even when its goal reads `Satisfied`, and every dependent under the default policy is cancelled with it.
 
-    **Before upgrading, look for agent-owned continuous roots whose goal is decided and whose ledger is empty:** the task snapshot reads `InProgress` or `Created`, with `goal_state.terminal` set and `outstanding_escrow` at 0. List their dependents. Each one under `CancelDependents` is cancelled when its root ends.
+    **Before upgrading, look for agent-owned continuous roots whose goal is decided and whose ledger is empty:** the task snapshot is open, in any status (`Blocked` and `Created` roots end too), with `goal_state.terminal` set and `outstanding_escrow` at 0. List their dependents. Each one under `CancelDependents` is cancelled when its root ends.
 
 Run the default compatibility matrix:
 

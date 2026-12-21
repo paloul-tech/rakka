@@ -6806,7 +6806,7 @@ fn task_unclaimed_expired(
 /// task that is open and carries no cancellation marker, before its write and
 /// again inside it, so the two can't disagree.
 ///
-/// A decided goal ends its root in two cases:
+/// A decided goal ends its root in three cases:
 ///
 /// - the decision asks for it, whatever the root is doing
 ///   ([`AgentGoalTerminalReason::requests_root_cancellation`]);
@@ -6814,8 +6814,7 @@ fn task_unclaimed_expired(
 ///   goal was decided for (issue #254). A decided goal permits no new
 ///   assignment, so nothing else would end the task: its run was let go, it
 ///   never had one, or its run was handing it to an agent that can no longer
-///   be assigned. That last run is live, and the cancellation winds it down.
-///
+///   be assigned. That last run is live, and the cancellation winds it down;
 /// - the root is agent-owned and continuous, and nothing is out on its
 ///   ledger, whatever its goal was decided for (issue #273). The decision
 ///   retired the wake gate, so no epoch can come, and a continuous root's own
@@ -6826,9 +6825,12 @@ fn task_unclaimed_expired(
 ///   one, has ended, and no epoch runs. An epoch still running, or an
 ///   assignment still only offered, holds a share, and the root waits for it.
 ///
-/// A finite root that holds an assignment ends the way its run does, and so
-/// does a continuous one while its run holds its budget. A human-owned root
-/// never holds one, and a person can still submit its result.
+/// A finite root that holds an assignment ends the way its run does. A
+/// continuous one is left to its run while that run holds its budget: if the
+/// run's result is accepted, the root ends with it, and if the run ends any
+/// other way, the empty ledger lets the decided goal end the root. A
+/// human-owned root never holds an assignment, and a person can still submit
+/// its result.
 fn goal_decision_ending_root(task: &AgentTask) -> Option<&'static str> {
     let decision = task.goal_state.as_deref()?.terminal()?;
     let nothing_else_ends_it = task.definition.is_agent_owned()
@@ -6877,10 +6879,9 @@ fn task_lifecycle_agent(task: &AgentTask) -> Option<AgentId> {
 /// its own run while that run is live, or to the person who submits a
 /// human-owned root's result; once nothing is out on an agent-owned root's
 /// ledger, the decided goal ends it, issue #273), and none for a task that is
-/// not continuous
-/// or whose goal has no epoch spec. An agent-owned root's own agent is
-/// [`task_lifecycle_agent`]'s, which the settle pass reads instead. A root
-/// with no epoch running is read on its settle pass as well
+/// not continuous or whose goal has no epoch spec. An agent-owned root's own
+/// agent is [`task_lifecycle_agent`]'s, which the settle pass reads instead.
+/// A root with no epoch running is read on its settle pass as well
 /// ([`idle_continuous_epoch_agent`]).
 fn continuous_epoch_agent(task: &AgentTask) -> Option<AgentId> {
     if task.status.is_terminal() || task.cancellation.is_some() {

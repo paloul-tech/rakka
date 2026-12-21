@@ -1114,15 +1114,17 @@ An agent-owned continuous root ends the same way once nothing is out on its
 ledger (issue #273): its own run, if it had one, has ended, no epoch runs, and
 no assignment is still only offered. The decision retired its gate, so no epoch
 can come, and its own ended run does not end it. When the ledger is already
-empty, the decision command's own settle pass ends it. Otherwise the delivery
-that takes the last budget home does: its run's end, or the last epoch's
-result. What that end owes, the cancel to its run and its dependents'
-outcomes, goes out on the root's next settle pass. A settle pass whose own
-later steps empty the ledger, such as one that settles a refused epoch
-creation, ends it on the next pass. A continuous root handed off after its goal
-was decided stays open: its source run waits for a transfer that cannot come,
-and keeps its budget out (issue #274 asks whether such a handoff should be
-refused).
+empty, the decision ends it as it is recorded: in the decision command's settle
+pass or, when the goal names an evaluator, in the delivery of the run's
+evaluation report, which a run still owes after it has ended. Otherwise the
+delivery that takes the last budget home ends it: its run's end, or the last
+epoch's result. When the end lands in a delivery, what it owes, the cancel to
+its run and its dependents' outcomes, goes out on the root's next settle pass.
+A settle pass whose own later steps empty the ledger, such as one that settles
+a refused epoch creation, ends it on the next pass. A continuous root handed
+off after its goal was decided stays open: its source run waits for a transfer
+that cannot come, and keeps its budget out (issue #274 asks whether such a
+handoff should be refused).
 
 A continuous goal executes as bounded **epochs**. The wake controller derives
 one `AgentWakeId` per logical occurrence — from a schedule, an event, a
