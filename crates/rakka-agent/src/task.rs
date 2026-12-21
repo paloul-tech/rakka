@@ -11266,9 +11266,11 @@ fn submission_fingerprint(operation_id: &AgentOperationId) -> String {
 /// fingerprint ring. First-writer-wins — the replay's content is never
 /// re-read, so the probe needs only the operation id.
 ///
-/// Answering it early is what keeps a durable decision reachable while the
-/// *history sink* — pure observability — is backed up. See the call in
-/// [`AgentTaskEntityStore::apply`].
+/// Answering it early keeps a full history outbox from refusing the
+/// convergence with `task-history-backlog`. The settle pass still runs before
+/// the echo's answer leaves, as it does for every `Duplicate` (issue #277), so
+/// while the *history sink* is down the echo answers the sink's error. See the
+/// call in [`AgentTaskEntityStore::apply`].
 fn probe_human_submission_echo(
     state: &AgentTaskState,
     operation_id: &AgentOperationId,
@@ -13424,14 +13426,24 @@ where
     /// assignment decision, the history the transition owes, and the exchanges it
     /// owes.
     ///
+    /// A command answered [`AgentTaskEntityReply::Duplicate`], and a command an
+    /// ended task refuses, run the same settle pass before they answer (issue
+    /// #277). Nothing else reaches an ended task, so a caller's retry is what
+    /// finishes the work a failed pass left: the history it had not published
+    /// and the exchanges it had not sent.
+    ///
     /// # Errors
     ///
     /// An error does not prove the command was not applied. The transition
     /// commits before the settle pass, so a settlement failure — a history-sink
-    /// outage, a delivery fault — surfaces here after the command has durably
-    /// applied. Retrying with the same operation id is always safe: a command
-    /// that committed answers [`AgentTaskEntityReply::Duplicate`] with its
-    /// original outcome rather than transitioning twice.
+    /// outage, a store write that fails or loses its compare-and-set — surfaces
+    /// here after the command has durably applied. Retrying with the same
+    /// operation id is always safe: a command that committed answers
+    /// `Duplicate` with its original outcome rather than transitioning twice,
+    /// once that retry's settle pass succeeds, and the fault's own error while
+    /// the fault lasts. A delivery the transport loses does not fail the pass:
+    /// the exchange stays owed, and the next pass, a retry's included, sends it
+    /// again.
     pub async fn apply(
         &mut self,
         command: AgentTaskEntityCommand,
@@ -13456,7 +13468,7 @@ where
         now: AgentTimestampMillis,
     ) -> AgentTaskResult<AgentTaskEntityReply> {
         let reverify = command.clone();
-        match self.apply_once(command, router, now).await {
+        let answer = match self.apply_once(command, router, now).await {
             // A command that *commits* is fenced by its own compare-and-set:
             // it is written at the cached record's revision, so a second
             // writer that moved the durable record first makes the write
@@ -13477,7 +13489,57 @@ where
                 self.apply_once(reverify, router, now).await
             }
             other => other,
+        };
+        self.settle_after_answer(answer, router, now).await
+    }
+
+    /// Settles what the task still owes after an answer that ran no settle
+    /// pass of its own: a [`AgentTaskEntityReply::Duplicate`], or a refusal by
+    /// a task that has ended (issue #277).
+    ///
+    /// A settle pass can end a task and then fail before it has published the
+    /// history it recorded or sent the exchanges it owes. The command reaches
+    /// its caller as an error, and the caller retries under the same operation
+    /// id. Nothing else comes to an ended task on its own: a delivery makes
+    /// local progress only and Rakka sweeps no tasks. So the retry runs the
+    /// pass, and so does any command the ended task refuses. A refusal by an
+    /// open task runs none, since a host's sweep or the next command that
+    /// commits reaches an open task.
+    ///
+    /// When the pass fails, its error is returned in place of the answer, so
+    /// the caller's retry loop keeps going until the work is done. When it
+    /// succeeds, the answer is returned unchanged: a `Duplicate` still carries
+    /// the command's original outcome. After a pass that succeeds, every
+    /// history row is published, and every exchange owed at the drive has been
+    /// sent once; a delivery the transport lost stays owed for the next pass.
+    ///
+    /// It runs after the stale-refusal re-check, so one command runs at most
+    /// one extra pass.
+    async fn settle_after_answer(
+        &mut self,
+        answer: AgentTaskResult<AgentTaskEntityReply>,
+        router: &AgentExchangeRouter,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<AgentTaskEntityReply> {
+        let settle = match &answer {
+            Ok(AgentTaskEntityReply::Duplicate { .. }) => true,
+            // A cache that cannot be read counts as an open task, so a
+            // refusal is never masked by the read.
+            Err(error) => {
+                task_refusal_settles_an_ended_task(error)
+                    && self
+                        .state()
+                        .ok()
+                        .and_then(AgentTaskState::task)
+                        .is_some_and(|task| task.status.is_terminal())
+            }
+            Ok(_) => false,
+        };
+        if settle {
+            // The pass reports progress the answer does not carry.
+            let _ = self.settle_side_effects(router, now).await?;
         }
+        answer
     }
 
     async fn apply_once(
@@ -13497,7 +13559,8 @@ where
                 // The command already ran. Its original outcome is returned, and
                 // no second transition happens — which is what makes a replayed
                 // creation, dependency, or cancellation converge on one task, one
-                // edge, and one decision.
+                // edge, and one decision. The settle pass still runs before the
+                // answer leaves (`settle_after_answer`, issue #277).
                 return Ok(AgentTaskEntityReply::Duplicate { outcome });
             }
         }
@@ -13509,14 +13572,18 @@ where
         }
 
         // The past-window submission echo is answered before every other
-        // guard, the history-headroom one included: it writes nothing at all,
-        // so a resubmission must converge on the decision already on record
-        // even while the history sink — pure observability — is unavailable.
-        // Refusing an idempotent convergence with `task-history-backlog`
-        // would tell a caller whose submission durably completed the task
-        // that nothing happened, and the correction it then sends under a
-        // fresh key is refused `task-terminal`. Same rule, same reason, as
-        // the conversation ledger's echo.
+        // guard, the history-headroom one included: it commits nothing, so
+        // a full history outbox is no reason to refuse it with
+        // `task-history-backlog`, which would tell a caller whose submission
+        // durably completed the task that nothing happened. Like every
+        // `Duplicate`, though, it then runs the settle pass before it
+        // answers (`settle_after_answer`, issue #277), so the history and
+        // exchanges the task still owes are settled, and while the history
+        // sink is down the echo answers the sink's error, not the decision.
+        // That reverses slice 5.4's rule that the echo converges whatever
+        // the sink does, and the task's echo no longer matches the
+        // conversation ledger's: an ended task has no other way to finish
+        // what it owes.
         if let AgentTaskEntityCommand::SubmitHumanResult { operation_id, .. } = &command {
             if let Some(echo) = probe_human_submission_echo(self.state()?, operation_id) {
                 return match echo {
@@ -16321,6 +16388,12 @@ pub enum AgentTaskEntityReply {
     },
     /// The operation id was already applied; this is the original outcome, and
     /// no second transition happened.
+    ///
+    /// The task ran its settle pass before this answer left (issue #277): the
+    /// history the original command's pass left unpublished is published, and
+    /// each exchange it left owed has been sent again (one the transport loses
+    /// stays owed for the next pass). The outcome is still the original one,
+    /// not what that pass did.
     Duplicate {
         /// The outcome the original application produced.
         outcome: AgentTaskOutcome,
@@ -16336,9 +16409,14 @@ pub enum AgentTaskEntityReply {
     ///
     /// A rejection is not proof the command did not apply: a settlement
     /// failure after the transition committed — a history-sink outage, a
-    /// delivery fault — reaches the caller as this reply too. Retrying with
-    /// the same operation id is always safe; a command that committed answers
-    /// [`Self::Duplicate`] with its original outcome.
+    /// store write that fails or loses its compare-and-set — reaches the
+    /// caller as this reply too, with the fault's code. Retrying with the same
+    /// operation id is always safe; a command that committed answers
+    /// [`Self::Duplicate`] with its original outcome once the retry's settle
+    /// pass succeeds, and the fault's code again while the fault lasts, since
+    /// the task still owes what that pass would settle (issue #277). A task
+    /// that has ended runs the pass before it refuses a command too, so a
+    /// refusal by an ended task carries the fault's code in the same way.
     Rejected {
         /// Stable machine-readable error code.
         code: String,
@@ -16837,6 +16915,13 @@ where
 /// would answer it `Duplicate` from the operation log and swallow the fault
 /// the caller must see. Only a domain refusal — a verdict derived from the
 /// record's own fences, which by construction wrote nothing — is re-answered.
+///
+/// A post-commit fault this list does not name, such as a history-sink write
+/// race or a wake-timer store fault, is still re-driven. Since issue #277 the
+/// `Duplicate` that answers the re-drive runs the settle pass again
+/// ([`AgentTaskEntityStore::settle_after_answer`]), so the caller sees that
+/// pass's error, or a `Duplicate` once the pass succeeds, never a swallowed
+/// fault.
 fn task_refusal_may_be_stale(error: &AgentTaskError) -> bool {
     !matches!(
         error,
@@ -16846,6 +16931,28 @@ fn task_refusal_may_be_stale(error: &AgentTaskError) -> bool {
             | AgentTaskError::Persistence(_)
             | AgentTaskError::AgentRead { .. }
     )
+}
+
+/// Whether an error is a refusal after which an ended task runs its settle
+/// pass ([`AgentTaskEntityStore::settle_after_answer`], issue #277).
+///
+/// It is the refusal kinds of [`task_refusal_may_be_stale`] less the faults
+/// that are not refusals of the command at all: a full history outbox, a
+/// history-sink write race or retention gap, an encoding fault, and the
+/// wake-timer store's faults. A pass after one would meet the same fault, so
+/// the refusal arm never runs one. (Such a fault can still reach a pass
+/// through the stale re-check, as a `Duplicate`.)
+fn task_refusal_settles_an_ended_task(error: &AgentTaskError) -> bool {
+    task_refusal_may_be_stale(error)
+        && !matches!(
+            error,
+            AgentTaskError::HistoryBacklog { .. }
+                | AgentTaskError::HistoryConflict { .. }
+                | AgentTaskError::HistoryWindowExpired { .. }
+                | AgentTaskError::Encoding { .. }
+                | AgentTaskError::Decoding { .. }
+                | AgentTaskError::WakeTimer(_)
+        )
 }
 
 /// Returns a sharded reference to one typed-task entity.

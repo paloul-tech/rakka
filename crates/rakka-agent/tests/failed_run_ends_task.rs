@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::ended_run::*;
+use common::failing_history::FailingSink;
 use common::*;
 use rakka_agent::testkit::{
     sweep_crash_points, CrashPoint, InProcessRunEntityTransport, InProcessTaskEntityTransport,
@@ -37,16 +38,15 @@ use rakka_agent::{
     AgentModelTurn, AgentOperationId, AgentOperationKind, AgentReconciliationDecision,
     AgentRunEffect, AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunScope, AgentRunStatus,
     AgentRunTerminalReason, AgentTaskContent, AgentTaskCreation, AgentTaskDefinition,
-    AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
-    AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryKind,
-    AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskResultCheck, AgentTaskResultRule,
-    AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason,
-    AgentToolId, InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore,
-    AGENT_RUN_CANCELLED_REASON, AGENT_RUN_END_UNREPORTED_CODE, AGENT_TASK_DETAIL_MAX_LENGTH,
+    AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskHandoffStatus, AgentTaskHistoryEntry,
+    AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskResultCheck, AgentTaskResultRule,
+    AgentTaskRuleId, AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason, AgentToolId,
+    InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, AGENT_RUN_CANCELLED_REASON,
+    AGENT_RUN_END_UNREPORTED_CODE, AGENT_TASK_DETAIL_MAX_LENGTH,
     CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, AgentTimestampMillis, PrincipalRef};
-use rakka_persistence::{DurableError, DurableStateStore};
+use rakka_persistence::DurableStateStore;
 use serde_json::{json, Value};
 
 const TOOL: &str = "lookup";
@@ -1379,59 +1379,6 @@ async fn assert_operator_ended(fx: &Fixture) {
 
 // --- a history sink that fails ---------------------------------------------
 
-/// The fixture's history, refusing every append from the `fail_from`th on
-/// until it is restored. Zero refuses nothing.
-#[derive(Clone)]
-struct FailingSink {
-    inner: InMemoryAgentTaskHistoryStore,
-    appends: Arc<AtomicUsize>,
-    fail_from: Arc<AtomicUsize>,
-}
-
-impl FailingSink {
-    fn over(fx: &Fixture, fail_from: usize) -> Self {
-        Self {
-            inner: fx.history.clone(),
-            appends: Arc::new(AtomicUsize::new(0)),
-            fail_from: Arc::new(AtomicUsize::new(fail_from)),
-        }
-    }
-
-    fn error() -> AgentTaskError {
-        AgentTaskError::Persistence(DurableError::store(
-            "failing-sink",
-            "the history sink is down",
-        ))
-    }
-}
-
-impl AgentTaskHistoryStore for FailingSink {
-    fn backend_name(&self) -> &'static str {
-        "failing-sink"
-    }
-
-    fn append<'a>(
-        &'a self,
-        scope: &'a AgentTaskScope,
-        entry: &'a AgentTaskHistoryEntry,
-    ) -> AgentTaskHistoryFuture<'a, ()> {
-        let nth = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
-        let fail_from = self.fail_from.load(Ordering::SeqCst);
-        if fail_from != 0 && nth >= fail_from {
-            return Box::pin(async { Err(Self::error()) });
-        }
-        self.inner.append(scope, entry)
-    }
-
-    fn read<'a>(
-        &'a self,
-        scope: &'a AgentTaskScope,
-        cursor: AgentTaskHistoryCursor,
-    ) -> AgentTaskHistoryFuture<'a, AgentTaskHistoryPage> {
-        self.inner.read(scope, cursor)
-    }
-}
-
 /// A fixture whose every task entity flushes to `sink`, the ones a delivered
 /// exchange reaches included.
 async fn world_over_the_sink(fail_from: usize) -> (Fixture, FailingSink) {
@@ -1536,7 +1483,7 @@ async fn a_failing_history_sink_delays_the_end_and_loses_nothing() {
             );
         }
 
-        sink.fail_from.store(0, Ordering::SeqCst);
+        sink.restore();
         assert!(drive_over_the_sink(&fx, &sink).await.is_empty());
         assert_eq!(
             without_times(&stored_task(&fx).await),

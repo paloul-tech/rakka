@@ -4930,3 +4930,90 @@ pub async fn fill_to(fx: &Fixture, bytes: usize) {
         "the entity decodes the padded record as it was written"
     );
 }
+
+/// A task history sink that fails on demand: the history-sink outages the
+/// settle pass must survive (issues #254, #272, #277).
+pub mod failing_history {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use rakka_agent::{
+        AgentTaskError, AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture,
+        AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskScope, InMemoryAgentTaskHistoryStore,
+    };
+    use rakka_persistence::DurableError;
+
+    use super::Fixture;
+
+    /// The fixture's history, refusing every append from the `fail_from`th on
+    /// until it is restored. Zero refuses nothing.
+    #[derive(Clone)]
+    pub struct FailingSink {
+        inner: InMemoryAgentTaskHistoryStore,
+        appends: Arc<AtomicUsize>,
+        fail_from: Arc<AtomicUsize>,
+        error: AgentTaskError,
+    }
+
+    impl FailingSink {
+        /// A sink over the fixture's history that refuses with
+        /// [`Self::error`] from its `fail_from`th append on.
+        pub fn over(fx: &Fixture, fail_from: usize) -> Self {
+            Self {
+                inner: fx.history.clone(),
+                appends: Arc::new(AtomicUsize::new(0)),
+                fail_from: Arc::new(AtomicUsize::new(fail_from)),
+                error: Self::error(),
+            }
+        }
+
+        /// The same sink, refusing with `error` instead.
+        #[must_use]
+        pub fn refusing_with(mut self, error: AgentTaskError) -> Self {
+            self.error = error;
+            self
+        }
+
+        /// The store error the sink refuses with by default: a history
+        /// backend that is down.
+        pub fn error() -> AgentTaskError {
+            AgentTaskError::Persistence(DurableError::store(
+                "failing-sink",
+                "the history sink is down",
+            ))
+        }
+
+        /// Brings the sink back: every later append reaches the history.
+        pub fn restore(&self) {
+            self.fail_from.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl AgentTaskHistoryStore for FailingSink {
+        fn backend_name(&self) -> &'static str {
+            "failing-sink"
+        }
+
+        fn append<'a>(
+            &'a self,
+            scope: &'a AgentTaskScope,
+            entry: &'a AgentTaskHistoryEntry,
+        ) -> AgentTaskHistoryFuture<'a, ()> {
+            let nth = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
+            let fail_from = self.fail_from.load(Ordering::SeqCst);
+            if fail_from != 0 && nth >= fail_from {
+                let error = self.error.clone();
+                return Box::pin(async move { Err(error) });
+            }
+            self.inner.append(scope, entry)
+        }
+
+        fn read<'a>(
+            &'a self,
+            scope: &'a AgentTaskScope,
+            cursor: AgentTaskHistoryCursor,
+        ) -> AgentTaskHistoryFuture<'a, AgentTaskHistoryPage> {
+            self.inner.read(scope, cursor)
+        }
+    }
+}
