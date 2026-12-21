@@ -1261,3 +1261,207 @@ async fn a_too_large_registration_refusal_stays_outstanding() {
     assert_eq!(edge.outcome, Some(AgentTaskDependencyOutcome::Completed));
     assert_eq!(task.status, AgentTaskStatus::WaitingForInput);
 }
+
+/// Creates the upstream and cancels it, as a person would.
+async fn cancelled_upstream(fx: &Fixture) {
+    fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
+        .await
+        .expect("the upstream creates");
+    fx.apply_task_command_at(
+        &upstream_scope(),
+        AgentTaskEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                rakka_agent::AgentOperationKind::Cancellation,
+                [TENANT, UPSTREAM, "operator"],
+            )
+            .expect("the operation id derives"),
+            reason: "no longer needed".to_string(),
+        },
+    )
+    .await
+    .expect("the cancellation applies");
+}
+
+/// Creates the dependent with a default-policy edge to the upstream. Over a
+/// cancelled upstream, the creation's settle pass ends the dependent in its
+/// drive. Its last two writes are the settlement that ends the dependent and
+/// the publish after the drive.
+async fn create_the_dependent(fx: &Fixture) -> Result<(), String> {
+    fx.apply_task_command_at(
+        &task_scope(),
+        creation(
+            TASK,
+            true,
+            vec![AgentTaskDependencyDeclaration::new(
+                upstream_scope().task().clone(),
+            )],
+        ),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// How many writes the dependent's creation makes when nothing fails. The
+/// store counts every task's writes, the upstream's included, so a test
+/// arms its crash points from this count rather than from literals.
+async fn writes_of_the_creation() -> usize {
+    let fx = fixture();
+    cancelled_upstream(&fx).await;
+    fx.tasks.reset_writes();
+    create_the_dependent(&fx)
+        .await
+        .expect("the dependent creates");
+    fx.tasks.writes()
+}
+
+/// A dependent its registration's receipt cancels ends inside its creation's
+/// settle pass, and that pass publishes the end before the create returns:
+/// nobody owes an ended task another pass (issue #272).
+#[tokio::test]
+async fn a_dependent_its_receipt_ends_publishes_its_end_before_the_create_returns() {
+    use common::ended_run::{stored_state, task_history, unpublished};
+
+    let fx = fixture();
+    cancelled_upstream(&fx).await;
+    create_the_dependent(&fx)
+        .await
+        .expect("the dependent creates");
+
+    let state = stored_state(&fx).await;
+    assert_eq!(
+        state.task().expect("the dependent exists").status,
+        AgentTaskStatus::Cancelled
+    );
+    let published: Vec<_> = task_history(&fx)
+        .await
+        .iter()
+        .map(|entry| entry.kind)
+        .collect();
+    assert_eq!(
+        unpublished(&state),
+        [],
+        "the pass that ended the task publishes its rows; published so far: {published:?}"
+    );
+    for kind in [
+        rakka_agent::AgentTaskHistoryKind::CancellationRequested,
+        rakka_agent::AgentTaskHistoryKind::Terminated,
+    ] {
+        assert!(
+            published.contains(&kind),
+            "{kind:?} is published: {published:?}"
+        );
+    }
+}
+
+/// The owner is lost around the publish after the drive: after the
+/// settlement that ended the dependent, which is what an earlier build left on
+/// record; after the rows reached the history but before they were marked so;
+/// and after both. The next pass publishes what is owed, once (issue #272).
+#[tokio::test]
+async fn an_end_its_lost_owner_did_not_publish_is_published_by_the_next_pass() {
+    use common::ended_run::{stored_state, task_history, unpublished};
+    use rakka_agent::testkit::CrashPoint;
+    use rakka_agent::AgentTaskHistoryKind;
+
+    let ended = [
+        AgentTaskHistoryKind::CancellationRequested,
+        AgentTaskHistoryKind::Terminated,
+    ];
+    let count = |history: &[rakka_agent::AgentTaskHistoryEntry], kind| {
+        history.iter().filter(|entry| entry.kind == kind).count()
+    };
+    let last = writes_of_the_creation().await;
+    for (nth, point, published, owed) in [
+        (last - 1, CrashPoint::AfterWrite, 0, 2),
+        (last, CrashPoint::BeforeWrite, 1, 2),
+        (last, CrashPoint::AfterWrite, 1, 0),
+    ] {
+        let fx = fixture();
+        cancelled_upstream(&fx).await;
+        fx.tasks.crash_at(nth, point);
+        create_the_dependent(&fx)
+            .await
+            .expect_err("the owner is lost");
+        fx.tasks.assert_crash_fired(nth, point);
+        fx.tasks.survive();
+
+        let state = stored_state(&fx).await;
+        assert_eq!(
+            state.task().expect("the dependent exists").status,
+            AgentTaskStatus::Cancelled,
+            "{point:?} at write {nth}: the end is on record"
+        );
+        let history = task_history(&fx).await;
+        for kind in ended {
+            assert_eq!(
+                count(&history, kind),
+                published,
+                "{point:?} at write {nth}: {kind:?} published"
+            );
+        }
+        let expected_owed: &[AgentTaskHistoryKind] = if owed == 0 { &[] } else { &ended };
+        assert_eq!(
+            unpublished(&state),
+            expected_owed,
+            "{point:?} at write {nth}: owed"
+        );
+
+        let progress = fx
+            .settle_task_at(&task_scope())
+            .await
+            .expect("the next pass settles");
+        assert_eq!(progress.history_flushed, owed, "{point:?} at write {nth}");
+        assert_eq!(unpublished(&stored_state(&fx).await), []);
+        let history = task_history(&fx).await;
+        for kind in ended {
+            assert_eq!(
+                count(&history, kind),
+                1,
+                "{point:?} at write {nth}: {kind:?} once"
+            );
+        }
+    }
+}
+
+/// A pass that starts with more rows owed than leave room for one transition
+/// publishes them at its headroom fence, and counts them (issue #272).
+#[tokio::test]
+async fn a_pass_counts_the_rows_its_headroom_fence_published() {
+    use common::ended_run::{stored_state, task_history, unpublished};
+    use rakka_agent::testkit::CrashPoint;
+
+    let fx = fixture();
+    let dependencies: Vec<AgentTaskDependencyDeclaration> = (0..AGENT_TASK_MAX_DEPENDENCIES)
+        .map(|index| {
+            AgentTaskDependencyDeclaration::new(
+                AgentTaskId::new(format!("upstream-{index}")).expect("the task id is valid"),
+            )
+        })
+        .collect();
+    // The owner is lost right after the creation commits: its rows are owed.
+    fx.tasks.crash_at(1, CrashPoint::AfterWrite);
+    fx.apply_task_command_at(&task_scope(), creation(TASK, true, dependencies))
+        .await
+        .expect_err("the owner is lost");
+    fx.tasks.assert_crash_fired(1, CrashPoint::AfterWrite);
+    fx.tasks.survive();
+
+    let owed = unpublished(&stored_state(&fx).await).len();
+    assert!(
+        owed > rakka_agent::AGENT_TASK_PENDING_HISTORY_CAPACITY
+            - rakka_agent::AGENT_TASK_MAX_HISTORY_PER_TRANSITION,
+        "{owed} rows owed leave too little room, so the fence publishes them"
+    );
+    let before = task_history(&fx).await.len();
+    let progress = fx
+        .settle_task_at(&task_scope())
+        .await
+        .expect("the next pass settles");
+    assert_eq!(
+        progress.history_flushed,
+        task_history(&fx).await.len() - before,
+        "history_flushed counts every row the pass published"
+    );
+    assert_eq!(unpublished(&stored_state(&fx).await), []);
+}

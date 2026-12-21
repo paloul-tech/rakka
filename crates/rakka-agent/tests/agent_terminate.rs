@@ -1087,20 +1087,16 @@ fn assert_skip_warnings_carry_no_ids(logs: &CapturingSubscriber, message: &str) 
 #[tokio::test]
 async fn a_failed_agent_read_skips_the_step_and_the_pass_completes() {
     let fx = proposing_fixture();
-    in_progress_world(&fx).await;
+    fx.instantiate_agent().await;
+    // The run accepts its assignment and the reply is lost, so the task still
+    // owes the exchange. Settling its reply is a step after the skipped read:
+    // that settlement, and the row it publishes, are the proof the pass ran on
+    // past the skip.
+    fx.run_transport
+        .inject(rakka_agent::testkit::ExchangeFault::LoseReply);
+    fx.create_task().await;
+    assert_eq!(fx.task_snapshot().await.status, AgentTaskStatus::Assigned);
     fx.terminate_agent().await;
-
-    // The task still owes history, which only a later step of the pass
-    // flushes: that flush is the proof the pass ran on past the skip.
-    let pending = {
-        let state =
-            rakka_agent::load_agent_task_state(&fx.tasks, &task_scope(), &Default::default())
-                .await
-                .expect("the state loads")
-                .expect("the task exists");
-        state.pending_history().len()
-    };
-    assert!(pending > 0, "the world owes history for the pass to flush");
 
     let logs = CapturingSubscriber::install_global();
     let agents = FailingLoadStore::over(fx.agents.clone());
@@ -1118,9 +1114,14 @@ async fn a_failed_agent_read_skips_the_step_and_the_pass_completes() {
         .await
         .expect("a failed agent read does not fail the settle pass");
     assert_skip_warnings_carry_no_ids(&logs, "the settle pass could not read the task's agent");
+    assert_eq!(progress.settled, 1, "the pass's drive still ran");
     assert_eq!(
-        progress.history_flushed, pending,
-        "the pass's later steps still ran"
+        progress.history_flushed, 1,
+        "the pass published the acceptance its drive settled"
+    );
+    assert_eq!(
+        history_count(&fx, AgentTaskHistoryKind::AssignmentAccepted).await,
+        1
     );
     let snapshot = task.snapshot().expect("snapshot").expect("the task exists");
     assert!(
