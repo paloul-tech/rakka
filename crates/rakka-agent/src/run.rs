@@ -2772,14 +2772,18 @@ fn goal_evaluation_exchange_operation_id(
 /// two quotes) is at most `max`.
 ///
 /// [`bounded_detail`] counts raw bytes, and a string full of characters JSON
-/// escapes serializes to up to six times that. Three stored strings are held by
+/// escapes serializes to up to six times that. Some strings are held by
 /// what they serialize to instead, so the run's record can be counted in
 /// advance: an effect's error code (`last_error_code`, at the four sites that
 /// store it), the goal-evaluation cell's refusal, and a checkpoint's escalation
-/// target (`AgentCheckpoint::with_deadlines`). Every other detail the run
-/// stores keeps [`bounded_detail`]'s rule. A prefix never ends inside an
-/// escape, because it is cut between characters and each character's escape is
-/// counted whole.
+/// target (`AgentCheckpoint::with_deadlines`). It also cuts two copies that
+/// the record holds: a session entry's model text, where it is built from a
+/// closed turn, and the fan-in result table's `workflow-tool` and
+/// `terminal-reason`, where the table is built. The table is recorded as the
+/// awaiting call's result; the originals on the cells keep their own rules.
+/// Every other detail the run stores keeps [`bounded_detail`]'s rule. A
+/// prefix never ends inside an escape, because it is cut between characters
+/// and each character's escape is counted whole.
 pub(crate) fn bounded_escaped(value: impl Into<String>, max: usize) -> String {
     let value = value.into();
     let mut escaped = 0_usize;
@@ -3248,30 +3252,26 @@ fn try_resolve_fan_in(run: &mut AgentRun, now: AgentTimestampMillis) -> bool {
     let await_call = cell.await_call.clone();
     run.loop_state.resolve_fan_in(resolution);
     if let Some(call_id) = await_call {
+        let cell = run
+            .loop_state
+            .fan_in()
+            .expect("the group just resolved and is retained");
         let table = crate::fan_in::fan_in_result_table(
-            run.loop_state
-                .fan_in()
-                .expect("the group just resolved and is retained"),
+            cell,
             run.loop_state.delegations(),
             run.loop_state.workflow_invocations(),
         );
-        match AgentTaskContent::inline(table) {
-            Ok(content) => run.loop_state.record_tool_result(AgentToolResult {
-                call_id,
-                content,
-                recorded_at: now,
-                tool: None,
-                effect_id: None,
-            }),
-            Err(error) => {
-                // Bounded by construction: at most sixteen rows of identities
-                // and stable codes, well inside the inline bound. A failure
-                // here is a construction bug, and the resolution itself is
-                // already durable — the turn completes with the await call
-                // unanswered rather than wedging the accept.
-                debug_assert!(false, "the fan-in result table exceeded its bound: {error}");
-            }
-        }
+        // The table holds itself to the inline bound; if it ever did not, the
+        // outcome-only table stands in, so the awaiting call always gets its
+        // result. The resolution itself is already durable either way.
+        let content = crate::fan_in::fan_in_result_content(cell, table);
+        run.loop_state.record_tool_result(AgentToolResult {
+            call_id,
+            content,
+            recorded_at: now,
+            tool: None,
+            effect_id: None,
+        });
     }
     true
 }
@@ -9223,6 +9223,27 @@ fn record_workflow_result(
         });
     }
     if !cell.child_settled() {
+        // Refused before anything is recorded, so a corrected re-send applies.
+        // A settled cell skips this: a resend after the result landed changes
+        // nothing. The message never echoes the value.
+        if let Some(digest) = result_digest
+            .as_ref()
+            .filter(|digest| !digest.is_well_formed())
+        {
+            return Err(AgentRunError::WorkflowResultRefused {
+                code: "workflow-result-digest-invalid",
+                message: format!(
+                    "the result digest is not well formed for {:?}: expected lowercase \
+                     hexadecimal of exactly {} characters, received {} bytes",
+                    digest.algorithm,
+                    match digest.algorithm {
+                        crate::task::AgentDigestAlgorithm::Fnv1a128 => 32,
+                        crate::task::AgentDigestAlgorithm::Sha256 => 64,
+                    },
+                    digest.value.len()
+                ),
+            });
+        }
         let result = AgentWorkflowChildResult {
             status,
             terminal_reason: terminal_reason.map(bounded_detail),
@@ -12462,9 +12483,12 @@ pub enum AgentRunEntityCommand {
     /// re-send applies rather than replaying the refusal. Refusal codes:
     /// `workflow-result-unknown-run`, `workflow-result-unknown-invocation`,
     /// `workflow-result-forged` (a child run the invocation does not own; a
-    /// non-terminal status is unrepresentable by construction), and
+    /// non-terminal status is unrepresentable by construction),
     /// `workflow-result-not-owned` (a cell settled without reaching a
-    /// child). A terminal or winding-down parent records the result as
+    /// child), and `workflow-result-digest-invalid` (a `result_digest` that
+    /// is not its algorithm's lowercase hex form, refused only while the
+    /// child has no result; a resend after the result landed changes
+    /// nothing). A terminal or winding-down parent records the result as
     /// evidence and resumes nothing.
     ///
     /// **The relay is load-bearing for cancellation.** A started invocation's
@@ -12503,7 +12527,11 @@ pub enum AgentRunEntityCommand {
         /// keep the command enum's variants close in size.
         #[serde(default)]
         result_ref: Option<Box<ArtifactRef>>,
-        /// Content digest of the child's result, when one exists.
+        /// Content digest of the child's result, when one exists. It must be
+        /// well formed (lowercase hex, 32 characters for `Fnv1a128` and 64
+        /// for `Sha256`) or the command is refused with
+        /// `workflow-result-digest-invalid` while the child has no result;
+        /// send none rather than a digest you cannot form.
         #[serde(default)]
         result_digest: Option<crate::task::AgentContentDigest>,
         /// The trace context of the host's span that sent this command, for
@@ -12641,6 +12669,11 @@ impl AgentRunEntityCommand {
     /// operation id, so the relay cannot mis-derive the identity every
     /// re-drive must share. It carries no trace context; set one with
     /// [`Self::with_telemetry`].
+    ///
+    /// A `result_digest` that is not well formed makes the run refuse the
+    /// command with `workflow-result-digest-invalid`, and nothing is
+    /// recorded, while the child has no result; the corrected re-send
+    /// applies. A resend after the result landed changes nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn record_workflow_result(
         tenant: &TenantId,
@@ -17881,8 +17914,8 @@ mod tests {
         }
 
         /// The workflow tool every child was started by. Its name is the
-        /// longest that needs no escape: the table an await records repeats it
-        /// once for each child, and must stay inline-bounded.
+        /// longest that needs no escape; the table an await records repeats it
+        /// once for each child, cut to its own bound.
         fn workflow_tool(run: &AgentRun) -> crate::workflow_tool::AgentWorkflowToolDescriptor {
             crate::workflow_tool::AgentWorkflowToolDescriptor::new(
                 crate::definition::AgentWorkflowToolId::new(
