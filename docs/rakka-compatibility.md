@@ -2005,6 +2005,11 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **Unchanged.** An open task's pass still sends once, and what its later steps come to owe waits for the next. A delivery still sends nothing. A lost delivery still waits for the next pass. `drive_pending_exchanges` does what it did.
   - **Mixed builds.** A replica of an earlier build still leaves the end's exchanges to another pass, and can report `outstanding: 0` while it does. Until every replica runs this build, settle an ended task once more than the rule asks.
   - **Upgrading.** A task that ended on an earlier build and still owes a report sends it on its next pass, so a host settles such tasks once. No snapshot shows owed exchanges. The pass's own report does, and so does the loaded state's `exchange_journal().outstanding()`, except for a goal that its budget or stagnation policy ended: there the reports are not in the journal until a pass works them out.
+- Issue #278 ("team and conversation settle passes leave their headroom fence's rows out of `history_flushed`"): **a team board's and a conversation's settle pass count every history row they publish.** It adds no durable field, enum variant, schema version or error code, and no public type changes shape.
+  - **Before.** A pass that started with 29 or more rows owed, of an outbox of 32, published them at its headroom fence and left them out. It reported 0, or only the rows it recorded itself. That happened after a history-sink outage long enough to back up that many rows. No row was lost or written twice.
+  - **Now.** `AgentTeamProgress::history_flushed` and `AgentConversationProgress::history_flushed` include those rows, as `AgentTaskProgress::history_flushed` has since issue #272. A metric or a log built on the count reads higher on such a pass.
+  - **Unchanged.** When a pass publishes, and that it refuses a backlog it cannot drain (`team-history-backlog`, `conversation-history-backlog`).
+  - **Mixed builds.** A replica of an earlier build still reports the lower count.
 
 Run the default compatibility matrix:
 

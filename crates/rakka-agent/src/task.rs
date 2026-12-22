@@ -150,6 +150,7 @@ use crate::observability::{
     SEGMENT_ATTR_WAIT_KIND, SEGMENT_ATTR_WAIT_RESOLUTION, SEGMENT_ATTR_WAKE_DISPOSITION,
     SEGMENT_ATTR_WAKE_TRIGGER,
 };
+use crate::published_rows::PublishedRows;
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_TASK_DEFINITION_SCHEMA_VERSION, CURRENT_AGENT_TASK_HISTORY_SCHEMA_VERSION,
@@ -16059,30 +16060,6 @@ where
             self.recover(now).await?;
         }
         Ok(())
-    }
-}
-
-/// How many history rows one publish appended to the task's sink.
-///
-/// It must be used: a settle pass adds every publish of its own into
-/// `AgentTaskProgress::history_flushed`, and a step that publishes cannot drop
-/// its count without the compiler saying so. A caller that reports no progress
-/// discards it with `let _` (issue #272).
-#[must_use]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct PublishedRows(usize);
-
-impl std::ops::Add for PublishedRows {
-    type Output = Self;
-
-    fn add(self, other: Self) -> Self {
-        Self(self.0 + other.0)
-    }
-}
-
-impl std::ops::AddAssign for PublishedRows {
-    fn add_assign(&mut self, other: Self) {
-        self.0 += other.0;
     }
 }
 

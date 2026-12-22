@@ -66,6 +66,11 @@ fn submit(round: u64, turn: u32, participant: &str, body: &str) -> AgentConversa
 /// Builds the conversational world: a created two-participant round-robin
 /// conversation with a token grant.
 async fn world() -> Fixture {
+    world_under(AgentModerationPolicy::new(AgentRevisionNumber::INITIAL)).await
+}
+
+/// [`world`], with the conversation moderated under `policy`.
+async fn world_under(policy: AgentModerationPolicy) -> Fixture {
     let fx = Fixture::new(ScriptedDispatcher::with_adapter(
         DeterministicModelAdapter::new(),
     ));
@@ -84,7 +89,7 @@ async fn world() -> Fixture {
                 participants: vec![agent("p1"), agent("p2")],
                 mode: AgentConversationMode::RoundRobin,
                 completion: AgentConversationCompletionRule::ModeratorDecides,
-                policy: AgentModerationPolicy::new(AgentRevisionNumber::INITIAL),
+                policy,
                 task: AgentTaskId::new("recovery-task").expect("the task id is valid"),
                 tokens: Some(1_000),
                 max_wall_clock_millis: None,
@@ -469,4 +474,72 @@ async fn a_resident_store_that_loses_a_compare_and_set_recovers_and_keeps_servin
     assert_eq!(snapshot.turns.len(), 2, "one ledger record per coordinate");
     assert_eq!(snapshot.round, 1, "the round advanced exactly once");
     assert_eq!(snapshot.budgets.consumed.tokens, 20);
+}
+
+/// A pass that starts with a full outbox publishes it at its headroom fence,
+/// before any step of its own, and counts those rows (issue #278).
+#[tokio::test]
+async fn a_settle_pass_counts_the_rows_its_fence_published() {
+    /// The fence publishes once fewer than four of the outbox's 32 places are
+    /// free.
+    const FULL: usize = rakka_agent::AGENT_CONVERSATION_PENDING_HISTORY_CAPACITY
+        - rakka_agent::AGENT_CONVERSATION_MAX_HISTORY_PER_TRANSITION
+        + 1;
+    // Rounds enough to fill the outbox: a turn records a row, and the last
+    // turn of a round records the round's end too.
+    let fx =
+        world_under(AgentModerationPolicy::new(AgentRevisionNumber::INITIAL).with_max_rounds(16))
+            .await;
+    let history = HealableHistory::down();
+    let mut owed = 0;
+    for turn in 0..32 {
+        let mut store = rakka_agent::AgentConversationEntityStore::new(
+            conversation_scope(),
+            fx.conversations.clone(),
+            fx.agents.clone(),
+            history.clone(),
+        );
+        let speaker = if turn % 2 == 0 { "p1" } else { "p2" };
+        store
+            .apply(
+                submit(turn / 2, (turn % 2) as u32, speaker, "a note"),
+                &fx.router,
+                fx.now(),
+            )
+            .await
+            .expect_err("the turn is on record, and its rows cannot be published");
+        owed = fx
+            .conversation_pending_history(&conversation_scope())
+            .await
+            .expect("the state loads");
+        if owed >= FULL {
+            break;
+        }
+    }
+    assert!(owed >= FULL, "the outbox is full, at {owed}");
+
+    history.heal();
+    let mut recovered = rakka_agent::AgentConversationEntityStore::new(
+        conversation_scope(),
+        fx.conversations.clone(),
+        fx.agents.clone(),
+        history.clone(),
+    );
+    recovered
+        .recover(fx.now())
+        .await
+        .expect("the entity recovers");
+    let progress = recovered
+        .settle_side_effects(&fx.router, fx.now())
+        .await
+        .expect("the conversation settles");
+
+    assert_eq!(
+        fx.conversation_pending_history(&conversation_scope())
+            .await
+            .expect("the state loads"),
+        0,
+        "the pass published everything owed"
+    );
+    assert_eq!(progress.history_flushed, owed);
 }
