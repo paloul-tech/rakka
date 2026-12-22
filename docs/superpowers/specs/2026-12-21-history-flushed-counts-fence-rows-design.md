@@ -35,8 +35,10 @@ A settle pass of a team board or a conversation reports every row it published.
 ## Approaches
 
 1. **Return a `#[must_use]` count, shared by the three entities (picked).** The
-   private `PublishedRows` that #272 added to `task.rs` moves to a private module
-   of its own. The fences and the publishes of the team board and the
+   private `PublishedRows` that #272 added to `task.rs` moves to
+   `choreography.rs`, which all three already import from. (It is not a module of
+   its own: `crate_shape.rs` holds every file of this crate to be a public
+   module.) The fences and the publishes of the team board and the
    conversation return it, and each settle pass adds the fence's rows in. A
    caller that drops a count gets a compiler warning, which validation denies.
 2. **Return a plain number.** A slightly smaller change. A dropped count stays

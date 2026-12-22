@@ -54,7 +54,7 @@ use crate::choreography::{
     drive_pending_exchanges, AgentChoreographyError, AgentEntityAddress, AgentExchangeEnvelope,
     AgentExchangeHost, AgentExchangeJournal, AgentExchangeKind, AgentExchangeParticipant,
     AgentExchangePayload, AgentExchangeReply, AgentExchangeResult, AgentExchangeRouter,
-    AgentExchangeState, AgentExchangeTransition,
+    AgentExchangeState, AgentExchangeTransition, PublishedRows,
 };
 use crate::coordination::{
     team_claim_id_for, team_claim_operation_id, team_claim_release_operation_id,
@@ -70,7 +70,6 @@ use crate::identity::{
 use crate::observability::{
     record_agent_domain_counter, record_unsettleable_exchanges, METRIC_AGENT_TEAM_OPERATIONS,
 };
-use crate::published_rows::PublishedRows;
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_TEAM_HISTORY_SCHEMA_VERSION, CURRENT_AGENT_TEAM_STATE_SCHEMA_VERSION,

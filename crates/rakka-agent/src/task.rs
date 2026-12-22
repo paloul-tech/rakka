@@ -117,7 +117,7 @@ use crate::choreography::{
     AgentExchangeDriveReport, AgentExchangeEnvelope, AgentExchangeHost, AgentExchangeInitiation,
     AgentExchangeJournal, AgentExchangeKind, AgentExchangeParticipant, AgentExchangePayload,
     AgentExchangeReply, AgentExchangeResult, AgentExchangeRouter, AgentExchangeState,
-    AgentExchangeTransition, AGENT_EXCHANGE_PENDING_CAPACITY,
+    AgentExchangeTransition, PublishedRows, AGENT_EXCHANGE_PENDING_CAPACITY,
 };
 use crate::decision_ledger::AgentDecisionLedger;
 use crate::definition::{
@@ -150,7 +150,6 @@ use crate::observability::{
     SEGMENT_ATTR_WAIT_KIND, SEGMENT_ATTR_WAIT_RESOLUTION, SEGMENT_ATTR_WAKE_DISPOSITION,
     SEGMENT_ATTR_WAKE_TRIGGER,
 };
-use crate::published_rows::PublishedRows;
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_TASK_DEFINITION_SCHEMA_VERSION, CURRENT_AGENT_TASK_HISTORY_SCHEMA_VERSION,

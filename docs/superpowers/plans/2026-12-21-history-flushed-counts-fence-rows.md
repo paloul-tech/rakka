@@ -4,7 +4,7 @@
 
 **Goal:** `history_flushed` counts every row a team board's or a conversation's settle pass published, the headroom fence's included.
 
-**Architecture:** The private `PublishedRows` count moves from `task.rs` to `published_rows.rs`. The fence and the publish of both entities return it.
+**Architecture:** The private `PublishedRows` count moves from `task.rs` to `choreography.rs`. The fence and the publish of both entities return it.
 
 **Spec:** `docs/superpowers/specs/2026-12-21-history-flushed-counts-fence-rows-design.md`
 
@@ -22,8 +22,7 @@
 ### Task 1: Count the fence's rows
 
 **Files:**
-- Create `crates/rakka-agent/src/published_rows.rs`; declare `mod published_rows;` in `lib.rs`.
-- Modify `task.rs`, `team.rs` and `conversation.rs` in `crates/rakka-agent/src`.
+- Modify `choreography.rs`, `task.rs`, `team.rs` and `conversation.rs` in `crates/rakka-agent/src`.
 - Test `crates/rakka-agent/tests/team_board.rs` and `conversation_recovery.rs`.
 - Docs: `docs/rakka-compatibility.md` (an entry after #281's), `CHANGELOG.md`.
 

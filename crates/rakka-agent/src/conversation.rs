@@ -69,7 +69,7 @@ use crate::choreography::{
     drive_pending_exchanges, AgentChoreographyError, AgentEntityAddress, AgentExchangeEnvelope,
     AgentExchangeHost, AgentExchangeJournal, AgentExchangeKind, AgentExchangeParticipant,
     AgentExchangePayload, AgentExchangeReply, AgentExchangeResult, AgentExchangeRouter,
-    AgentExchangeState, AgentExchangeTransition,
+    AgentExchangeState, AgentExchangeTransition, PublishedRows,
 };
 use crate::coordination::{
     conversation_expiry_operation_id, conversation_terminal_notice_operation_id,
@@ -85,7 +85,6 @@ use crate::identity::{
 use crate::observability::{
     record_agent_domain_counter, record_unsettleable_exchanges, METRIC_AGENT_MODERATION_TURNS,
 };
-use crate::published_rows::PublishedRows;
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
     CURRENT_AGENT_CONVERSATION_HISTORY_SCHEMA_VERSION,
