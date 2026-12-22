@@ -16097,14 +16097,20 @@ impl std::ops::AddAssign for PublishedRows {
 /// A host settles an ended task until a pass returns with the task ended,
 /// [`outstanding`](Self::outstanding) at 0, and no budget out on the task's
 /// ledger ([`AgentTaskSnapshot::outstanding_escrow`] at 0). The pass that ends
-/// the task counts (issue #281). Three facts are behind the rule:
+/// the task counts (issue #281). Four facts are behind the rule:
 ///
 /// - A delivery can end a task, as a run's accepted result does, and a
 ///   delivery sends nothing. Such a task needs a pass after it.
+/// - A command's reply carries no report. After a command ends a task, one
+///   [`AgentTaskEntityMessage::Settle`] reads what is still owed.
 /// - An epoch or a delegated task owes its report only once its run's budget
 ///   is home. Until then `outstanding` can be 0 with the report still to come.
+///   The run's own settle pass brings the budget home, and no pass of the
+///   ended task does, so a host settles the run and then the task.
 /// - An `outstanding` that stays above 0 is a delivery that keeps failing, or
-///   one of [`unsettleable`](Self::unsettleable), so the loop needs a bound.
+///   one of [`unsettleable`](Self::unsettleable). A ledger that stays open is
+///   a run that has not ended, such as one parked on a call whose outcome is
+///   unknown. So the loop needs a bound.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskProgress {
     /// Whether the pass decided an assignment.
@@ -16529,11 +16535,12 @@ pub enum AgentTaskEntityMessage {
     /// Decide a pending assignment, flush owed history, and drive owed
     /// exchanges.
     ///
-    /// The entity does this itself after every command it commits, and not
-    /// after a delivery, which sends nothing. The message exists so that a
-    /// recovery sweep or a test can drive a task that was lost between
-    /// persisting what it owed and delivering it, and so that a host can settle
-    /// a task a delivery ended (issue #281). [`AgentTaskProgress`] says when to
+    /// The entity does all of this itself after every command it commits. After
+    /// a delivery it does all but drive the owed exchanges. The message exists
+    /// so that a recovery sweep or a test can drive a task that was lost
+    /// between persisting what it owed and delivering it, and so that a host
+    /// can settle a task that a delivery ended, or read what a command that
+    /// ended one left owed (issue #281). [`AgentTaskProgress`] says when to
     /// stop.
     Settle {
         /// Where the reply goes.

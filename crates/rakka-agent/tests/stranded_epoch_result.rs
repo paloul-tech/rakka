@@ -1550,14 +1550,17 @@ async fn an_ended_epoch_whose_budget_is_still_out_reports_nothing_owed_yet() {
     }
     assert_eq!(status_at(&fx, &epoch).await, AgentTaskStatus::Completed);
 
-    let progress = settle(&fx, &epoch).await;
-
-    assert_eq!(progress.outstanding, 0, "nothing is owed yet");
-    let held = state_at(&fx, &epoch)
-        .await
-        .and_then(|state| state.snapshot())
-        .expect("the epoch snapshots");
-    assert_eq!(held.outstanding_escrow, 1, "the ledger says why");
+    // However often the host settles the ended epoch, only its run can bring
+    // the budget home.
+    for _pass in 0..3 {
+        let progress = settle(&fx, &epoch).await;
+        assert_eq!(progress.outstanding, 0, "nothing is owed yet");
+        let held = state_at(&fx, &epoch)
+            .await
+            .and_then(|state| state.snapshot())
+            .expect("the epoch snapshots");
+        assert_eq!(held.outstanding_escrow, 1, "the ledger says why");
+    }
     assert_eq!(controller(&fx).await.active().len(), 1, "the slot is taken");
 
     // The run's budget comes home, and only now is the result owed.

@@ -29,9 +29,10 @@ use rakka_agent::{
     AgentExchangeState, AgentExchangeTransport, AgentOperationId, AgentOperationKind,
     AgentRunStatus, AgentSchemaPolicy, AgentTaskContent, AgentTaskCreation,
     AgentTaskDependencyDeclaration, AgentTaskDependencyOutcome, AgentTaskEntityCommand,
-    AgentTaskEntityStore, AgentTaskError, AgentTaskHistoryCursor, AgentTaskHistoryKind,
-    AgentTaskHistoryStore, AgentTaskId, AgentTaskOwnership, AgentTaskProgress, AgentTaskScope,
-    AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason, AGENT_TASK_DECISION_PAYLOAD_TYPE,
+    AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHistoryCursor,
+    AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskId, AgentTaskOwnership,
+    AgentTaskProgress, AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason,
+    AGENT_TASK_DECISION_PAYLOAD_TYPE,
 };
 use serde_json::json;
 
@@ -358,6 +359,40 @@ async fn an_exchange_the_pass_already_tried_is_not_sent_again() {
         status_at(&fx, &scope(WAITING)).await,
         AgentTaskStatus::Blocked,
         "a second try in the same pass would have reached it"
+    );
+}
+
+/// Why the host rule asks for one settle after a command that ends a task:
+/// the command's reply does not say that a send was lost.
+#[tokio::test]
+async fn a_command_that_ends_a_task_does_not_say_what_it_left_owed() {
+    let fx = Fixture::new(ScriptedDispatcher::new());
+    let up = scope("up");
+    create(&fx, "up", &[]).await;
+    create(&fx, WAITING, &[&up]).await;
+
+    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+    let reply = fx
+        .apply_task_command_at(&up, cancel("up"))
+        .await
+        .expect("the cancel is answered");
+
+    assert!(
+        matches!(reply, AgentTaskEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
+    assert_eq!(status_at(&fx, &up).await, AgentTaskStatus::Cancelled);
+    assert_eq!(owed_at(&fx, &up).await, 1, "the lost outcome is still owed");
+    assert_eq!(
+        status_at(&fx, &scope(WAITING)).await,
+        AgentTaskStatus::Blocked
+    );
+
+    let progress = settle(&fx, &up).await;
+    assert_eq!((progress.settled, progress.outstanding), (1, 0));
+    assert_eq!(
+        status_at(&fx, &scope(WAITING)).await,
+        AgentTaskStatus::Cancelled
     );
 }
 

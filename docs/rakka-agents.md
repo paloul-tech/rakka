@@ -692,19 +692,25 @@ leaves behind is the same either way.
    no tasks, so a host does this. Settle a task until a pass returns with the
    task ended, `outstanding: 0`, and no budget out on its ledger
    (`outstanding_escrow` is 0 in its snapshot). The pass that ends the task
-   counts (issue #281). Four facts are behind the rule:
+   counts (issue #281). Five facts are behind the rule:
    - The pass that lets a run go can report nothing outstanding, but it
      assigns no new run. The next pass does.
    - A delivery can end a task, and a delivery sends nothing. A run's accepted
      result completes its task this way, which is the ordinary success. Its
      dependents hear on the task's next pass, so a host that stops at the end
      leaves them waiting.
+   - A command's reply carries no report of its pass. After a command ends a
+     task, settle it once to read what is still owed.
    - An epoch or a delegated task reports what it spent, so it owes that
      report only once its run's budget is home. A run lost between its result
-     and its budget return leaves an ended task that owes nothing yet.
-   - A lost delivery keeps `outstanding` above 0, and the next pass sends it
-     again. So does a refusal no retry can settle, which `unsettleable`
-     counts, so give the loop a bound.
+     and its budget return leaves an ended task that owes nothing yet. The
+     run's own settle pass brings the budget home, and no pass of the ended
+     task does, so settle the run, then the task.
+   - The loop needs a bound. A lost delivery keeps `outstanding` above 0 until
+     a later pass gets through, and a refusal no retry can settle, which
+     `unsettleable` counts, keeps it there. A run that has not ended keeps the
+     ledger open, such as one parked on a call whose outcome is unknown, which
+     waits for a person.
 
 Every step above is a durable write, and each is a boundary the fault-injection
 suites kill the owner at; the [fault-injection
