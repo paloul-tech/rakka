@@ -6385,6 +6385,10 @@ fn task_handoff_pending(task: &AgentTask) -> bool {
         .is_some_and(|handoff| !handoff.is_settled())
 }
 
+/// The code a handoff on a task whose goal is decided is refused with (issue
+/// #274). The string is wire and durable surface: it never changes.
+const HANDOFF_GOAL_DECIDED_CODE: &str = "handoff-goal-decided";
+
 /// Records one handoff: validates the claim against durable state, stashes
 /// the source assignment whole, and points the task at the target — the
 /// same-task transfer of [specification 8.9](../../../docs/plans/rakka-agent/spec.md).
@@ -6483,6 +6487,21 @@ fn record_handoff(
                 "the claimed source {}/{} generation {} is not the current accepted assignment",
                 request.source_agent, request.source_run, request.source_generation
             ),
+        });
+    }
+    // A decided goal permits no assignment, so the target could never be given
+    // the task (issue #274). Recording the transfer would take the task from
+    // the one agent that can still finish it.
+    if task
+        .goal_state
+        .as_deref()
+        .is_some_and(|goal| goal.status().is_terminal())
+    {
+        return Err(AgentTaskError::HandoffRefused {
+            code: HANDOFF_GOAL_DECIDED_CODE,
+            message: "the task's goal is already decided, so no target can be assigned; the \
+                      source keeps the task"
+                .to_string(),
         });
     }
     if task.handoffs >= task.definition.limits.max_handoffs {
