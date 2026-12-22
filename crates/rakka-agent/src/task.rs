@@ -6107,13 +6107,8 @@ fn request_task_cancellation(
     // Assignment settle — acceptance routes the cancel to the target and the
     // result to the source; refusal restores the source exactly as here
     // ([specification 8.7 and 8.9](../../../docs/plans/rakka-agent/spec.md)).
-    let unminted_handoff = state.task.as_ref().is_some_and(|task| {
-        task.handoff
-            .as_deref()
-            .is_some_and(|handoff| !handoff.is_settled() && handoff.target_generation.is_none())
-    });
     let mut owed: Vec<AgentExchangeEnvelope> = Vec::new();
-    if unminted_handoff {
+    if state.task.as_ref().is_some_and(handoff_never_offered) {
         owed.extend(resolve_handoff_refusal(
             state,
             AGENT_TASK_REFUSAL_CANCEL_REQUESTED,
@@ -6385,7 +6380,16 @@ fn task_handoff_pending(task: &AgentTask) -> bool {
         .is_some_and(|handoff| !handoff.is_settled())
 }
 
-/// The code a handoff on a task whose goal is decided is refused with (issue
+/// Whether the task carries an unresolved handoff whose target was never
+/// offered the task: nothing but the task itself can resolve it.
+fn handoff_never_offered(task: &AgentTask) -> bool {
+    task.handoff
+        .as_deref()
+        .is_some_and(|handoff| !handoff.is_settled() && handoff.target_generation.is_none())
+}
+
+/// The code a handoff on a task whose goal is decided is refused with, and
+/// the one a waiting handoff is released with when its goal is decided (issue
 /// #274). The string is wire and durable surface: it never changes.
 const HANDOFF_GOAL_DECIDED_CODE: &str = "handoff-goal-decided";
 
@@ -6594,8 +6598,8 @@ fn record_handoff(
 /// The handoff offer gets exactly one assignment-generation attempt; every
 /// definitive refusal of that attempt — the target's own refusal, a
 /// readiness or affordability refusal, an exhausted assignment budget, a
-/// cancellation arriving before the generation minted — resolves through
-/// this one helper. Escrow is deliberately untouched: the caller that
+/// cancellation or a goal's decision arriving before the generation minted —
+/// resolves through this one helper. Escrow is deliberately untouched: the caller that
 /// released a refused generation already released it, and no other caller
 /// minted one.
 fn resolve_handoff_refusal(
@@ -6831,9 +6835,10 @@ fn task_unclaimed_expired(
 ///   ([`AgentGoalTerminalReason::requests_root_cancellation`]);
 /// - the root is agent-owned and finite and holds no assignment, whatever its
 ///   goal was decided for (issue #254). A decided goal permits no new
-///   assignment, so nothing else would end the task: its run was let go, it
-///   never had one, or its run was handing it to an agent that can no longer
-///   be assigned. That last run is live, and the cancellation winds it down;
+///   assignment, so nothing else would end the task: its run was let go, or
+///   it never had one. A run that is handing the task off leaves it without
+///   an assignment too, but [`handoff_stranded_by_goal`] is asked first and
+///   gives the task back to that run;
 /// - the root is agent-owned and continuous, and nothing is out on its
 ///   ledger, whatever its goal was decided for (issue #273). The decision
 ///   retired the wake gate, so no epoch can come, and a continuous root's own
@@ -6862,6 +6867,28 @@ fn goal_decision_ending_root(task: &AgentTask) -> Option<&'static str> {
         .then(|| decision.reason.code())
 }
 
+/// Whether the goal's decision stranded the task's handoff (issue #274).
+///
+/// A handoff can be recorded and still wait for its target to be offered the
+/// task: behind a goal that is parked, or behind a dependency. Once the goal
+/// is decided, that offer can never be made, and the run that handed the task
+/// off waits, holding its budget, for an answer that can't come. The task
+/// answers it instead, and is that run's again.
+///
+/// A decision that ends the task itself
+/// ([`AgentGoalTerminalReason::requests_root_cancellation`]) strands nothing:
+/// the cancellation resolves the handoff. Neither does one that comes after
+/// the target was offered the task, because the target's own answer settles
+/// that handoff.
+fn handoff_stranded_by_goal(task: &AgentTask) -> bool {
+    handoff_never_offered(task)
+        && task
+            .goal_state
+            .as_deref()
+            .and_then(AgentGoalState::terminal)
+            .is_some_and(|decision| !decision.reason.requests_root_cancellation())
+}
+
 /// The agent whose lifecycle the settle pass reads for `task`, if it reads
 /// one (issue #231): the current assignment's agent when the task has an
 /// assignment, otherwise its assignee.
@@ -6871,8 +6898,10 @@ fn goal_decision_ending_root(task: &AgentTask) -> Option<&'static str> {
 /// claim is unsettled either: the transfer has already made its target, or
 /// the claim its claimant, the assignee, and the assignment decision settles
 /// either one — a terminated target or claimant is refused, so the task goes
-/// back to its source or its board entry reopens. The next settle then reads
-/// whichever agent the decision left the task with.
+/// back to its source or its board entry reopens. A handoff whose goal was
+/// decided first gets no assignment decision, and is released instead
+/// ([`handoff_stranded_by_goal`]). The next settle then reads whichever agent
+/// the task was left with.
 fn task_lifecycle_agent(task: &AgentTask) -> Option<AgentId> {
     if task.status.is_terminal()
         || task.cancellation.is_some()
@@ -15213,6 +15242,11 @@ where
     /// [`goal_decision_ending_root`] decides all three. The marker's reason is
     /// `goal-<code>` either way, and the goal keeps its own decision.
     ///
+    /// A handoff the decision stranded is released before that rule is asked
+    /// (issue #274, [`handoff_stranded_by_goal`]). Such a task holds no
+    /// assignment, so the rule would cancel a finite one whose run can still
+    /// finish it; the release gives the task its assignment back.
+    ///
     /// The write is skipped entirely while nothing would advance, so a sweep
     /// over a healthy task burns no revision.
     async fn settle_requested_cancellation(
@@ -15225,7 +15259,9 @@ where
                 None => false,
                 Some(task) if task.status.is_terminal() => false,
                 Some(task) => match task.cancellation.as_deref() {
-                    None => goal_decision_ending_root(task).is_some(),
+                    None => {
+                        handoff_stranded_by_goal(task) || goal_decision_ending_root(task).is_some()
+                    }
                     Some(_) => {
                         let owes_run_cancel = task.assignment.as_ref().is_some_and(|assignment| {
                             assignment.status == AgentAssignmentStatus::Accepted
@@ -15260,6 +15296,13 @@ where
                             return Ok(Vec::new());
                         }
                         if task.cancellation.is_none() {
+                            if handoff_stranded_by_goal(task) {
+                                return resolve_handoff_refusal(
+                                    state,
+                                    HANDOFF_GOAL_DECIDED_CODE,
+                                    now,
+                                );
+                            }
                             let Some(code) = goal_decision_ending_root(task) else {
                                 return Ok(Vec::new());
                             };
@@ -18676,6 +18719,133 @@ mod lifecycle_agent_tests {
         assert_eq!(task_lifecycle_agent(&task), Some(agent("support")));
     }
 
+    // --- a handoff a goal's decision strands (issue #274) ------------------
+
+    /// A goal decided for `reason`, from active.
+    fn decided(reason: AgentGoalTerminalReason) -> AgentGoalState {
+        let mut goal = agent_run_cap_tests::goal_state();
+        let evaluation = reason.requires_evaluation().then(|| {
+            Box::new(crate::goal::AgentGoalEvaluationRef {
+                evaluator: AgentPolicyRef::new("ticket-evaluator")
+                    .expect("the policy ref is valid"),
+                criteria_revision: AgentRevisionNumber::INITIAL,
+                evidence: None,
+                digest: None,
+                evaluation_id: None,
+                method: None,
+                evidence_items: Vec::new(),
+            })
+        });
+        goal.decide(
+            AgentGoalDecision {
+                reason,
+                evaluation,
+                provenance: None,
+                expected_status_revision: goal.status_revision(),
+            },
+            AgentTimestampMillis::new(5),
+        )
+        .expect("the goal is decided");
+        goal
+    }
+
+    /// A task whose handoff waits for its target to be offered the task.
+    fn handing_off(goal: Option<AgentGoalState>) -> (AgentTaskScope, AgentTask) {
+        let (scope, mut task) = assigned_to_support();
+        task.goal_state = goal.map(Box::new);
+        task.handoff = Some(Box::new(handoff(&scope, AgentTaskHandoffStatus::Initiated)));
+        (scope, task)
+    }
+
+    #[test]
+    fn only_a_handoff_a_criteria_decision_strands_is_released() {
+        let exhaustion = crate::budget::AgentBudgetExhaustion::new(
+            crate::budget::AgentBudgetDimension::ModelCalls,
+            10,
+            10,
+        );
+        for (reason, released) in [
+            (AgentGoalTerminalReason::CriteriaSatisfied, true),
+            (AgentGoalTerminalReason::CriteriaNotMet, true),
+            (
+                AgentGoalTerminalReason::ExecutionFailed {
+                    code: "tool-lost".to_string(),
+                },
+                true,
+            ),
+            (
+                AgentGoalTerminalReason::BudgetExhausted { exhaustion },
+                true,
+            ),
+            (
+                AgentGoalTerminalReason::Stagnant {
+                    trigger: crate::evaluation::AgentStagnationTrigger::NoProgress,
+                    epochs: 3,
+                },
+                true,
+            ),
+            // These end the task itself, and its cancellation resolves the
+            // handoff.
+            (
+                AgentGoalTerminalReason::CancellationRequested {
+                    reason: "operator".to_string(),
+                },
+                false,
+            ),
+            (AgentGoalTerminalReason::RootTaskCancelled, false),
+            (AgentGoalTerminalReason::Retired, false),
+            (AgentGoalTerminalReason::DeadlineExpired, false),
+            (AgentGoalTerminalReason::ScheduleExpired, false),
+        ] {
+            let code = reason.code();
+            let (_, task) = handing_off(Some(decided(reason)));
+            assert_eq!(handoff_stranded_by_goal(&task), released, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_handoff_on_an_undecided_goal_is_not_stranded() {
+        let active = agent_run_cap_tests::goal_state();
+        let proposed =
+            AgentGoalState::new(active.spec().clone(), false, AgentTimestampMillis::new(1));
+        let mut waiting = active.clone();
+        waiting
+            .park(
+                AgentGoalWaitReason::AdmissionSuspended,
+                AgentTimestampMillis::new(4),
+            )
+            .expect("an active goal parks");
+        for goal in [None, Some(proposed), Some(active), Some(waiting)] {
+            let status = goal.as_ref().map(AgentGoalState::status);
+            let (_, task) = handing_off(goal);
+            assert!(!handoff_stranded_by_goal(&task), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_handoff_that_is_settled_or_offered_is_not_stranded() {
+        let goal = decided(AgentGoalTerminalReason::CriteriaNotMet);
+        let (scope, mut task) = handing_off(Some(goal));
+        assert!(handoff_stranded_by_goal(&task), "it waits");
+
+        task.handoff
+            .as_mut()
+            .expect("the task hands off")
+            .target_generation = Some(AgentAssignmentGeneration::new(2));
+        assert!(!handoff_stranded_by_goal(&task), "its target was offered");
+
+        task.handoff = Some(Box::new(handoff(
+            &scope,
+            AgentTaskHandoffStatus::Refused {
+                code: "agent-not-active".to_string(),
+            },
+        )));
+        assert!(!handoff_stranded_by_goal(&task), "it is settled");
+
+        task.handoff = None;
+        assert!(!handoff_stranded_by_goal(&task), "there is none");
+    }
+
     // --- an idle continuous root (issue #236) -----------------------------
 
     fn wake_policy() -> AgentWakePolicy {
@@ -18990,7 +19160,7 @@ mod agent_run_cap_tests {
     use rakka_agent_workflow::{AgentAuditEventId, PrincipalRef};
 
     /// An active goal record. The cap reads only whether the task holds one.
-    fn goal_state() -> AgentGoalState {
+    pub(super) fn goal_state() -> AgentGoalState {
         let principal = PrincipalRef {
             principal_type: "user".to_string(),
             principal_id: "owner".to_string(),
