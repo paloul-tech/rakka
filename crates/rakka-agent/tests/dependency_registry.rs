@@ -1316,8 +1316,8 @@ async fn writes_of_the_creation() -> usize {
 }
 
 /// A dependent its registration's receipt cancels ends inside its creation's
-/// settle pass, and that pass publishes the end before the create returns:
-/// nobody owes an ended task another pass (issue #272).
+/// settle pass, and that pass publishes the end before the create returns
+/// (issue #272).
 #[tokio::test]
 async fn a_dependent_its_receipt_ends_publishes_its_end_before_the_create_returns() {
     use common::ended_run::{stored_state, task_history, unpublished};

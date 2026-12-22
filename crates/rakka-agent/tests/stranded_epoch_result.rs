@@ -1318,3 +1318,271 @@ async fn a_spent_goal_near_the_line_still_terminates_at_the_occurrence_it_cannot
     );
     assert!(root.status.is_terminal(), "the root ended with its goal");
 }
+
+// --- the end the pass finds reaches whoever waits on the root (#281) -------
+
+/// A governed continuous root whose goal ends the root once its budget is
+/// spent, with the wake due at 5 out and the wake due at 65,000 parked. With
+/// `one_iteration`, the goal's whole budget is the one iteration the first
+/// epoch spends.
+async fn root_its_policy_ends(
+    fx: &Fixture,
+    one_iteration: bool,
+    on_a_board: bool,
+) -> AgentWakeBinding {
+    fx.instantiate_agent().await;
+    let mut spec = goal_spec();
+    if one_iteration {
+        spec.allocation = rakka_agent::AgentBudgetAllocation {
+            loop_iterations: Some(1),
+            ..rakka_agent::AgentBudgetAllocation::unbounded()
+        };
+    }
+    spec.exhaustion.default = rakka_agent::AgentGoalExhaustionAction::Terminate;
+    let mut command = continuous_goal_control_creation_command(
+        continuous_goal_mode(wake_policy()),
+        goal_spec_draft(spec, true),
+    );
+    if on_a_board {
+        let AgentTaskEntityCommand::Create { creation, .. } = &mut command else {
+            panic!("the helper builds a creation");
+        };
+        creation.definition = task_definition();
+        creation.team = Some(team_board::team_scope().team().clone());
+    }
+    fx.apply_task_command(command)
+        .await
+        .expect("the governed root is created");
+    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let b = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    admit(fx, &a).await;
+    admit(fx, &b).await;
+    let controller = controller(fx).await;
+    assert_eq!(
+        (controller.active().len(), controller.pending()),
+        (1, std::slice::from_ref(&b)),
+        "one occurrence is out, one is parked"
+    );
+    a
+}
+
+/// A human-owned finite task that depends on the root.
+async fn dependent_on_the_root(fx: &Fixture) -> AgentTaskScope {
+    const DEPENDENT: &str = "waiting";
+    let scope = AgentTaskScope::new(
+        tenant(),
+        AgentTaskId::new(DEPENDENT).expect("the task id is valid"),
+    )
+    .expect("the scope is valid");
+    let mut command = continuous_control_creation_command(AgentGoalMode::Finite);
+    let AgentTaskEntityCommand::Create {
+        operation_id,
+        creation,
+    } = &mut command
+    else {
+        panic!("the helper builds a creation");
+    };
+    *operation_id =
+        AgentOperationId::new(AgentOperationKind::TaskCreation, [TENANT, DEPENDENT, "1"])
+            .expect("the operation id derives");
+    creation.goal = None;
+    creation.dependencies = vec![rakka_agent::AgentTaskDependencyDeclaration::new(
+        task_scope().task().clone(),
+    )];
+    fx.apply_task_command_at(&scope, command)
+        .await
+        .expect("the dependent is created");
+    assert_eq!(status_at(fx, &scope).await, AgentTaskStatus::Blocked);
+    scope
+}
+
+async fn status_at(fx: &Fixture, scope: &AgentTaskScope) -> AgentTaskStatus {
+    state_at(fx, scope)
+        .await
+        .and_then(|state| state.status())
+        .expect("the task is created")
+}
+
+/// How many exchanges the stored record at `scope` still owes.
+async fn owed_at(fx: &Fixture, scope: &AgentTaskScope) -> usize {
+    state_at(fx, scope)
+        .await
+        .expect("the task exists")
+        .exchange_journal()
+        .outstanding()
+        .len()
+}
+
+async fn settle(fx: &Fixture, scope: &AgentTaskScope) -> rakka_agent::AgentTaskProgress {
+    fx.settle_task_at(scope).await.expect("the task settles")
+}
+
+/// The pass settles a stranded epoch's end after its drive, the goal's policy
+/// ends the root for its spent budget, and the end does not record what the
+/// root's dependents are owed. The same pass works it out and sends it.
+#[tokio::test]
+async fn a_goal_the_pass_ends_over_its_budget_tells_its_dependents() {
+    let (fx, _metrics) = fixture();
+    let a = root_its_policy_ends(&fx, false, false).await;
+    let waiting = dependent_on_the_root(&fx).await;
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    let progress = settle(&fx, &task_scope()).await;
+
+    assert_eq!(root(&fx).await.status, AgentTaskStatus::Failed);
+    assert_eq!(progress.outstanding, 0);
+    assert_eq!(status_at(&fx, &waiting).await, AgentTaskStatus::Cancelled);
+}
+
+/// The same end on a root a team's board governs: the board hears in the pass
+/// that ends the root, and closes the entry.
+#[tokio::test]
+async fn a_goal_the_pass_ends_over_its_budget_closes_its_board_entry() {
+    let (fx, _metrics) = fixture();
+    team_board::create_the_team(&fx).await;
+    let a = root_its_policy_ends(&fx, false, true).await;
+    team_board::post_the_task(&fx).await;
+    let open = team_board::entry(&fx)
+        .await
+        .expect("the board holds the entry");
+    assert!(
+        !matches!(open.status, rakka_agent::AgentTeamBoardEntryStatus::Done),
+        "the entry is open"
+    );
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    let progress = settle(&fx, &task_scope()).await;
+
+    let root = root(&fx).await;
+    assert_eq!(root.status, AgentTaskStatus::Failed);
+    assert_eq!(progress.outstanding, 0);
+    assert!(root.team_terminal_notice_settled, "the board answered");
+    assert_eq!(
+        team_board::entry(&fx)
+            .await
+            .expect("the board holds the entry")
+            .status,
+        rakka_agent::AgentTeamBoardEntryStatus::Done
+    );
+}
+
+/// The same policy, when a delivery brings the epoch's result. A delivery
+/// sends nothing, so the host rule's one pass after it tells the dependent.
+#[tokio::test]
+async fn a_goal_a_delivery_ends_over_its_budget_tells_its_dependents_on_the_next_pass() {
+    let (fx, _metrics) = fixture();
+    let a = root_its_policy_ends(&fx, true, false).await;
+    let waiting = dependent_on_the_root(&fx).await;
+
+    let reply = hand_the_root(&fx, &epoch_result_for(&a), None).await;
+
+    assert!(reply.result().is_accepted());
+    assert_eq!(root(&fx).await.status, AgentTaskStatus::Failed);
+    assert_eq!(owed_at(&fx, &task_scope()).await, 1);
+    assert_eq!(status_at(&fx, &waiting).await, AgentTaskStatus::Blocked);
+
+    let progress = settle(&fx, &task_scope()).await;
+    assert_eq!(progress.outstanding, 0);
+    assert_eq!(status_at(&fx, &waiting).await, AgentTaskStatus::Cancelled);
+}
+
+/// Only an end earns the second send. An epoch a pass promotes on an open
+/// root is created by the next pass.
+#[tokio::test]
+async fn an_epoch_the_pass_promotes_is_created_on_the_next_pass() {
+    let (fx, _metrics) = fixture();
+    let (a, b) = live_world_on(&fx, true).await;
+    strand_the_result(&fx, &a, refused_for_size()).await;
+    let (epoch, _run) = epoch_scopes_for(b.wake_id());
+
+    let progress = settle(&fx, &task_scope()).await;
+
+    assert!(!root(&fx).await.status.is_terminal(), "the root is open");
+    assert_eq!(
+        controller(&fx)
+            .await
+            .active()
+            .iter()
+            .map(|active| active.binding().wake_id().clone())
+            .collect::<Vec<_>>(),
+        vec![b.wake_id().clone()],
+        "the pass promoted the parked occurrence"
+    );
+    assert_eq!(progress.outstanding, 1);
+    assert!(owes_a_creation(&fx).await);
+    assert!(state_at(&fx, &epoch).await.is_none(), "not created yet");
+
+    let progress = settle(&fx, &task_scope()).await;
+    assert_eq!(progress.outstanding, 0);
+    assert!(state_at(&fx, &epoch).await.is_some(), "created");
+}
+
+/// Why the host rule asks for a closed ledger. An epoch owes its result only
+/// once its run's budget is home, so an ended epoch can report nothing owed
+/// and still come to owe its result later.
+#[tokio::test]
+async fn an_ended_epoch_whose_budget_is_still_out_reports_nothing_owed_yet() {
+    use common::ended_run::{twist, Twist};
+
+    let (mut fx, _metrics) = fixture();
+    create_root(&fx).await;
+    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    admit(&fx, &a).await;
+    let (epoch, run) = epoch_scopes_for(a.wake_id());
+    let plain = fx.router.clone();
+    twist(&mut fx, Twist::HoldSettlements);
+    for _round in 0..16 {
+        if status_at(&fx, &epoch).await.is_terminal() {
+            break;
+        }
+        settle(&fx, &epoch).await;
+        let mut entity = fx.run_at(&run);
+        if entity.recover(fx.now()).await.is_ok() {
+            entity
+                .settle_side_effects(&fx.router, fx.now())
+                .await
+                .expect("the run settles");
+            fx.dispatcher
+                .drive(&mut entity, &fx.router, fx.now())
+                .await
+                .expect("the run's calls are driven");
+        }
+    }
+    assert_eq!(status_at(&fx, &epoch).await, AgentTaskStatus::Completed);
+
+    // However often the host settles the ended epoch, only its run can bring
+    // the budget home.
+    for _pass in 0..3 {
+        let progress = settle(&fx, &epoch).await;
+        assert_eq!(progress.outstanding, 0, "nothing is owed yet");
+        let held = state_at(&fx, &epoch)
+            .await
+            .and_then(|state| state.snapshot())
+            .expect("the epoch snapshots");
+        assert_eq!(held.outstanding_escrow, 1, "the ledger says why");
+    }
+    assert_eq!(controller(&fx).await.active().len(), 1, "the slot is taken");
+
+    // The run's budget comes home, and only now is the result owed.
+    fx.router = plain;
+    let mut entity = fx.run_at(&run);
+    entity.recover(fx.now()).await.expect("the run recovers");
+    entity
+        .settle_side_effects(&fx.router, fx.now())
+        .await
+        .expect("the run settles");
+    let closed = state_at(&fx, &epoch)
+        .await
+        .and_then(|state| state.snapshot())
+        .expect("the epoch snapshots");
+    assert_eq!(closed.outstanding_escrow, 0);
+    assert_eq!(owed_at(&fx, &epoch).await, 1, "the result is owed");
+    assert_eq!(controller(&fx).await.active().len(), 1, "and not sent");
+
+    let progress = settle(&fx, &epoch).await;
+    assert_eq!(progress.outstanding, 0);
+    assert!(
+        controller(&fx).await.active().is_empty(),
+        "the slot is free"
+    );
+}

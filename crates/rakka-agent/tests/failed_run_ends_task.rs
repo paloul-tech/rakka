@@ -1173,10 +1173,9 @@ async fn a_crash_at_any_task_write_converges() {
 
 // --- the end is published --------------------------------------------------
 
-/// Nobody has to settle a task again once it has ended, so the pass that ends
-/// it publishes the end too. The first task here has nobody to tell: it has no
-/// parent, goal, board or dependent whose report would bring another pass. The
-/// second one's run was cancelled, which records two rows.
+/// The pass that ends a task publishes the end itself. The first task here has
+/// nobody to tell: it has no parent, goal, board or dependent. The second one's
+/// run was cancelled, which records two rows.
 #[tokio::test]
 async fn the_pass_that_ends_a_task_publishes_its_end() {
     let fx = failing_fixture();
