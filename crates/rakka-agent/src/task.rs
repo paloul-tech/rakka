@@ -117,7 +117,7 @@ use crate::choreography::{
     AgentExchangeDriveReport, AgentExchangeEnvelope, AgentExchangeHost, AgentExchangeInitiation,
     AgentExchangeJournal, AgentExchangeKind, AgentExchangeParticipant, AgentExchangePayload,
     AgentExchangeReply, AgentExchangeResult, AgentExchangeRouter, AgentExchangeState,
-    AgentExchangeTransition, AGENT_EXCHANGE_PENDING_CAPACITY,
+    AgentExchangeTransition, PublishedRows, AGENT_EXCHANGE_PENDING_CAPACITY,
 };
 use crate::decision_ledger::AgentDecisionLedger;
 use crate::definition::{
@@ -7932,8 +7932,8 @@ fn owed_dependency_registrations(
 /// it.
 ///
 /// At most `budget` notifications are derived per call, so a registry larger
-/// than the journal's free pending slots defers the remainder to a later pass
-/// rather than failing the terminal transition outright
+/// than the journal's free pending slots defers the remainder to a later round
+/// or pass rather than failing the terminal transition outright
 /// ([`owed_exchange_budget`]).
 fn owed_dependent_outcomes(
     state: &AgentTaskState,
@@ -7953,7 +7953,7 @@ fn owed_dependent_outcomes(
     for record in task.dependents.values() {
         if owed.len() >= budget {
             // Out of journal headroom, not out of dependents: the rest are
-            // owed by a later pass. See [`owed_exchange_budget`].
+            // owed by a later round or pass. See [`owed_exchange_budget`].
             break;
         }
         if record.outcome_settled {
@@ -16059,30 +16059,6 @@ where
             self.recover(now).await?;
         }
         Ok(())
-    }
-}
-
-/// How many history rows one publish appended to the task's sink.
-///
-/// It must be used: a settle pass adds every publish of its own into
-/// `AgentTaskProgress::history_flushed`, and a step that publishes cannot drop
-/// its count without the compiler saying so. A caller that reports no progress
-/// discards it with `let _` (issue #272).
-#[must_use]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct PublishedRows(usize);
-
-impl std::ops::Add for PublishedRows {
-    type Output = Self;
-
-    fn add(self, other: Self) -> Self {
-        Self(self.0 + other.0)
-    }
-}
-
-impl std::ops::AddAssign for PublishedRows {
-    fn add_assign(&mut self, other: Self) {
-        self.0 += other.0;
     }
 }
 

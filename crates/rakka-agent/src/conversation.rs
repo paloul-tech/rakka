@@ -69,7 +69,7 @@ use crate::choreography::{
     drive_pending_exchanges, AgentChoreographyError, AgentEntityAddress, AgentExchangeEnvelope,
     AgentExchangeHost, AgentExchangeJournal, AgentExchangeKind, AgentExchangeParticipant,
     AgentExchangePayload, AgentExchangeReply, AgentExchangeResult, AgentExchangeRouter,
-    AgentExchangeState, AgentExchangeTransition,
+    AgentExchangeState, AgentExchangeTransition, PublishedRows,
 };
 use crate::coordination::{
     conversation_expiry_operation_id, conversation_terminal_notice_operation_id,
@@ -1857,7 +1857,8 @@ impl AgentConversationEntityReply {
 /// What one conversation settle pass accomplished.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConversationProgress {
-    /// History entries durably flushed to the sink.
+    /// History entries the pass durably flushed to the sink, including those
+    /// its headroom fence published.
     pub history_flushed: usize,
     /// Whether a passed deadline was durably observed.
     pub expiry_observed: bool,
@@ -2171,7 +2172,7 @@ where
         };
         admission?;
 
-        self.require_history_headroom(now).await?;
+        let _ = self.require_history_headroom(now).await?;
 
         // The moderation authority door
         // ([specification 8.8](../../../docs/plans/rakka-agent/spec.md)). It is
@@ -2203,7 +2204,7 @@ where
         // fence, holds no recovered cache — flushing here would mask the
         // rejection with a recovery error.
         if reply.is_ok() {
-            self.flush_history(now).await?;
+            let _ = self.flush_history(now).await?;
             // The courier hop for the terminal notice a terminal flip owes
             // its governing task in the very compare-and-set that flips it.
             // A terminal conversation accepts no further command and runs no
@@ -2341,13 +2342,13 @@ where
         now: AgentTimestampMillis,
     ) -> AgentConversationResult<AgentExchangeReply> {
         self.ensure_recovered(now).await?;
-        self.require_history_headroom(now).await?;
+        let _ = self.require_history_headroom(now).await?;
         let reply = self.host.accept(envelope, now).await?;
         // A refusal owes nothing onward, so this path drives no courier; the
         // router rides along so callers hold one surface across the entity's
         // three arms.
         let _ = router;
-        self.flush_history(now).await?;
+        let _ = self.flush_history(now).await?;
         Ok(reply)
     }
 
@@ -2374,16 +2375,16 @@ where
         // The durable-outbox re-drive guarantee is only as good as this
         // read.
         self.recover(now).await?;
-        self.require_history_headroom(now).await?;
+        let fenced = self.require_history_headroom(now).await?;
         let expiry_observed = self.observe_expiry(now).await?;
         self.settle_terminal_notice(now).await?;
-        let flushed = self.flush_history(now).await?;
+        let mut flushed = fenced + self.flush_history(now).await?;
         let report = drive_pending_exchanges(&mut self.host, router, now).await?;
         // A drive settlement may have recorded history of its own.
-        let flushed = flushed + self.flush_history(now).await?;
+        flushed += self.flush_history(now).await?;
         record_unsettleable_exchanges(self.metrics.as_ref(), &report.unsettleable);
         Ok(AgentConversationProgress {
-            history_flushed: flushed,
+            history_flushed: flushed.0,
             expiry_observed,
             settled: report.settled,
             failed: report.failed,
@@ -2490,17 +2491,22 @@ where
         Ok(true)
     }
 
+    /// Publishes everything owed when the outbox has less room than one
+    /// transition may record, and fails closed if it still has.
+    ///
+    /// Returns how many rows it published, 0 when the outbox had room, so a
+    /// settle pass can count them (issue #278).
     async fn require_history_headroom(
         &mut self,
         now: AgentTimestampMillis,
-    ) -> AgentConversationResult<()> {
+    ) -> AgentConversationResult<PublishedRows> {
         if self.state()?.history_headroom() >= AGENT_CONVERSATION_MAX_HISTORY_PER_TRANSITION {
-            return Ok(());
+            return Ok(PublishedRows::default());
         }
-        self.flush_history(now).await?;
+        let flushed = self.flush_history(now).await?;
         let state = self.state()?;
         if state.history_headroom() >= AGENT_CONVERSATION_MAX_HISTORY_PER_TRANSITION {
-            return Ok(());
+            return Ok(flushed);
         }
         Err(AgentConversationError::HistoryBacklog {
             pending: state.pending_history().len(),
@@ -2508,10 +2514,13 @@ where
         })
     }
 
-    async fn flush_history(&mut self, now: AgentTimestampMillis) -> AgentConversationResult<usize> {
+    async fn flush_history(
+        &mut self,
+        now: AgentTimestampMillis,
+    ) -> AgentConversationResult<PublishedRows> {
         let pending = self.state()?.pending_history().to_vec();
         if pending.is_empty() {
-            return Ok(0);
+            return Ok(PublishedRows::default());
         }
         let mut flushed = Vec::with_capacity(pending.len());
         for entry in &pending {
@@ -2524,7 +2533,7 @@ where
                 Ok(Vec::new())
             })
             .await?;
-        Ok(flushed.len())
+        Ok(PublishedRows(flushed.len()))
     }
 
     /// Runs one bounded command transition and records its resolved

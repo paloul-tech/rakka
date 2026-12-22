@@ -12,12 +12,17 @@ mod common;
 use common::{tenant, Fixture};
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    AgentCapabilityId, AgentGoalId, AgentId, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentTeamCreation, AgentTeamEntityCommand, AgentTeamEntityReply,
-    AgentTeamHistoryCursor, AgentTeamHistoryStore, AgentTeamId, AgentTeamPolicy, AgentTeamScope,
-    AgentTeamStatus,
+    AgentCapabilityId, AgentChoreographyError, AgentGoalId, AgentId, AgentOperationId,
+    AgentOperationKind, AgentRevisionNumber, AgentTeamCreation, AgentTeamEntityCommand,
+    AgentTeamEntityReply, AgentTeamEntityStore, AgentTeamError, AgentTeamHistoryCursor,
+    AgentTeamHistoryEntry, AgentTeamHistoryFuture, AgentTeamHistoryPage, AgentTeamHistoryStore,
+    AgentTeamId, AgentTeamPolicy, AgentTeamScope, AgentTeamStatus, InMemoryAgentTeamHistoryStore,
+    AGENT_TEAM_MAX_HISTORY_PER_TRANSITION, AGENT_TEAM_PENDING_HISTORY_CAPACITY,
 };
+use rakka_persistence::DurableError;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const TEAM: &str = "support-team";
 const LEADER: &str = "lead";
@@ -576,6 +581,122 @@ async fn done_entries_are_evicted_before_the_ceiling_refuses_a_post() {
         .await
         .expect_err("a full board of live work still refuses");
     assert_eq!(refused.code(), "team-board-exhausted");
+}
+
+/// The fixture's team history, refusing every append while it is down.
+#[derive(Clone)]
+struct HealableHistory {
+    inner: InMemoryAgentTeamHistoryStore,
+    down: Arc<AtomicBool>,
+}
+
+impl AgentTeamHistoryStore for HealableHistory {
+    fn backend_name(&self) -> &'static str {
+        "healable"
+    }
+
+    fn append<'a>(
+        &'a self,
+        scope: &'a AgentTeamScope,
+        entry: &'a AgentTeamHistoryEntry,
+    ) -> AgentTeamHistoryFuture<'a, ()> {
+        Box::pin(async move {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(AgentTeamError::Choreography(Box::new(
+                    AgentChoreographyError::Persistence(DurableError::store(
+                        "healable",
+                        "the history sink is down",
+                    )),
+                )));
+            }
+            self.inner.append(scope, entry).await
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        scope: &'a AgentTeamScope,
+        cursor: AgentTeamHistoryCursor,
+    ) -> AgentTeamHistoryFuture<'a, AgentTeamHistoryPage> {
+        self.inner.read(scope, cursor)
+    }
+}
+
+/// How many rows the fixture's team history holds.
+async fn published_rows(fx: &Fixture) -> usize {
+    let mut rows = 0;
+    let mut cursor = Some(AgentTeamHistoryCursor::start());
+    while let Some(position) = cursor {
+        let page = fx
+            .team_history
+            .read(&team_scope(), position)
+            .await
+            .expect("the history reads");
+        rows += page.entries.len();
+        cursor = page.next;
+    }
+    rows
+}
+
+/// A pass that starts with a full outbox publishes it at its headroom fence,
+/// before any step of its own. Those rows count, and so does the row the pass
+/// then records itself (issue #278).
+#[tokio::test]
+async fn a_settle_pass_counts_the_rows_its_fence_published() {
+    const EXPIRY: u64 = 10_000;
+    /// The fence publishes once fewer than four of the outbox's 32 places are
+    /// free.
+    const FULL: usize =
+        AGENT_TEAM_PENDING_HISTORY_CAPACITY - AGENT_TEAM_MAX_HISTORY_PER_TRANSITION + 1;
+    let fx = created_fixture(
+        AgentTeamPolicy::new(AgentRevisionNumber::INITIAL).with_expiry_after_ms(EXPIRY),
+    )
+    .await;
+    let sink = HealableHistory {
+        inner: fx.team_history.clone(),
+        down: Arc::new(AtomicBool::new(true)),
+    };
+    let mut team = AgentTeamEntityStore::new(team_scope(), fx.teams.clone(), sink.clone());
+    for message in 0..FULL {
+        team.recover(fx.now()).await.expect("the team recovers");
+        team.apply(
+            AgentTeamEntityCommand::AppendMessage {
+                operation_id: op(&format!("message-{message}")),
+                from: member_id(MEMBER),
+                to: None,
+                body: "note".to_string(),
+            },
+            &fx.router,
+            fx.now(),
+        )
+        .await
+        .expect_err("the message is on record, and its row cannot be published");
+    }
+    team.recover(fx.now()).await.expect("the team recovers");
+    assert_eq!(
+        team.state()
+            .expect("the state is loaded")
+            .pending_history()
+            .len(),
+        FULL
+    );
+    let published = published_rows(&fx).await;
+
+    sink.down.store(false, Ordering::SeqCst);
+    fx.clock.fetch_add(EXPIRY, Ordering::SeqCst);
+    let progress = team
+        .settle_side_effects(&fx.router, fx.now())
+        .await
+        .expect("the team settles");
+
+    assert!(progress.expiry_observed, "the pass recorded a row itself");
+    assert_eq!(published_rows(&fx).await - published, FULL + 1);
+    assert_eq!(progress.history_flushed, FULL + 1);
+    assert!(team
+        .state()
+        .expect("the state is loaded")
+        .pending_history()
+        .is_empty());
 }
 
 /// The history sink's faults are infrastructure, never board decisions: a
