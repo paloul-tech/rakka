@@ -7933,8 +7933,8 @@ fn owed_dependency_registrations(
 /// it.
 ///
 /// At most `budget` notifications are derived per call, so a registry larger
-/// than the journal's free pending slots defers the remainder to a later pass
-/// rather than failing the terminal transition outright
+/// than the journal's free pending slots defers the remainder to a later round
+/// or pass rather than failing the terminal transition outright
 /// ([`owed_exchange_budget`]).
 fn owed_dependent_outcomes(
     state: &AgentTaskState,
@@ -7954,7 +7954,7 @@ fn owed_dependent_outcomes(
     for record in task.dependents.values() {
         if owed.len() >= budget {
             // Out of journal headroom, not out of dependents: the rest are
-            // owed by a later pass. See [`owed_exchange_budget`].
+            // owed by a later round or pass. See [`owed_exchange_budget`].
             break;
         }
         if record.outcome_settled {
