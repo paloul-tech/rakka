@@ -185,8 +185,8 @@ pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 /// each of its children. (An escalation on a memory write's or a goal
 /// evaluation's checkpoint is the exception: a full record refuses it
 /// `run-state-no-room`.) The largest that the test
-/// `what_a_full_run_still_takes_is_bounded` reaches is 1,729,211 bytes
-/// (measured on 2026-12-20). That is the run's materialized record, which
+/// `what_a_full_run_still_takes_is_bounded` reaches is 1,729,691 bytes
+/// (measured on 2026-12-22). That is the run's materialized record, which
 /// `materialized_size_bytes` measures, and not everything stored for the run:
 /// the operation window (`AGENT_RUN_OPERATION_LOG_CAPACITY`), the decision
 /// ledger (`AGENT_DECISION_LEDGER_CAPACITY`) and the exchange journal kept
@@ -17916,6 +17916,11 @@ mod tests {
         /// The workflow tool every child was started by. Its name is the
         /// longest that needs no escape; the table an await records repeats it
         /// once for each child, cut to its own bound.
+        ///
+        /// A name of `\`, twice as long once stored, makes the largest record
+        /// smaller (issue #275). The run starts at its limit exactly, so the
+        /// longer name takes its room from the trace context the run starts
+        /// with, and what is recorded later copies that context many times.
         fn workflow_tool(run: &AgentRun) -> crate::workflow_tool::AgentWorkflowToolDescriptor {
             crate::workflow_tool::AgentWorkflowToolDescriptor::new(
                 crate::definition::AgentWorkflowToolId::new(
@@ -18327,7 +18332,8 @@ mod tests {
 
         /// Records each child's end, at its widest. No door bounds a
         /// workflow's result reference, so it counts at the limit a goal's
-        /// evidence holds one to.
+        /// evidence holds one to. The result's digest is SHA-256, the longest
+        /// a child's end may carry.
         fn report_the_children(&mut self) {
             let children: Vec<_> = self
                 .run()
@@ -18352,7 +18358,9 @@ mod tests {
                     Some(artifact_of(
                         crate::evaluation::AGENT_GOAL_EVIDENCE_ARTIFACT_MAX_BYTES,
                     )),
-                    Some(AgentTaskContent::Inline(serde_json::Value::Null).digest()),
+                    Some(crate::task::AgentContentDigest::sha256_of_json(
+                        &serde_json::Value::Null,
+                    )),
                     now,
                 )
                 .expect("a child's end records on a full run");
@@ -18362,7 +18370,7 @@ mod tests {
 
     /// The largest record this build can be shown to write: what still lands
     /// on a run that is full and may start nothing (issue #266). It reaches
-    /// 1,729,211 bytes, the run's materialized record (what
+    /// 1,729,691 bytes, the run's materialized record (what
     /// `materialized_size_bytes` measures). The operation window, the decision
     /// ledger and the exchange journal stored beside it have limits of their
     /// own and are not in that figure.
