@@ -1,6 +1,6 @@
 # A handoff on a decided goal is refused, and a stranded one is released (issue #274)
 
-Status: awaiting the owner's approval. The owner picked approach C on 2026-12-22.
+Status: approved by the owner on 2026-12-22, who picked approach C.
 
 ## Why
 
