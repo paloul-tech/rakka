@@ -535,8 +535,8 @@ leaves behind is the same either way.
      the task recorded the transfer, and the target has not answered. Ended
      there, it would keep a handoff the target could still accept. Either
      way that time still counts on its active clock. If the task sends the
-     run back to work, or the target refuses the handoff, its next turn's
-     charge ends it if it is over a limit. If the target accepts, the run
+     run back to work, or the handoff is refused, by its target or by the
+     task (issue #274), its next turn's charge ends it if it is over a limit. If the target accepts, the run
      ends `HandedOff`. A handoff whose send has not left the run, because it
      waits behind an approval or an authorization or for room, is ended
      like any unsent call: the send is cancelled, the handoff settles
@@ -1125,11 +1125,9 @@ assigned no new run, so an agent-owned finite root that holds no assignment
 ends `Cancelled`, whatever the decision was. Its reason is `goal-<code>`, such
 as `goal-criteria-not-met`, and the goal keeps its own decision. A root that
 never had a run, or whose spent run was let go, ends on its next settle pass. A
-finite root handed off after its goal was decided ends too, since its target
-can never be assigned, but only once its source run has wound down and returned
-its budget. A root with a run is left to that run, and a human-owned one to the
-person who submits its result, unless the goal was cancelled or expired, which
-ends any root.
+root with a run is left to that run, and a human-owned one to the person who
+submits its result, unless the goal was cancelled or expired, which ends any
+root.
 
 An agent-owned continuous root ends the same way once nothing is out on its
 ledger (issue #273): its own run, if it had one, has ended, no epoch runs, and
@@ -1143,10 +1141,19 @@ epoch's result. When the end lands in a delivery, what it owes, the cancel to
 its run and its dependents' outcomes, goes out on the root's next settle pass,
 which the rule under step 7, Terminal, asks a host for. A settle pass whose own
 later steps empty the ledger, such as one that settles a refused epoch
-creation, ends it on the next pass. A continuous root handed off after its goal
-was decided stays open: its source run waits for a transfer that cannot come,
-and keeps its budget out (issue #274 asks whether such a handoff should be
-refused).
+creation, ends it on the next pass. So does one that first takes back a waiting
+handoff whose run has already ended (issue #274).
+
+**A task whose goal is decided cannot be handed off** (issue #274). The target
+could never be assigned, so the task refuses the handoff with
+`handoff-goal-decided`. The run is told and carries on, and the task ends with
+it: `Completed` if it proposes a result the task accepts. A handoff can also be
+waiting when the goal is decided, because its target cannot be offered the task
+yet: the goal is parked, as a suspended continuous goal is, or the task was made
+to depend on another after its run began. That handoff resolves refused under
+the same code, and the task goes back to the run that made it. A target already
+offered the task still answers for itself. A decision that ends the task, a goal
+cancelled, retired or expired, still cancels it, handoff and all.
 
 A continuous goal executes as bounded **epochs**. The wake controller derives
 one `AgentWakeId` per logical occurrence — from a schedule, an event, a
