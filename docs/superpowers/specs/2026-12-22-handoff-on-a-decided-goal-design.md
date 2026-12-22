@@ -1,6 +1,8 @@
 # A handoff on a decided goal is refused, and a stranded one is released (issue #274)
 
-Status: approved by the owner on 2026-12-22, who picked approach C.
+Status: approved by the owner on 2026-12-22, who picked approach C. Revised the
+same day after the plan's review: a third way into the state, the order of the
+refusal, and what an upgrade does. The approach is unchanged.
 
 ## Why
 
@@ -16,13 +18,16 @@ A decided goal permits no assignment, so the handoff's target can never be given
 the task. Recording the handoff takes the task away from the one agent that could
 still finish it.
 
-There is a second way into the same state, which the issue does not name. While a
-continuous goal is suspended, a handoff is recorded and waits for the goal to
-resume. If the goal is decided instead, that handoff is stranded too, and
-refusing new handoffs would not help it.
+There is a second way into the same state, which the issue does not name. A
+handoff that is recorded before the decision can wait for its target to be
+offered the task: while a continuous goal is suspended, while a goal is parked for
+budget, or behind a dependency declared after the run began. If the goal is
+decided during that wait, the handoff is stranded too, and refusing new handoffs
+would not help it.
 
-Both were measured on 2026-12-22 on `main` (abcfdfe3) with throwaway probes, and
-so was the approach picked here.
+These were measured on 2026-12-22 on `main` (abcfdfe3) with throwaway probes, and
+so was the approach picked here. The wait on a goal parked for budget was only
+read.
 
 ## Goals
 
@@ -34,14 +39,15 @@ so was the approach picked here.
 
 ## Non-goals
 
-- A suspended goal. A handoff recorded while it is suspended still waits, and
-  goes ahead when the goal resumes.
+- What a handoff waits for while its goal is undecided. It still goes ahead when
+  the goal resumes or the dependency is met.
 - A decision that ends the task itself: a goal cancelled, retired or expired. It
   still cancels the task, and the cancellation resolves the handoff as today.
 - A handoff whose target was already offered the task. The target's own answer
   settles it.
 - A claim from a team board. It cannot be stranded this way: no earlier run holds
-  the task's budget, so the rule of issue #273 ends the task and frees the claim.
+  the task's budget, so the rules of issues #254 (one-off) and #273 (continuous)
+  end the task and free the claim.
 
 ## Anti-goals
 
@@ -61,9 +67,10 @@ so was the approach picked here.
 ## Design
 
 **The refusal.** `record_handoff` refuses with `handoff-goal-decided` when the
-task has a goal contract and the goal is terminal. It comes after the check for a
-task being cancelled, and after the echo that answers a repeat of a handoff
-already on record. Like every refusal there, it writes nothing. It does not use up
+task has a goal contract and the goal is terminal. It comes after the echo that
+answers a repeat of a handoff already on record, and after the checks that the
+task is agent-owned and that the source still holds it, so a stale source is told
+that instead. Like every refusal there, it writes nothing. It does not use up
 one of the task's handoffs. The source run gets it as the handoff call's error,
 and its model carries on.
 
@@ -86,16 +93,22 @@ part of that rule's comment that describes a run handing its task off goes.
 |---|---|---|
 | One-off goal decided, then a handoff | `Cancelled`, `goal-<code>` | the run carries on, and the task ends with it |
 | Continuous goal decided, then a handoff | open for good, budget held | the run carries on, and the task ends with it |
-| Handoff on a suspended goal, then decided | open for good, budget held | the handoff is refused, and the run carries on |
+| Handoff waiting on a suspended goal, then decided | open for good, budget held | the handoff is refused, and the run carries on |
+| Handoff waiting behind a dependency, one-off goal, then decided | `Cancelled`, `goal-<code>` | the handoff is refused, and the run carries on |
 | The run cannot finish without the handoff | one-off: `Cancelled`; continuous: open for good | one-off: `Failed`, `run-failed`; continuous: `Cancelled`, `goal-<code>` |
 
 - **The agent keeps spending** until it finishes or its budget runs out. A decided
   goal already allows that to a run that never hands off.
-- **A new code**, `handoff-goal-decided`, in the `handoff-*` family. A client must
-  already treat an unknown member of that family as a definitive refusal.
+- **A new code**, `handoff-goal-decided`, in the `handoff-*` family.
 - **Mixed builds.** A replica of an earlier build still records such a handoff and
-  still cancels a one-off task for it. The first pass by a new build releases what
-  is left waiting. No rollout order is needed.
+  still cancels a one-off task for it. No rollout order is needed.
+- **An upgrade wakes stuck tasks up.** What an earlier build leaves stuck is a
+  continuous root. Nothing prompts its next pass: a host's settle or a command
+  does. That pass releases the handoff, and an agent that may have been idle for
+  weeks starts spending again. If its run is past a time limit, it ends at its next
+  turn, the task ends by the last row above, and dependents under the default
+  policy are cancelled with it. To avoid all of that, cancel the task before
+  upgrading.
 
 ## Tests
 
@@ -105,17 +118,20 @@ Each fails without its part of the change.
    The handoff is refused with the code, nothing is recorded, and the task ends
    `Completed` with its budget returned. These replace the two tests that record
    today's behaviour in `handoff_cancellation.rs`.
-2. Suspended, handed off, then decided: the handoff resolves refused with the
-   code, the source is told, and the task ends `Completed`.
+2. A continuous task suspended, and a one-off task blocked by a late dependency:
+   handed off, then decided. The handoff resolves refused with the code, the source
+   is told, and the task ends `Completed`.
 3. The run has no result to give after the refusal: a one-off task ends `Failed`,
    a continuous one `Cancelled` for its goal.
 4. Guards: a suspended goal that resumes still hands off. A goal cancelled or
    retired while a handoff waits still cancels the task. A repeat of a recorded
    handoff is still answered as recorded after the goal is decided. A target
    already offered the task is left alone.
-5. A one-off task an earlier build left with a stranded handoff goes back to its
-   source.
+5. The record an earlier build leaves, a decided continuous root with its handoff
+   waiting, is released by one settle pass.
 6. A crash between the release and the source's answer still delivers the answer.
+7. While the handoff waits, the source's agent is terminated, or its run is
+   cancelled: the released task still ends.
 
 ## Docs
 
