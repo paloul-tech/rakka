@@ -638,7 +638,8 @@ leaves behind is the same either way.
    failed, a budget ran out, or somebody cancelled the run. Once no run of the
    task holds budget any more, the task asks its run how it ended and acts on
    the answer on a settle pass. Whatever waits on the task (a delegating run,
-   a goal, a team board, dependent tasks) hears on the pass after that.
+   a goal, a team board, dependent tasks) hears in that same pass (issue
+   #281).
    - **A failed run fails its task.** The terminal reason, `run-failed`, names
      the agent, the run and the code the run ended with, such as
      `effect-failed` or `budget-exhausted`. Where the run recorded them, it
@@ -687,9 +688,23 @@ leaves behind is the same either way.
    cannot start yet, because its agent is suspended, waits as any assignment
    does.
 
-   **Keep settling a task until it has ended.** The pass that lets a run go
-   can report nothing outstanding, but it assigns no new run. The next pass
-   does.
+   **Keep settling a task until it has ended and owes nothing.** Rakka sweeps
+   no tasks, so a host does this. Settle a task until a pass returns with the
+   task ended, `outstanding: 0`, and no budget out on its ledger
+   (`outstanding_escrow` is 0 in its snapshot). The pass that ends the task
+   counts (issue #281). Four facts are behind the rule:
+   - The pass that lets a run go can report nothing outstanding, but it
+     assigns no new run. The next pass does.
+   - A delivery can end a task, and a delivery sends nothing. A run's accepted
+     result completes its task this way, which is the ordinary success. Its
+     dependents hear on the task's next pass, so a host that stops at the end
+     leaves them waiting.
+   - An epoch or a delegated task reports what it spent, so it owes that
+     report only once its run's budget is home. A run lost between its result
+     and its budget return leaves an ended task that owes nothing yet.
+   - A lost delivery keeps `outstanding` above 0, and the next pass sends it
+     again. So does a refusal no retry can settle, which `unsettleable`
+     counts, so give the loop a bound.
 
 Every step above is a durable write, and each is a boundary the fault-injection
 suites kill the owner at; the [fault-injection
@@ -1119,12 +1134,13 @@ pass or, when the goal names an evaluator, in the delivery of the run's
 evaluation report, which a run still owes after it has ended. Otherwise the
 delivery that takes the last budget home ends it: its run's end, or the last
 epoch's result. When the end lands in a delivery, what it owes, the cancel to
-its run and its dependents' outcomes, goes out on the root's next settle pass.
-A settle pass whose own later steps empty the ledger, such as one that settles
-a refused epoch creation, ends it on the next pass. A continuous root handed
-off after its goal was decided stays open: its source run waits for a transfer
-that cannot come, and keeps its budget out (issue #274 asks whether such a
-handoff should be refused).
+its run and its dependents' outcomes, goes out on the root's next settle pass,
+which the rule under step 7, Terminal, asks a host for. A settle pass whose own
+later steps empty the ledger, such as one that settles a refused epoch
+creation, ends it on the next pass. A continuous root handed off after its goal
+was decided stays open: its source run waits for a transfer that cannot come,
+and keeps its budget out (issue #274 asks whether such a handoff should be
+refused).
 
 A continuous goal executes as bounded **epochs**. The wake controller derives
 one `AgentWakeId` per logical occurrence — from a schedule, an event, a

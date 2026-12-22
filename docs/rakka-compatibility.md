@@ -1730,9 +1730,9 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 
   | The open task | After its first settle pass |
   |---|---|
-  | Its run failed | `Failed`, `run-failed`, with the reason its run recorded. Whatever waits on it hears on its next pass, and dependents are cancelled where their policy says so, which is the default. |
+  | Its run failed | `Failed`, `run-failed`, with the reason its run recorded. Whatever waits on it hears in the same pass (issue #281), and dependents are cancelled where their policy says so, which is the default. |
   | Its run was cancelled and the task was not | `Cancelled`, `run-cancelled`. |
-  | An epoch whose run failed | `Failed`. Its next pass frees the goal's slot. The goal can wake again after its failure backoff, or is suspended if this failure reaches its `escalate_after_failures`. |
+  | An epoch whose run failed | `Failed`. The same pass frees the goal's slot (issue #281). The goal can wake again after its failure backoff, or is suspended if this failure reaches its `escalate_after_failures`. |
   | The root of a goal parked for budget, whose run ended on that budget | With an assignment left: open and waiting, with the spent run let go. A top-up now starts a new run. With none left: `Failed`, as described below. |
   | The same, but the goal was topped up after its run stopped | With an assignment left: the spent run is let go, and the pass after that starts a new one. Until now the top-up did nothing. With none left: `Failed`, as described below. |
   | An agent-owned finite root with no run, whose goal is decided | `Cancelled`, `goal-<code>`, and then its dependents where their policy says so. If its run is still handing it to another agent, that run winds down first. |
@@ -1741,14 +1741,14 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   **Before upgrading, look for goals parked for budget, topped up since or not, whose root has no assignment left:** its record's `assignments` has reached its definition's `max_assignments`. Such a root ends `run-failed` on its first settle pass, because a top-up could start nothing, and its goal is decided `failed` for good. No command raises a task's limit, so the work needs a new root with a higher one. To give the goal another outcome than `failed`, decide it before the upgrade: a goal keeps the decision it has.
 
   **What a host meets.**
-  - **Settle an open task until it has ended.** The pass that lets a run go for a retry, or for a goal that is already active again, can report `outstanding: 0` and `assigned: false`. The next pass assigns the new run.
+  - **Settle a task until a pass returns with the task ended, `outstanding: 0`, and no budget out on its ledger.** The issue #281 entry has the rule and its reasons. On an open task, `outstanding: 0` is not enough: the pass that lets a run go for a retry, or for a goal that is already active again, can report it with `assigned: false`. The next pass assigns the new run.
   - **A host that cancels such tasks itself can stop.** If both act, the first to commit decides the reason.
   - **A task that let its run go reads `SUBMITTED` over A2A** until a new run accepts it. A task stuck on a dead run read `WORKING`.
   - **Compile.** `AgentTaskLimits` gains `max_run_retries`, `AgentTask` gains `run_retries` and `AgentRunCancelReceipt` gains `end`. None of the three is `#[non_exhaustive]`, so a struct literal, or a pattern that names every field, needs the new one. `AgentTaskTerminalReason` is, so `RunFailed` is additive. A new task is stamped version 1 (`INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION`), or 2 if its definition or epoch definition allows retries. So code that expects `CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION`, now 2, on every new task needs a look.
 
   **Mixed builds.**
   - **Turn retries on only after the rollout is finished.** An older replica cannot load a task whose definition, or whose epoch definition, sets `max_run_retries`, and it drops the limit from a task it creates.
-  - **A task that ended `run-failed` cannot be loaded by an older replica,** which writes nothing. Its reports wait until a replica of this build settles it.
+  - **A task that ended `run-failed` cannot be loaded by an older replica,** which writes nothing. Any report it still owes waits until a replica of this build settles it.
   - **A failed run still owned by an older replica answers without saying why.** Its task then ends `run-failed` with the code `unreported`, and is not retried. The run's own record still has the real reason. A goal that waits for budget goes on waiting, if its root has an assignment left; one that was already topped up ends with its task. A cancelled run still cancels its task.
   - **A run whose record an older replica made or rewrote is never retried.** That replica drops the mark that says the run's work can be repeated.
 
@@ -1958,7 +1958,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
     - Otherwise the delivery that takes the last budget home ends it: the run's end, or the last epoch's result.
     - A delivery makes local progress only. So when the end lands in one, what it owes, the cancel to its run and its dependents' outcomes, goes out on the root's next settle pass.
     - A settle pass whose own later steps empty the ledger, such as one that settles a refused epoch creation or a refused offer, ends it on the next pass.
-    - A root that no pass, command or delivery reaches stays as it is. A host that settles open tasks until they end reaches it.
+    - A root that no pass, command or delivery reaches stays as it is. A host that settles by the rule in the issue #281 entry reaches it, and sends what its end owes.
   - **The run-cancel.** The cancellation sends the run-cancel an accepted generation is owed. An ended run only answers it, and stays as it ended. So children that run left, delegated tasks or workflow children, are not cancelled by it. The same holds for a finite root ended for its failed run.
   - **Dependents.** Under the default `CancelDependents` policy they are cancelled. Under `ContinueWithEvidence` they go on, with the outcome as evidence. Before, both stayed `Blocked`.
   - **What a reader sees.** Over A2A the root reads `CANCELED` where it read `WORKING`, or `SUBMITTED` if it was never assigned a run or was blocked on a dependency of its own. In the goal view its node reads `Cancelled` and the view's `cancellation` reads `completed`, while the contract reads `Satisfied` or `Unsatisfied`. Its history rows read `cancellation-requested`; the goal's code is on the task's terminal reason. A finite root ended by its decided goal (issue #254) reads the same.
@@ -1979,7 +1979,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
     - Every `Duplicate` runs the settle pass before it answers, whichever of the operation window, the decision ledger or the past-window human-submission echo answered it. So does a refusal by a task that has ended.
     - A refusal here is any `AgentTaskError` the stale-refusal re-check would re-answer, less the faults that are not refusals of the command at all. The re-check already leaves out `Identity`, `Schema`, `Choreography`, `Persistence` and `AgentRead`. The refusal arm also leaves out `HistoryBacklog`, `HistoryConflict`, `HistoryWindowExpired`, `Encoding`, `Decoding` and `WakeTimer`: a pass after one would meet the same fault.
     - When the pass fails, its error is returned in place of the answer. When it succeeds, the answer is returned unchanged, and a `Duplicate` still carries the command's original outcome.
-    - After a pass that succeeds, every history row is published and every exchange the task owed at the drive has been sent once. A delivery the transport lost does not fail the pass: it stays owed, and the next pass, a retry's included, sends it again.
+    - After a pass that succeeds, every history row is published and every exchange the task owed at the drive has been sent once, and, since issue #281, so has what the task's end owes. A delivery the transport lost does not fail the pass: it stays owed, and the next pass, a retry's included, sends it again.
   - **A first send can change too.** A command that commits and whose pass then fails with an error the re-check does not leave out, such as `task-history-conflict` or a wake-timer store fault, is re-answered by the stale-refusal re-check. That re-answer used to be the operation window's `Duplicate`, which swallowed the fault. It now runs the pass again, and the caller sees that pass's error, or `Duplicate` once the pass succeeds.
   - **What a caller sees.**
     - While the fault lasts, the fault's own error comes back in place of `Duplicate` or the refusal. Through the task actor it is `Rejected` with the fault's code; through A2A it is an error, not a task.
@@ -1993,6 +1993,17 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **Unchanged.** `Describe` runs no pass. Neither does a refusal by an open task, which the next command that commits or a host's sweep reaches, nor an infrastructure error. The outcome a `Duplicate` carries is the original one.
   - **Mixed builds.** A replica of an earlier build answers without the pass.
   - **Upgrading.** A task that ended on an earlier build and still owes work is settled by the next retry sent to it, or the next command it refuses. Otherwise a host settles it once (`AgentTaskEntityMessage::Settle`, or `settle_side_effects`). `agent_task_operational_snapshot` reports `owed_history` above zero for a task that owes rows.
+- Issue #281 ("a task its own settle pass ends never sends what the end owes"): **the pass that ends a task sends what the end owes.** It adds no durable field, enum variant, schema version or error code.
+  - **Before.** The pass sent once, before the steps that could still end the task: its reply drive's settlements, a refused epoch's settlement, and the act on an ended run. When one of them ended the task, what the end owed (a delegating run's report, a goal's epoch result, a team board's notice, dependents' outcomes) waited for another pass, which the issue #254 guidance did not ask for, so its dependents could stay `Blocked`. A goal ended for its budget by a refused epoch's settlement even reported `outstanding: 0` while its dependents were owed their outcomes.
+  - **Now.** When the task has ended by the end of the pass, the pass works out what the end owes and sends once more: only what it has not tried yet. It publishes the end's history first, so a send that fails leaves the end published. `settled`, `failed` and `unsettleable` in `AgentTaskProgress` count both sends.
+  - **What a host does.** Settle a task until a pass returns with the task ended, `outstanding: 0`, and no budget out on its ledger (`outstanding_escrow` is 0 in its snapshot). The pass that ends the task counts.
+    - **A task that a delivery ended needs a pass after it,** because a delivery sends nothing. This is the ordinary success: a run's accepted result completes its task, and the task's dependents wait for its next pass. A host that stops at the end must add that pass.
+    - **The ledger must be closed too.** An epoch or a delegated task owes its report only once its run's budget is home. A run that crashed between its result and its budget return leaves an ended task that reports nothing outstanding, and owes its report later. Until that report is sent, a continuous goal's slot stays taken.
+    - **Give the loop a bound.** A delivery that keeps failing keeps `outstanding` above 0. So does a refusal no retry can settle, which `unsettleable` counts.
+  - **What gets busier.** The pass that ends a task takes as long as its extra sends, and a command that ends a task answers after them. Whoever waits on the task hears one pass sooner.
+  - **Unchanged.** An open task's pass still sends once, and what its later steps come to owe waits for the next. A delivery still sends nothing. A lost delivery still waits for the next pass. `drive_pending_exchanges` does what it did.
+  - **Mixed builds.** A replica of an earlier build still leaves the end's exchanges to another pass, and can report `outstanding: 0` while it does. Until every replica runs this build, settle an ended task once more than the rule asks.
+  - **Upgrading.** A task that ended on an earlier build and still owes a report sends it on its next pass, so a host settles such tasks once. No snapshot shows owed exchanges. The pass's own report does, and so does the loaded state's `exchange_journal().outstanding()`, except for a goal that its budget or stagnation policy ended: there the reports are not in the journal until a pass works them out.
 
 Run the default compatibility matrix:
 
