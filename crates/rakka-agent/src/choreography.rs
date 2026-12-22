@@ -2606,12 +2606,32 @@ where
     T: AgentExchangeTransport + ?Sized,
 {
     let outstanding = host.outstanding()?;
+    drive_exchanges(host, transport, outstanding, now).await
+}
+
+/// Sends each of `envelopes` once, in order, and settles the replies.
+///
+/// [`drive_pending_exchanges`] gives it everything the entity owes. A pass
+/// that has already driven, and then came to owe more, gives it only what is
+/// new, so an exchange that just failed is not tried twice in one pass. Each
+/// envelope must be one the entity owes.
+pub(crate) async fn drive_exchanges<P, Store, T>(
+    host: &mut AgentExchangeHost<P, Store>,
+    transport: &T,
+    envelopes: Vec<AgentExchangeEnvelope>,
+    now: AgentTimestampMillis,
+) -> AgentChoreographyResult<AgentExchangeDriveReport>
+where
+    P: AgentExchangeParticipant,
+    Store: DurableStateStore<P::State>,
+    T: AgentExchangeTransport + ?Sized,
+{
     let mut report = AgentExchangeDriveReport {
-        outstanding: outstanding.len(),
+        outstanding: envelopes.len(),
         ..AgentExchangeDriveReport::default()
     };
 
-    for envelope in outstanding {
+    for envelope in envelopes {
         match transport.deliver(&envelope).await {
             Ok(reply) => {
                 if reply.operation_id() != envelope.operation_id() {

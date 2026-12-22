@@ -113,11 +113,11 @@ use crate::budget::{
     AgentEscrowLedger, AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
 };
 use crate::choreography::{
-    drive_pending_exchanges, AgentChoreographyError, AgentChoreographyResult, AgentEntityAddress,
-    AgentExchangeEnvelope, AgentExchangeHost, AgentExchangeInitiation, AgentExchangeJournal,
-    AgentExchangeKind, AgentExchangeParticipant, AgentExchangePayload, AgentExchangeReply,
-    AgentExchangeResult, AgentExchangeRouter, AgentExchangeState, AgentExchangeTransition,
-    AGENT_EXCHANGE_PENDING_CAPACITY,
+    drive_exchanges, AgentChoreographyError, AgentChoreographyResult, AgentEntityAddress,
+    AgentExchangeDriveReport, AgentExchangeEnvelope, AgentExchangeHost, AgentExchangeInitiation,
+    AgentExchangeJournal, AgentExchangeKind, AgentExchangeParticipant, AgentExchangePayload,
+    AgentExchangeReply, AgentExchangeResult, AgentExchangeRouter, AgentExchangeState,
+    AgentExchangeTransition, AGENT_EXCHANGE_PENDING_CAPACITY,
 };
 use crate::decision_ledger::AgentDecisionLedger;
 use crate::definition::{
@@ -8014,8 +8014,9 @@ fn owed_dependent_outcomes(
 ///
 /// Fitting is safe because the derivation is pure over durable state: the
 /// registry entry's `outcome_settled` marker survives the transition, so a
-/// notification that does not fit here is owed by the next settle pass
-/// instead. Deferral, never loss.
+/// notification that does not fit here is owed later instead: by the same
+/// pass's second round (issue #281), or by the next settle pass. Deferral,
+/// never loss.
 fn owed_exchange_budget(state: &AgentTaskState, reserved: usize) -> usize {
     AGENT_EXCHANGE_PENDING_CAPACITY
         .saturating_sub(state.journal.outstanding_count())
@@ -13511,7 +13512,8 @@ where
     /// succeeds, the answer is returned unchanged: a `Duplicate` still carries
     /// the command's original outcome. After a pass that succeeds, every
     /// history row is published, and every exchange owed at the drive has been
-    /// sent once; a delivery the transport lost stays owed for the next pass.
+    /// sent once, and so has what the task's end owes; a delivery the
+    /// transport lost stays owed for the next pass.
     ///
     /// It runs after the stale-refusal re-check, so one command runs at most
     /// one extra pass.
@@ -14436,16 +14438,31 @@ where
         if let Some(accepted) = accepted {
             self.observe_cancelled_epoch(accepted, now).await?;
         }
-        self.settle_handoff_resolution(now).await?;
-        self.settle_team_claim_resolution(now).await?;
-        self.settle_team_terminal_notice(now).await?;
+        self.owe_end_reports(now).await?;
         self.settle_dependency_registrations(now).await?;
-        self.settle_dependent_notifications(now).await?;
         self.ask_ended_run(now).await?;
         self.decide_assignment(now).await?;
         let _ = self.flush_history(now).await?;
         self.park_owed_rewakes(now).await?;
         Ok(())
+    }
+
+    /// Works out the reports this task owes and has not recorded, and records
+    /// them as owed: a settled handoff's result and a settled board claim's,
+    /// which an open task can owe too, and, once the task has ended, its
+    /// board's terminal notice and each dependent's outcome.
+    ///
+    /// Most ends record these in their own transition. A goal's exhaustion or
+    /// stagnation policy ends a root without recording what its board and its
+    /// dependents are owed, and a crash can come between an end and what it
+    /// owes. So a settle pass runs this before its drive, and again when the
+    /// task has ended by the end of the pass (issue #281). A task that owes
+    /// nothing new writes nothing.
+    async fn owe_end_reports(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<()> {
+        self.settle_handoff_resolution(now).await?;
+        self.settle_team_claim_resolution(now).await?;
+        self.settle_team_terminal_notice(now).await?;
+        self.settle_dependent_notifications(now).await
     }
 
     /// Re-owes the handoff-result exchange a settled handoff still owes its
@@ -15289,6 +15306,11 @@ where
     /// again at its end. A pass that succeeds returns with nothing left to
     /// publish, and `history_flushed` counts every row it published.
     ///
+    /// A pass that ends the task, or finds it ended, also sends what the end
+    /// owes, each exchange once (issue #281). What a later step comes to owe
+    /// on an open task waits for the next pass. [`AgentTaskProgress`] says when
+    /// a host may stop settling a task that has ended.
+    ///
     /// It is safe to call at any time and from any node: the pass
     /// re-materializes the durable record first, so every step reads what it
     /// needs from durable state — not from this facade's cache — and calling
@@ -15326,38 +15348,53 @@ where
         self.observe_agent_termination(now).await?;
         // After the requested-cancellation settle too, for the same reason.
         self.observe_idle_continuous_root(now).await?;
-        self.settle_handoff_resolution(now).await?;
-        self.settle_team_claim_resolution(now).await?;
-        self.settle_team_terminal_notice(now).await?;
+        self.owe_end_reports(now).await?;
         self.settle_dependency_registrations(now).await?;
-        self.settle_dependent_notifications(now).await?;
         // After the steps that read a requested cancellation and a terminated
         // agent, so each of those keeps its own reason (issue #254).
         self.ask_ended_run(now).await?;
         let assigned = self.decide_assignment(now).await?;
         let mut flushed = fenced + self.flush_history(now).await?;
         let mut rewakes_parked = self.park_owed_rewakes(now).await?;
-        let resolved_before = self.dependency_outcome_totals();
-        // Settling a reply commits too (issue #225: #223's review found this
-        // one missed). A drive that fails part-way leaves the cache at its
-        // last commit, or drops it, so the comparison runs either way.
-        let timer = AgentSegmentTimer::start(now);
-        let wait_before = self.read_wake_wait();
-        let report = drive_pending_exchanges(&mut self.host, router, now).await;
-        self.close_wake_wait(wait_before, None, timer, now);
-        let report = report?;
-        self.record_dependency_outcomes(resolved_before);
-        record_unsettleable_exchanges(self.metrics.as_ref(), &report.unsettleable);
+        let owed = self.host.outstanding()?;
+        let tried: BTreeSet<AgentOperationId> = owed
+            .iter()
+            .map(|envelope| envelope.operation_id().clone())
+            .collect();
+        let mut report = self.drive_owed(router, owed, now).await?;
         // After the drive, which settles the replies (issues #246, #248).
         let (_settled, parked) = self.settle_owed_epoch_ends(now).await?;
         rewakes_parked += parked;
         // After the drive too, so an answer it fetched is acted on at once.
         flushed += self.act_on_ended_run(now).await?;
         // The drive's settlements, the epoch ends and the act all commit after
-        // the publish above, and any of them may end the task. Nobody has to
-        // settle an ended task again, so the pass publishes once more and
-        // returns with nothing left to publish (issues #254, #272).
+        // the publish above, and any of them may end the task. The pass
+        // publishes once more, so it returns with nothing left to publish. It
+        // does so before it sends anything, so a send that fails leaves the
+        // end's rows published (issues #254, #272).
         flushed += self.flush_history(now).await?;
+        // Any of those three may have ended the task after the drive, and a
+        // host that sees a task ended may never settle it again. So the pass
+        // also sends what the end owes (issue #281): only what it has not
+        // tried yet, so one that just failed waits for the next pass. One more
+        // round is enough, because an ended task cannot end again. An open
+        // task's new debts wait for its next pass.
+        if self
+            .state()?
+            .status()
+            .is_some_and(AgentTaskStatus::is_terminal)
+        {
+            self.owe_end_reports(now).await?;
+            let mut owed = self.host.outstanding()?;
+            owed.retain(|envelope| !tried.contains(envelope.operation_id()));
+            if !owed.is_empty() {
+                let more = self.drive_owed(router, owed, now).await?;
+                report.settled += more.settled;
+                report.failed += more.failed;
+                report.unsettleable.extend(more.unsettleable);
+                flushed += self.flush_history(now).await?;
+            }
+        }
         Ok(AgentTaskProgress {
             assigned,
             history_flushed: flushed.0,
@@ -15367,6 +15404,29 @@ where
             outstanding: self.host.outstanding()?.len(),
             rewakes_parked,
         })
+    }
+
+    /// Sends `owed` once, settles the replies, and counts what they changed.
+    async fn drive_owed(
+        &mut self,
+        router: &AgentExchangeRouter,
+        owed: Vec<AgentExchangeEnvelope>,
+        now: AgentTimestampMillis,
+    ) -> AgentTaskResult<AgentExchangeDriveReport> {
+        let resolved_before = self.dependency_outcome_totals();
+        // Settling a reply commits too (issue #225: #223's review found this
+        // one missed). A drive that fails part-way leaves the cache at its
+        // last commit, or drops it, so the comparison runs either way.
+        let timer = AgentSegmentTimer::start(now);
+        let wait_before = self.read_wake_wait();
+        // Boxed: a settle pass sends in two places, and each would otherwise
+        // hold a drive's whole future in the pass's own (issue #162).
+        let report = Box::pin(drive_exchanges(&mut self.host, router, owed, now)).await;
+        self.close_wake_wait(wait_before, None, timer, now);
+        let report = report?;
+        self.record_dependency_outcomes(resolved_before);
+        record_unsettleable_exchanges(self.metrics.as_ref(), &report.unsettleable);
+        Ok(report)
     }
 
     /// Settles the epoch ends this root owes because a refusal left them open
@@ -16033,6 +16093,18 @@ impl std::ops::AddAssign for PublishedRows {
 /// replace it or because its goal was already topped up, reports exactly that,
 /// and the next pass assigns the new run (issue #254). So a host settles an
 /// open task again, whatever its last pass reported.
+///
+/// A host settles an ended task until a pass returns with the task ended,
+/// [`outstanding`](Self::outstanding) at 0, and no budget out on the task's
+/// ledger ([`AgentTaskSnapshot::outstanding_escrow`] at 0). The pass that ends
+/// the task counts (issue #281). Three facts are behind the rule:
+///
+/// - A delivery can end a task, as a run's accepted result does, and a
+///   delivery sends nothing. Such a task needs a pass after it.
+/// - An epoch or a delegated task owes its report only once its run's budget
+///   is home. Until then `outstanding` can be 0 with the report still to come.
+/// - An `outstanding` that stays above 0 is a delivery that keeps failing, or
+///   one of [`unsettleable`](Self::unsettleable), so the loop needs a bound.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskProgress {
     /// Whether the pass decided an assignment.
@@ -16457,9 +16529,12 @@ pub enum AgentTaskEntityMessage {
     /// Decide a pending assignment, flush owed history, and drive owed
     /// exchanges.
     ///
-    /// The entity does this itself after every transition. The command exists so
-    /// that a recovery sweep or a test can drive a task that was lost between
-    /// persisting what it owed and delivering it.
+    /// The entity does this itself after every command it commits, and not
+    /// after a delivery, which sends nothing. The message exists so that a
+    /// recovery sweep or a test can drive a task that was lost between
+    /// persisting what it owed and delivering it, and so that a host can settle
+    /// a task a delivery ended (issue #281). [`AgentTaskProgress`] says when to
+    /// stop.
     Settle {
         /// Where the reply goes.
         reply_to: ReplyTo<AgentTaskEntityReply>,

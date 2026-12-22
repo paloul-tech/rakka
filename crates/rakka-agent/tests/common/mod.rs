@@ -4413,9 +4413,8 @@ pub mod team_board {
         }
     }
 
-    /// Builds the world over `fx`: an instantiated member, a created team, and a created
-    /// board task — posted onto the board unless the test wants it unposted.
-    pub async fn world_over(fx: Fixture, post: bool) -> Fixture {
+    /// Instantiates the member and creates the team, with an empty board.
+    pub async fn create_the_team(fx: &Fixture) {
         fx.instantiate_team_member_at(
             AgentScope::new(tenant(), member()).expect("the member scope is valid"),
         )
@@ -4437,6 +4436,26 @@ pub mod team_board {
         )
         .await
         .expect("the team creates");
+    }
+
+    /// Posts the world's one task onto the team's board.
+    pub async fn post_the_task(fx: &Fixture) {
+        fx.apply_team_command_at(
+            &team_scope(),
+            AgentTeamEntityCommand::PostTask {
+                operation_id: op("post"),
+                task: task_scope().task().clone(),
+                posted_by: member(),
+            },
+        )
+        .await
+        .expect("the post applies");
+    }
+
+    /// Builds the world over `fx`: an instantiated member, a created team, and a created
+    /// board task — posted onto the board unless the test wants it unposted.
+    pub async fn world_over(fx: Fixture, post: bool) -> Fixture {
+        create_the_team(&fx).await;
         fx.apply_task_command_at(
             &task_scope(),
             AgentTaskEntityCommand::Create {
@@ -4466,16 +4485,7 @@ pub mod team_board {
         .await
         .expect("the board task creates");
         if post {
-            fx.apply_team_command_at(
-                &team_scope(),
-                AgentTeamEntityCommand::PostTask {
-                    operation_id: op("post"),
-                    task: task_scope().task().clone(),
-                    posted_by: member(),
-                },
-            )
-            .await
-            .expect("the post applies");
+            post_the_task(&fx).await;
         }
         fx
     }

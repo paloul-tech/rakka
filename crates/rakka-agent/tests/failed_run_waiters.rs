@@ -8,15 +8,15 @@
 //! Every test makes a real run fail on a real tool call, except the last,
 //! which cancels the run. None injects a result or edits a stored record. Each
 //! asserts the waiting state first, so the later assertion shows a change
-//! rather than a world where nothing ever started. A new failure takes one more
-//! settle pass to reach a waiter: one pass ends the task, the next delivers its
-//! reports.
+//! rather than a world where nothing ever started. The pass that ends the task
+//! also delivers its reports (issue #281), so each waiter hears of a failure in
+//! that one pass.
 
 mod common;
 
 use std::sync::atomic::Ordering;
 
-use common::team_board::{claim_command, drive, entry, team_scope, world_over, MEMBER};
+use common::team_board::{claim_command, entry, team_scope, world_over, MEMBER};
 use common::{
     calling, committed_children, continuous_control_creation_command, continuous_goal_mode,
     create_delegated_child, delegation_config_with_fan_in, delegation_tool_id, epoch_scopes_for,
@@ -218,9 +218,22 @@ async fn a_delegating_run_hears_before_its_deadline() {
         "the parent still waits"
     );
 
-    // One pass ends the child's task, the next delivers its report.
+    // One pass ends the child's task and delivers its report.
+    fx.settle_task_at(&child).await.expect("the child settles");
+    let heard = load_agent_run_state(&fx.runs, &run_scope(), &AgentSchemaPolicy::default())
+        .await
+        .expect("the parent run loads")
+        .expect("the parent run exists")
+        .loop_state()
+        .expect("the loop is running")
+        .delegation(&delegation)
+        .expect("the cell exists")
+        .result
+        .clone()
+        .expect("the parent heard in the pass that ended the child");
+    assert_eq!(heard.status, AgentTaskStatus::Failed);
+
     for _round in 0..4 {
-        fx.settle_task_at(&child).await.expect("the child settles");
         fx.pump().await.expect("the parent settles");
     }
     let child_state = task_state(&fx, &child).await;
@@ -331,14 +344,10 @@ async fn a_dependent_is_cancelled() {
         "the dependent has not heard yet"
     );
 
-    for _round in 0..4 {
-        fx.settle_task_at(&task_scope())
-            .await
-            .expect("the upstream settles");
-        fx.settle_task_at(&dependent)
-            .await
-            .expect("the dependent settles");
-    }
+    // One pass ends the upstream and tells the dependent.
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the upstream settles");
     let upstream = task_state(&fx, &task_scope()).await;
     assert_eq!(upstream.status(), Some(AgentTaskStatus::Failed));
     let after = task_state(&fx, &dependent).await;
@@ -395,8 +404,10 @@ async fn a_board_entry_closes() {
     let still = entry(&fx).await.expect("the board holds the entry");
     assert_eq!(still.status, AgentTeamBoardEntryStatus::Active);
 
-    drive(&fx).await;
-    drive(&fx).await;
+    // One pass ends the task and closes its entry.
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
     let task = fx.task_snapshot().await;
     assert_eq!(task.status, AgentTaskStatus::Failed);
     assert!(task.team_terminal_notice_settled);
@@ -440,28 +451,40 @@ async fn a_failed_epoch_frees_its_slot_and_backs_off() {
     assert_eq!(waiting.lifecycle().consecutive_failures(), 0);
     assert_eq!(waiting.pending().len(), 1, "the second wake waits");
 
+    // Driven by hand: `pump_epoch` settles the epoch until it owes nothing, so
+    // it would hide a report the ending pass left owed.
     let (epoch, epoch_run) = epoch_scopes_for(first.wake_id());
-    fx.pump_epoch(&epoch, &epoch_run)
-        .await
-        .expect("the epoch runs to its end");
+    fail_the_run(&fx, &epoch_run, &epoch).await;
     assert_eq!(
-        run_status(&fx, &epoch_run).await,
-        Some(AgentRunStatus::Failed),
-        "the epoch's run failed on its tool"
+        task_state(&fx, &epoch).await.status(),
+        Some(AgentTaskStatus::InProgress),
+        "the epoch has not heard yet"
     );
-    for _round in 0..4 {
-        fx.settle_task_at(&epoch).await.expect("the epoch settles");
-        fx.settle_task_at(&task_scope())
-            .await
-            .expect("the root settles");
-    }
+    assert_eq!(
+        controller_of(&fx).await.active().len(),
+        1,
+        "the slot is still taken"
+    );
+
+    // One pass ends the epoch and frees its slot.
+    fx.settle_task_at(&epoch).await.expect("the epoch settles");
     assert_eq!(
         task_state(&fx, &epoch).await.status(),
         Some(AgentTaskStatus::Failed)
     );
+    assert!(
+        controller_of(&fx).await.active().is_empty(),
+        "the slot is free"
+    );
 
+    // The root's own passes park the backoff re-wake.
+    for _round in 0..4 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the root settles");
+    }
     let after = controller_of(&fx).await;
-    assert!(after.active().is_empty(), "the slot is free");
+    assert!(after.active().is_empty(), "the slot stays free");
     assert_eq!(after.lifecycle().consecutive_failures(), 1);
     assert_eq!(after.lifecycle().status(), AgentGoalLifecycleStatus::Active);
     let until = after
