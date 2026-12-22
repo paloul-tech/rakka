@@ -137,3 +137,22 @@ pass. A host settles such tasks once.
 - Names, and which test files the new tests go in.
 - Whether the two drives share one helper for their metrics.
 - Keeping the pass's future no larger than it is now (issue #162).
+
+## After the plan review
+
+The plan review (Fable 5.2 at Extra High effort, 2026-12-21) built the change in
+the plan's shape and measured it. It found nothing wrong with the change, and
+one hole in the host rule above.
+
+- **The rule needs a closed ledger too.** An epoch and a delegated task report
+  what they spent, so they owe that report only once their run's budget is
+  home. When a run is interrupted between its result and its budget return, its
+  task has ended, a pass reports `outstanding: 0`, and the report comes to be
+  owed later. Measured: the goal's slot stayed taken until one more pass. The
+  rule becomes: settle a task until a pass returns with the task ended,
+  `outstanding: 0`, and no budget out on its ledger (`outstanding_escrow` 0 in
+  its snapshot). The code does not change for this: the report comes to be owed
+  in a delivery, which the owner chose to cover by guidance.
+- **A board entry is covered by a test too.** A goal root can be governed by a
+  team's board, and its end by the goal's policy does not record the board's
+  notice either.
