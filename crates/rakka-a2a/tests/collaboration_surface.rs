@@ -11,7 +11,7 @@
 //! plain-client compatibility of specification 14.4 are proven over the same
 //! wiring.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use a2a::{Message, Part, PartContent, Role, SendMessageRequest};
@@ -29,7 +29,7 @@ use rakka_a2a::auth::{
 use rakka_a2a::mapping::{A2AHeaderTenantResolver, META_DEDUPLICATION_KEY};
 use rakka_a2a::projection::InMemoryA2ATaskProjectionStore;
 use rakka_agent::testkit::{
-    run_entity, CrashingStateStore, DeferredExchangeRouter, DeterministicModelAdapter,
+    run_entity, CrashPoint, CrashingStateStore, DeferredExchangeRouter, DeterministicModelAdapter,
     InProcessRunEntityTransport, InProcessTaskEntityTransport, ScriptedDispatcher,
 };
 use rakka_agent::InMemoryAgentTeamHistoryStore;
@@ -37,19 +37,21 @@ use rakka_agent::{
     delegation_id_for, effect_id_for, run_id_for_assignment, AgentA2aSendExecutor,
     AgentA2aSendFinding, AgentAssignmentGeneration, AgentAuthorityEnvelope, AgentCapabilityId,
     AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentDelegationRecord,
-    AgentDelegationStatus, AgentDelegationTarget, AgentEffectSpec, AgentEntityClass,
-    AgentEntityCommand, AgentEntityState, AgentEntityStore, AgentExchangeRouter, AgentId,
-    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
+    AgentDelegationStatus, AgentDelegationTarget, AgentDispatchError, AgentEffectSpec,
+    AgentEntityClass, AgentEntityCommand, AgentEntityState, AgentEntityStore, AgentExchangeRouter,
+    AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
     AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect, AgentRunEffectRequest,
     AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId, AgentSchemaRef, AgentScope,
     AgentSettings, AgentTaskContent, AgentTaskDefinition, AgentTaskDefinitionId,
-    AgentTaskEntityStore, AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule,
-    AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentToolCallId,
-    AgentToolCallRequest, AgentToolId, InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore,
-    StaticAgentDelegationCatalog, TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskEntityStore, AgentTaskError, AgentTaskHistoryCursor, AgentTaskHistoryEntry,
+    AgentTaskHistoryFuture, AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskId,
+    AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope,
+    AgentTaskState, AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, StaticAgentDelegationCatalog,
+    TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTelemetryContext, AgentTimestampMillis};
-use rakka_persistence::{DurableStateStore, InMemoryDurableStateStore};
+use rakka_persistence::{DurableError, DurableStateStore, InMemoryDurableStateStore};
 
 type TaskStore = CrashingStateStore<AgentTaskState>;
 type AgentStore = InMemoryDurableStateStore<AgentEntityState>;
@@ -57,7 +59,7 @@ type RunStore = CrashingStateStore<AgentRunState>;
 type Service = RakkaAgentA2AService<
     TaskStore,
     AgentStore,
-    InMemoryAgentTaskHistoryStore,
+    SwitchableHistory,
     RunStore,
     TeamStore,
     InMemoryAgentTeamHistoryStore,
@@ -66,6 +68,51 @@ type Service = RakkaAgentA2AService<
 >;
 type TeamStore = InMemoryDurableStateStore<rakka_agent::AgentTeamState>;
 type ConversationStore = InMemoryDurableStateStore<rakka_agent::AgentConversationState>;
+
+/// A task history sink that can be taken down. While it is down every append
+/// fails with a store error, the way a history-sink outage does (issue
+/// #277); while it conflicts every append is refused as a sequence that
+/// already holds a different entry. Reads pass through.
+#[derive(Clone, Default)]
+struct SwitchableHistory {
+    inner: InMemoryAgentTaskHistoryStore,
+    down: Arc<AtomicBool>,
+    conflicting: Arc<AtomicBool>,
+}
+
+impl AgentTaskHistoryStore for SwitchableHistory {
+    fn backend_name(&self) -> &'static str {
+        "switchable-history"
+    }
+
+    fn append<'a>(
+        &'a self,
+        scope: &'a AgentTaskScope,
+        entry: &'a AgentTaskHistoryEntry,
+    ) -> AgentTaskHistoryFuture<'a, ()> {
+        if self.conflicting.load(Ordering::SeqCst) {
+            let sequence = entry.sequence;
+            return Box::pin(async move { Err(AgentTaskError::HistoryConflict { sequence }) });
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(AgentTaskError::Persistence(DurableError::store(
+                    "switchable-history",
+                    "the history sink is down",
+                )))
+            });
+        }
+        self.inner.append(scope, entry)
+    }
+
+    fn read<'a>(
+        &'a self,
+        scope: &'a AgentTaskScope,
+        cursor: AgentTaskHistoryCursor,
+    ) -> AgentTaskHistoryFuture<'a, AgentTaskHistoryPage> {
+        self.inner.read(scope, cursor)
+    }
+}
 
 const TENANT: &str = "acme";
 const COORDINATOR: &str = "coordinator";
@@ -142,7 +189,7 @@ struct Fixture {
     tasks: TaskStore,
     agents: AgentStore,
     runs: RunStore,
-    history: InMemoryAgentTaskHistoryStore,
+    history: SwitchableHistory,
     effects: InMemoryAgentRunEffectSink,
     router: AgentExchangeRouter,
     dispatcher: ScriptedDispatcher,
@@ -163,7 +210,7 @@ impl Fixture {
         let tasks = TaskStore::new();
         let agents = AgentStore::new();
         let runs = RunStore::new();
-        let history = InMemoryAgentTaskHistoryStore::new();
+        let history = SwitchableHistory::default();
         let effects = InMemoryAgentRunEffectSink::new();
         let clock = Arc::new(AtomicU64::new(1));
 
@@ -259,6 +306,19 @@ impl Fixture {
         AgentTimestampMillis::new(self.clock.fetch_add(1, Ordering::SeqCst))
     }
 
+    /// Takes the task history sink down, or brings it back.
+    fn history_down(&self, down: bool) {
+        self.history.down.store(down, Ordering::SeqCst);
+    }
+
+    /// Makes the task history sink refuse every append as a conflict, or
+    /// stop refusing.
+    fn history_conflicting(&self, conflicting: bool) {
+        self.history
+            .conflicting
+            .store(conflicting, Ordering::SeqCst);
+    }
+
     async fn instantiate(&self, agent: &AgentId, definition_id: &str, task_definition: &str) {
         let mut envelope = AgentAuthorityEnvelope::empty();
         envelope
@@ -296,6 +356,40 @@ impl Fixture {
             })
             .await
             .expect("the agent should instantiate");
+    }
+
+    /// Terminates `agent`, which must have been instantiated.
+    async fn terminate(&self, agent: &AgentId) {
+        let scope = AgentScope::new(tenant(), agent.clone()).expect("agent scope");
+        let mut store = AgentEntityStore::new(scope.clone(), self.agents.clone());
+        store.recover().await.expect("the agent should recover");
+        let expected_lifecycle_revision = store
+            .state()
+            .expect("the state reads")
+            .expect("the agent exists")
+            .lifecycle_revision();
+        store
+            .apply(AgentEntityCommand::Terminate {
+                operation_id: AgentOperationId::for_agent(
+                    AgentOperationKind::LifecycleCommand,
+                    &scope,
+                    "terminate",
+                )
+                .expect("operation id should be derivable"),
+                expected_lifecycle_revision,
+                provenance: Box::new(AgentRevisionProvenance {
+                    principal: rakka_agent_workflow::PrincipalRef {
+                        principal_type: "user".to_string(),
+                        principal_id: "operator-7".to_string(),
+                        display_name: None,
+                    },
+                    accepted_at: AgentTimestampMillis::new(2),
+                    causation_id: rakka_agent_workflow::AgentCausationId::new("cause-2"),
+                    audit_ref: rakka_agent_workflow::AgentAuditEventId::new("audit-2"),
+                }),
+            })
+            .await
+            .expect("the agent should terminate");
     }
 
     fn task_scope(&self, task_id: &str) -> AgentTaskScope {
@@ -700,62 +794,10 @@ async fn an_aged_out_replay_converges_on_its_own_child_instead_of_conflicting() 
     let original_key = delegation_id_for(&parent_run, 9, 0)
         .expect("the delegation id derives")
         .into_string();
-    // The record exactly as the parent's interception persists it, keyed by
-    // the derived `(turn, slot)` coordinate; the foreign record below shares
-    // the deduplication key but not the delegation identity.
-    let record_for = |slot: usize| {
-        let delegation =
-            delegation_id_for(&parent_run, 9, slot).expect("the delegation id derives");
-        AgentDelegationRecord {
-            environments: Default::default(),
-            knowledge_spaces: Default::default(),
-            read_capabilities: Default::default(),
-            a2a_message_id: delegation.as_str().to_string(),
-            deduplication_key: original_key.clone(),
-            delegation,
-            goal: None,
-            parent_task: AgentTaskId::new(PARENT_TASK).expect("task id should be valid"),
-            parent_run: parent_run.clone(),
-            lineage: Vec::new(),
-            ancestors: Vec::new(),
-            depth: 1,
-            requested_skill: AgentCapabilityId::new(SKILL).expect("capability id should be valid"),
-            resolved: AgentDelegationTarget::new(
-                specialist(),
-                AgentTaskDefinitionId::new(SPECIALIST_DEFINITION)
-                    .expect("definition id should be valid"),
-            ),
-            turn: 9,
-            slot,
-            effect: effect_id_for(&parent_run, 9, slot).expect("the effect id derives"),
-            call_id: AgentToolCallId::new("call-1").expect("call id should be valid"),
-            input: AgentTaskContent::inline(json!({ "text": "hello" }))
-                .expect("the input is inline-bounded"),
-            result_schema: None,
-            budget: None,
-            granted_descendants: None,
-            deadline: None,
-            definition_revision: AgentRevisionNumber::new(1),
-            settings_revision: AgentRevisionNumber::new(1),
-            telemetry: AgentTelemetryContext::default(),
-            created_at: AgentTimestampMillis::new(1),
-        }
-    };
-    let spec = AgentEffectSpec::idempotent(3).expect("the spec is valid");
-    let intent_for = |record: &AgentDelegationRecord| {
-        AgentRunEffect::new(
-            &parent_run,
-            record.turn,
-            record.slot,
-            AgentRunEffectRequest::A2aSend {
-                delegation: Box::new(record.clone()),
-            },
-            &spec,
-            AgentRevisionNumber::new(1),
-            AgentTimestampMillis::new(1),
-        )
-        .expect("the intent builds")
-    };
+    // The foreign record below shares the deduplication key but not the
+    // delegation identity.
+    let record_for = |slot: usize| delegation_record(&parent_run, slot, &original_key);
+    let intent_for = |record: &AgentDelegationRecord| send_intent(&parent_run, record);
     let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
 
     let record = record_for(0);
@@ -836,6 +878,65 @@ async fn an_aged_out_replay_converges_on_its_own_child_instead_of_conflicting() 
     }
 }
 
+/// The record of the delegation in `slot` of the parent's turn 9, exactly as
+/// the parent's interception persists it, keyed by the derived
+/// `(turn, slot)` coordinate and sent under the deduplication key `key`.
+fn delegation_record(parent_run: &AgentRunScope, slot: usize, key: &str) -> AgentDelegationRecord {
+    let delegation = delegation_id_for(parent_run, 9, slot).expect("the delegation id derives");
+    AgentDelegationRecord {
+        environments: Default::default(),
+        knowledge_spaces: Default::default(),
+        read_capabilities: Default::default(),
+        a2a_message_id: delegation.as_str().to_string(),
+        deduplication_key: key.to_string(),
+        delegation,
+        goal: None,
+        parent_task: AgentTaskId::new(PARENT_TASK).expect("task id should be valid"),
+        parent_run: parent_run.clone(),
+        lineage: Vec::new(),
+        ancestors: Vec::new(),
+        depth: 1,
+        requested_skill: AgentCapabilityId::new(SKILL).expect("capability id should be valid"),
+        resolved: AgentDelegationTarget::new(
+            specialist(),
+            AgentTaskDefinitionId::new(SPECIALIST_DEFINITION)
+                .expect("definition id should be valid"),
+        ),
+        turn: 9,
+        slot,
+        effect: effect_id_for(parent_run, 9, slot).expect("the effect id derives"),
+        call_id: AgentToolCallId::new("call-1").expect("call id should be valid"),
+        input: AgentTaskContent::inline(json!({ "text": "hello" }))
+            .expect("the input is inline-bounded"),
+        result_schema: None,
+        budget: None,
+        granted_descendants: None,
+        deadline: None,
+        definition_revision: AgentRevisionNumber::new(1),
+        settings_revision: AgentRevisionNumber::new(1),
+        telemetry: AgentTelemetryContext::default(),
+        created_at: AgentTimestampMillis::new(1),
+    }
+}
+
+/// The parent's `A2aSend` effect for `record`, under the idempotent
+/// three-attempt policy.
+fn send_intent(parent_run: &AgentRunScope, record: &AgentDelegationRecord) -> AgentRunEffect {
+    let spec = AgentEffectSpec::idempotent(3).expect("the spec is valid");
+    AgentRunEffect::new(
+        parent_run,
+        record.turn,
+        record.slot,
+        AgentRunEffectRequest::A2aSend {
+            delegation: Box::new(record.clone()),
+        },
+        &spec,
+        AgentRevisionNumber::new(1),
+        AgentTimestampMillis::new(1),
+    )
+    .expect("the intent builds")
+}
+
 /// Drops a child task's decision ledger from its encoded state: the record
 /// of a child created before the ledger existed, or whose creation later
 /// decisions evicted from it.
@@ -864,59 +965,8 @@ async fn an_aged_out_replay_the_child_still_remembers_converges_without_the_prob
     let original_key = delegation_id_for(&parent_run, 9, 0)
         .expect("the delegation id derives")
         .into_string();
-    let record_for = |slot: usize| {
-        let delegation =
-            delegation_id_for(&parent_run, 9, slot).expect("the delegation id derives");
-        AgentDelegationRecord {
-            environments: Default::default(),
-            knowledge_spaces: Default::default(),
-            read_capabilities: Default::default(),
-            a2a_message_id: delegation.as_str().to_string(),
-            deduplication_key: original_key.clone(),
-            delegation,
-            goal: None,
-            parent_task: AgentTaskId::new(PARENT_TASK).expect("task id should be valid"),
-            parent_run: parent_run.clone(),
-            lineage: Vec::new(),
-            ancestors: Vec::new(),
-            depth: 1,
-            requested_skill: AgentCapabilityId::new(SKILL).expect("capability id should be valid"),
-            resolved: AgentDelegationTarget::new(
-                specialist(),
-                AgentTaskDefinitionId::new(SPECIALIST_DEFINITION)
-                    .expect("definition id should be valid"),
-            ),
-            turn: 9,
-            slot,
-            effect: effect_id_for(&parent_run, 9, slot).expect("the effect id derives"),
-            call_id: AgentToolCallId::new("call-1").expect("call id should be valid"),
-            input: AgentTaskContent::inline(json!({ "text": "hello" }))
-                .expect("the input is inline-bounded"),
-            result_schema: None,
-            budget: None,
-            granted_descendants: None,
-            deadline: None,
-            definition_revision: AgentRevisionNumber::new(1),
-            settings_revision: AgentRevisionNumber::new(1),
-            telemetry: AgentTelemetryContext::default(),
-            created_at: AgentTimestampMillis::new(1),
-        }
-    };
-    let spec = AgentEffectSpec::idempotent(3).expect("the spec is valid");
-    let intent_for = |record: &AgentDelegationRecord| {
-        AgentRunEffect::new(
-            &parent_run,
-            record.turn,
-            record.slot,
-            AgentRunEffectRequest::A2aSend {
-                delegation: Box::new(record.clone()),
-            },
-            &spec,
-            AgentRevisionNumber::new(1),
-            AgentTimestampMillis::new(1),
-        )
-        .expect("the intent builds")
-    };
+    let record_for = |slot: usize| delegation_record(&parent_run, slot, &original_key);
+    let intent_for = |record: &AgentDelegationRecord| send_intent(&parent_run, record);
     let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
 
     let record = record_for(0);
@@ -1761,4 +1811,173 @@ fn an_envelope_carrying_read_capabilities_is_refused_by_the_earlier_shape() {
         error.to_string().contains("read-capabilities"),
         "the refusal names the field it does not know: {error}"
     );
+}
+
+/// Issue #277: the child's create commits and its settle pass fails on the
+/// task history sink. A retried send now runs the child's settle pass again
+/// and fails the same way while the sink is down, so the executor answers
+/// from durable state instead: within the effect's three attempts, with the
+/// sink down throughout, the send answers `Sent` naming the child it created.
+#[tokio::test]
+async fn a_delegation_send_converges_while_the_task_history_sink_is_down() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    fixture.history_down(true);
+    let mut failed = Vec::new();
+    let mut finding = None;
+    for _ in 0..3 {
+        match executor.execute(&parent_run, &intent, &record, None).await {
+            Ok(found) => {
+                finding = Some(found);
+                break;
+            }
+            Err(error) => failed.push(error),
+        }
+    }
+    let Some(AgentA2aSendFinding::Sent { child_task, .. }) = finding else {
+        panic!("the send converges within its attempts, got {finding:?} after {failed:?}");
+    };
+
+    let child_scope =
+        AgentTaskScope::new(tenant(), child_task.clone()).expect("the child scope is valid");
+    let held = fixture
+        .tasks
+        .load(&child_scope.persistence_id())
+        .await
+        .expect("the child state loads")
+        .expect("the child exists");
+    let provenance = held
+        .state
+        .task()
+        .expect("the child is created")
+        .delegation
+        .as_deref()
+        .expect("the child records its delegation")
+        .delegation
+        .clone();
+    assert_eq!(provenance, record.delegation);
+}
+
+/// An ambiguous send that created nothing stays a retryable attempt with its
+/// original error, and the re-send creates the child.
+#[tokio::test]
+async fn an_ambiguous_send_that_created_nothing_stays_retryable() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    // The owner is lost before the child's create reaches the store.
+    fixture.tasks.crash_at(1, CrashPoint::BeforeWrite);
+    let error = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect_err("the send's outcome is unknown");
+    fixture.tasks.assert_crash_fired(1, CrashPoint::BeforeWrite);
+    match error {
+        AgentDispatchError::Invocation { code, .. } => assert_eq!(code, "store-error"),
+        other => panic!("the attempt stays retryable, got {other:?}"),
+    }
+
+    fixture.tasks.survive();
+    let finding = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the re-send executes");
+    assert!(
+        matches!(finding, AgentA2aSendFinding::Sent { .. }),
+        "the re-send creates the child, got {finding:?}"
+    );
+}
+
+/// The review of issue #277: a first send whose child's create commits and
+/// whose settle pass then meets a history-sequence conflict. The stale
+/// re-check used to answer that send `Duplicate`; it now returns the
+/// conflict, which is no store error. The executor reads the child before it
+/// settles a refusal, so the send converges on the child it created instead
+/// of refusing the delegation beside it.
+#[tokio::test]
+async fn a_delegation_send_whose_child_meets_a_history_conflict_converges() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    fixture.history_conflicting(true);
+    let finding = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the send executes");
+    let AgentA2aSendFinding::Sent { child_task, .. } = finding else {
+        panic!("the send converges on its child, got {finding:?}");
+    };
+    let child_scope = AgentTaskScope::new(tenant(), child_task).expect("the child scope is valid");
+    let held = fixture
+        .tasks
+        .load(&child_scope.persistence_id())
+        .await
+        .expect("the child state loads")
+        .expect("the child exists");
+    assert_eq!(
+        held.state
+            .task()
+            .expect("the child is created")
+            .delegation
+            .as_deref()
+            .map(|provenance| provenance.delegation.clone()),
+        Some(record.delegation.clone())
+    );
+}
+
+/// A definitive refusal with no child behind it is still a refusal: the
+/// read the executor makes first finds nothing, so the refusal stands.
+#[tokio::test]
+async fn a_definitive_refusal_with_no_child_stays_refused() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    // A terminated assignee's creation is refused before anything commits
+    // (issue #231).
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    fixture.terminate(&specialist()).await;
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    let finding = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the send executes");
+    match finding {
+        AgentA2aSendFinding::Refused { code, .. } => assert_eq!(code, "agent-terminated"),
+        other => panic!("the refusal stands, got {other:?}"),
+    }
 }

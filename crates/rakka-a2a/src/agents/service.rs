@@ -588,8 +588,9 @@ where
     }
 
     /// Merges the request- and message-level metadata and normalizes the
-    /// send once: the shared chokepoint of every send-shaped entry point.
-    fn normalized_send(
+    /// send once: the shared chokepoint of every send-shaped entry point,
+    /// and of the delegation executor's durable-state check (issue #277).
+    pub(crate) fn normalized_send(
         &self,
         params: &ServiceParams,
         request: &SendMessageRequest,

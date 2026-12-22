@@ -12,7 +12,7 @@
 //! closed against durable task state, and a half-formed handoff cluster is
 //! refused rather than half-understood (specification 8.9 and 14.4).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use a2a::{Message, Part, PartContent, Role, SendMessageRequest};
@@ -44,11 +44,12 @@ use rakka_agent::{
     AgentRevisionNumber, AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect,
     AgentRunEffectRequest, AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId,
     AgentSchemaRef, AgentScope, AgentSettings, AgentTaskContent, AgentTaskDefinition,
-    AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskHandoffStatus, AgentTaskId,
-    AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope,
-    AgentTaskState, AgentToolCallId, AgentToolCallRequest, AgentToolId, InMemoryAgentRunEffectSink,
-    InMemoryAgentTaskHistoryStore, StaticAgentDelegationCatalog, TenantId,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
+    AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryPage,
+    AgentTaskHistoryStore, AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule,
+    AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentToolCallId, AgentToolCallRequest,
+    AgentToolId, InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore,
+    StaticAgentDelegationCatalog, TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEffectId, AgentTimestampMillis};
 use rakka_persistence::InMemoryDurableStateStore;
@@ -61,7 +62,7 @@ type RunStore = CrashingStateStore<AgentRunState>;
 type Service = RakkaAgentA2AService<
     TaskStore,
     AgentStore,
-    InMemoryAgentTaskHistoryStore,
+    ConflictingHistory,
     RunStore,
     TeamStore,
     InMemoryAgentTeamHistoryStore,
@@ -70,6 +71,41 @@ type Service = RakkaAgentA2AService<
 >;
 type TeamStore = InMemoryDurableStateStore<rakka_agent::AgentTeamState>;
 type ConversationStore = InMemoryDurableStateStore<rakka_agent::AgentConversationState>;
+
+/// A task history sink that can be made to refuse every append as a sequence
+/// that already holds a different entry (issue #277's review). Reads pass
+/// through.
+#[derive(Clone, Default)]
+struct ConflictingHistory {
+    inner: InMemoryAgentTaskHistoryStore,
+    conflicting: Arc<AtomicBool>,
+}
+
+impl AgentTaskHistoryStore for ConflictingHistory {
+    fn backend_name(&self) -> &'static str {
+        "conflicting-history"
+    }
+
+    fn append<'a>(
+        &'a self,
+        scope: &'a AgentTaskScope,
+        entry: &'a AgentTaskHistoryEntry,
+    ) -> AgentTaskHistoryFuture<'a, ()> {
+        if self.conflicting.load(Ordering::SeqCst) {
+            let sequence = entry.sequence;
+            return Box::pin(async move { Err(AgentTaskError::HistoryConflict { sequence }) });
+        }
+        self.inner.append(scope, entry)
+    }
+
+    fn read<'a>(
+        &'a self,
+        scope: &'a AgentTaskScope,
+        cursor: AgentTaskHistoryCursor,
+    ) -> AgentTaskHistoryFuture<'a, AgentTaskHistoryPage> {
+        self.inner.read(scope, cursor)
+    }
+}
 
 const TENANT: &str = "acme";
 const SOURCE: &str = "support-agent";
@@ -156,7 +192,7 @@ struct Fixture {
     tasks: TaskStore,
     agents: AgentStore,
     runs: RunStore,
-    history: InMemoryAgentTaskHistoryStore,
+    history: ConflictingHistory,
     effects: InMemoryAgentRunEffectSink,
     router: AgentExchangeRouter,
     dispatcher: ScriptedDispatcher,
@@ -196,7 +232,7 @@ impl Fixture {
         let tasks = TaskStore::new();
         let agents = AgentStore::new();
         let runs = RunStore::new();
-        let history = InMemoryAgentTaskHistoryStore::new();
+        let history = ConflictingHistory::default();
         let effects = InMemoryAgentRunEffectSink::new();
         let clock = Arc::new(AtomicU64::new(1));
 
@@ -1379,5 +1415,107 @@ fn read_capabilities_cross_from_the_handoff_to_the_request() {
     assert!(
         envelope.to_request().is_err(),
         "an invalid read capability fails the whole send"
+    );
+}
+
+/// The review of issue #277: a first handoff send whose `RecordHandoff`
+/// commits and whose settle pass then meets a history-sequence conflict. The
+/// stale re-check used to answer it `Duplicate`; it now returns the conflict,
+/// which is no store error. The executor reads the task before it settles a
+/// refusal, so the send answers `Recorded` instead of resuming the source
+/// beside the transfer it recorded.
+#[tokio::test]
+async fn a_handoff_whose_settle_pass_meets_a_history_conflict_answers_recorded() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    // Drive the source's acceptance, exactly as the wire test does.
+    for _ in 0..4 {
+        let now = fixture.now();
+        let mut task = AgentTaskEntityStore::new(
+            fixture.task_scope(),
+            fixture.tasks.clone(),
+            fixture.agents.clone(),
+            fixture.history.clone(),
+        );
+        task.recover(now).await.expect("the task recovers");
+        let _ = task
+            .settle_side_effects(&fixture.router, fixture.now())
+            .await;
+    }
+
+    // The first transfer, through the executor exactly as the source run's
+    // effect would carry it.
+    let scope = fixture.run_scope(&source(), 1);
+    let handoff = handoff_id_for(&scope, 7, 0).expect("the handoff id derives");
+    let record = AgentHandoffRecord {
+        handoff: handoff.clone(),
+        goal: None,
+        task: AgentTaskId::new(TASK).expect("the task id is valid"),
+        source_run: scope.clone(),
+        source_generation: AgentAssignmentGeneration::new(1),
+        requested_skill: AgentCapabilityId::new(HANDOFF_SKILL).expect("the skill id is valid"),
+        resolved: AgentDelegationTarget::new(
+            target(),
+            AgentTaskDefinitionId::new(TASK_DEFINITION).expect("the definition id is valid"),
+        ),
+        reason: "needs billing authority".to_string(),
+        policy_revision: AgentRevisionNumber::INITIAL,
+        definition_revision: AgentRevisionNumber::INITIAL,
+        settings_revision: AgentRevisionNumber::INITIAL,
+        context: Vec::new(),
+        a2a_message_id: handoff.as_str().to_string(),
+        deduplication_key: handoff.as_str().to_string(),
+        turn: 7,
+        slot: 0,
+        effect: AgentEffectId::new("effect-1"),
+        call_id: AgentToolCallId::new("call-1").expect("the call id is valid"),
+        telemetry: Default::default(),
+        created_at: AgentTimestampMillis::new(1),
+    };
+    let request: AgentRunEffectRequest =
+        serde_json::from_value(json!({ "a2a-handoff": { "handoff": record } }))
+            .expect("the request round-trips");
+    let spec = AgentEffectPolicies::default().spec_for(&request).clone();
+    let intent = AgentRunEffect::new(
+        &scope,
+        7,
+        0,
+        request,
+        &spec,
+        AgentRevisionNumber::INITIAL,
+        AgentTimestampMillis::new(1),
+    )
+    .expect("the intent builds");
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    fixture.history.conflicting.store(true, Ordering::SeqCst);
+    let finding = executor
+        .execute(&scope, &intent, &record, None)
+        .await
+        .expect("the send executes");
+    assert!(
+        matches!(finding, AgentA2aHandoffFinding::Recorded { .. }),
+        "the send answers from the recorded transfer, got {finding:?}"
+    );
+    fixture.history.conflicting.store(false, Ordering::SeqCst);
+    let mut task = AgentTaskEntityStore::new(
+        fixture.task_scope(),
+        fixture.tasks.clone(),
+        fixture.agents.clone(),
+        fixture.history.clone(),
+    );
+    task.recover(fixture.now())
+        .await
+        .expect("the task recovers");
+    let snapshot = task
+        .snapshot()
+        .expect("the snapshot reads")
+        .expect("the task exists");
+    assert_eq!(
+        snapshot.handoff.as_deref().map(|held| held.handoff.clone()),
+        Some(handoff),
+        "the transfer is recorded"
     );
 }

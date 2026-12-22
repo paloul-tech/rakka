@@ -1502,6 +1502,8 @@ async fn create_refuses_a_terminated_assignee() {
 
 /// A creation committed before the terminate, replayed after it, answers
 /// its original outcome: the replay is answered before the agent is read.
+/// Its settle pass runs before it answers (issue #277), and that pass reads
+/// the terminated agent and requests the task's own cancellation.
 #[tokio::test]
 async fn a_create_replayed_after_the_terminate_answers_duplicate() {
     let fx = proposing_fixture();
@@ -1517,6 +1519,15 @@ async fn a_create_replayed_after_the_terminate_answers_duplicate() {
     assert!(
         matches!(reply, AgentTaskEntityReply::Duplicate { .. }),
         "{reply:?}"
+    );
+    assert_eq!(
+        fx.task_snapshot()
+            .await
+            .cancellation
+            .as_ref()
+            .map(|marker| marker.reason.clone()),
+        Some(terminated()),
+        "the replay's settle pass requested the task's own cancellation"
     );
 }
 

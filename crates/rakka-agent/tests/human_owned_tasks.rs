@@ -12,17 +12,19 @@ mod common;
 
 use std::sync::Arc;
 
+use common::ended_run::unpublished;
+use common::failing_history::FailingSink;
 use common::{agent_id, task_definition, task_scope, tenant, Fixture, TASK, TENANT};
-use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
+use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     dependency_outcome_operation_id, dependency_registration_operation_id,
     human_result_operation_id, load_agent_task_state, AgentContentDigest,
     AgentHumanResultSubmission, AgentOperationId, AgentRevisionNumber, AgentSchemaPolicy,
     AgentTaskContent, AgentTaskCreation, AgentTaskDependencyDeclaration,
-    AgentTaskDependencyOutcome, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError,
-    AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskId, AgentTaskOwnership, AgentTaskScope,
-    AgentTaskStatus, AgentTaskSubmissionDisposition, AGENT_TASK_REJECTED_SUBMISSION_ECHO_CAPACITY,
-    METRIC_AGENT_HUMAN_RESULTS,
+    AgentTaskDependencyOutcome, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskEntityStore,
+    AgentTaskError, AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskId, AgentTaskOwnership,
+    AgentTaskScope, AgentTaskStatus, AgentTaskSubmissionDisposition,
+    AGENT_TASK_REJECTED_SUBMISSION_ECHO_CAPACITY, METRIC_AGENT_HUMAN_RESULTS,
 };
 use rakka_agent_workflow::{AgentCausationId, AgentTimestampMillis};
 use rakka_core::InMemoryMetricsRecorder;
@@ -611,18 +613,9 @@ async fn the_submission_ladder_refuses_without_committing() {
     assert_eq!(terminal.code(), "task-terminal");
 }
 
-/// A replayed rejection converges on the recorded decision without spending
-/// the budget twice: the materialized echo answers the latest, the bounded
-/// ring refuses the older ones.
-#[tokio::test]
-async fn a_replayed_rejection_never_spends_the_budget_twice() {
-    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
-        DeterministicModelAdapter::new(),
-    ));
-    // The largest budget a definition may declare — which is exactly the
-    // echo ring's capacity, so every rejection inside the budget is covered
-    // by the ring — and far more than the two this test spends, so the
-    // ladder rather than exhaustion is what it observes.
+/// Creates the human task with the largest rejection budget a definition may
+/// declare, which is exactly the echo ring's capacity.
+async fn create_with_the_largest_rejection_budget(fx: &Fixture) {
     let definition = task_definition()
         .with_ownership(AgentTaskOwnership::Human)
         .with_limits(rakka_agent::AgentTaskLimits {
@@ -653,6 +646,52 @@ async fn a_replayed_rejection_never_spends_the_budget_twice() {
     )
     .await
     .expect("the human task creates");
+}
+
+/// The `index`th ager's edge declaration: a committed transition that leaves
+/// the result cells untouched, so it ages the operation window.
+fn age_declare(index: usize) -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::DeclareDependency {
+        operation_id: AgentOperationId::new(
+            rakka_agent::AgentOperationKind::Command,
+            [TENANT, HUMAN_TASK, &format!("age-declare-{index}")],
+        )
+        .expect("the operation id derives"),
+        declaration: Box::new(AgentTaskDependencyDeclaration::new(age_upstream(index))),
+    }
+}
+
+/// The `index`th ager's edge resolution, the second committed transition per
+/// ager.
+fn age_resolve(index: usize) -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::RecordDependencyOutcome {
+        operation_id: AgentOperationId::new(
+            rakka_agent::AgentOperationKind::Command,
+            [TENANT, HUMAN_TASK, &format!("age-resolve-{index}")],
+        )
+        .expect("the operation id derives"),
+        dependency: age_upstream(index),
+        outcome: AgentTaskDependencyOutcome::Completed,
+    }
+}
+
+fn age_upstream(index: usize) -> AgentTaskId {
+    AgentTaskId::new(format!("age-up-{index}")).expect("the id is valid")
+}
+
+/// A replayed rejection converges on the recorded decision without spending
+/// the budget twice: the materialized echo answers the latest, the bounded
+/// ring refuses the older ones.
+#[tokio::test]
+async fn a_replayed_rejection_never_spends_the_budget_twice() {
+    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new(),
+    ));
+    // The largest budget a definition may declare — which is exactly the
+    // echo ring's capacity, so every rejection inside the budget is covered
+    // by the ring — and far more than the two this test spends, so the
+    // ladder rather than exhaustion is what it observes.
+    create_with_the_largest_rejection_budget(&fx).await;
 
     fx.apply_task_command_at(
         &human_scope(),
@@ -683,47 +722,25 @@ async fn a_replayed_rejection_never_spends_the_budget_twice() {
     .await
     .expect("the second rejection commits");
     for index in 0..rakka_agent::AGENT_TASK_MAX_DEPENDENCIES {
-        let upstream = AgentTaskId::new(format!("age-up-{index}")).expect("the id is valid");
-        fx.apply_task_command_at(
-            &human_scope(),
-            AgentTaskEntityCommand::DeclareDependency {
-                operation_id: AgentOperationId::new(
-                    rakka_agent::AgentOperationKind::Command,
-                    [TENANT, HUMAN_TASK, &format!("age-declare-{index}")],
-                )
-                .expect("the operation id derives"),
-                declaration: Box::new(AgentTaskDependencyDeclaration::new(upstream.clone())),
-            },
-        )
-        .await
-        .expect("the ager edge declares");
-        fx.apply_task_command_at(
-            &human_scope(),
-            AgentTaskEntityCommand::RecordDependencyOutcome {
-                operation_id: AgentOperationId::new(
-                    rakka_agent::AgentOperationKind::Command,
-                    [TENANT, HUMAN_TASK, &format!("age-resolve-{index}")],
-                )
-                .expect("the operation id derives"),
-                dependency: upstream,
-                outcome: AgentTaskDependencyOutcome::Completed,
-            },
-        )
-        .await
-        .expect("the ager edge resolves");
+        fx.apply_task_command_at(&human_scope(), age_declare(index))
+            .await
+            .expect("the ager edge declares");
+        fx.apply_task_command_at(&human_scope(), age_resolve(index))
+            .await
+            .expect("the ager edge resolves");
     }
 
     // Past-window replay of the LATEST rejection: echoed from the
     // materialized record, budget untouched — and answered with no
     // transition at all.
     //
-    // Writing nothing is the load-bearing part, not an optimization. The
-    // entity runs its history-headroom guard before any transition, so an
-    // echo answered *inside* one would be refused `task-history-backlog`
-    // while the history sink — pure observability — is backed up, telling a
-    // caller whose submission already decided the task that nothing
-    // happened. The echo is answered before that guard precisely because it
-    // needs nothing the guard protects.
+    // The echo commits nothing, and is recognized before any transition. It
+    // still runs the settle pass before it answers, as every `Duplicate`
+    // does (issue #277), so a task that owes
+    // history publishes it here, and a backed-up sink fails the echo with
+    // its own error until the rows can be published
+    // (`a_past_window_echo_publishes_what_the_task_owes`). This task owes
+    // nothing, so its pass writes nothing.
     let quiesced_at = human_state(&fx).await.updated_at();
     let echoed = fx
         .apply_task_command_at(
@@ -763,6 +780,99 @@ async fn a_replayed_rejection_never_spends_the_budget_twice() {
         state.task().expect("the task exists").rejection_count,
         2,
         "replays spent nothing"
+    );
+}
+
+/// Resubmits the empty answer under `discriminator` through a freshly
+/// recovered entity that publishes to `sink`.
+async fn resubmit_over(
+    fx: &Fixture,
+    sink: &FailingSink,
+    discriminator: &str,
+) -> Result<AgentTaskEntityReply, AgentTaskError> {
+    let mut task = AgentTaskEntityStore::new(
+        human_scope(),
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        sink.clone(),
+    );
+    task.recover(fx.now()).await.expect("the task recovers");
+    task.apply(
+        submit_command(discriminator, json!({ "answer": "" })),
+        &fx.router,
+        fx.now(),
+    )
+    .await
+}
+
+/// A past-window echo runs the settle pass too (issue #277). While the history
+/// sink is down it answers the sink's error, which reverses slice 5.4's rule
+/// that an echo converges whatever the sink does. Once the sink is back, it
+/// publishes what a lost owner left owed.
+#[tokio::test]
+async fn a_past_window_echo_publishes_what_the_task_owes() {
+    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new(),
+    ));
+    create_with_the_largest_rejection_budget(&fx).await;
+    fx.apply_task_command_at(
+        &human_scope(),
+        submit_command("bad-1", json!({ "answer": "" })),
+    )
+    .await
+    .expect("the rejection commits");
+
+    // Sixty-four committed transitions age `bad-1` out of the operation
+    // window, so the echo, not the window, answers its replay. The owner of
+    // the last one is lost right after it commits, before its settle pass,
+    // so its rows are owed.
+    let last = rakka_agent::AGENT_TASK_MAX_DEPENDENCIES - 1;
+    for index in 0..=last {
+        fx.apply_task_command_at(&human_scope(), age_declare(index))
+            .await
+            .expect("the ager edge declares");
+        if index == last {
+            fx.tasks.crash_at(1, CrashPoint::AfterWrite);
+            fx.apply_task_command_at(&human_scope(), age_resolve(index))
+                .await
+                .expect_err("the owner is lost");
+            fx.tasks.assert_crash_fired(1, CrashPoint::AfterWrite);
+            fx.tasks.survive();
+        } else {
+            fx.apply_task_command_at(&human_scope(), age_resolve(index))
+                .await
+                .expect("the ager edge resolves");
+        }
+    }
+    let owed = unpublished(&human_state(&fx).await);
+    assert!(!owed.is_empty(), "the last ager's rows are owed");
+
+    // While the sink is down, the echo answers the sink's error.
+    let sink = FailingSink::over(&fx, 1);
+    let failed = resubmit_over(&fx, &sink, "bad-1")
+        .await
+        .expect_err("the echo's pass fails");
+    assert_eq!(failed, FailingSink::error());
+    assert_eq!(unpublished(&human_state(&fx).await), owed, "still owed");
+
+    // Once the sink is back, the echo answers the recorded decision and
+    // publishes what was owed.
+    sink.restore();
+    let echoed = resubmit_over(&fx, &sink, "bad-1")
+        .await
+        .expect("the echo answers");
+    assert!(
+        matches!(echoed, AgentTaskEntityReply::Duplicate { .. }),
+        "{echoed:?}"
+    );
+    assert_eq!(
+        applied_submission(&echoed).disposition,
+        AgentTaskSubmissionDisposition::Rejected
+    );
+    assert_eq!(
+        unpublished(&human_state(&fx).await),
+        [],
+        "the echo ran the pass"
     );
 }
 

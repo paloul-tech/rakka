@@ -199,6 +199,66 @@ where
             tenant: Some(record.parent_run.tenant().as_str().to_string()),
         })
     }
+
+    /// Answers the send from the child task the peer durably holds at
+    /// `tenant`/`task`, when the send itself could not answer.
+    ///
+    /// The held task's durable delegation provenance, recorded at its
+    /// creation, decides. A child naming this delegation is its own, and the
+    /// send converges on it exactly as an answered send would have. A child
+    /// naming another delegation is the conflict of specification 6.6. With
+    /// no child, the answer is `absent`: the caller's own reading of the
+    /// failure. A read that fails stays retryable with its own error, since
+    /// a refusal settled then could strand a child the read could not see.
+    ///
+    /// The read goes to the durable snapshot directly, never `tasks/get`,
+    /// whose deployment authorization gates external callers while this is
+    /// the deployment's own recovery step: an authorizer that denies the
+    /// principal-less read must not turn a recoverable send into a
+    /// definitive refusal that strands the durably created child.
+    async fn adopt_held_child(
+        &self,
+        tenant: &str,
+        task: &str,
+        delegation: &AgentDelegationRecord,
+        absent: Result<AgentA2aSendFinding, AgentDispatchError>,
+    ) -> Result<AgentA2aSendFinding, AgentDispatchError> {
+        match self.service.authoritative_task_view(tenant, task).await {
+            Ok(Some((snapshot, run))) => {
+                let owned = snapshot
+                    .delegation
+                    .as_deref()
+                    .is_some_and(|provenance| provenance.delegation == delegation.delegation);
+                if !owned {
+                    return Ok(AgentA2aSendFinding::Conflict {
+                        code: "delegation-child-conflict".to_string(),
+                        message: format!(
+                            "the peer holds already-created task {}, which this delegation's \
+                             identity does not own",
+                            snapshot.scope.task()
+                        ),
+                    });
+                }
+                let child_task = snapshot.scope.task().clone();
+                let peer_status = peer_status_label(&super::projection::agent_task_state(
+                    super::projection::AgentTaskCondition {
+                        task: snapshot.status,
+                        run,
+                    },
+                ));
+                Ok(AgentA2aSendFinding::Sent {
+                    child_task,
+                    child_run: None,
+                    peer_status: peer_status.to_string(),
+                })
+            }
+            Ok(None) => absent,
+            Err(error) => Err(AgentDispatchError::Invocation {
+                code: error.code(),
+                message: error.to_string(),
+            }),
+        }
+    }
 }
 
 /// The stable kebab-case label of one peer task state, for the delegation
@@ -245,7 +305,10 @@ fn echoes_delegation(task: &Task, delegation: &AgentDelegationRecord) -> bool {
 /// this map from the send path: the executor disambiguates it against the
 /// held task's durable delegation provenance first, because the child's
 /// deduplication window is bounded and an aged-out replay of this
-/// delegation's own send earns the same refusal a genuine conflict does.
+/// delegation's own send earns the same refusal a genuine conflict does. Any
+/// other task error reaches it from the send path only after the executor
+/// has read the child at the send's derived address and found none (issue
+/// #277).
 fn finding_for_error(error: RakkaAgentA2AError) -> Result<AgentA2aSendFinding, AgentDispatchError> {
     match error {
         RakkaAgentA2AError::Unsupported {
@@ -262,9 +325,9 @@ fn finding_for_error(error: RakkaAgentA2AError) -> Result<AgentA2aSendFinding, A
         // settle-pass write failure through the choreography host — so
         // settling it as a definitive refusal would strand a durably created
         // child while the parent records the delegation as refused. The
-        // retryable error keeps the deduplicated send re-driving, and the
-        // `AlreadyCreated` echo-disambiguation converges it on the child it
-        // already owns.
+        // retryable error keeps the deduplicated send re-driving. The send
+        // path reads the child's durable record before it falls back to
+        // this classification, so a child that exists converges at once.
         RakkaAgentA2AError::Task(error) => {
             if super::handoff::task_error_is_ambiguous(&error) {
                 Err(AgentDispatchError::Invocation {
@@ -381,68 +444,62 @@ where
                     // refusal has two honest readings: a genuine conflict, or
                     // a replay of this delegation's own send whose create
                     // operation aged out of the child's operation log. The
-                    // held task's durable delegation provenance — recorded at
-                    // its creation — decides which: a child naming this
-                    // delegation is its own, converged exactly as an
-                    // in-window replay would have been, and only a child this
-                    // identity does not own is reported as the conflict of
-                    // specification 6.6. The probe reads the durable snapshot
-                    // directly — never `tasks/get`, whose deployment
-                    // authorization gates external callers while this probe
-                    // is the deployment's own recovery step: an authorizer
-                    // that denies the principal-less read must not convert an
-                    // aged-out replay into a definitive refusal that strands
-                    // the durably created child. A probe that cannot answer
-                    // stays a retryable attempt for the same reason.
-                    return match self
-                        .service
-                        .authoritative_task_view(scope.tenant().as_str(), scope.task().as_str())
-                        .await
-                    {
-                        Ok(Some((snapshot, run))) => {
-                            let owned = snapshot.delegation.as_deref().is_some_and(|provenance| {
-                                provenance.delegation == delegation.delegation
-                            });
-                            if !owned {
-                                return Ok(AgentA2aSendFinding::Conflict {
-                                    code: "delegation-child-conflict".to_string(),
-                                    message: format!(
-                                        "the peer holds already-created task {}, which this \
-                                         delegation's identity does not own",
-                                        snapshot.scope.task()
-                                    ),
-                                });
-                            }
-                            let child_task = snapshot.scope.task().clone();
-                            let peer_status =
-                                peer_status_label(&super::projection::agent_task_state(
-                                    super::projection::AgentTaskCondition {
-                                        task: snapshot.status,
-                                        run,
-                                    },
-                                ));
-                            Ok(AgentA2aSendFinding::Sent {
-                                child_task,
-                                child_run: None,
-                                peer_status: peer_status.to_string(),
-                            })
+                    // held task's durable delegation provenance decides
+                    // which: a child naming this delegation is its own,
+                    // converged exactly as an in-window replay would have
+                    // been, and only a child this identity does not own is
+                    // reported as the conflict. The entity said the child
+                    // exists, so a record that cannot be read yet is a
+                    // contradiction, not proof: the attempt stays retryable
+                    // rather than resuming the parent beside a child it may
+                    // own.
+                    let unreadable = AgentDispatchError::Invocation {
+                        code: "delegation-child-unreadable",
+                        message: format!(
+                            "the peer reported task {} already created, but its durable \
+                             state is not readable yet; the deduplicated send re-drives",
+                            scope.task()
+                        ),
+                    };
+                    return self
+                        .adopt_held_child(
+                            scope.tenant().as_str(),
+                            scope.task().as_str(),
+                            delegation,
+                            Err(unreadable),
+                        )
+                        .await;
+                }
+                Err(RakkaAgentA2AError::Task(error)) => {
+                    // Any other task error may have come after the child's
+                    // create committed, in the settle pass that follows it:
+                    // a store failure, or since issue #277 any error that
+                    // pass meets, which a retried send now returns in place
+                    // of `Duplicate` (a history-sequence conflict, an agent
+                    // read that fails). Settling it from the error alone
+                    // would either wind the parent down beside a child it
+                    // durably created, after a bounded number of retries
+                    // that fail the same way while the fault lasts, or
+                    // refuse the delegation outright beside it. So the
+                    // executor reads the child at the address the send
+                    // derived first, as the handoff executor does. Only a
+                    // recorded child is proof. With none, the error's own
+                    // reading stands: a store failure stays retryable, since
+                    // the write that failed may still land and the
+                    // deduplicated re-send converges, and a refusal is
+                    // settled as one.
+                    let unproven = finding_for_error(RakkaAgentA2AError::Task(error));
+                    return match self.service.normalized_send(&ServiceParams::new(), &send) {
+                        Ok(normalized) => {
+                            self.adopt_held_child(
+                                normalized.tenant.as_str(),
+                                normalized.task.as_str(),
+                                delegation,
+                                unproven,
+                            )
+                            .await
                         }
-                        // The entity said the child exists, but its durable
-                        // record cannot be read yet: contradiction, not
-                        // proof — the attempt stays retryable rather than
-                        // resuming the parent beside a child it may own.
-                        Ok(None) => Err(AgentDispatchError::Invocation {
-                            code: "delegation-child-unreadable",
-                            message: format!(
-                                "the peer reported task {} already created, but its durable \
-                                 state is not readable yet; the deduplicated send re-drives",
-                                scope.task()
-                            ),
-                        }),
-                        Err(error) => Err(AgentDispatchError::Invocation {
-                            code: error.code(),
-                            message: error.to_string(),
-                        }),
+                        Err(_) => unproven,
                     };
                 }
                 Err(error) => return finding_for_error(error),
