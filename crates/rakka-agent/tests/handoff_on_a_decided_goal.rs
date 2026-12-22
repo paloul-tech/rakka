@@ -17,14 +17,18 @@ use common::{
 };
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    AgentAssignmentGeneration, AgentAssignmentStatus, AgentExchangeRouter, AgentGoalStatus,
-    AgentGoalTerminalReason, AgentHandoffId, AgentHandoffStatus, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentRevisionNumber, AgentRunEntityCommand, AgentRunStatus,
+    AgentA2aHandoffFinding, AgentA2aHandoffSendExecutor, AgentAssignmentGeneration,
+    AgentAssignmentStatus, AgentCheckpointDecision, AgentDispatchError, AgentDispatchFuture,
+    AgentExchangeRouter, AgentGoalStatus, AgentGoalTerminalReason, AgentHandoffId,
+    AgentHandoffRecord, AgentHandoffStatus, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentReconciliationDecision, AgentRevisionNumber, AgentRunEffect, AgentRunEntityCommand,
+    AgentRunScope, AgentRunStatus, AgentTaskContent, AgentTaskCreation,
     AgentTaskDependencyDeclaration, AgentTaskEntityCommand, AgentTaskEntityReply,
     AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryKind,
-    AgentTaskId, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskId, AgentTaskOwnership, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason,
+    AgentToolCallId, AgentToolCallRequest, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
+use rakka_agent_workflow::{AgentEphemeralCredential, AgentTelemetryContext, PrincipalRef};
 use serde_json::json;
 
 /// The code a handoff on a decided goal is refused with, and released with.
@@ -350,6 +354,11 @@ fn cancelled_for(reason: &str) -> Option<AgentTaskTerminalReason> {
 /// the goal to resume.
 async fn suspended_world(turns: Vec<AgentModelTurn>) -> (Fixture, Arc<ApplyingHandoffExecutor>) {
     let (fixture, executor) = world(Kind::Continuous, turns).await;
+    hand_off_while_suspended(&fixture).await;
+    (fixture, executor)
+}
+
+async fn hand_off_while_suspended(fixture: &Fixture) {
     fixture
         .apply_task_command(AgentTaskEntityCommand::SuspendContinuousGoal {
             operation_id: operation(AgentOperationKind::LifecycleSuspend, "suspend"),
@@ -359,9 +368,9 @@ async fn suspended_world(turns: Vec<AgentModelTurn>) -> (Fixture, Arc<ApplyingHa
         })
         .await
         .expect("the goal is suspended");
-    drive(&fixture).await;
+    drive(fixture).await;
     assert_eq!(
-        task_handoff(&fixture).await,
+        task_handoff(fixture).await,
         (AgentTaskHandoffStatus::Initiated, None),
         "the handoff waits"
     );
@@ -369,13 +378,17 @@ async fn suspended_world(turns: Vec<AgentModelTurn>) -> (Fixture, Arc<ApplyingHa
         fixture.task_snapshot().await.status,
         AgentTaskStatus::Created
     );
-    (fixture, executor)
 }
 
 /// A one-off root that was made to depend on another task after its run began,
 /// and whose run then handed it off. The handoff waits for the dependency.
 async fn blocked_world(turns: Vec<AgentModelTurn>) -> (Fixture, Arc<ApplyingHandoffExecutor>) {
     let (fixture, executor) = world(Kind::OneOff, turns).await;
+    hand_off_while_blocked(&fixture).await;
+    (fixture, executor)
+}
+
+async fn hand_off_while_blocked(fixture: &Fixture) {
     fixture
         .apply_task_command(AgentTaskEntityCommand::DeclareDependency {
             operation_id: operation(AgentOperationKind::Command, "declare"),
@@ -385,9 +398,9 @@ async fn blocked_world(turns: Vec<AgentModelTurn>) -> (Fixture, Arc<ApplyingHand
         })
         .await
         .expect("the dependency is declared");
-    drive(&fixture).await;
+    drive(fixture).await;
     assert_eq!(
-        task_handoff(&fixture).await,
+        task_handoff(fixture).await,
         (AgentTaskHandoffStatus::Initiated, None),
         "the handoff waits"
     );
@@ -395,7 +408,6 @@ async fn blocked_world(turns: Vec<AgentModelTurn>) -> (Fixture, Arc<ApplyingHand
         fixture.task_snapshot().await.status,
         AgentTaskStatus::Blocked
     );
-    (fixture, executor)
 }
 
 /// A decided continuous root whose handoff still waits: what a build before
@@ -720,6 +732,237 @@ async fn a_task_an_earlier_build_left_stranded_is_released_by_one_settle_pass() 
     assert_eq!(task_handoff(&fixture).await, (refused(GOAL_DECIDED), None));
     drive(&fixture).await;
     assert_released_and_finished(&fixture, "after one settle pass").await;
+}
+
+/// Looking at a stranded task, or sending it a command it refuses, puts no
+/// agent back to work: neither runs a settle pass. An operator can read such a
+/// task before deciding what to do with it.
+#[tokio::test]
+async fn a_read_or_a_refused_command_releases_nothing() {
+    let fixture = stranded_record().await;
+    let before = fixture.task_snapshot().await;
+
+    fixture
+        .apply_task_command(AgentTaskEntityCommand::Describe)
+        .await
+        .expect("the task describes itself");
+    let goal = before.goal_state.clone().expect("the task has a goal");
+    let reply = fixture
+        .apply_task_command(AgentTaskEntityCommand::RecordGoalDecision {
+            operation_id: operation(AgentOperationKind::Command, "decide-again"),
+            decision: Box::new(rakka_agent::AgentGoalDecision {
+                reason: AgentGoalTerminalReason::CriteriaSatisfied,
+                evaluation: Some(Box::new(common::goal_evaluation())),
+                provenance: Some(Box::new(common::provenance(31))),
+                expected_status_revision: goal.status_revision,
+            }),
+        })
+        .await;
+    assert_eq!(
+        reply.expect_err("the goal is decided already").code(),
+        "goal-terminal"
+    );
+
+    let after = fixture.task_snapshot().await;
+    assert_eq!(after.handoff, before.handoff);
+    assert_eq!(after.assignment, before.assignment);
+    assert_eq!(after.status, before.status);
+}
+
+/// A delivery makes local progress only. So one that reaches a stranded task
+/// releases the handoff, and the run hears of it on the task's next settle
+/// pass.
+#[tokio::test]
+async fn a_delivery_releases_the_handoff_and_the_next_pass_tells_the_run() {
+    let fixture = stranded_record().await;
+
+    // A new task that depends on the root registers itself with it.
+    let dependent = AgentTaskScope::new(
+        common::tenant(),
+        AgentTaskId::new("dependent-1").expect("the task id is valid"),
+    )
+    .expect("the scope is valid");
+    fixture
+        .apply_task_command_at(
+            &dependent,
+            AgentTaskEntityCommand::Create {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::TaskCreation,
+                    [common::TENANT, "dependent-1", "1"],
+                )
+                .expect("the operation id derives"),
+                creation: Box::new(AgentTaskCreation {
+                    definition: task_definition().with_ownership(AgentTaskOwnership::Human),
+                    input: AgentTaskContent::inline(json!({ "ticket": 2 }))
+                        .expect("the input is inline-bounded"),
+                    assignee: None,
+                    team: None,
+                    goal: None,
+                    goal_mode: Default::default(),
+                    goal_spec: None,
+                    parent: None,
+                    dependencies: vec![AgentTaskDependencyDeclaration::new(
+                        common::task_scope().task().clone(),
+                    )],
+                    escrow: None,
+                    wake: None,
+                    delegation: None,
+                    telemetry: Default::default(),
+                }),
+            },
+        )
+        .await
+        .expect("the dependent creates");
+
+    assert_eq!(
+        task_handoff(&fixture).await,
+        (refused(GOAL_DECIDED), None),
+        "the delivery released it"
+    );
+    assert!(
+        matches!(
+            source_cell(&fixture).await,
+            Some(AgentHandoffStatus::Sent { .. })
+        ),
+        "the run has not heard"
+    );
+
+    fixture
+        .settle_task_at(&common::task_scope())
+        .await
+        .expect("the task should settle");
+
+    assert_eq!(
+        source_cell(&fixture).await,
+        Some(AgentHandoffStatus::Refused {
+            code: GOAL_DECIDED.to_string()
+        }),
+        "the pass told it"
+    );
+    drive(&fixture).await;
+    assert_released_and_finished(&fixture, "after a delivery").await;
+}
+
+/// An executor whose answer is lost after the transfer was recorded: the run
+/// parks, not knowing.
+struct LostAnswerExecutor(Arc<ApplyingHandoffExecutor>);
+
+impl AgentA2aHandoffSendExecutor for LostAnswerExecutor {
+    fn execute<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _intent: &'a AgentRunEffect,
+        handoff: &'a AgentHandoffRecord,
+        _credential: Option<&'a AgentEphemeralCredential>,
+    ) -> AgentDispatchFuture<'a, AgentA2aHandoffFinding> {
+        Box::pin(async move {
+            let _ = self.0.apply(handoff).await;
+            Err(AgentDispatchError::Invocation {
+                code: "handoff-unrecorded",
+                message: "the answer was lost".to_string(),
+            })
+        })
+    }
+}
+
+/// Fails the parked source run by an operator's decision, and brings its
+/// budget home, with no pass of the task's.
+async fn abandon_the_source(fixture: &Fixture) {
+    let mut run = fixture.run();
+    run.recover(fixture.now())
+        .await
+        .expect("the source recovers");
+    let checkpoint_id = run
+        .state()
+        .expect("the source has state")
+        .loop_state()
+        .and_then(|held| held.open_checkpoints().first().cloned())
+        .expect("the run is parked at a checkpoint")
+        .checkpoint_id;
+    run.apply(
+        AgentRunEntityCommand::ResolveCheckpoint {
+            operation_id: AgentOperationId::for_agent(
+                AgentOperationKind::CheckpointResolution,
+                &common::agent_scope(),
+                "abandon",
+            )
+            .expect("the operation id derives"),
+            checkpoint_id,
+            resolver: PrincipalRef {
+                principal_type: "user".to_string(),
+                principal_id: "operator".to_string(),
+                display_name: None,
+            },
+            decision: Box::new(AgentCheckpointDecision::Reconciliation(
+                AgentReconciliationDecision::AbandonAndFail,
+            )),
+            telemetry: AgentTelemetryContext::default(),
+        },
+        &fixture.router,
+        fixture.now(),
+    )
+    .await
+    .expect("the run is abandoned");
+    run.settle_side_effects(&fixture.router, fixture.now())
+        .await
+        .expect("the run should settle");
+}
+
+/// The source run ended before the goal was decided: its send's answer was
+/// lost, and an operator gave it up. The release gives the task back to a run
+/// that can't work, and the task still ends, by the rule for a run that ended.
+#[tokio::test]
+async fn a_released_task_whose_run_already_ended_ends_with_it() {
+    for kind in [Kind::OneOff, Kind::Continuous] {
+        let (fixture, executor) = world(kind, vec![handoff_turn(1), proposing_turn()]).await;
+        let _ = fixture
+            .dispatcher
+            .clone()
+            .with_a2a_handoff_executor(Arc::new(LostAnswerExecutor(executor)));
+        match kind {
+            Kind::OneOff => hand_off_while_blocked(&fixture).await,
+            Kind::Continuous => hand_off_while_suspended(&fixture).await,
+        }
+        abandon_the_source(&fixture).await;
+        assert_eq!(source_status(&fixture).await, AgentRunStatus::Failed);
+
+        decide(&fixture, AgentGoalTerminalReason::CriteriaNotMet)
+            .await
+            .expect("the goal is decided");
+
+        assert_eq!(
+            task_handoff(&fixture).await,
+            (refused(GOAL_DECIDED), None),
+            "{kind:?}"
+        );
+        let task = fixture.task_snapshot().await;
+        assert_eq!(task.outstanding_escrow, 0, "{kind:?}: the ledger closed");
+        match kind {
+            Kind::OneOff => {
+                assert_eq!(task.status, AgentTaskStatus::Failed);
+                assert!(
+                    matches!(
+                        task.terminal_reason,
+                        Some(AgentTaskTerminalReason::RunFailed { .. })
+                    ),
+                    "{:?}",
+                    task.terminal_reason
+                );
+            }
+            // Its own ended run does not end a continuous root. Its decided
+            // goal does, one pass after the release.
+            Kind::Continuous => {
+                assert_eq!(task.status, AgentTaskStatus::InProgress);
+                fixture
+                    .settle_task_at(&common::task_scope())
+                    .await
+                    .expect("the task should settle");
+                let task = fixture.task_snapshot().await;
+                assert_eq!(task.status, AgentTaskStatus::Cancelled);
+                assert_eq!(task.terminal_reason, cancelled_for("goal-criteria-not-met"));
+            }
+        }
+    }
 }
 
 /// The way out for an operator who does not want the agent back at work:

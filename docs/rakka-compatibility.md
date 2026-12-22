@@ -1735,7 +1735,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   | An epoch whose run failed | `Failed`. The same pass frees the goal's slot (issue #281). The goal can wake again after its failure backoff, or is suspended if this failure reaches its `escalate_after_failures`. |
   | The root of a goal parked for budget, whose run ended on that budget | With an assignment left: open and waiting, with the spent run let go. A top-up now starts a new run. With none left: `Failed`, as described below. |
   | The same, but the goal was topped up after its run stopped | With an assignment left: the spent run is let go, and the pass after that starts a new one. Until now the top-up did nothing. With none left: `Failed`, as described below. |
-  | An agent-owned finite root with no run, whose goal is decided | `Cancelled`, `goal-<code>`, and then its dependents where their policy says so. A root whose run is handing it to another agent goes back to that run first (issue #274). |
+  | An agent-owned finite root with no run, whose goal is decided | `Cancelled`, `goal-<code>`, and then its dependents where their policy says so. A root whose run handed it off, to a target not yet offered it, is not cancelled: it goes back to that run and ends with it (issue #274). |
   | A continuous goal's root whose own run failed | Unchanged while its goal is undecided: it goes on admitting epochs. Once its goal is decided, see issue #273. |
 
   **Before upgrading, look for goals parked for budget, topped up since or not, whose root has no assignment left:** its record's `assignments` has reached its definition's `max_assignments`. Such a root ends `run-failed` on its first settle pass, because a top-up could start nothing, and its goal is decided `failed` for good. No command raises a task's limit, so the work needs a new root with a higher one. To give the goal another outcome than `failed`, decide it before the upgrade: a goal keeps the decision it has.
@@ -1957,7 +1957,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
     - When the ledger is already empty, the decision ends it as it is recorded: in the settle pass of the `RecordGoalDecision` command or, when the goal names an evaluator, in the delivery of the run's goal-evaluation report. A run still owes that report after it has ended, so it can arrive after the run's budget is home.
     - Otherwise the delivery that takes the last budget home ends it: the run's end, or the last epoch's result.
     - A delivery makes local progress only. So when the end lands in one, what it owes, the cancel to its run and its dependents' outcomes, goes out on the root's next settle pass.
-    - A settle pass whose own later steps empty the ledger, such as one that settles a refused epoch creation or a refused offer, ends it on the next pass.
+    - A settle pass whose own later steps empty the ledger, such as one that settles a refused epoch creation or a refused offer, ends it on the next pass. So does one that first takes back a waiting handoff whose run has already ended (issue #274).
     - A root that no pass, command or delivery reaches stays as it is. A host that settles by the rule in the issue #281 entry reaches it, and sends what its end owes.
   - **The run-cancel.** The cancellation sends the run-cancel an accepted generation is owed. An ended run only answers it, and stays as it ended. So children that run left, delegated tasks or workflow children, are not cancelled by it. The same holds for a finite root ended for its failed run.
   - **Dependents.** Under the default `CancelDependents` policy they are cancelled. Under `ContinueWithEvidence` they go on, with the outcome as evidence. Before, both stayed `Blocked`.
@@ -2033,7 +2033,8 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
   - **Mixed builds.** A replica of an earlier build still records such a handoff, and still cancels a one-off task for it. A continuous one it leaves stuck is released by the next replica of this build that processes the task. Nothing stored changes shape, so no rollout order is needed.
   - **Upgrading.** An earlier build may have left continuous roots stuck, and this build puts them back to work.
     - **Find them before upgrading:** the task snapshot is open, `goal_state.terminal` is set for a reason other than a cancel, a retirement or an expiry, and its `handoff` is `initiated` with no `target_generation`.
-    - **Nothing prompts them.** Rakka sweeps no tasks. A command to the task, an exchange delivered to it, or one `AgentTaskEntityMessage::Settle` releases the handoff.
+    - **Nothing prompts them.** Rakka sweeps no tasks. One settle pass (`AgentTaskEntityMessage::Settle`) releases the handoff and tells the run. So does a command the task applies, or answers `Duplicate`. An exchange delivered to the task releases the handoff too, but the run hears of it only on the task's next settle pass.
+    - **Looking is safe.** `Describe`, and a command the open task refuses, release nothing.
     - **The agent then goes back to work and spends,** however long it has been idle. A run already over a time limit ends at its next turn instead, and its task then ends by the last row above. Dependents under the default `CancelDependents` policy are cancelled when a task ends `Failed` or `Cancelled`.
     - **To end such a task without more work,** cancel it before anything else reaches it. It ends `Cancelled`, and so does its run.
 

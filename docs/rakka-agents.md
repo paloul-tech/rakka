@@ -1141,7 +1141,8 @@ epoch's result. When the end lands in a delivery, what it owes, the cancel to
 its run and its dependents' outcomes, goes out on the root's next settle pass,
 which the rule under step 7, Terminal, asks a host for. A settle pass whose own
 later steps empty the ledger, such as one that settles a refused epoch
-creation, ends it on the next pass.
+creation, ends it on the next pass. So does one that first takes back a waiting
+handoff whose run has already ended (issue #274).
 
 **A task whose goal is decided cannot be handed off** (issue #274). The target
 could never be assigned, so the task refuses the handoff with
