@@ -20,14 +20,13 @@ still finish it.
 
 There is a second way into the same state, which the issue does not name. A
 handoff that is recorded before the decision can wait for its target to be
-offered the task: while a continuous goal is suspended, while a goal is parked for
-budget, or behind a dependency declared after the run began. If the goal is
-decided during that wait, the handoff is stranded too, and refusing new handoffs
-would not help it.
+offered the task: while its goal is parked, as a suspended continuous goal is, or
+behind a dependency declared after the run began. If the goal is decided during
+that wait, the handoff is stranded too, and refusing new handoffs would not help
+it.
 
 These were measured on 2026-12-22 on `main` (abcfdfe3) with throwaway probes, and
-so was the approach picked here. The wait on a goal parked for budget was only
-read.
+so was the approach picked here.
 
 ## Goals
 
