@@ -17,12 +17,13 @@ use common::{
 };
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    AgentAssignmentStatus, AgentExchangeRouter, AgentGoalStatus, AgentGoalTerminalReason,
-    AgentHandoffStatus, AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
-    AgentRunEntityCommand, AgentRunStatus, AgentTaskDependencyDeclaration, AgentTaskEntityCommand,
-    AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
-    AgentTaskHistoryKind, AgentTaskId, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId,
-    AgentToolCallRequest, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentAssignmentGeneration, AgentAssignmentStatus, AgentExchangeRouter, AgentGoalStatus,
+    AgentGoalTerminalReason, AgentHandoffId, AgentHandoffStatus, AgentModelTurn, AgentOperationId,
+    AgentOperationKind, AgentRevisionNumber, AgentRunEntityCommand, AgentRunStatus,
+    AgentTaskDependencyDeclaration, AgentTaskEntityCommand, AgentTaskEntityReply,
+    AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryKind,
+    AgentTaskId, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use serde_json::json;
 
@@ -329,7 +330,7 @@ async fn task_handoff(fixture: &Fixture) -> (AgentTaskHandoffStatus, Option<u64>
         handoff.status.clone(),
         handoff
             .target_generation
-            .map(rakka_agent::AgentAssignmentGeneration::get),
+            .map(AgentAssignmentGeneration::get),
     )
 }
 
@@ -602,6 +603,33 @@ async fn a_repeat_of_a_recorded_handoff_is_answered_after_the_decision() {
     assert_eq!(task.handoff, released.handoff, "the record stands");
     assert_eq!(task.assignment, released.assignment);
     assert_eq!(task.handoffs, 1);
+}
+
+/// A run the task has moved on from is told that, not that the goal is
+/// decided: "the source keeps the task" would be untrue for it.
+#[tokio::test]
+async fn a_source_that_no_longer_holds_the_task_is_told_that_first() {
+    let (fixture, executor) = suspended_world(vec![handoff_turn(1), proposing_turn()]).await;
+    decide(&fixture, AgentGoalTerminalReason::CriteriaNotMet)
+        .await
+        .expect("the goal is decided");
+    let record = executor.seen.lock().expect("the sends read")[0].clone();
+
+    for (generation, code) in [(1, GOAL_DECIDED), (9, "handoff-source-not-current")] {
+        let mut request = ApplyingHandoffExecutor::request_for(&record);
+        request.handoff = AgentHandoffId::new("another-handoff").expect("the id is valid");
+        request.source_generation = AgentAssignmentGeneration::new(generation);
+        let reply = fixture
+            .apply_task_command(AgentTaskEntityCommand::RecordHandoff {
+                operation_id: operation(AgentOperationKind::Handoff, &format!("from-{generation}")),
+                request: Box::new(request),
+            })
+            .await;
+        assert!(
+            matches!(&reply, Err(AgentTaskError::HandoffRefused { code: told, .. }) if *told == code),
+            "generation {generation}: {reply:?}"
+        );
+    }
 }
 
 /// The source's agent is terminated while the handoff waits. The release gives
