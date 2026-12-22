@@ -28,7 +28,7 @@
 
 - [ ] **Step 1: Write the tests.**
   - `team_board.rs`, `a_settle_pass_counts_the_rows_its_fence_published`: a sink that is down until it is healed. Append messages until 29 rows are owed. Heal it, move the clock past the team's expiry, and settle once. `history_flushed` equals the rows the history gained (30), `expiry_observed` is true, and nothing is owed.
-  - `conversation_recovery.rs`, the same name: submit turns through `HealableHistory`, on a conversation of 16 rounds, until 29 or more rows are owed. Heal it and settle once. `history_flushed` equals the rows owed before the pass, and nothing is owed.
+  - `conversation_recovery.rs`, the same name: submit turns through `HealableHistory`, on a conversation of 16 rounds, until 29 or more rows are owed. Heal it, move the clock past the conversation's deadline, and settle once. `history_flushed` equals the rows the history gained, one more than were owed, `expiry_observed` is true, and nothing is owed.
 - [ ] **Step 2: Run them.** Expected: FAIL, the team reporting 1 and the conversation 0.
 - [ ] **Step 3: Implement.** Move `PublishedRows`, `pub(crate)`. `require_history_headroom` and `flush_history` return it in both entities. `settle_side_effects` starts its count from the fence's rows. `apply` and `accept`, which report no progress, discard it with `let _ =`.
 - [ ] **Step 4: Run them.** Expected: PASS.

@@ -2008,7 +2008,7 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
 - Issue #278 ("team and conversation settle passes leave their headroom fence's rows out of `history_flushed`"): **a team board's and a conversation's settle pass count every history row they publish.** It adds no durable field, enum variant, schema version or error code, and no public type changes shape.
   - **Before.** A pass that started with 29 or more rows owed, of an outbox of 32, published them at its headroom fence and left them out. It reported 0, or only the rows it recorded itself. That happened after a history-sink outage long enough to back up that many rows. No row was lost or written twice.
   - **Now.** `AgentTeamProgress::history_flushed` and `AgentConversationProgress::history_flushed` include those rows, as `AgentTaskProgress::history_flushed` has since issue #272. A metric or a log built on the count reads higher on such a pass.
-  - **Unchanged.** When a pass publishes, and that it refuses a backlog it cannot drain (`team-history-backlog`, `conversation-history-backlog`).
+  - **Unchanged.** When a pass publishes, and that it fails with the history sink's own error while the sink refuses its rows.
   - **Mixed builds.** A replica of an earlier build still reports the lower count.
 
 Run the default compatibility matrix:

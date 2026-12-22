@@ -66,11 +66,16 @@ fn submit(round: u64, turn: u32, participant: &str, body: &str) -> AgentConversa
 /// Builds the conversational world: a created two-participant round-robin
 /// conversation with a token grant.
 async fn world() -> Fixture {
-    world_under(AgentModerationPolicy::new(AgentRevisionNumber::INITIAL)).await
+    world_under(
+        AgentModerationPolicy::new(AgentRevisionNumber::INITIAL),
+        None,
+    )
+    .await
 }
 
-/// [`world`], with the conversation moderated under `policy`.
-async fn world_under(policy: AgentModerationPolicy) -> Fixture {
+/// [`world`], with the conversation moderated under `policy` and bounded by
+/// `max_wall_clock_millis`.
+async fn world_under(policy: AgentModerationPolicy, max_wall_clock_millis: Option<u64>) -> Fixture {
     let fx = Fixture::new(ScriptedDispatcher::with_adapter(
         DeterministicModelAdapter::new(),
     ));
@@ -92,7 +97,7 @@ async fn world_under(policy: AgentModerationPolicy) -> Fixture {
                 policy,
                 task: AgentTaskId::new("recovery-task").expect("the task id is valid"),
                 tokens: Some(1_000),
-                max_wall_clock_millis: None,
+                max_wall_clock_millis,
                 transcript_ref: Some("artifact://transcripts/recovery".to_string()),
             }),
         },
@@ -476,10 +481,35 @@ async fn a_resident_store_that_loses_a_compare_and_set_recovers_and_keeps_servin
     assert_eq!(snapshot.budgets.consumed.tokens, 20);
 }
 
+/// How many rows the sink holds for the conversation, read from its oldest one:
+/// the conversation's first row went to the fixture's own sink.
+async fn published_rows(history: &HealableHistory) -> usize {
+    use rakka_agent::{AgentConversationHistoryCursor as Cursor, AgentConversationHistoryStore};
+    let mut position = Cursor::start();
+    let mut rows = 0;
+    loop {
+        match history.read(&conversation_scope(), position).await {
+            Ok(page) => {
+                rows += page.entries.len();
+                match page.next {
+                    Some(next) => position = next,
+                    None => return rows,
+                }
+            }
+            Err(rakka_agent::AgentConversationError::HistoryWindowExpired {
+                oldest_retained: Some(oldest),
+            }) if rows == 0 => position = Cursor::start().resuming_at(oldest),
+            Err(error) => panic!("the history reads: {error:?}"),
+        }
+    }
+}
+
 /// A pass that starts with a full outbox publishes it at its headroom fence,
-/// before any step of its own, and counts those rows (issue #278).
+/// before any step of its own. Those rows count, and so does the row the pass
+/// then records itself (issue #278).
 #[tokio::test]
 async fn a_settle_pass_counts_the_rows_its_fence_published() {
+    const DEADLINE: u64 = 600_000;
     /// The fence publishes once fewer than four of the outbox's 32 places are
     /// free.
     const FULL: usize = rakka_agent::AGENT_CONVERSATION_PENDING_HISTORY_CAPACITY
@@ -487,9 +517,11 @@ async fn a_settle_pass_counts_the_rows_its_fence_published() {
         + 1;
     // Rounds enough to fill the outbox: a turn records a row, and the last
     // turn of a round records the round's end too.
-    let fx =
-        world_under(AgentModerationPolicy::new(AgentRevisionNumber::INITIAL).with_max_rounds(16))
-            .await;
+    let fx = world_under(
+        AgentModerationPolicy::new(AgentRevisionNumber::INITIAL).with_max_rounds(16),
+        Some(DEADLINE),
+    )
+    .await;
     let history = HealableHistory::down();
     let mut owed = 0;
     for turn in 0..32 {
@@ -518,7 +550,10 @@ async fn a_settle_pass_counts_the_rows_its_fence_published() {
     }
     assert!(owed >= FULL, "the outbox is full, at {owed}");
 
+    // The sink was down from the start, so what it holds after the pass is
+    // what the pass published.
     history.heal();
+    fx.clock.fetch_add(DEADLINE, Ordering::SeqCst);
     let mut recovered = rakka_agent::AgentConversationEntityStore::new(
         conversation_scope(),
         fx.conversations.clone(),
@@ -534,6 +569,9 @@ async fn a_settle_pass_counts_the_rows_its_fence_published() {
         .await
         .expect("the conversation settles");
 
+    assert!(progress.expiry_observed, "the pass recorded a row itself");
+    assert_eq!(published_rows(&history).await, owed + 1);
+    assert_eq!(progress.history_flushed, owed + 1);
     assert_eq!(
         fx.conversation_pending_history(&conversation_scope())
             .await
@@ -541,5 +579,4 @@ async fn a_settle_pass_counts_the_rows_its_fence_published() {
         0,
         "the pass published everything owed"
     );
-    assert_eq!(progress.history_flushed, owed);
 }
