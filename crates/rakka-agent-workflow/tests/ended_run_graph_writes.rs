@@ -9,6 +9,8 @@
 //! nothing without writing.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use rakka_agent_workflow::{
     agent_run_persistence_id, AgentCausationId, AgentCommand, AgentCommandId, AgentCommandMetadata,
@@ -17,14 +19,18 @@ use rakka_agent_workflow::{
     AgentCompiledPlanId, AgentCompiledPlanNode, AgentCompiledPlanPort, AgentCompiledPortDirection,
     AgentCorrelationId, AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffectId,
     AgentGraphEffectBridge, AgentGraphEffectFailureDisposition, AgentGraphEffectScheduleRequest,
-    AgentGraphRunState, AgentGraphScheduler, AgentGraphTerminalStatus, AgentRunCore,
-    AgentRunEngineError, AgentRunId, AgentRunRuntimeError, AgentRunState, AgentRunStatus,
-    AgentRunTransitionKind, AgentStatePayload, AgentStep, AgentStepId, AgentStepKind,
-    AgentStepRunner, AgentTenantId, AgentTimestampMillis, AgentWorkflow, AgentWorkflowId,
-    StateSchemaVersion, WorkflowDefinitionVersion, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
+    AgentGraphRunState, AgentGraphScheduler, AgentGraphTerminalStatus, AgentRunActor,
+    AgentRunActorCommand, AgentRunCore, AgentRunEngineError, AgentRunId, AgentRunRuntimeError,
+    AgentRunState, AgentRunStatus, AgentRunTransitionKind, AgentStatePayload, AgentStep,
+    AgentStepId, AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis,
+    AgentWorkflow, AgentWorkflowId, StateSchemaVersion, WorkflowDefinitionVersion,
+    CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
 };
+use rakka_core::{ActorRef, ActorSystem, ReplyTo};
 use rakka_persistence::{DurableStateStore, InMemoryDurableStateStore, StateRecord};
-use rakka_workflow::{ManualWorkflowClock, WorkflowState, WorkflowTimestamp};
+use rakka_workflow::{
+    ManualWorkflowClock, OutboxMessageId, OutboxStatus, WorkflowState, WorkflowTimestamp,
+};
 
 type RunStore = InMemoryDurableStateStore<AgentRunState>;
 type WorkflowStore = InMemoryDurableStateStore<WorkflowState>;
@@ -367,6 +373,240 @@ async fn check_graph_write_answers_as_update_graph_state_does() {
 }
 
 // ---------------------------------------------------------------------------
+// The graph runtime refuses before it writes (Task 2).
+// ---------------------------------------------------------------------------
+
+/// Each ending, then the terminal node's completion through the core: the
+/// refusal, and the record as it ended.
+#[tokio::test]
+async fn a_late_terminal_completion_through_the_core_is_refused() {
+    for ending in Ending::ALL {
+        let fixture = CoreFixture::new();
+        let run_id = AgentRunId::new(format!("run-core-late-{ending:?}"));
+        let plan = effect_beside_terminal_plan();
+        let mut core = core_with_started(&fixture, &run_id, &plan, &["terminal"]).await;
+        ending.end(&mut core).await;
+        let before = stored(&fixture, &run_id).await;
+
+        let refused = core
+            .complete_graph_node(&plan, node("terminal"), ts(300))
+            .await
+            .expect_err("an ended run refuses the terminal's completion");
+
+        assert_refused(&refused, ending.status());
+        assert_eq!(stored(&fixture, &run_id).await, before, "{ending:?}");
+    }
+}
+
+/// The issue's actor order: `FailRun`, then `CompleteGraphNode` on the
+/// terminal node. Refused, and the run recovers `Failed` as `FailRun` left
+/// it.
+#[tokio::test]
+async fn a_late_terminal_completion_through_the_actor_is_refused() {
+    let system = ActorSystem::new("ended-run-actor");
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-actor-late");
+    let plan = Arc::new(effect_beside_terminal_plan());
+    let core = core_with_started(&fixture, &run_id, &plan, &["terminal"]).await;
+    let actor: ActorRef<AgentRunActorCommand> = system
+        .spawn("ended-run", AgentRunActor::from_core(core))
+        .expect("the actor spawns");
+
+    let failed = ask(&actor, |reply_to| AgentRunActorCommand::FailRun {
+        error_code: "deadline".to_string(),
+        now: ts(200),
+        reply_to,
+    })
+    .await
+    .expect("the run fails");
+    let refused = ask(&actor, |reply_to| AgentRunActorCommand::CompleteGraphNode {
+        plan: Arc::clone(&plan),
+        node_id: node("terminal"),
+        now: ts(300),
+        reply_to,
+    })
+    .await
+    .expect_err("an ended run refuses the terminal's completion");
+
+    assert_refused(&refused, AgentRunStatus::Failed);
+    let recovered = fixture
+        .core(&run_id)
+        .recover()
+        .await
+        .expect("the run recovers")
+        .run_state
+        .expect("the run is stored");
+    assert_eq!(recovered.status, AgentRunStatus::Failed);
+    assert_eq!(recovered.completed_at, failed.state.completed_at);
+    system.terminate().await.expect("the system terminates");
+}
+
+/// A schedule on a run `fail_run` ended, its node still running, commits no
+/// outbox entry: it is refused before the bridge is reached.
+#[tokio::test]
+async fn a_schedule_on_an_ended_run_commits_no_entry() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-schedule-ended");
+    let plan = effect_beside_terminal_plan();
+    let mut core = core_with_started(&fixture, &run_id, &plan, &["effect"]).await;
+    Ending::FailRun.end(&mut core).await;
+
+    let refused = core
+        .schedule_graph_node_effect(&plan, effect_request(run_id.clone(), "effect", 300))
+        .await
+        .map(|_| ())
+        .expect_err("an ended run refuses a schedule");
+
+    assert_refused(&refused, AgentRunStatus::Failed);
+    assert_eq!(due(&mut core).await, 0, "no entry was committed");
+}
+
+/// The terminal's completion on an ended run, with a sibling's effect out:
+/// refused before the settle, so the sibling's entry is as it was.
+#[tokio::test]
+async fn a_terminal_completion_on_an_ended_run_settles_no_sibling() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-sibling-ended");
+    let plan = effect_beside_terminal_plan();
+    let mut core = core_with_started(&fixture, &run_id, &plan, &["effect", "terminal"]).await;
+    let effect_id = scheduled(&mut core, &plan, &run_id, "effect").await;
+    Ending::FailRun.end(&mut core).await;
+
+    let refused = core
+        .complete_graph_node(&plan, node("terminal"), ts(300))
+        .await
+        .expect_err("an ended run refuses the terminal's completion");
+
+    assert_refused(&refused, AgentRunStatus::Failed);
+    assert_eq!(entry_status(&mut core, &effect_id), OutboxStatus::Pending);
+}
+
+/// Every graph command, on a run closed to graph writes, is refused before
+/// the scheduler looks at it: each names a node the plan does not have, and
+/// still answers the closed-run refusal, not the scheduler's.
+#[tokio::test]
+async fn every_graph_command_on_a_closed_run_is_refused_before_the_scheduler() {
+    let plan = effect_beside_terminal_plan();
+    for compensating in [false, true] {
+        let fixture = CoreFixture::new();
+        let run_id = AgentRunId::new(format!("run-every-command-{compensating}"));
+        let mut core = core_with_started(&fixture, &run_id, &plan, &["terminal"]).await;
+        let status = if compensating {
+            compensate(&mut core).await;
+            AgentRunStatus::Compensating
+        } else {
+            Ending::FailRun.end(&mut core).await;
+            AgentRunStatus::Failed
+        };
+        let missing = || node("no-such-node");
+        let at = ts(400);
+
+        let mut refusals: Vec<(&str, AgentRunRuntimeError)> = vec![
+            (
+                "mark_graph_ready",
+                core.mark_graph_ready(&plan, at)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "start_graph_node",
+                core.start_graph_node(&plan, missing(), at)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "record_graph_node_inputs",
+                core.record_graph_node_inputs(&plan, missing(), BTreeMap::new(), at)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "complete_graph_node",
+                core.complete_graph_node(&plan, missing(), at)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "start_graph_iteration",
+                core.start_graph_iteration(&plan, missing(), None, at)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "complete_graph_iterator",
+                core.complete_graph_iterator(&plan, missing(), BTreeMap::new(), at)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "schedule_graph_node_effect",
+                core.schedule_graph_node_effect(
+                    &plan,
+                    effect_request(run_id.clone(), "no-such-node", 400),
+                )
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            ),
+        ];
+        let parts = core.parts_mut();
+        refusals.push((
+            "AgentGraphRuntime::complete_node",
+            parts
+                .graph_runtime
+                .complete_node(parts.runner, &plan, "no-such-node", at)
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        ));
+
+        for (command, refused) in &refusals {
+            assert!(
+                matches!(
+                    refused,
+                    AgentRunRuntimeError::RunEngine {
+                        error: AgentRunEngineError::InvalidTransition {
+                            transition: AgentRunTransitionKind::GraphUpdated,
+                            from,
+                            ..
+                        }
+                    } if *from == status
+                ),
+                "{command} on a {status:?} run: {refused:?}"
+            );
+        }
+    }
+}
+
+/// After the core's own cancel, a late completion answers the closed-run
+/// refusal: the check runs before the scheduler's "graph is already
+/// terminal".
+#[tokio::test]
+async fn after_the_cores_cancel_a_completion_answers_invalid_transition() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-core-cancel-then-complete");
+    let plan = effect_beside_terminal_plan();
+    let mut core = core_with_started(&fixture, &run_id, &plan, &["terminal"]).await;
+    request_cancellation(&mut core).await;
+    core.cancel(ts(500))
+        .await
+        .expect("the core cancels the run");
+
+    let refused = core
+        .complete_graph_node(&plan, node("terminal"), ts(510))
+        .await
+        .expect_err("a cancelled run refuses a completion");
+
+    assert_refused(&refused, AgentRunStatus::Cancelled);
+}
+
+// ---------------------------------------------------------------------------
 // Fixtures.
 // ---------------------------------------------------------------------------
 
@@ -395,12 +635,38 @@ fn assert_engine_refused(error: &AgentRunEngineError, from: AgentRunStatus) {
 
 /// Asserts the core's or the actor's refusal of a graph write on a run in
 /// `from`: the runner's, wrapped.
-#[allow(dead_code)]
 fn assert_refused(error: &AgentRunRuntimeError, from: AgentRunStatus) {
     match error {
         AgentRunRuntimeError::RunEngine { error } => assert_engine_refused(error, from),
         other => panic!("expected the graph-write refusal from {from:?}, got {other:?}"),
     }
+}
+
+/// How many outbox effects the core reads as due.
+async fn due(core: &mut TestCore) -> usize {
+    core.due_effects().await.expect("the outbox reads").len()
+}
+
+/// The status of `effect_id`'s outbox entry.
+fn entry_status(core: &mut TestCore, effect_id: &AgentEffectId) -> OutboxStatus {
+    core.parts_mut()
+        .inbox
+        .inner()
+        .state()
+        .expect("the inbox is recovered")
+        .outbox_entry(&OutboxMessageId::new(effect_id.as_str()))
+        .expect("the outbox entry exists")
+        .status()
+}
+
+async fn ask<R: Send + 'static>(
+    actor: &ActorRef<AgentRunActorCommand>,
+    build: impl FnOnce(ReplyTo<R>) -> AgentRunActorCommand,
+) -> R {
+    actor
+        .ask(build, Duration::from_secs(1))
+        .await
+        .expect("the actor replies")
 }
 
 /// The run's record as the store holds it.
