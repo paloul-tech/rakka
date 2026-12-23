@@ -5,6 +5,7 @@
 
 pub mod actor;
 pub mod behavior;
+mod dead_letters;
 pub mod durable_behavior;
 pub mod effect;
 pub mod error;

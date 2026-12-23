@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use rakka_core::{
     actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, ActorRef,
-    ActorSystem, Message, RakkaResult, ReplyTo, StopError, TimerHandle,
+    ActorSystem, DeadLetterReason, Message, RakkaResult, ReplyTo, StopError, TimerHandle,
 };
 
 use crate::effect::DurableSideEffect;
@@ -258,6 +258,11 @@ where
     }
 
     /// Marks a command as unhandled without persisting an event.
+    ///
+    /// The runtime publishes a dead letter with reason
+    /// [`DeadLetterReason::Unhandled`](rakka_core::DeadLetterReason::Unhandled)
+    /// for the actor's path and command type, after the effect's side effects
+    /// run.
     #[must_use]
     pub fn unhandled() -> Self {
         Self {
@@ -660,9 +665,10 @@ where
 
     async fn apply_effect(
         &mut self,
+        ctx: &ActorContext<A::Command>,
         effect: EventSourcedEffect<A::Event>,
     ) -> RakkaResult<ActorAction> {
-        let (events, snapshot, stop, _stash, _unhandled, side_effects) = effect.into_parts();
+        let (events, snapshot, stop, _stash, unhandled, side_effects) = effect.into_parts();
         let recovered = self.recovered.as_ref().ok_or_else(|| {
             crate::DurableError::NotRecovered {
                 persistence_id: self.persistence_id.clone(),
@@ -703,6 +709,14 @@ where
 
         for side_effect in side_effects {
             side_effect();
+        }
+
+        if unhandled {
+            crate::dead_letters::publish::<A::Command>(
+                ctx.system(),
+                ctx.path(),
+                DeadLetterReason::Unhandled,
+            );
         }
 
         if stop {
@@ -888,7 +902,7 @@ where
                 .await
                 .map_err(|error| error.into_rakka_error())?;
 
-            self.apply_effect(effect).await
+            self.apply_effect(ctx, effect).await
         })
     }
 

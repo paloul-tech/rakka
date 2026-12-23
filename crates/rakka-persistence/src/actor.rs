@@ -475,8 +475,17 @@ where
                 .handle_command(&mut durable_ctx, &state, msg)
                 .await
                 .map_err(|error| error.into_rakka_error())?;
+            let unhandled = matches!(effect.state_change(), DurableStateChange::Unhandled);
 
-            self.apply_effect(effect).await
+            let action = self.apply_effect(effect).await?;
+            if unhandled {
+                crate::dead_letters::publish::<A::Command>(
+                    ctx.system(),
+                    ctx.path(),
+                    rakka_core::DeadLetterReason::Unhandled,
+                );
+            }
+            Ok(action)
         })
     }
 

@@ -53,6 +53,11 @@ where
     }
 
     /// Marks a command as unhandled without changing durable state.
+    ///
+    /// The runtime publishes a dead letter with reason
+    /// [`DeadLetterReason::Unhandled`](rakka_core::DeadLetterReason::Unhandled)
+    /// for the actor's path and command type, after the effect's side effects
+    /// run.
     #[must_use]
     pub fn unhandled() -> Self {
         Self {
