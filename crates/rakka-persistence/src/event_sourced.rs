@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use rakka_core::{
-    actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, ActorRef,
+    actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, ActorPath, ActorRef,
     ActorSystem, DeadLetterReason, Message, RakkaResult, ReplyTo, StopError, TimerHandle,
 };
 
@@ -687,6 +687,10 @@ where
     /// Commands stashed and not yet re-delivered, oldest first.
     stash: VecDeque<A::Command>,
     stash_capacity: usize,
+    /// Where a discarded stash is reported: taken from the context when the
+    /// runtime starts or restarts. A runtime that never started holds an empty
+    /// stash.
+    dead_letters: Option<(ActorSystem, ActorPath)>,
 }
 
 /// What applying one effect asks of the runtime next.
@@ -718,6 +722,7 @@ where
             recovered: None,
             stash: VecDeque::new(),
             stash_capacity,
+            dead_letters: None,
         }
     }
 
@@ -1040,8 +1045,9 @@ where
 {
     type Msg = A::Command;
 
-    fn started<'a>(&'a mut self, _ctx: &'a mut ActorContext<Self::Msg>) -> ActorFuture<'a> {
+    fn started<'a>(&'a mut self, ctx: &'a mut ActorContext<Self::Msg>) -> ActorFuture<'a> {
         actor_future(async move {
+            self.dead_letters = Some((ctx.system().clone(), ctx.path().clone()));
             self.recover().await?;
             Ok(ActorAction::Continue)
         })
@@ -1049,10 +1055,11 @@ where
 
     fn restarted<'a>(
         &'a mut self,
-        _ctx: &'a mut ActorContext<Self::Msg>,
+        ctx: &'a mut ActorContext<Self::Msg>,
         _failure: &'a rakka_core::ActorFailure,
     ) -> ActorFuture<'a> {
         actor_future(async move {
+            self.dead_letters = Some((ctx.system().clone(), ctx.path().clone()));
             self.actor
                 .on_signal(PersistenceSignal::PreRestart {
                     persistence_id: self.persistence_id.clone(),
@@ -1094,6 +1101,29 @@ where
                 .map_err(|error| error.into_rakka_error())?;
             Ok(ActorAction::Continue)
         })
+    }
+}
+
+/// A stopped or restarted actor's stash is discarded: the run loop drops the
+/// runtime, with no hook of its own, on a stop and when a restart replaces it.
+impl<A, Journal, Snapshots> Drop for EventSourcedActorRuntime<A, Journal, Snapshots>
+where
+    A: EventSourcedActor,
+    Journal: EventJournal<A::Event>,
+    Snapshots: SnapshotStore<A::State>,
+{
+    fn drop(&mut self) {
+        let Some((system, path)) = self.dead_letters.as_ref() else {
+            return;
+        };
+        while let Some(command) = self.stash.pop_front() {
+            crate::dead_letters::publish::<A::Command>(
+                system,
+                path,
+                DeadLetterReason::StashDiscarded,
+            );
+            drop(command);
+        }
     }
 }
 

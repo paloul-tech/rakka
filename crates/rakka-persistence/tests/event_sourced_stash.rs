@@ -13,11 +13,11 @@ use rakka_core::{
     ReplyTo, SupervisionStrategy, TerminationReason,
 };
 use rakka_persistence::{
-    event_sourced_actor_future, spawn_event_sourced_actor_with_options, DurableError,
-    DurableResult, EventJournal, EventSourcedActor, EventSourcedActorContext,
-    EventSourcedActorFuture, EventSourcedBehavior, EventSourcedEffect, InMemoryEventJournal,
-    InMemorySnapshotStore, PersistenceId, RecoveryOptions, SequenceNr,
-    DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
+    event_sourced_actor_future, spawn_event_sourced_actor_factory_with_options,
+    spawn_event_sourced_actor_with_options, DurableError, DurableResult, EventJournal,
+    EventSourcedActor, EventSourcedActorContext, EventSourcedActorFuture, EventSourcedBehavior,
+    EventSourcedEffect, InMemoryEventJournal, InMemorySnapshotStore, PersistenceId,
+    RecoveryOptions, SequenceNr, DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -63,6 +63,12 @@ enum GateCommand {
     FailLater {
         armed: bool,
     },
+    /// Unarmed: stashes itself armed. Armed: stops the actor.
+    StopLater {
+        armed: bool,
+    },
+    StopNow,
+    FailNow,
     Ignore,
     /// Stashes a value that is not a `GateCommand`.
     StashWrongType {
@@ -131,6 +137,16 @@ impl Gate {
                 }
                 EventSourcedEffect::stash(GateCommand::FailLater { armed: true })
             }
+            GateCommand::StopLater { armed } => {
+                self.record("stop-later");
+                if armed {
+                    EventSourcedEffect::stop()
+                } else {
+                    EventSourcedEffect::stash(GateCommand::StopLater { armed: true })
+                }
+            }
+            GateCommand::StopNow => EventSourcedEffect::stop(),
+            GateCommand::FailNow => return Err(DurableError::store("gate", "fail-now")),
             GateCommand::Ignore => EventSourcedEffect::unhandled(),
             GateCommand::StashWrongType { reply_to } => {
                 EventSourcedEffect::stash(String::from("not a command")).then_reply(reply_to, 0)
@@ -214,6 +230,38 @@ impl Fixture {
                 persistence_id: persistence_id.clone(),
                 log: Log::default(),
                 stash_capacity,
+            },
+            journal.clone(),
+            InMemorySnapshotStore::new(),
+            options,
+            RecoveryOptions::default(),
+        )
+        .expect("gate should spawn");
+        Self {
+            system,
+            gate,
+            journal,
+            persistence_id,
+            dead_letters,
+        }
+    }
+
+    /// A gate spawned from a factory, so a restart builds a fresh runtime over
+    /// the same journal and log.
+    fn restartable(name: &str, options: ActorOptions) -> Self {
+        let system = ActorSystem::new(name);
+        let dead_letters = system.subscribe_dead_letters();
+        let journal = InMemoryEventJournal::new();
+        let persistence_id = PersistenceId::of("gate", name).expect("id should be valid");
+        let log = Log::default();
+        let factory_id = persistence_id.clone();
+        let gate = spawn_event_sourced_actor_factory_with_options(
+            &system,
+            "gate",
+            move || Gate {
+                persistence_id: factory_id.clone(),
+                log: log.clone(),
+                stash_capacity: DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
             },
             journal.clone(),
             InMemorySnapshotStore::new(),
@@ -573,5 +621,143 @@ async fn the_behaviour_builder_stashes_and_unstashes() {
     gate.tell(GateCommand::UnlockAndRelease)
         .expect("gate should accept");
     assert_eq!(answer(work_1).await, Some(1));
+    system.shutdown();
+}
+
+#[tokio::test]
+async fn stop_discards_the_stash_with_dead_letters() {
+    let mut fixture = Fixture::gate("stop-discards");
+
+    fixture.tell(GateCommand::Lock);
+    let work_1 = fixture.send_work(1);
+    let work_2 = fixture.send_work(2);
+    fixture.tell(GateCommand::StopNow);
+
+    assert_eq!(answer(work_1).await, None);
+    assert_eq!(answer(work_2).await, None);
+    for _ in 0..2 {
+        let letter = fixture.next_dead_letter().await;
+        fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+    }
+    fixture.assert_no_dead_letter().await;
+    fixture.system.shutdown();
+}
+
+#[tokio::test]
+async fn an_external_stop_discards_the_stash_with_dead_letters() {
+    let mut fixture = Fixture::gate("external-stop");
+
+    fixture.tell(GateCommand::Lock);
+    let work_1 = fixture.send_work(1);
+    let work_2 = fixture.send_work(2);
+    assert_eq!(fixture.log().await, ["stash-1", "stash-2"]);
+    fixture.gate.stop().expect("gate should accept a stop");
+
+    assert_eq!(answer(work_1).await, None);
+    assert_eq!(answer(work_2).await, None);
+    for _ in 0..2 {
+        let letter = fixture.next_dead_letter().await;
+        fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+    }
+    fixture.system.shutdown();
+}
+
+#[tokio::test]
+async fn a_redelivered_command_that_stops_ends_the_pass() {
+    let mut fixture = Fixture::gate("redelivered-stop");
+
+    fixture.tell(GateCommand::Lock);
+    let work_1 = fixture.send_work(1);
+    fixture.tell(GateCommand::StopLater { armed: false });
+    let work_2 = fixture.send_work(2);
+    fixture.tell(GateCommand::UnlockAndRelease);
+
+    assert_eq!(answer(work_1).await, Some(1));
+    assert_eq!(answer(work_2).await, None);
+    let letter = fixture.next_dead_letter().await;
+    fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+    let terminated = tokio::time::timeout(WAIT, fixture.gate.when_terminated())
+        .await
+        .expect("gate should terminate in time");
+    assert_eq!(terminated.reason, TerminationReason::Stopped);
+    fixture.assert_no_dead_letter().await;
+    fixture.system.shutdown();
+}
+
+#[tokio::test]
+async fn restart_discards_the_stash_and_starts_empty() {
+    let mut fixture = Fixture::restartable(
+        "restart-discards",
+        ActorOptions::default().with_supervision(SupervisionStrategy::Restart),
+    );
+
+    fixture.tell(GateCommand::Lock);
+    let work_1 = fixture.send_work(1);
+    fixture.tell(GateCommand::FailNow);
+
+    assert_eq!(answer(work_1).await, None);
+    let letter = fixture.next_dead_letter().await;
+    fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+
+    // The restarted gate recovers locked and holds nothing to re-deliver.
+    fixture.tell(GateCommand::UnlockAndRelease);
+    assert_eq!(fixture.log().await, ["stash-1"]);
+    assert!(!fixture.gate.is_terminated());
+    fixture.assert_no_dead_letter().await;
+    fixture.system.shutdown();
+}
+
+#[tokio::test]
+async fn the_behaviour_builder_discards_its_stash_on_restart() {
+    let system = ActorSystem::new("behaviour-restart");
+    let mut dead_letters = system.subscribe_dead_letters();
+    let persistence_id =
+        PersistenceId::of("gate", "behaviour-restart").expect("id should be valid");
+    let behavior = EventSourcedBehavior::builder(persistence_id, GateState::default())
+        .try_on_command(|state: &GateState, command| match command {
+            GateCommand::Work { id, reply_to } if state.locked => {
+                Ok(EventSourcedEffect::stash(GateCommand::Work {
+                    id,
+                    reply_to,
+                }))
+            }
+            GateCommand::Lock => Ok(EventSourcedEffect::persist(GateEvent::Locked)),
+            GateCommand::FailNow => Err(DurableError::store("gate", "fail-now")),
+            _ => Ok(EventSourcedEffect::none()),
+        })
+        .on_event(|state: &GateState, event| match event {
+            GateEvent::Locked => GateState { locked: true },
+            GateEvent::Unlocked => GateState { locked: false },
+            GateEvent::Worked(_) => state.clone(),
+        })
+        .build()
+        .expect("behaviour should build");
+    let gate = spawn_event_sourced_actor_factory_with_options(
+        &system,
+        "gate",
+        move || behavior.clone(),
+        InMemoryEventJournal::new(),
+        InMemorySnapshotStore::new(),
+        ActorOptions::default().with_supervision(SupervisionStrategy::Restart),
+        RecoveryOptions::default(),
+    )
+    .expect("behaviour should spawn");
+
+    gate.tell(GateCommand::Lock).expect("gate should accept");
+    let (sender, work_1) = oneshot::channel();
+    gate.tell(GateCommand::Work {
+        id: 1,
+        reply_to: ReplyTo::new(sender),
+    })
+    .expect("gate should accept");
+    gate.tell(GateCommand::FailNow).expect("gate should accept");
+
+    assert_eq!(answer(work_1).await, None);
+    let letter = tokio::time::timeout(WAIT, dead_letters.recv())
+        .await
+        .expect("a dead letter should arrive")
+        .expect("dead-letter channel should be open");
+    assert_eq!(letter.reason, DeadLetterReason::StashDiscarded);
+    assert_eq!(letter.recipient, gate.path().clone());
     system.shutdown();
 }
