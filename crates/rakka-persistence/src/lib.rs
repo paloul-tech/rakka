@@ -35,6 +35,7 @@ pub use event_sourced::{
     spawn_event_sourced_actor_factory_with_options, spawn_event_sourced_actor_with_options,
     EventSourcedActor, EventSourcedActorContext, EventSourcedActorFuture, EventSourcedEffect,
     EventSourcedEffectParts, PersistenceSignal, StashDirective,
+    DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
 };
 pub use memory::{InMemoryDurableStateStore, InMemoryEventJournal, InMemorySnapshotStore};
 pub use query::{
