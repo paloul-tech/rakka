@@ -1,6 +1,6 @@
 # A graph write never changes an ended run (issue #290)
 
-**Status:** draft for the owner's approval. On 2026-12-22 the owner picked approach A and answered the builder check's two questions (§8). **Branch:** `ended-run-graph-writes`, off `main` at `bafa40b2`.
+**Status:** approved by the owner on 2026-12-22. The owner picked approach A and answered the builder check's two questions (§8) the same day. **Branch:** `ended-run-graph-writes`, off `main` at `bafa40b2`.
 
 ## 1. Intent
 
