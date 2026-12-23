@@ -193,6 +193,22 @@ need fully async command handlers. The behavior builders intentionally keep
 their command and event handlers synchronous so ordinary call sites stay small
 and avoid higher-ranked async closure complexity.
 
+An event-sourced actor stashes as Akka's does, with one difference of shape:
+the command handler takes the command by value, so `Effect.stash()` is
+`EventSourcedEffect::stash(command)`, which hands the command back to the
+runtime. `Effect.unstashAll()` is `EventSourcedEffect::unstash_all()`, and
+`.thenUnstashAll()` is `.then_unstash_all()`. Unstashed commands are handled,
+oldest first, before the next mailbox message. The stash is bounded:
+`EventSourcedActor::stash_capacity()`, or `with_stash_capacity` on a behavior,
+1024 by default. A command stashed while it is full is dropped, as under
+Akka's default overflow strategy. A stop or a restart discards the stash, as
+Akka's does. Rakka has no
+event stream, so its dead letters stand in for one: a full stash publishes a
+`StashFull` dead letter, each discarded command a `StashDiscarded` one, and
+`unhandled()` an `Unhandled` one. The last is one rule for both
+`EventSourcedEffect::unhandled()` and `DurableEffect::unhandled()`. Subscribe
+with `ActorSystem::subscribe_dead_letters`.
+
 The sharded cart persistence example now demonstrates persistence recovery
 after shard movement:
 
