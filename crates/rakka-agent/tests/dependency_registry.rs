@@ -862,6 +862,60 @@ async fn the_thirty_third_dependent_gets_the_upstreams_cancellation_after_it_end
     );
 }
 
+/// A forged registration is the one refusal the dependent settles as
+/// definitive: no re-drive will be accepted, so the edge resolves failed in
+/// the same transition, the refusal is recorded with its code, and the edge's
+/// default policy cancels the dependent.
+#[tokio::test]
+async fn a_forged_registration_refusal_resolves_the_dependents_edge() {
+    let fx = fixture();
+    create_dependent(&fx, &task_scope(), AgentDependencyFailurePolicy::default()).await;
+
+    let forged = scripted_router(
+        rakka_agent::AgentExchangeResult::rejected(
+            "dependency-registration-forged",
+            "the sender is not the dependent it claims to be",
+            AgentExchangePayload::empty(
+                rakka_agent::AGENT_DEPENDENCY_REGISTRATION_RECEIPT_PAYLOAD_TYPE,
+            ),
+        ),
+        50,
+    );
+    settle_dependent_with(&fx, &forged).await;
+
+    let (status, edge, dependent) = dependent_at(&fx, &task_scope()).await;
+    assert!(edge.registration_settled, "a forged refusal settles");
+    assert_eq!(edge.outcome, Some(AgentTaskDependencyOutcome::Failed));
+    assert_eq!(status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        dependent
+            .task()
+            .expect("the dependent exists")
+            .terminal_reason,
+        Some(AgentTaskTerminalReason::DependencyNotSatisfied {
+            dependency: upstream_scope().task().clone(),
+            outcome: AgentTaskDependencyOutcome::Failed,
+        })
+    );
+    let details: Vec<String> = common::ended_run::task_history(&fx)
+        .await
+        .into_iter()
+        .chain(dependent.pending_history().iter().cloned())
+        .filter(|entry| entry.kind == AgentTaskHistoryKind::DependentRegistrationRefused)
+        .map(|entry| entry.detail)
+        .collect();
+    assert_eq!(
+        details,
+        ["dependency-registration-forged"],
+        "one row, with its code"
+    );
+    let progress = fx
+        .settle_task_at(&task_scope())
+        .await
+        .expect("the pass settles");
+    assert_eq!(progress.outstanding, 0, "nothing is left owed");
+}
+
 /// A `ContinueWithEvidence` edge past the ceiling waits too, and proceeds
 /// with the upstream's true outcome, never a failure the upstream did not
 /// have.

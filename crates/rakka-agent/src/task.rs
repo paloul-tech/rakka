@@ -16169,7 +16169,10 @@ pub struct AgentTaskProgress {
     pub failed: usize,
     /// How many of those `failed` attempts were refusals no re-drive can
     /// settle — the task is durably wedged on them until something outside it
-    /// changes, even though the pass itself succeeded.
+    /// changes, even though the pass itself succeeded. For a dependency
+    /// registration refused because its upstream is full, too large or not
+    /// created yet, that change is the upstream ending or being created, and
+    /// only a later pass of this task then settles it: no delivery will.
     #[serde(default)]
     pub unsettleable: usize,
     /// How many exchanges the task still owes.
