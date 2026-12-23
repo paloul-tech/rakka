@@ -763,6 +763,12 @@ where
 }
 
 /// Reusable testkit for [`EventSourcedBehavior`].
+///
+/// A command the behaviour stashes is kept, oldest first, in
+/// [`stashed_commands`](Self::stashed_commands). The kit does not re-deliver
+/// on `unstash_all`: it reports the directive in the outcome, and a test
+/// re-runs what [`take_stashed`](Self::take_stashed) hands back. The kit has no
+/// stash capacity and publishes no dead letters.
 pub struct EventSourcedBehaviorTestKit<C, E, S>
 where
     C: Message,
@@ -774,6 +780,7 @@ where
     sequence_nr: SequenceNr,
     events: Vec<TaggedEvent<E>>,
     snapshots: Vec<S>,
+    stashed: Vec<C>,
 }
 
 impl<C, E, S> EventSourcedBehaviorTestKit<C, E, S>
@@ -792,6 +799,7 @@ where
             sequence_nr: SequenceNr::INITIAL,
             events: Vec::new(),
             snapshots: Vec::new(),
+            stashed: Vec::new(),
         }
     }
 
@@ -819,12 +827,30 @@ where
         &self.snapshots
     }
 
+    /// Returns the commands the behaviour has stashed and the test has not
+    /// taken, oldest first.
+    #[must_use]
+    pub fn stashed_commands(&self) -> &[C] {
+        &self.stashed
+    }
+
+    /// Takes every stashed command, oldest first, leaving none; run them
+    /// again with [`run_command`](Self::run_command) to re-deliver them.
+    pub fn take_stashed(&mut self) -> Vec<C> {
+        std::mem::take(&mut self.stashed)
+    }
+
     /// Runs one command through the behavior.
+    ///
+    /// An effect the runtime would refuse is refused here before anything in
+    /// it applies: a stashed value of another type (`stash-command-type`), or
+    /// a stash and an unstash in one effect (`stash-conflict`).
     pub fn run_command(
         &mut self,
         command: C,
     ) -> rakka_persistence::DurableResult<EventSourcedBehaviorTestOutcome<E, S>> {
-        let effect = self.behavior.evaluate_command(&self.state, command)?;
+        let mut effect = self.behavior.evaluate_command(&self.state, command)?;
+        let stashed = effect.take_stashed_command::<C>()?;
         let (events, snapshot, stop, stash, unhandled, side_effects) = effect.into_test_parts();
 
         for tagged in &events {
@@ -838,6 +864,7 @@ where
             side_effect();
         }
         self.events.extend(events.clone());
+        self.stashed.extend(stashed);
 
         Ok(EventSourcedBehaviorTestOutcome {
             events,
