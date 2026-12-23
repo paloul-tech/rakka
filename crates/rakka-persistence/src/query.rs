@@ -1,6 +1,13 @@
 //! Persistence query helpers backed by `rakka-stream`.
+//!
+//! Every helper reads its whole current result from the store before it
+//! returns, then hands it over as a `rakka-stream` source sized to that result,
+//! so a very large result is held in memory. The `events_by_persistence_id`,
+//! `events_by_tag` and `persistence_ids` names are aliases of the current-only
+//! helpers, not live queries: they never see an event written after they
+//! return.
 
-use rakka_stream::{bounded_channel, StreamSink, StreamSource};
+use rakka_stream::{bounded_channel, StreamError, StreamSource};
 
 use crate::error::{DurableError, DurableResult};
 use crate::store::{
@@ -8,7 +15,12 @@ use crate::store::{
     SequenceNr, StateRecord, StoreFuture,
 };
 
-/// Default bounded buffer capacity used by persistence query streams.
+/// The bounded buffer capacity persistence query streams used to have.
+///
+/// The helpers no longer use it: a helper reads its whole result before it
+/// returns, and its source's `capacity()` is that result's size (at least 1).
+/// A result over this capacity used to hang the helper (issue #286). The
+/// constant is kept so existing references compile.
 pub const DEFAULT_PERSISTENCE_QUERY_BUFFER_CAPACITY: usize = 1024;
 
 /// Streams current events for one persistence id.
@@ -23,7 +35,7 @@ where
     Journal: EventJournal<E>,
 {
     let records = journal.replay(persistence_id, from, to).await?;
-    stream_items(records, DEFAULT_PERSISTENCE_QUERY_BUFFER_CAPACITY).await
+    stream_items(records)
 }
 
 /// Alias for current event-by-persistence-id query.
@@ -50,7 +62,7 @@ where
     Journal: EventJournal<E>,
 {
     let records = journal.events_by_tag(tag).await?;
-    stream_items(records, DEFAULT_PERSISTENCE_QUERY_BUFFER_CAPACITY).await
+    stream_items(records)
 }
 
 /// Alias for current event-by-tag query.
@@ -74,7 +86,7 @@ where
     Journal: EventJournal<E>,
 {
     let ids = journal.persistence_ids().await?;
-    stream_items(ids, DEFAULT_PERSISTENCE_QUERY_BUFFER_CAPACITY).await
+    stream_items(ids)
 }
 
 /// Alias for current event-sourced persistence id query.
@@ -97,7 +109,7 @@ where
     Store: DurableStateStore<S>,
 {
     let ids = store.persistence_ids().await?;
-    stream_items(ids, DEFAULT_PERSISTENCE_QUERY_BUFFER_CAPACITY).await
+    stream_items(ids)
 }
 
 /// Streams the current durable-state record for one persistence id when present.
@@ -113,32 +125,30 @@ where
         .load(persistence_id)
         .await?
         .map_or_else(Vec::new, |record| vec![record]);
-    stream_items(records, DEFAULT_PERSISTENCE_QUERY_BUFFER_CAPACITY).await
+    stream_items(records)
 }
 
 /// Future returned by query store callbacks.
 pub type QueryFuture<'a, T> = StoreFuture<'a, T>;
 
-async fn stream_items<T>(items: Vec<T>, capacity: usize) -> DurableResult<StreamSource<T>>
+/// Hands a whole result over as a completed source.
+///
+/// The channel holds every item, so filling it never waits for a reader that
+/// cannot exist until this returns. An empty result gets capacity 1, since a
+/// channel of capacity 0 is refused.
+fn stream_items<T>(items: Vec<T>) -> DurableResult<StreamSource<T>>
 where
     T: Send + 'static,
 {
-    let (sink, source) = bounded_channel(capacity)
-        .map_err(|error| DurableError::store("query-stream", error.to_string()))?;
-    send_all(sink, items).await?;
+    let (sink, source) = bounded_channel(items.len().max(1)).map_err(query_stream_error)?;
+    for item in items {
+        sink.try_send(item)
+            .map_err(|error| query_stream_error(error.into_parts().0))?;
+    }
+    sink.drain().map_err(query_stream_error)?;
     Ok(source)
 }
 
-async fn send_all<T>(sink: StreamSink<T>, items: Vec<T>) -> DurableResult<()>
-where
-    T: Send + 'static,
-{
-    for item in items {
-        sink.send(item)
-            .await
-            .map_err(|error| DurableError::store("query-stream", error.to_string()))?;
-    }
-    sink.drain()
-        .map_err(|error| DurableError::store("query-stream", error.to_string()))?;
-    Ok(())
+fn query_stream_error(error: StreamError) -> DurableError {
+    DurableError::store("query-stream", error.to_string())
 }
