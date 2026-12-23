@@ -607,6 +607,115 @@ async fn after_the_cores_cancel_a_completion_answers_invalid_transition() {
 }
 
 // ---------------------------------------------------------------------------
+// Recovery never writes a closed run (Task 3).
+// ---------------------------------------------------------------------------
+
+/// Leaves `run_id` as a refused schedule left it before issue #290: a run
+/// `fail_run` ended (then compensating, if asked), its `effect` node still
+/// running, and that node's effect committed to the outbox with no graph
+/// write. Answers the stray effect's id.
+async fn wedge(fixture: &CoreFixture, run_id: &AgentRunId, compensating: bool) -> AgentEffectId {
+    let plan = effect_beside_terminal_plan();
+    let mut core = core_with_started(fixture, run_id, &plan, &["effect"]).await;
+    if compensating {
+        compensate(&mut core).await;
+    } else {
+        Ending::FailRun.end(&mut core).await;
+    }
+    let parts = core.parts_mut();
+    let graph = graph_of(parts.runner);
+    AgentGraphEffectBridge::new()
+        .schedule_node_effect(
+            &plan,
+            graph,
+            effect_request(run_id.clone(), "effect", 160),
+            parts.inbox,
+        )
+        .await
+        .expect("the bridge commits the effect")
+        .effect
+        .effect_id
+}
+
+/// A run a stray entry used to wedge recovers, writes nothing, recovers
+/// again, and keeps the stray entry due for an operator to see.
+#[tokio::test]
+async fn a_run_wedged_by_a_stray_entry_recovers() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-wedged-failed");
+    wedge(&fixture, &run_id, false).await;
+    let before = stored(&fixture, &run_id).await;
+
+    let mut core = fixture.core(&run_id);
+    let snapshot = core.recover().await.expect("the wedged run recovers");
+
+    assert_eq!(
+        snapshot.run_state.map(|state| state.status),
+        Some(AgentRunStatus::Failed)
+    );
+    assert_eq!(
+        stored(&fixture, &run_id).await,
+        before,
+        "recovery wrote nothing"
+    );
+    fixture
+        .core(&run_id)
+        .recover()
+        .await
+        .expect("it recovers again");
+    assert_eq!(due(&mut core).await, 1, "the stray entry is still due");
+}
+
+/// An actor over a run a stray entry used to wedge starts, and answers.
+#[tokio::test]
+async fn an_actor_over_a_wedged_run_starts_and_answers() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-wedged-actor");
+    wedge(&fixture, &run_id, false).await;
+    let system = ActorSystem::new("ended-run-wedged-actor");
+    let actor: ActorRef<AgentRunActorCommand> = system
+        .spawn("wedged", AgentRunActor::from_core(fixture.core(&run_id)))
+        .expect("the actor spawns");
+
+    let snapshot = ask(&actor, |reply_to| AgentRunActorCommand::Snapshot {
+        reply_to,
+    })
+    .await
+    .expect("the snapshot reads");
+
+    assert_eq!(
+        snapshot.run_state.map(|state| state.status),
+        Some(AgentRunStatus::Failed)
+    );
+    system.terminate().await.expect("the system terminates");
+}
+
+/// A compensating run with a stray entry recovers the same way.
+#[tokio::test]
+async fn a_compensating_run_with_a_stray_entry_recovers() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-wedged-compensating");
+    wedge(&fixture, &run_id, true).await;
+    let before = stored(&fixture, &run_id).await;
+
+    let snapshot = fixture
+        .core(&run_id)
+        .recover()
+        .await
+        .expect("the compensating run recovers");
+
+    assert_eq!(
+        snapshot.run_state.map(|state| state.status),
+        Some(AgentRunStatus::Compensating)
+    );
+    assert_eq!(
+        stored(&fixture, &run_id).await,
+        before,
+        "recovery wrote nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Fixtures.
 // ---------------------------------------------------------------------------
 

@@ -29,6 +29,7 @@ use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
 use rakka_persistence::DurableStateStore;
 use rakka_workflow::{OutboxEntry, SystemWorkflowClock, WorkflowClock, WorkflowState};
 
+use crate::runner::closed_to_graph_writes;
 use crate::runtime::{
     AgentGraphRuntime, AgentGraphRuntimeEffectOutcome, AgentGraphRuntimeTransition,
     AgentRunActorSnapshot, AgentRunRuntimeError, AgentRunRuntimeResult,
@@ -327,12 +328,19 @@ where
     /// decodes nothing. An entry whose payload does not decode as an agent
     /// effect is skipped with a warning that carries no ids: it cannot be
     /// re-linked, and it must not stop the run from recovering.
+    ///
+    /// A run closed to graph writes (ended, or `Compensating`) is never
+    /// re-linked (issue #290): no changing graph write is accepted there, so
+    /// the relink's write would be refused and stop the run from recovering.
+    /// An entry such a run holds stays due.
     async fn reconcile_recovered_graph_effects(&mut self) -> AgentRunRuntimeResult<()> {
-        let Some(graph) = self
-            .runner
-            .state()?
-            .and_then(|state| state.graph_state.clone())
-        else {
+        let Some(state) = self.runner.state()? else {
+            return Ok(());
+        };
+        if closed_to_graph_writes(state.status) {
+            return Ok(());
+        }
+        let Some(graph) = state.graph_state.clone() else {
             return Ok(());
         };
         let listed: BTreeSet<&str> = graph
