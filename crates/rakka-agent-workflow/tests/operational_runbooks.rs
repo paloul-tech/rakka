@@ -176,6 +176,25 @@ fn graph_operational_runbook_covers_required_incident_paths_and_ownership() {
 }
 
 #[test]
+fn graph_operational_runbook_names_the_closed_run_relink_exception() {
+    // Recovery never re-links a run closed to graph writes (issue #290), so
+    // an entry such a run holds stays due by design: the runbook must say so
+    // where it calls a node stuck beside a due entry a bug, and say how to
+    // clear the entry.
+    for expected in [
+        "A run closed to graph writes",
+        "`Completed`, `Failed`, `Cancelled` or `Compensating`",
+        "with two exceptions below",
+        "An entry stranded on an ended run (issue #290)",
+    ] {
+        assert!(
+            GRAPH_RUNBOOK.contains(expected),
+            "graph runbook missing {expected}"
+        );
+    }
+}
+
+#[test]
 fn graph_operational_runbook_names_real_graph_query_and_event_surfaces() {
     for expected in [
         "AgentWorkflowRunQuery::new()",

@@ -981,6 +981,29 @@ where
     }
 
     /// Persists an updated compiled graph state into the durable run state.
+    ///
+    /// The given graph state's schema version is checked first: one newer
+    /// than this build reads is refused, as every write refuses it.
+    ///
+    /// **A run closed to graph writes** (`Completed`, `Failed`, `Cancelled`
+    /// or `Compensating`) is never changed by one (issue #290). A run can end
+    /// with its graph still running (`fail_run`, `complete`, the runner's
+    /// own `cancel`), and a graph that ended later used to set the run's
+    /// status, so a failed run could be recorded `Completed`. On such a run:
+    ///
+    /// - a graph state equal to the stored one is accepted and **nothing is
+    ///   written**: the answer is a [`AgentRunTransitionKind::GraphUpdated`]
+    ///   transition with the stored status, revision and state. This is the
+    ///   effect bridge's no-op for a late or duplicate callback, which an
+    ///   owner persists like any outcome;
+    /// - any other graph state, terminal or not, is refused with
+    ///   [`AgentRunEngineError::InvalidTransition`], as
+    ///   [`Self::check_graph_write`] answers.
+    ///
+    /// **A live run** takes the graph state. A graph that has ended ends the
+    /// run with its status. Otherwise a `Cancelling` run stays `Cancelling`
+    /// and every other live status becomes `Running`. An unchanged graph
+    /// state is written like any other.
     pub async fn update_graph_state(
         &mut self,
         graph_state: AgentGraphRunState,
@@ -989,12 +1012,15 @@ where
         let record = self.current_record()?;
         self.check_graph_schema(&graph_state)?;
         let previous_status = record.state.status;
-        if graph_state.terminal_status.is_none() {
-            self.reject_terminal(
-                previous_status,
-                AgentRunTransitionKind::GraphUpdated,
-                "terminal runs cannot apply non-terminal graph updates",
-            )?;
+        if closed_to_graph_writes(previous_status) {
+            if record.state.graph_state.as_ref() == Some(&graph_state) {
+                return Ok(self.transition(
+                    AgentRunTransitionKind::GraphUpdated,
+                    Some(previous_status),
+                    record,
+                ));
+            }
+            return Err(self.graph_write_refusal(previous_status));
         }
 
         let mut next = record.state;
@@ -1151,6 +1177,50 @@ where
         }
     }
 
+    /// Answers whether this run accepts graph writes: `Ok(())` for a live
+    /// run, and for a run closed to graph writes (`Completed`, `Failed`,
+    /// `Cancelled` or `Compensating`) the refusal
+    /// [`Self::update_graph_state`] gives a graph state that would change
+    /// it: [`AgentRunEngineError::InvalidTransition`], transition
+    /// [`AgentRunTransitionKind::GraphUpdated`], code `invalid-transition`
+    /// (issue #290).
+    ///
+    /// [`AgentGraphRuntime`](crate::AgentGraphRuntime) calls it before any
+    /// outbox write a graph command makes, so a refused command leaves the
+    /// outbox as it was. An owner composing a write through
+    /// [`AgentRunCore::parts_mut`](crate::AgentRunCore::parts_mut) calls it
+    /// before touching the outbox, for the same reason.
+    ///
+    /// # Errors
+    ///
+    /// The refusal above, [`AgentRunEngineError::NotRecovered`] before
+    /// [`Self::recover`], or [`AgentRunEngineError::MissingRunState`] for a
+    /// run with no record.
+    pub fn check_graph_write(&self) -> AgentRunEngineResult<()> {
+        self.ensure_recovered()?;
+        let status = self
+            .record
+            .as_ref()
+            .map(|record| record.state.status)
+            .ok_or_else(|| AgentRunEngineError::MissingRunState {
+                run_id: self.run_id.clone(),
+            })?;
+        if closed_to_graph_writes(status) {
+            Err(self.graph_write_refusal(status))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn graph_write_refusal(&self, from: AgentRunStatus) -> AgentRunEngineError {
+        AgentRunEngineError::InvalidTransition {
+            run_id: self.run_id.clone(),
+            transition: AgentRunTransitionKind::GraphUpdated,
+            from,
+            reason: "runs that have ended or are compensating cannot apply graph updates",
+        }
+    }
+
     fn reject_terminal(
         &self,
         from: AgentRunStatus,
@@ -1262,4 +1332,10 @@ fn is_terminal(status: AgentRunStatus) -> bool {
         status,
         AgentRunStatus::Completed | AgentRunStatus::Failed | AgentRunStatus::Cancelled
     )
+}
+
+/// The statuses no graph write may change (issue #290): the three ended
+/// ones, and `Compensating`, which is entered only from `Failed`.
+pub(crate) fn closed_to_graph_writes(status: AgentRunStatus) -> bool {
+    is_terminal(status) || status == AgentRunStatus::Compensating
 }

@@ -29,6 +29,7 @@ use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
 use rakka_persistence::DurableStateStore;
 use rakka_workflow::{OutboxEntry, SystemWorkflowClock, WorkflowClock, WorkflowState};
 
+use crate::runner::closed_to_graph_writes;
 use crate::runtime::{
     AgentGraphRuntime, AgentGraphRuntimeEffectOutcome, AgentGraphRuntimeTransition,
     AgentRunActorSnapshot, AgentRunRuntimeError, AgentRunRuntimeResult,
@@ -66,7 +67,9 @@ pub struct AgentRunCancellation {
 ///
 /// The split borrow lets one write use both: the effect bridge's
 /// `accept_and_apply_*` on [`Self::inbox`], then
-/// [`AgentStepRunner::update_graph_state`] on [`Self::runner`].
+/// [`AgentStepRunner::update_graph_state`] on [`Self::runner`]. A run closed
+/// to graph writes takes no changing graph write, so such a write checks the
+/// run first ([`AgentRunCore::parts_mut`] has the rules).
 pub struct AgentRunParts<'a, RunStore, WorkflowStore, Clock>
 where
     RunStore: DurableStateStore<AgentRunState>,
@@ -246,6 +249,15 @@ where
     ///   core's, and is not recorded in the snapshot registry. The owner's
     ///   next core operation, or [`Self::snapshot`], records the run as it
     ///   then stands.
+    /// - **Check before an outbox write.** A write that changes the outbox and
+    ///   then persists through
+    ///   [`AgentStepRunner::update_graph_state`] calls
+    ///   [`AgentStepRunner::check_graph_write`] first. Otherwise a run closed
+    ///   to graph writes (ended, or `Compensating`) refuses the persist and
+    ///   leaves the outbox change behind (issue #290).
+    /// - **A no-op persists as nothing.** On a run closed to graph writes,
+    ///   persisting a bridge outcome that changed nothing (a late or
+    ///   duplicate callback) is accepted and writes nothing (issue #290).
     pub fn parts_mut(&mut self) -> AgentRunParts<'_, RunStore, WorkflowStore, Clock> {
         AgentRunParts {
             runner: &mut self.runner,
@@ -277,6 +289,10 @@ where
     /// Recovers the run's state, then its inbox and outbox, then re-links
     /// outbox effects no graph node lists yet, and answers the recovered
     /// snapshot. Recorded under `recover`.
+    ///
+    /// A run closed to graph writes (`Completed`, `Failed`, `Cancelled` or
+    /// `Compensating`) is not re-linked, so recovering it writes nothing, and
+    /// an entry it holds stays due (issue #290).
     ///
     /// # Errors
     ///
@@ -316,12 +332,19 @@ where
     /// decodes nothing. An entry whose payload does not decode as an agent
     /// effect is skipped with a warning that carries no ids: it cannot be
     /// re-linked, and it must not stop the run from recovering.
+    ///
+    /// A run closed to graph writes (ended, or `Compensating`) is never
+    /// re-linked (issue #290): no changing graph write is accepted there, so
+    /// the relink's write would be refused and stop the run from recovering.
+    /// An entry such a run holds stays due.
     async fn reconcile_recovered_graph_effects(&mut self) -> AgentRunRuntimeResult<()> {
-        let Some(graph) = self
-            .runner
-            .state()?
-            .and_then(|state| state.graph_state.clone())
-        else {
+        let Some(state) = self.runner.state()? else {
+            return Ok(());
+        };
+        if closed_to_graph_writes(state.status) {
+            return Ok(());
+        }
+        let Some(graph) = state.graph_state.clone() else {
             return Ok(());
         };
         let listed: BTreeSet<&str> = graph

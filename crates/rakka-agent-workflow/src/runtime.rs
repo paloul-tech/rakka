@@ -241,6 +241,10 @@ impl AgentGraphRuntime {
     }
 
     /// Marks currently ready pending graph nodes runnable and persists the run state.
+    ///
+    /// A run closed to graph writes (ended, or `Compensating`) is refused
+    /// before the scheduler runs, so nothing is written
+    /// ([`AgentStepRunner::check_graph_write`], issue #290).
     pub async fn mark_ready_nodes<RunStore>(
         &self,
         runner: &mut AgentStepRunner<RunStore>,
@@ -252,11 +256,16 @@ impl AgentGraphRuntime {
     {
         validate_graph_plan_matches_runner(runner, plan)?;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let transition = self.scheduler.mark_ready_nodes_runnable(plan, graph, now)?;
         persist_graph_transition(runner, transition, now).await
     }
 
     /// Starts one runnable graph node and persists the run state.
+    ///
+    /// A run closed to graph writes (ended, or `Compensating`) is refused
+    /// before the scheduler runs, so nothing is written
+    /// ([`AgentStepRunner::check_graph_write`], issue #290).
     pub async fn start_node<RunStore>(
         &self,
         runner: &mut AgentStepRunner<RunStore>,
@@ -269,6 +278,7 @@ impl AgentGraphRuntime {
     {
         validate_graph_plan_matches_runner(runner, plan)?;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let transition = self.scheduler.start_node(plan, graph, node_id, now)?;
         persist_graph_transition(runner, transition, now).await
     }
@@ -277,6 +287,10 @@ impl AgentGraphRuntime {
     /// item 5), through
     /// [`AgentGraphScheduler::record_node_inputs`]. It persists even when the
     /// transition changed nothing, as the other node operations do.
+    ///
+    /// A run closed to graph writes (ended, or `Compensating`) is refused
+    /// before the scheduler runs, so nothing is written
+    /// ([`AgentStepRunner::check_graph_write`], issue #290).
     ///
     /// # Errors
     ///
@@ -295,6 +309,7 @@ impl AgentGraphRuntime {
     {
         validate_graph_plan_matches_runner(runner, plan)?;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let transition = self
             .scheduler
             .record_node_inputs(plan, graph, node_id, input_refs, now)?;
@@ -311,6 +326,10 @@ impl AgentGraphRuntime {
     /// on the transition it computes. The run core's
     /// [`complete_graph_node`](crate::AgentRunCore::complete_graph_node)
     /// settles them itself (issue #71 item 4).
+    ///
+    /// A run closed to graph writes (ended, or `Compensating`) is refused
+    /// before the scheduler runs, so nothing is written
+    /// ([`AgentStepRunner::check_graph_write`], issue #290).
     pub async fn complete_node<RunStore>(
         &self,
         runner: &mut AgentStepRunner<RunStore>,
@@ -323,6 +342,7 @@ impl AgentGraphRuntime {
     {
         validate_graph_plan_matches_runner(runner, plan)?;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let transition = self.scheduler.complete_node(plan, graph, node_id, now)?;
         persist_graph_transition(runner, transition, now).await
     }
@@ -346,6 +366,7 @@ impl AgentGraphRuntime {
     {
         validate_graph_plan_matches_runner(runner, plan)?;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let transition = self.scheduler.complete_node(plan, graph, node_id, now)?;
         self.effect_bridge
             .settle_cancelled_nodes(inbox, &transition)
@@ -374,6 +395,7 @@ impl AgentGraphRuntime {
     {
         validate_graph_plan_matches_runner(runner, plan)?;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let transition = self
             .scheduler
             .start_iterator_iteration_with_item(plan, graph, node_id, item_ref, now)?;
@@ -398,6 +420,7 @@ impl AgentGraphRuntime {
     {
         validate_graph_plan_matches_runner(runner, plan)?;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let transition = self.scheduler.complete_iterator_node_with_outputs(
             plan,
             graph,
@@ -409,6 +432,10 @@ impl AgentGraphRuntime {
     }
 
     /// Schedules one running graph effect node and persists the graph wait state.
+    ///
+    /// A run closed to graph writes (ended, or `Compensating`) is refused
+    /// before its effect is committed to the outbox, so nothing is written
+    /// ([`AgentStepRunner::check_graph_write`], issue #290).
     pub async fn schedule_node_effect<RunStore, WorkflowStore, Clock>(
         &self,
         runner: &mut AgentStepRunner<RunStore>,
@@ -424,6 +451,7 @@ impl AgentGraphRuntime {
         validate_graph_plan_matches_runner(runner, plan)?;
         let now = request.created_at;
         let graph = current_graph_state(runner)?;
+        runner.check_graph_write()?;
         let effect_outcome = self
             .effect_bridge
             .schedule_node_effect(plan, graph, request, inbox)

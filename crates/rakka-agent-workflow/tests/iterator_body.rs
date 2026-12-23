@@ -20,12 +20,12 @@ use rakka_agent_workflow::{
     AgentGraphEffectScheduleRequest, AgentGraphNodeState, AgentGraphNodeStatus,
     AgentGraphReconciliationDecision, AgentGraphRunState, AgentGraphScheduler,
     AgentGraphTerminalStatus, AgentGraphWaitReason, AgentOutboxSettlement, AgentRunCore,
-    AgentRunId, AgentRunInbox, AgentRunState, AgentRunStatus, AgentStatePayload, AgentStep,
-    AgentStepId, AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis,
-    AgentWorkflow, AgentWorkflowId, ArtifactKind, ArtifactRef, RedactionStatus, StateSchemaVersion,
-    WorkflowDefinitionVersion, COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY,
-    CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION, CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
-    INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
+    AgentRunEngineError, AgentRunId, AgentRunInbox, AgentRunRuntimeError, AgentRunState,
+    AgentRunStatus, AgentStatePayload, AgentStep, AgentStepId, AgentStepKind, AgentStepRunner,
+    AgentTenantId, AgentTimestampMillis, AgentWorkflow, AgentWorkflowId, ArtifactKind, ArtifactRef,
+    RedactionStatus, StateSchemaVersion, WorkflowDefinitionVersion,
+    COMPILED_GRAPH_ITERATOR_BODY_CAPABILITY, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
+    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION, INITIAL_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 use rakka_persistence::{InMemoryDurableStateStore, Revision};
 use rakka_workflow::{
@@ -1613,6 +1613,63 @@ async fn the_bound_through_the_core_settles_the_siblings_entry() {
     assert_eq!(
         entry(core.parts_mut().inbox, &sibling_id).status(),
         OutboxStatus::Cancelled
+    );
+}
+
+/// The bound reached on a run `fail_run` ended is refused before the
+/// settle (issue #290): the running sibling's entry is left as it was.
+#[tokio::test]
+async fn the_bound_on_an_ended_run_settles_nothing() {
+    let plan = sibling_plan();
+    let run_id = AgentRunId::new("run-iterator-ended-bound");
+    let mut core = core_with_iterator_started(&run_id, &plan).await;
+    core.start_graph_node(&plan, node_id("sibling"), ts(155))
+        .await
+        .expect("the sibling starts");
+    let sibling_id = core
+        .schedule_graph_node_effect(&plan, request_for(&run_id, "sibling", 160))
+        .await
+        .expect("the sibling's effect schedules")
+        .effect_outcome
+        .effect
+        .effect_id;
+    for index in 0..3 {
+        core.start_graph_iteration(&plan, node_id("iterate"), None, ts(at(index, 0)))
+            .await
+            .expect("the iteration starts");
+        let effect_id = core
+            .schedule_graph_node_effect(&plan, request(&run_id, at(index, 10)))
+            .await
+            .expect("the iteration's effect schedules")
+            .effect_outcome
+            .effect
+            .effect_id;
+        core_apply_completion(&mut core, &plan, &run_id, &effect_id).await;
+    }
+    core.fail_run("deadline".to_string(), ts(1_900))
+        .await
+        .expect("the run fails");
+
+    let refused = core
+        .start_graph_iteration(&plan, node_id("iterate"), None, ts(2_000))
+        .await
+        .expect_err("an ended run refuses the iteration's start");
+
+    assert!(
+        matches!(
+            &refused,
+            AgentRunRuntimeError::RunEngine {
+                error: AgentRunEngineError::InvalidTransition {
+                    from: AgentRunStatus::Failed,
+                    ..
+                }
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        entry(core.parts_mut().inbox, &sibling_id).status(),
+        OutboxStatus::Pending
     );
 }
 

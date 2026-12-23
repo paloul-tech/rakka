@@ -109,7 +109,10 @@ late or incomplete.
 When a run actor starts or restarts it reloads durable run state and the durable
 inbox/outbox, then reconciles the two: every recovered in-flight outbox effect is
 re-linked to its graph node, restoring the node's `Waiting` status and
-`scheduled_effect_ids`.
+`scheduled_effect_ids`. A run closed to graph writes
+(`Completed`, `Failed`, `Cancelled` or `Compensating`) is not reconciled: it
+accepts no graph write that would change it, so recovery leaves it as it is
+(issue #290).
 
 Why this exists: `schedule_node_effect` commits the effect to the durable outbox
 *before* the graph transition that records it is persisted, so a node is only
@@ -132,7 +135,13 @@ Operator implications:
   through `checkpoint_ids` and are owned by the human-checkpoint path; durable
   timers use a separate store. A node stuck after a crash that does *not* return
   to `Waiting` despite a due effect is a bug worth escalating, not expected
-  behavior, with one exception below.
+  behavior, with two exceptions below.
+- A run closed to graph writes (issue #290) is never re-linked. Such a run can
+  keep a `Running` node beside a due entry by design: an effect that was in
+  flight when `fail_run`, `complete` or the runner's own `cancel` ended the
+  run, or one that a schedule refused on a build before issue #290 committed
+  with no node link. Before issue #290 such an entry stopped the run from
+  recovering at all. See the Actions under Stuck Graph Nodes to clear it.
 - An iterator with an effect body (issue #71 item 2): an effect whose
   `loop_instance_id` names its own node as `<node>:<index>` is re-linked only
   when that iteration is the node's active, running one and the effect's
@@ -256,6 +265,15 @@ Actions:
   listed. Settle them the same way, with the ids of the run's outbox entries
   that are still cancellable (`WorkflowState::outbox_entries`), leaving out
   any whose effect is marked `ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL`.
+- An entry stranded on an ended run (issue #290) stays due. That is an
+  effect in flight when `fail_run`, `complete` or the runner's own `cancel`
+  ended a graph run, or one that a schedule refused on a build before issue
+  #290 committed with no node link. None of those endings settles the outbox,
+  and recovery leaves a run closed to graph writes alone. An owner that
+  dispatches an ended run's due entries sends it, which is why rakka.host
+  fences them (`NODE_RUN_TERMINAL`). To clear it, call
+  `settle_cancelled_outbox_entries` on the run's inbox with its id, under the
+  same one-dispatcher rule as above.
 - A due entry on a run cancelled by this build is either marked to outlive
   the cancel, so it is meant to be sent, or was written by a write the owner
   composed outside the core: through `parts_mut`, or the graph run's own
