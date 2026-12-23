@@ -187,6 +187,11 @@ command/effect assertions. Use `current_events_by_persistence_id`,
 `current_events_by_tag`, `current_persistence_ids`, and
 `current_durable_state_ids` when a query should be consumed as a
 `rakka-stream` source.
+Each helper reads its whole current result from the store before it returns
+the source, so a very large result is held in memory. The
+`events_by_persistence_id`, `events_by_tag` and `persistence_ids` names are
+aliases of the current-only helpers, not Akka's live queries: they never see
+an event written after they return.
 
 `EventSourcedActor` and `DurableActor` remain available for advanced cases that
 need fully async command handlers. The behavior builders intentionally keep
