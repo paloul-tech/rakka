@@ -697,10 +697,13 @@ pub enum AgentExchangeKind {
     ///   outstanding — a racing create converges on the next re-drive, and a
     ///   never-created upstream leaves the dependent durably `Blocked`, the
     ///   documented stuck-dependency struggle signal.
-    /// - **Forged sender or dependents ceiling**: a settled refusal the
-    ///   dependent's settle rule accepts as definitive; the dependent stays
-    ///   `Blocked` on the application relay path rather than re-driving
-    ///   forever.
+    /// - **Forged sender**: a settled refusal the dependent's settle rule
+    ///   accepts as definitive; the edge resolves failed and its declared
+    ///   policy applies.
+    /// - **Dependents ceiling**: a refusal that stays outstanding while the
+    ///   upstream is open; once the upstream ends, a re-drive is answered
+    ///   with its outcome, since the terminal-answer path precedes the
+    ///   ceiling (issue #295).
     /// - **Pre-slice receiver**: answers `unsupported-exchange` and the
     ///   envelope stays outstanding until the binary upgrades.
     DependencyRegistration,
