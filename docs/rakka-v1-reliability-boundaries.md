@@ -49,6 +49,9 @@ Non-guarantees:
 - Durable state does not make actor delivery exactly once.
 - Durable state does not make external side effects transactional with state writes.
 - Applications must choose persistence ids and state schemas carefully.
+- An event-sourced actor's stash is held in memory, not stored. A stop or a
+  restart discards its commands, each published as a `StashDiscarded` dead
+  letter, and a full stash drops the next command with a `StashFull` one.
 
 ## Durable Workflows
 

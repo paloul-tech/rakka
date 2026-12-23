@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use rakka_core::{ActorRef, ActorSystem, ReplyTo};
+use rakka_core::{ActorRef, ActorSystem, DeadLetter, DeadLetterReason, ReplyTo};
 use rakka_persistence::{
     durable_actor_future, spawn_durable_actor, DurableActor, DurableActorContext, DurableEffect,
-    DurableStateStore, InMemoryDurableStateStore, PersistenceId, Revision,
+    DurableStateBehavior, DurableStateStore, InMemoryDurableStateStore, PersistenceId, Revision,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,7 @@ enum CounterCommand {
     Increment { by: u64, reply_to: ReplyTo<u64> },
     Get { reply_to: ReplyTo<u64> },
     Delete { reply_to: ReplyTo<()> },
+    Ignore,
 }
 
 struct CounterActor {
@@ -68,6 +69,9 @@ impl DurableActor for CounterActor {
             CounterCommand::Delete { reply_to } => {
                 let reply = ctx.reply_after_commit(reply_to, ());
                 durable_actor_future(async move { Ok(DurableEffect::delete().then_run(reply)) })
+            }
+            CounterCommand::Ignore => {
+                durable_actor_future(async { Ok(DurableEffect::unhandled()) })
             }
         }
     }
@@ -185,6 +189,83 @@ async fn revision_conflict_prevents_reply_side_effect() {
     assert_eq!(loaded.state.value, 99);
     assert_eq!(loaded.revision, Revision::new(2));
     system.shutdown();
+}
+
+/// `DurableEffect::unhandled()` publishes one dead letter and changes nothing
+/// (issue #287).
+#[tokio::test]
+async fn durable_unhandled_publishes_one_dead_letter() {
+    let system = ActorSystem::new("durable-unhandled");
+    let mut dead_letters = system.subscribe_dead_letters();
+    let store = InMemoryDurableStateStore::new();
+    let counter = spawn_counter(&system, "counter", "counter-unhandled", store.clone());
+    assert_eq!(increment(&counter, 3).await, 3);
+
+    counter.tell(CounterCommand::Ignore).unwrap();
+    assert_eq!(get(&counter).await, 3);
+
+    let letter = next_dead_letter(&mut dead_letters).await;
+    assert_eq!(letter.reason, DeadLetterReason::Unhandled);
+    assert_eq!(letter.recipient, counter.path().clone());
+    assert_eq!(letter.message_type, std::any::type_name::<CounterCommand>());
+    assert_no_dead_letter(&mut dead_letters).await;
+    let loaded = store
+        .load(&PersistenceId::new("counter-unhandled"))
+        .await
+        .unwrap()
+        .expect("state should exist");
+    assert_eq!(loaded.revision, Revision::new(1));
+    system.shutdown();
+}
+
+/// The same through the durable-state behaviour builder (issue #287).
+#[tokio::test]
+async fn durable_state_behavior_unhandled_publishes_one_dead_letter() {
+    let system = ActorSystem::new("durable-behavior-unhandled");
+    let mut dead_letters = system.subscribe_dead_letters();
+    let store = InMemoryDurableStateStore::new();
+    let counter = DurableStateBehavior::builder(
+        PersistenceId::new("behavior-unhandled"),
+        CounterState { value: 0 },
+    )
+    .on_command(|state: &CounterState, command| match command {
+        CounterCommand::Increment { by, reply_to } => DurableEffect::persist(CounterState {
+            value: state.value + by,
+        })
+        .then_reply(reply_to, state.value + by),
+        CounterCommand::Get { reply_to } => DurableEffect::reply(reply_to, state.value),
+        CounterCommand::Delete { reply_to } => DurableEffect::delete().then_reply(reply_to, ()),
+        CounterCommand::Ignore => DurableEffect::unhandled(),
+    })
+    .build()
+    .unwrap()
+    .spawn(&system, "counter", store)
+    .unwrap();
+    assert_eq!(increment(&counter, 2).await, 2);
+
+    counter.tell(CounterCommand::Ignore).unwrap();
+    assert_eq!(get(&counter).await, 2);
+
+    let letter = next_dead_letter(&mut dead_letters).await;
+    assert_eq!(letter.reason, DeadLetterReason::Unhandled);
+    assert_eq!(letter.recipient, counter.path().clone());
+    assert_eq!(letter.message_type, std::any::type_name::<CounterCommand>());
+    assert_no_dead_letter(&mut dead_letters).await;
+    system.shutdown();
+}
+
+async fn next_dead_letter(
+    dead_letters: &mut tokio::sync::broadcast::Receiver<DeadLetter>,
+) -> DeadLetter {
+    tokio::time::timeout(Duration::from_secs(2), dead_letters.recv())
+        .await
+        .expect("a dead letter should arrive")
+        .expect("dead-letter channel should be open")
+}
+
+async fn assert_no_dead_letter(dead_letters: &mut tokio::sync::broadcast::Receiver<DeadLetter>) {
+    let extra = tokio::time::timeout(Duration::from_millis(100), dead_letters.recv()).await;
+    assert!(extra.is_err(), "unexpected dead letter: {extra:?}");
 }
 
 fn spawn_counter(

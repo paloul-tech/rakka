@@ -9,6 +9,7 @@ use crate::error::{DurableError, DurableResult};
 use crate::event_sourced::{
     event_sourced_actor_future, spawn_event_sourced_actor_with_options, EventSourcedActor,
     EventSourcedActorContext, EventSourcedActorFuture, EventSourcedEffect, PersistenceSignal,
+    DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
 };
 use crate::store::{
     DurableState, EventJournal, PersistFailureBackoff, PersistenceEvent, PersistenceId,
@@ -35,6 +36,7 @@ where
     recovery_options: RecoveryOptions,
     retention_criteria: RetentionCriteria,
     persist_failure_backoff: PersistFailureBackoff,
+    stash_capacity: usize,
 }
 
 impl<C, E, S> Clone for EventSourcedBehavior<C, E, S>
@@ -53,6 +55,7 @@ where
             recovery_options: self.recovery_options,
             retention_criteria: self.retention_criteria,
             persist_failure_backoff: self.persist_failure_backoff,
+            stash_capacity: self.stash_capacity,
         }
     }
 }
@@ -113,6 +116,7 @@ where
             recovery_options: RecoveryOptions::default(),
             retention_criteria: RetentionCriteria::disabled(),
             persist_failure_backoff: PersistFailureBackoff::disabled(),
+            stash_capacity: DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
         }
     }
 
@@ -137,6 +141,14 @@ where
         persist_failure_backoff: PersistFailureBackoff,
     ) -> Self {
         self.persist_failure_backoff = persist_failure_backoff;
+        self
+    }
+
+    /// Returns a copy whose stash holds `stash_capacity` commands
+    /// ([`EventSourcedActor::stash_capacity`]).
+    #[must_use]
+    pub fn with_stash_capacity(mut self, stash_capacity: usize) -> Self {
+        self.stash_capacity = stash_capacity;
         self
     }
 
@@ -254,6 +266,10 @@ where
         self.persist_failure_backoff
     }
 
+    fn stash_capacity(&self) -> usize {
+        self.stash_capacity
+    }
+
     fn on_signal(&mut self, signal: PersistenceSignal) -> DurableResult<()> {
         if let Some(handler) = &self.signal_handler {
             handler(signal)?;
@@ -276,6 +292,7 @@ where
     recovery_options: RecoveryOptions,
     retention_criteria: RetentionCriteria,
     persist_failure_backoff: PersistFailureBackoff,
+    stash_capacity: usize,
     signal_handler: Option<SignalHandler>,
     _command: PhantomData<fn(C)>,
     _event: PhantomData<fn(E)>,
@@ -298,6 +315,7 @@ where
             recovery_options: RecoveryOptions::default(),
             retention_criteria: RetentionCriteria::disabled(),
             persist_failure_backoff: PersistFailureBackoff::disabled(),
+            stash_capacity: DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
             signal_handler: None,
             _command: PhantomData,
             _event: PhantomData,
@@ -355,6 +373,14 @@ where
         self
     }
 
+    /// Sets how many commands the stash holds
+    /// ([`EventSourcedActor::stash_capacity`]).
+    #[must_use]
+    pub fn with_stash_capacity(mut self, stash_capacity: usize) -> Self {
+        self.stash_capacity = stash_capacity;
+        self
+    }
+
     /// Sets a signal handler.
     #[must_use]
     pub fn on_signal(
@@ -380,6 +406,7 @@ where
             recovery_options: self.recovery_options,
             retention_criteria: self.retention_criteria,
             persist_failure_backoff: self.persist_failure_backoff,
+            stash_capacity: self.stash_capacity,
         })
     }
 }

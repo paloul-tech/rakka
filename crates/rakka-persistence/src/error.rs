@@ -53,6 +53,15 @@ pub enum DurableError {
         /// Durable identity that was not recovered.
         persistence_id: PersistenceId,
     },
+    /// An event-sourced effect stashed a value that is not the actor's command
+    /// type. The effect is refused: nothing in it is persisted or run.
+    StashCommandType {
+        /// Type name of the command type the stash holds.
+        expected: &'static str,
+    },
+    /// One event-sourced effect both stashed a command and unstashed. The
+    /// effect is refused: nothing in it is persisted or run.
+    StashConflict,
 }
 
 impl DurableError {
@@ -125,6 +134,8 @@ impl DurableError {
             Self::Store { .. } => "store-error",
             Self::Codec { .. } => "codec-error",
             Self::NotRecovered { .. } => "not-recovered",
+            Self::StashCommandType { .. } => "stash-command-type",
+            Self::StashConflict => "stash-conflict",
         }
     }
 }
@@ -155,6 +166,15 @@ impl Display for DurableError {
             Self::Codec { message } => write!(f, "state codec error: {message}"),
             Self::NotRecovered { persistence_id } => {
                 write!(f, "durable actor {persistence_id} has not recovered")
+            }
+            Self::StashCommandType { expected } => {
+                write!(
+                    f,
+                    "a stashed value is not the actor's command type {expected}"
+                )
+            }
+            Self::StashConflict => {
+                f.write_str("one effect cannot both stash a command and unstash")
             }
         }
     }

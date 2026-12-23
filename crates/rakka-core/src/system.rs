@@ -423,6 +423,15 @@ impl ActorSystem {
         self.inner.dead_letters.subscribe()
     }
 
+    /// Publishes a dead letter to this system's subscribers.
+    ///
+    /// For an actor runtime reporting a message it took but did not handle,
+    /// such as one it answered as unhandled or a stashed one it discarded. A
+    /// dead letter with no subscriber is dropped, as the core's own are.
+    pub fn publish_dead_letter(&self, dead_letter: DeadLetter) {
+        let _ = self.inner.dead_letters.send(dead_letter);
+    }
+
     /// Shared metrics recorder configured for this actor system.
     #[must_use]
     pub fn metrics(&self) -> Arc<dyn MetricsRecorder> {

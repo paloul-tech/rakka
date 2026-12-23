@@ -1,17 +1,19 @@
 //! Event-sourced actor adapter for the local actor runtime.
 
+use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
 use rakka_core::{
-    actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, ActorRef,
-    ActorSystem, Message, RakkaResult, ReplyTo, StopError, TimerHandle,
+    actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, ActorPath, ActorRef,
+    ActorSystem, DeadLetterReason, Message, RakkaResult, ReplyTo, StopError, TimerHandle,
 };
 
 use crate::effect::DurableSideEffect;
-use crate::error::DurableResult;
+use crate::error::{DurableError, DurableResult};
 use crate::store::{
     DurableState, EventJournal, EventRecord, PersistFailureBackoff, PersistenceEvent,
     PersistenceId, RecoveryOptions, RetentionCriteria, SequenceNr, SnapshotRecord,
@@ -83,14 +85,20 @@ pub enum PersistenceSignal {
     },
 }
 
+/// The number of commands an event-sourced actor's stash holds unless the
+/// actor says otherwise: the default mailbox capacity.
+pub const DEFAULT_EVENT_SOURCED_STASH_CAPACITY: usize = rakka_core::DEFAULT_MAILBOX_CAPACITY;
+
 /// Explicit stash directive carried by an event-sourced effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StashDirective {
     /// Do not modify the stash.
     None,
-    /// Mark the current command for stashing.
+    /// The effect holds a command for the runtime to stash
+    /// ([`EventSourcedEffect::stash`]).
     Stash,
-    /// Request unstashing of previously stashed commands.
+    /// Re-deliver every stashed command once the effect commits
+    /// ([`EventSourcedEffect::unstash_all`]).
     UnstashAll,
 }
 
@@ -142,6 +150,17 @@ pub trait EventSourcedActor: Send + 'static {
     /// Returns the retry policy used for failed persistence writes.
     fn persist_failure_backoff(&self) -> PersistFailureBackoff {
         PersistFailureBackoff::disabled()
+    }
+
+    /// Returns how many commands this actor's stash holds.
+    ///
+    /// Read once when the runtime is built, and again after a restart. A
+    /// command stashed while the stash is full is dropped, and a dead letter
+    /// with reason
+    /// [`DeadLetterReason::StashFull`]
+    /// is published; 0 drops every stash.
+    fn stash_capacity(&self) -> usize {
+        DEFAULT_EVENT_SOURCED_STASH_CAPACITY
     }
 
     /// Handles event-sourced runtime signals.
@@ -236,6 +255,7 @@ where
     snapshot: bool,
     stop: bool,
     stash: StashDirective,
+    stashed: Option<Box<dyn Any + Send>>,
     unhandled: bool,
     side_effects: Vec<DurableSideEffect>,
 }
@@ -252,12 +272,18 @@ where
             snapshot: false,
             stop: false,
             stash: StashDirective::None,
+            stashed: None,
             unhandled: false,
             side_effects: Vec::new(),
         }
     }
 
     /// Marks a command as unhandled without persisting an event.
+    ///
+    /// The runtime publishes a dead letter with reason
+    /// [`DeadLetterReason::Unhandled`]
+    /// for the actor's path and command type, after the effect's side effects
+    /// run.
     #[must_use]
     pub fn unhandled() -> Self {
         Self {
@@ -280,6 +306,7 @@ where
             snapshot: false,
             stop: false,
             stash: StashDirective::None,
+            stashed: None,
             unhandled: false,
             side_effects: Vec::new(),
         }
@@ -297,27 +324,75 @@ where
             snapshot: false,
             stop: false,
             stash: StashDirective::None,
+            stashed: None,
             unhandled: false,
             side_effects: Vec::new(),
         }
     }
 
-    /// Marks the current command for stashing.
+    /// Stashes `command` without persisting an event.
+    ///
+    /// The handler hands the command back, since it took it by value. The
+    /// runtime keeps it, unhandled, at the back of the actor's stash until an
+    /// effect unstashes ([`unstash_all`](Self::unstash_all),
+    /// [`then_unstash_all`](Self::then_unstash_all)). `command` may be the
+    /// command being handled or another value of the actor's command type; a
+    /// value of any other type is refused when the effect is applied, with
+    /// `stash-command-type`, and the actor fails.
+    ///
+    /// The stash is bounded by
+    /// [`EventSourcedActor::stash_capacity`]: a command stashed while it is
+    /// full is dropped, with a `StashFull` dead letter. Stashed commands are
+    /// not durable: a stop or a restart discards them, each with a
+    /// `StashDiscarded` dead letter. A dropped or discarded command drops its
+    /// `ReplyTo`, so an asker gets `AskError::ReplyDropped`.
     #[must_use]
-    pub fn stash() -> Self {
+    pub fn stash<C>(command: C) -> Self
+    where
+        C: Message,
+    {
         Self {
             stash: StashDirective::Stash,
+            stashed: Some(Box::new(command)),
             ..Self::none()
         }
     }
 
-    /// Requests unstashing of previously stashed commands.
+    /// Re-delivers every stashed command without persisting an event.
+    ///
+    /// The runtime hands the stashed commands to the command handler again,
+    /// oldest first, inside the same message handling, so they are handled
+    /// before the actor takes its next mailbox message. A re-delivered command
+    /// may stash again: it goes to the back, and this pass does not re-deliver
+    /// it unless a later re-delivered command unstashes too, which extends the
+    /// pass to everything then stashed. A re-delivered command that stops the
+    /// actor ends the pass, and the rest of the stash is discarded.
+    ///
+    /// A re-delivered command that fails ends the pass too. Under
+    /// [`SupervisionStrategy::Resume`](rakka_core::SupervisionStrategy::Resume)
+    /// the commands it had not reached stay stashed, in order, unanswered and
+    /// with no dead letter, until an effect unstashes again; newer mailbox
+    /// messages are handled meanwhile. A restart or a stop discards them with
+    /// the rest of the stash.
     #[must_use]
     pub fn unstash_all() -> Self {
         Self {
             stash: StashDirective::UnstashAll,
             ..Self::none()
         }
+    }
+
+    /// Re-delivers every stashed command after this effect commits, as
+    /// [`unstash_all`](Self::unstash_all) does, under the same rules for a
+    /// re-delivered command that stops or fails: for example
+    /// `persist(Unlocked).then_unstash_all()`.
+    ///
+    /// An effect that also stashes a command is refused when applied, with
+    /// `stash-conflict`, and the actor fails.
+    #[must_use]
+    pub fn then_unstash_all(mut self) -> Self {
+        self.stash = StashDirective::UnstashAll;
+        self
     }
 
     /// Stops the actor without persisting an event.
@@ -328,6 +403,7 @@ where
             snapshot: false,
             stop: true,
             stash: StashDirective::None,
+            stashed: None,
             unhandled: false,
             side_effects: Vec::new(),
         }
@@ -410,6 +486,30 @@ where
         self.unhandled
     }
 
+    /// Takes the command this effect stashes, for testkits and anything else
+    /// that applies effects itself; the runtime applies the same rules.
+    ///
+    /// Answers `Ok(None)` when the effect stashes nothing. Refuses an effect
+    /// that both stashes and unstashes with [`DurableError::StashConflict`],
+    /// and a held value that is not a `C` with
+    /// [`DurableError::StashCommandType`]. A refused value is dropped.
+    pub fn take_stashed_command<C>(&mut self) -> DurableResult<Option<C>>
+    where
+        C: Message,
+    {
+        let Some(held) = self.stashed.take() else {
+            return Ok(None);
+        };
+        if self.stash == StashDirective::UnstashAll {
+            return Err(DurableError::StashConflict);
+        }
+        held.downcast::<C>()
+            .map(|command| Some(*command))
+            .map_err(|_held| DurableError::StashCommandType {
+                expected: std::any::type_name::<C>(),
+            })
+    }
+
     fn into_parts(self) -> EventSourcedEffectParts<E> {
         (
             self.events,
@@ -422,6 +522,10 @@ where
     }
 
     /// Splits this effect into parts for behavior testkits.
+    ///
+    /// A command the effect stashes is not among the parts and is dropped
+    /// here; take it first with
+    /// [`take_stashed_command`](Self::take_stashed_command).
     #[must_use]
     pub fn into_test_parts(self) -> EventSourcedEffectParts<E> {
         self.into_parts()
@@ -438,6 +542,7 @@ where
             .field("snapshot", &self.snapshot)
             .field("stop", &self.stop)
             .field("stash", &self.stash)
+            .field("stashed_command", &self.stashed.is_some())
             .field("unhandled", &self.unhandled)
             .field("side_effect_count", &self.side_effects.len())
             .finish()
@@ -587,6 +692,19 @@ where
     persistence_id: PersistenceId,
     recovery_options: RecoveryOptions,
     recovered: Option<RecoveredState<A::State>>,
+    /// Commands stashed and not yet re-delivered, oldest first.
+    stash: VecDeque<A::Command>,
+    stash_capacity: usize,
+    /// Where a discarded stash is reported: taken from the context when the
+    /// runtime starts or restarts. A runtime that never started holds an empty
+    /// stash.
+    dead_letters: Option<(ActorSystem, ActorPath)>,
+}
+
+/// What applying one effect asks of the runtime next.
+struct AppliedEffect {
+    action: ActorAction,
+    unstash: bool,
 }
 
 impl<A, Journal, Snapshots> EventSourcedActorRuntime<A, Journal, Snapshots>
@@ -602,6 +720,7 @@ where
         recovery_options: RecoveryOptions,
     ) -> Self {
         let persistence_id = actor.persistence_id();
+        let stash_capacity = actor.stash_capacity();
         Self {
             actor,
             journal,
@@ -609,6 +728,9 @@ where
             persistence_id,
             recovery_options,
             recovered: None,
+            stash: VecDeque::new(),
+            stash_capacity,
+            dead_letters: None,
         }
     }
 
@@ -658,11 +780,73 @@ where
         Ok(())
     }
 
+    /// Hands one command to the actor's command handler against the current
+    /// state.
+    async fn command_effect(
+        &mut self,
+        ctx: &mut ActorContext<A::Command>,
+        command: A::Command,
+    ) -> RakkaResult<EventSourcedEffect<A::Event>> {
+        let recovered = self.recovered.as_ref().ok_or_else(|| {
+            crate::DurableError::NotRecovered {
+                persistence_id: self.persistence_id.clone(),
+            }
+            .into_rakka_error()
+        })?;
+        let state = recovered.state.clone();
+        let sequence_nr = recovered.sequence_nr;
+        let persistence_id = self.persistence_id.clone();
+        let mut event_ctx = EventSourcedActorContext::new(ctx, persistence_id, sequence_nr);
+        self.actor
+            .handle_command(&mut event_ctx, &state, command)
+            .await
+            .map_err(|error| error.into_rakka_error())
+    }
+
+    /// Re-delivers the stashed commands, oldest first, before the actor takes
+    /// its next mailbox message.
+    ///
+    /// The pass owes the commands stashed when it starts. A command it
+    /// re-delivers may stash again, behind the rest; a re-delivered command
+    /// that unstashes extends the pass to everything then stashed. The stash
+    /// never grows during a pass (each re-delivery takes one command off and
+    /// puts at most one back), and only an effect that puts nothing back can
+    /// extend it, so the pass ends. A failure leaves the commands it did not
+    /// reach stashed, in order.
+    async fn unstash_all(
+        &mut self,
+        ctx: &mut ActorContext<A::Command>,
+    ) -> RakkaResult<ActorAction> {
+        let mut owed = self.stash.len();
+        while owed > 0 {
+            let Some(command) = self.stash.pop_front() else {
+                break;
+            };
+            owed -= 1;
+            let effect = self.command_effect(ctx, command).await?;
+            let applied = self.apply_effect(ctx, effect).await?;
+            if matches!(applied.action, ActorAction::Stop) {
+                return Ok(ActorAction::Stop);
+            }
+            if applied.unstash {
+                owed = self.stash.len();
+            }
+        }
+        Ok(ActorAction::Continue)
+    }
+
+    /// Applies one effect: persists its events, saves its snapshot, runs its
+    /// side effects, then reports it unhandled or stashes its command. It
+    /// never starts a pass; it says whether one is owed.
     async fn apply_effect(
         &mut self,
-        effect: EventSourcedEffect<A::Event>,
-    ) -> RakkaResult<ActorAction> {
-        let (events, snapshot, stop, _stash, _unhandled, side_effects) = effect.into_parts();
+        ctx: &ActorContext<A::Command>,
+        mut effect: EventSourcedEffect<A::Event>,
+    ) -> RakkaResult<AppliedEffect> {
+        let stashed = effect
+            .take_stashed_command::<A::Command>()
+            .map_err(|error| error.into_rakka_error())?;
+        let (events, snapshot, stop, stash, unhandled, side_effects) = effect.into_parts();
         let recovered = self.recovered.as_ref().ok_or_else(|| {
             crate::DurableError::NotRecovered {
                 persistence_id: self.persistence_id.clone(),
@@ -705,11 +889,37 @@ where
             side_effect();
         }
 
-        if stop {
-            Ok(ActorAction::Stop)
-        } else {
-            Ok(ActorAction::Continue)
+        if unhandled {
+            crate::dead_letters::publish::<A::Command>(
+                ctx.system(),
+                ctx.path(),
+                DeadLetterReason::Unhandled,
+            );
         }
+
+        if let Some(command) = stashed {
+            if self.stash.len() < self.stash_capacity {
+                self.stash.push_back(command);
+            } else {
+                drop(command);
+                crate::dead_letters::publish::<A::Command>(
+                    ctx.system(),
+                    ctx.path(),
+                    DeadLetterReason::StashFull,
+                );
+            }
+        }
+
+        if stop {
+            return Ok(AppliedEffect {
+                action: ActorAction::Stop,
+                unstash: false,
+            });
+        }
+        Ok(AppliedEffect {
+            action: ActorAction::Continue,
+            unstash: stash == StashDirective::UnstashAll,
+        })
     }
 
     async fn append_with_backoff(
@@ -843,8 +1053,9 @@ where
 {
     type Msg = A::Command;
 
-    fn started<'a>(&'a mut self, _ctx: &'a mut ActorContext<Self::Msg>) -> ActorFuture<'a> {
+    fn started<'a>(&'a mut self, ctx: &'a mut ActorContext<Self::Msg>) -> ActorFuture<'a> {
         actor_future(async move {
+            self.dead_letters = Some((ctx.system().clone(), ctx.path().clone()));
             self.recover().await?;
             Ok(ActorAction::Continue)
         })
@@ -852,10 +1063,11 @@ where
 
     fn restarted<'a>(
         &'a mut self,
-        _ctx: &'a mut ActorContext<Self::Msg>,
+        ctx: &'a mut ActorContext<Self::Msg>,
         _failure: &'a rakka_core::ActorFailure,
     ) -> ActorFuture<'a> {
         actor_future(async move {
+            self.dead_letters = Some((ctx.system().clone(), ctx.path().clone()));
             self.actor
                 .on_signal(PersistenceSignal::PreRestart {
                     persistence_id: self.persistence_id.clone(),
@@ -872,23 +1084,15 @@ where
         msg: Self::Msg,
     ) -> ActorFuture<'a> {
         actor_future(async move {
-            let recovered = self.recovered.as_ref().ok_or_else(|| {
-                crate::DurableError::NotRecovered {
-                    persistence_id: self.persistence_id.clone(),
-                }
-                .into_rakka_error()
-            })?;
-            let state = recovered.state.clone();
-            let sequence_nr = recovered.sequence_nr;
-            let persistence_id = self.persistence_id.clone();
-            let mut event_ctx = EventSourcedActorContext::new(ctx, persistence_id, sequence_nr);
-            let effect = self
-                .actor
-                .handle_command(&mut event_ctx, &state, msg)
-                .await
-                .map_err(|error| error.into_rakka_error())?;
-
-            self.apply_effect(effect).await
+            let effect = self.command_effect(ctx, msg).await?;
+            let applied = self.apply_effect(ctx, effect).await?;
+            if matches!(applied.action, ActorAction::Stop) {
+                return Ok(ActorAction::Stop);
+            }
+            if applied.unstash {
+                return self.unstash_all(ctx).await;
+            }
+            Ok(ActorAction::Continue)
         })
     }
 
@@ -905,6 +1109,29 @@ where
                 .map_err(|error| error.into_rakka_error())?;
             Ok(ActorAction::Continue)
         })
+    }
+}
+
+/// A stopped or restarted actor's stash is discarded: the run loop drops the
+/// runtime, with no hook of its own, on a stop and when a restart replaces it.
+impl<A, Journal, Snapshots> Drop for EventSourcedActorRuntime<A, Journal, Snapshots>
+where
+    A: EventSourcedActor,
+    Journal: EventJournal<A::Event>,
+    Snapshots: SnapshotStore<A::State>,
+{
+    fn drop(&mut self) {
+        let Some((system, path)) = self.dead_letters.as_ref() else {
+            return;
+        };
+        while let Some(command) = self.stash.pop_front() {
+            crate::dead_letters::publish::<A::Command>(
+                system,
+                path,
+                DeadLetterReason::StashDiscarded,
+            );
+            drop(command);
+        }
     }
 }
 
