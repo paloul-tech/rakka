@@ -2038,6 +2038,42 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
     - **The agent then goes back to work and spends,** however long it has been idle. A run already over a time limit ends at its next turn instead, and its task then ends by the last row above. Dependents under the default `CancelDependents` policy are cancelled when a task ends `Failed` or `Cancelled`.
     - **To end such a task without more work,** cancel it before anything else reaches it. It ends `Cancelled`, and so does its run.
 
+- Issue #290 ("a terminal graph write overwrites an ended run's status, so a failed run can become completed"): **a graph write never changes a run that has ended, or one in compensation.** This is behaviour-breaking for an owner that writes a graph state onto such a run, and for the error a graph command on one answers. It adds one public method, `AgentStepRunner::check_graph_write`, and no error code, durable field, enum variant or schema version.
+
+  **What was wrong.**
+  - A graph run can end with its graph still running. `fail_run` sets `Failed`, `complete` sets `Completed`, and the runner's own `cancel`, through `parts_mut`, sets `Cancelled`, and none of them touches the graph. `update_graph_state` refused a non-terminal graph state on such a run, but it took a terminal one and set the run's status and `completed_at` from it. A probe recorded `Failed` → `Completed`, `Completed` → `Cancelled`, `Completed` → `Failed` and `Cancelled` → `Completed`, through the run core, the actor (`FailRun`, then `CompleteGraphNode`) and `update_graph_state`.
+  - `Compensating`, which is entered only from `Failed`, became `Running` under a non-terminal graph write, and took a terminal graph's status, `Completed` included.
+  - The graph runtime's writes reached the runner last. `schedule_graph_node_effect` after `fail_run` committed its effect to the outbox and was then refused, so the entry stayed due. `complete_graph_node` and `start_graph_iteration` settled the cancelled nodes' entries before the refusal.
+  - The stranded entry wedged the run. Recovery's relink pass linked it into the still-running graph and wrote the graph, which the runner refused, so every `recover` failed `invalid-transition`. An `AgentRunActor` over the run failed to start, and every ask to it went unanswered.
+
+  **What changes.**
+  - **A run closed to graph writes** is one that is `Completed`, `Failed`, `Cancelled` or `Compensating`. `update_graph_state` refuses any graph state that would change it, terminal or not, with the refusal a non-terminal one already got: `AgentRunEngineError::InvalidTransition`, transition `GraphUpdated`, code `invalid-transition`. The reason now reads "runs that have ended or are compensating cannot apply graph updates". The record's status, `completed_at`, graph state and revision stay as they were.
+  - **A graph state equal to the stored one is accepted on such a run, and nothing is written.** The answer is a `GraphUpdated` transition with the stored status, revision and state. This is the effect bridge's no-op for a late or duplicate callback, such as an `EffectFailed` for a node the graph already cancelled, which an owner persists like any outcome. Before, that write was accepted on a run its own graph had ended, and it moved the revision and `completed_at`. On a run `fail_run` ended, with its graph not terminal, it was refused.
+  - **`AgentStepRunner::check_graph_write`** answers `Ok(())` for a live run and the same refusal for a closed one, and writes nothing.
+  - **Every graph runtime write checks first.** These methods call it after reading the graph and before the scheduler or the bridge:
+    - `AgentGraphRuntime`'s `mark_ready_nodes`, `start_node`, `record_node_inputs`, `complete_node` and `schedule_node_effect`;
+    - the run core's `complete_graph_node`, `start_graph_iteration` and `complete_graph_iterator`.
+
+    A command refused this way commits no effect and settles no entry. The run core's graph operations and the actor's graph commands all go through these methods.
+  - **The refusal comes before the scheduler's.** A graph command on a closed run answers `invalid-transition` where it could answer a scheduler error before. After the core's `Cancel`, for example, `complete_graph_node` answered `GraphScheduler` with `TerminalGraph` ("graph is already terminal"), and now answers `invalid-transition`. A command whose result would change nothing is refused too. A run with no record or no graph still answers `missing-graph-state` first.
+  - **Recovery never writes a closed run.** The relink pass returns before reading the outbox. A run already wedged by a stranded entry recovers on this build, and the entry stays due.
+  - **A live run is unchanged,** a `Cancelling` one included. Its graph writes are taken as before, a graph that ends still ends the run with its status, and an unchanged graph state is still written.
+
+  **What a host meets.** rakka.host persists its graph writes through `parts_mut().runner.update_graph_state`, schedules effects through the core, and recovers through the core's `recover`.
+  - Its driver checks for an ended run before each round, but not between the results it applies in one dispatch pass, and it persists every bridge outcome. So when one effect's definitive failure fails the graph and ends the run, the next result in the same pass, for a sibling that failure cancelled, is the bridge's no-op on the ended graph. That persist is accepted, and now writes nothing. Before, it moved the revision and `completed_at`.
+  - A write that would change an ended run is refused instead of overwriting it. The host meets this only if a `fail_run` lands between its check and a write, where it already met the same refusal for a non-terminal write.
+  - Its core recovery can no longer be wedged by an entry stranded on an ended run.
+  - `fail_run` still leaves the graph as it is, so the host's reading of a park still waiting on a `Failed` run is unchanged. The host never begins compensation.
+  - It cancels through the core's own `Cancel` (its A23 work), not through the `cancel_graph` route the issue #228 entry describes.
+
+  **Mixed builds and rollback.** Nothing durable changes shape. A replica of an earlier build still lets a terminal graph write overwrite an ended run's status and still moves `Compensating` to `Running`. Its recovery of a run with a stranded entry still fails, so a run this build recovers can be wedged again after a rollback.
+
+  **Not covered.**
+  - `fail_run`, `complete` and the runner's own `cancel` still leave the graph as it is. Entries a run had in flight when one of them ended it still stay due: only `Cancel` settles a run's outbox (issue #228).
+  - A record already overwritten is not repaired, because its earlier status is not recorded anywhere.
+  - `AgentGraphEffectBridge` sees a graph state, not the run, so its own methods do not check. An owner composing a write through `parts_mut` calls `check_graph_write` before an outbox write, as the `parts_mut` contract now says.
+  - A cancellation requested during compensation makes the run `Cancelling`, which is live, so its graph can end it again.
+
 Run the default compatibility matrix:
 
 ```sh
