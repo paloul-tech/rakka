@@ -82,7 +82,9 @@ impl Ending {
 }
 
 /// Each way a run can end with its graph still running, followed by a write
-/// that ends the graph, cancelled or failed: refused, and nothing moves.
+/// that ends the graph, cancelled, failed or completed: refused, and nothing
+/// moves. The completed graph is the issue's headline: a failed run recorded
+/// `Completed`.
 #[tokio::test]
 async fn each_ending_write_on_an_ended_run_is_refused_by_the_runner() {
     for ending in Ending::ALL {
@@ -99,11 +101,15 @@ async fn each_ending_write_on_an_ended_run_is_refused_by_the_runner() {
             .expect("the graph cancels")
             .state;
         let failed = scheduler
-            .fail_node(&plan, graph, "terminal", "late", ts(300))
+            .fail_node(&plan, graph.clone(), "terminal", "late", ts(300))
             .expect("the node fails")
             .state;
+        let completed = scheduler
+            .complete_node(&plan, graph, "terminal", ts(300))
+            .expect("the terminal completes")
+            .state;
 
-        for ending_graph in [cancelled, failed] {
+        for ending_graph in [cancelled, failed, completed] {
             let runner = core.parts_mut().runner;
             let refused = runner
                 .update_graph_state(ending_graph, ts(300))

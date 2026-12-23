@@ -290,6 +290,10 @@ where
     /// outbox effects no graph node lists yet, and answers the recovered
     /// snapshot. Recorded under `recover`.
     ///
+    /// A run closed to graph writes (`Completed`, `Failed`, `Cancelled` or
+    /// `Compensating`) is not re-linked, so recovering it writes nothing, and
+    /// an entry it holds stays due (issue #290).
+    ///
     /// # Errors
     ///
     /// A store's failure to load, or a recovered record this build cannot
