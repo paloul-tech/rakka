@@ -157,7 +157,7 @@ pub trait EventSourcedActor: Send + 'static {
     /// Read once when the runtime is built, and again after a restart. A
     /// command stashed while the stash is full is dropped, and a dead letter
     /// with reason
-    /// [`DeadLetterReason::StashFull`](rakka_core::DeadLetterReason::StashFull)
+    /// [`DeadLetterReason::StashFull`]
     /// is published; 0 drops every stash.
     fn stash_capacity(&self) -> usize {
         DEFAULT_EVENT_SOURCED_STASH_CAPACITY
@@ -281,7 +281,7 @@ where
     /// Marks a command as unhandled without persisting an event.
     ///
     /// The runtime publishes a dead letter with reason
-    /// [`DeadLetterReason::Unhandled`](rakka_core::DeadLetterReason::Unhandled)
+    /// [`DeadLetterReason::Unhandled`]
     /// for the actor's path and command type, after the effect's side effects
     /// run.
     #[must_use]
