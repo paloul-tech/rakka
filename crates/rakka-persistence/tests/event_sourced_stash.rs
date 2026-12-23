@@ -542,7 +542,7 @@ async fn stash_and_unstash_in_one_effect_is_refused() {
 
 #[tokio::test]
 async fn resume_keeps_the_rest_of_the_stash() {
-    let fixture = Fixture::spawn(
+    let mut fixture = Fixture::spawn(
         "resume",
         DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
         ActorOptions::default().with_supervision(SupervisionStrategy::Resume),
@@ -560,8 +560,24 @@ async fn resume_keeps_the_rest_of_the_stash() {
         "the failure ends the pass before Work 2"
     );
 
+    // Work 2 stays stashed, unanswered and unreported, and a newer command
+    // goes ahead of it, until an effect unstashes again.
+    assert_eq!(answer(fixture.send_work(3)).await, Some(3));
+    fixture.assert_no_dead_letter().await;
     fixture.tell(GateCommand::Release);
     assert_eq!(answer(work_2).await, Some(2));
+    assert_eq!(
+        fixture.log().await,
+        [
+            "stash-1",
+            "fail-later",
+            "stash-2",
+            "work-1",
+            "fail-later",
+            "work-3",
+            "work-2",
+        ]
+    );
     fixture.system.shutdown();
 }
 

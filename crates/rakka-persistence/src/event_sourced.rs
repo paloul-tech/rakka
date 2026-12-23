@@ -367,6 +367,13 @@ where
     /// it unless a later re-delivered command unstashes too, which extends the
     /// pass to everything then stashed. A re-delivered command that stops the
     /// actor ends the pass, and the rest of the stash is discarded.
+    ///
+    /// A re-delivered command that fails ends the pass too. Under
+    /// [`SupervisionStrategy::Resume`](rakka_core::SupervisionStrategy::Resume)
+    /// the commands it had not reached stay stashed, in order, unanswered and
+    /// with no dead letter, until an effect unstashes again; newer mailbox
+    /// messages are handled meanwhile. A restart or a stop discards them with
+    /// the rest of the stash.
     #[must_use]
     pub fn unstash_all() -> Self {
         Self {
@@ -376,7 +383,8 @@ where
     }
 
     /// Re-delivers every stashed command after this effect commits, as
-    /// [`unstash_all`](Self::unstash_all) does: for example
+    /// [`unstash_all`](Self::unstash_all) does, under the same rules for a
+    /// re-delivered command that stops or fails: for example
     /// `persist(Unlocked).then_unstash_all()`.
     ///
     /// An effect that also stashes a command is refused when applied, with
