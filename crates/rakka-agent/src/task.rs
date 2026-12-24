@@ -258,10 +258,14 @@ pub const AGENT_TASK_MAX_DEPENDENCY_DEPTH: usize = 32;
 /// never pruned, so the ceiling counts every dependent that ever registered
 /// while the task was nonterminal, not the ones still live.
 ///
-/// The thirty-third registration is refused definitively — and the refusal is
-/// an answer, not silence: the refused dependent resolves that forward edge
-/// *failed* and applies the policy the edge declared, because an upstream that
-/// holds no registry entry for it can never send it an outcome.
+/// The thirty-third registration is refused `task-dependents-exhausted`, and
+/// the refusal stays outstanding: the dependent waits `Blocked`, and its edge
+/// stays unresolved. The upstream holds no registry entry for it, so it is
+/// owed no notification, but an upstream that has ended answers any
+/// registration with its outcome before it checks this ceiling. The
+/// dependent's first settle pass after the upstream ends therefore gets the
+/// upstream's true outcome (issue #295). An upstream that never ends leaves
+/// the dependent `Blocked`, as it leaves the dependents that fit.
 pub const AGENT_TASK_MAX_DEPENDENTS: usize = 32;
 
 /// How many rejected human-submission operation ids the task remembers past
@@ -12390,10 +12394,10 @@ fn settle_dependency_registration_exchange(
         return Vec::new();
     }
     settle_marker(state);
-    // A refusal `check_settle` classified definitive: the upstream will never
-    // hold a registry entry for this dependent, so the notification the
-    // forward edge waits on can never be sent. The refusal is recorded, and
-    // then the edge resolves *failed* — through the same core an upstream
+    // A refusal `check_settle` classified definitive, which only a forged
+    // registration is: no re-drive will ever be answered, so the notification
+    // the forward edge waits on can never be sent. The refusal is recorded,
+    // and then the edge resolves *failed* — through the same core an upstream
     // failure takes, so the policy the edge declared decides what that means:
     // cancellation under the default, evidence under `ContinueWithEvidence`.
     // Leaving the edge unresolved instead would hold the dependent `Blocked`
@@ -12835,17 +12839,21 @@ impl AgentExchangeParticipant for AgentTaskParticipant {
             }
             AgentExchangeKind::DependencyRegistration if !result.is_accepted() => {
                 // A refused registration settles only under the upstream's
-                // definitive answers, and the dependent then resolves the
+                // definitive answer, and the dependent then resolves the
                 // edge itself on settlement. `dependency-registration-forged`
-                // is identity — no re-drive changes it.
-                // `task-dependents-exhausted` is the registry ceiling: the
-                // registry only ever grows, so pre-terminal the refusal
-                // repeats identically for as long as both entities live, and
-                // the edge resolves failed now rather than re-driving
-                // unbounded — the `task-dependency-limit-exceeded` precedent
-                // of `conversation_terminal_notice_refusal_settles`. Two
-                // refusals deliberately stay outstanding instead, because
-                // the upstream is saying *not yet*, never *never*.
+                // is identity — no re-drive changes it — and is the only
+                // definitive refusal. Every other refusal stays outstanding,
+                // because the upstream is saying *not yet*, never *never*.
+                // `task-dependents-exhausted` is the registry ceiling. The
+                // registry only grows, so while the upstream is open the
+                // refusal repeats; but the terminal-answer path sits before
+                // the ceiling check, so once the upstream ends a re-drive is
+                // answered with its true outcome (issue #295). Settling on it
+                // would fail the edge, and cancel the dependent under the
+                // default policy, while the upstream may yet complete. The
+                // dependent waits `Blocked` instead; a host's settle rule
+                // re-drives it, and the stuck-dependency struggle signal
+                // flags a long wait.
                 // `task-not-created`: the upstream may yet be created, and
                 // the receiver does not memoize this class of refusal, so a
                 // racing create converges on the next re-drive.
@@ -12878,7 +12886,7 @@ impl AgentExchangeParticipant for AgentTaskParticipant {
                 // no-op guard in the choreography host keeps that costing
                 // nothing durable.
                 match result.status().rejection_code() {
-                    Some("dependency-registration-forged" | "task-dependents-exhausted") => Ok(()),
+                    Some("dependency-registration-forged") => Ok(()),
                     code => Err(
                         crate::choreography::AgentChoreographyError::UnsettleableRefusal {
                             kind: AgentExchangeKind::DependencyRegistration,
@@ -16161,7 +16169,10 @@ pub struct AgentTaskProgress {
     pub failed: usize,
     /// How many of those `failed` attempts were refusals no re-drive can
     /// settle — the task is durably wedged on them until something outside it
-    /// changes, even though the pass itself succeeded.
+    /// changes, even though the pass itself succeeded. For a dependency
+    /// registration refused because its upstream is full, too large or not
+    /// created yet, that change is the upstream ending or being created, and
+    /// only a later pass of this task then settles it: no delivery will.
     #[serde(default)]
     pub unsettleable: usize,
     /// How many exchanges the task still owes.

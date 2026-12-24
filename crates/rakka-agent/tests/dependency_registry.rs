@@ -13,17 +13,19 @@ use std::sync::Arc;
 use common::{task_definition, task_scope, tenant, Fixture, TASK, TENANT};
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    dependency_outcome_operation_id, dependency_registration_operation_id, load_agent_task_state,
-    AgentDependencyFailurePolicy, AgentDependencyOutcomeNotice, AgentDependencyRegistration,
-    AgentEntityAddress, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
-    AgentExchangeState, AgentOperationId, AgentSchemaPolicy, AgentTaskContent, AgentTaskCreation,
-    AgentTaskDependencyDeclaration, AgentTaskDependencyOutcome, AgentTaskEntityCommand,
-    AgentTaskEntityStore, AgentTaskId, AgentTaskOwnership, AgentTaskScope, AgentTaskState,
-    AgentTaskStatus, AGENT_DEPENDENCY_OUTCOME_PAYLOAD_TYPE,
+    dependency_outcome_operation_id, dependency_registration_operation_id,
+    human_result_operation_id, load_agent_task_state, AgentDependencyFailurePolicy,
+    AgentDependencyOutcomeNotice, AgentDependencyRegistration, AgentEntityAddress,
+    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeState,
+    AgentHumanResultSubmission, AgentOperationId, AgentRevisionNumber, AgentSchemaPolicy,
+    AgentTaskContent, AgentTaskCreation, AgentTaskDependency, AgentTaskDependencyDeclaration,
+    AgentTaskDependencyOutcome, AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskHistoryKind,
+    AgentTaskId, AgentTaskOwnership, AgentTaskScope, AgentTaskState, AgentTaskStatus,
+    AgentTaskTerminalReason, AGENT_DEPENDENCY_OUTCOME_PAYLOAD_TYPE,
     AGENT_DEPENDENCY_REGISTRATION_PAYLOAD_TYPE, AGENT_TASK_MAX_DEPENDENCIES,
     AGENT_TASK_MAX_DEPENDENTS, METRIC_AGENT_EXCHANGE_UNSETTLEABLE,
 };
-use rakka_agent_workflow::AgentCorrelationId;
+use rakka_agent_workflow::{AgentCausationId, AgentCorrelationId, AgentTimestampMillis};
 use rakka_core::InMemoryMetricsRecorder;
 use serde_json::json;
 
@@ -571,70 +573,378 @@ async fn a_permanently_unanswerable_exchange_is_reported_not_swallowed() {
     );
 }
 
-/// A registration the upstream refuses definitively resolves the dependent's
-/// own edge: no registry entry exists, so no notification can ever arrive,
-/// and the edge's declared policy decides what that means rather than the
-/// dependent waiting on an answer that cannot come.
-#[tokio::test]
-async fn a_registration_refused_at_the_ceiling_resolves_the_dependents_edge() {
-    let fx = fixture();
-    fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
-        .await
-        .expect("the upstream creates");
-    for index in 0..AGENT_TASK_MAX_DEPENDENTS {
+/// Fills the upstream's registry with `count` dependents that exist only as
+/// the envelopes they registered with.
+async fn fill_the_registry(fx: &Fixture, count: usize) {
+    for index in 0..count {
         let dependent = scope_for(&format!("filler-{index}"));
         let registration = registration_envelope(
-            &fx,
+            fx,
             &dependent,
             AgentEntityAddress::Task(dependent.clone()),
             upstream_scope().task(),
         );
         assert_eq!(
-            deliver_to_task(&fx, &upstream_scope(), &registration).await,
+            deliver_to_task(fx, &upstream_scope(), &registration).await,
             None,
             "registration {index} records"
         );
     }
+}
 
-    // A real dependent now declares the edge against the full registry.
+/// Creates a human-owned dependent at `scope` with one edge to the upstream.
+async fn create_dependent(
+    fx: &Fixture,
+    scope: &AgentTaskScope,
+    policy: AgentDependencyFailurePolicy,
+) {
     fx.apply_task_command_at(
-        &task_scope(),
+        scope,
         creation(
-            TASK,
+            scope.task().as_str(),
             true,
-            vec![AgentTaskDependencyDeclaration::new(
-                upstream_scope().task().clone(),
-            )],
+            vec![
+                AgentTaskDependencyDeclaration::new(upstream_scope().task().clone())
+                    .with_policy(policy),
+            ],
         ),
     )
     .await
     .expect("the dependent creates");
-    for _round in 0..4 {
-        let _ = fx.settle_task_at(&task_scope()).await;
-    }
+}
 
-    let dependent = state_at(&fx, &task_scope()).await;
-    let dependent_task = dependent.task().expect("the dependent exists");
-    let edge = dependent_task
+/// Settles each scope in turn for `rounds` rounds. A failed pass is ignored;
+/// the assertions read durable state.
+async fn settle_all(fx: &Fixture, scopes: &[AgentTaskScope], rounds: usize) {
+    for _round in 0..rounds {
+        for scope in scopes {
+            let _ = fx.settle_task_at(scope).await;
+        }
+    }
+}
+
+/// Completes the human-owned upstream with a submitted result.
+async fn complete_upstream(fx: &Fixture) {
+    fx.apply_task_command_at(
+        &upstream_scope(),
+        AgentTaskEntityCommand::SubmitHumanResult {
+            operation_id: human_result_operation_id(&tenant(), upstream_scope().task(), "done")
+                .expect("the operation id derives"),
+            submission: Box::new(AgentHumanResultSubmission {
+                principal: "human:alice".to_string(),
+                definition_id: common::task_definition_id(),
+                definition_version: AgentRevisionNumber::INITIAL,
+                result_schema: common::schema("ticket-result"),
+                content: AgentTaskContent::inline(json!({ "answer": "ready" }))
+                    .expect("the content is inline-bounded"),
+                evidence: Vec::new(),
+                causation_id: AgentCausationId::new("cause-done"),
+                submitted_at: AgentTimestampMillis::new(0),
+            }),
+        },
+    )
+    .await
+    .expect("the upstream completes");
+}
+
+/// Cancels the upstream, as a person would.
+async fn cancel_upstream(fx: &Fixture) {
+    fx.apply_task_command_at(
+        &upstream_scope(),
+        AgentTaskEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                rakka_agent::AgentOperationKind::Cancellation,
+                [TENANT, UPSTREAM, "operator"],
+            )
+            .expect("the operation id derives"),
+            reason: "no longer needed".to_string(),
+        },
+    )
+    .await
+    .expect("the cancellation applies");
+}
+
+/// The `DependentRegistrationRefused` rows recorded at `task_scope()`,
+/// published or not.
+async fn refused_rows(fx: &Fixture) -> usize {
+    use common::ended_run::{task_history, unpublished};
+    let published = task_history(fx)
+        .await
+        .iter()
+        .filter(|entry| entry.kind == AgentTaskHistoryKind::DependentRegistrationRefused)
+        .count();
+    let pending = unpublished(&state_at(fx, &task_scope()).await)
+        .into_iter()
+        .filter(|kind| *kind == AgentTaskHistoryKind::DependentRegistrationRefused)
+        .count();
+    published + pending
+}
+
+/// The dependent's status and its edge to the upstream.
+async fn dependent_at(
+    fx: &Fixture,
+    scope: &AgentTaskScope,
+) -> (AgentTaskStatus, AgentTaskDependency, AgentTaskState) {
+    let state = state_at(fx, scope).await;
+    let task = state.task().expect("the dependent exists");
+    let edge = task
         .dependencies
         .get(upstream_scope().task())
-        .expect("the edge stands");
-    assert!(edge.registration_settled);
-    assert_eq!(
-        edge.outcome,
-        Some(AgentTaskDependencyOutcome::Failed),
-        "an unregisterable edge resolves failed rather than hanging"
+        .expect("the edge stands")
+        .clone();
+    (task.status, edge, state.clone())
+}
+
+/// A registration refused at the dependents ceiling stays outstanding: an
+/// upstream that has ended answers a registration with its outcome before it
+/// checks the ceiling, so the dependent waits `Blocked` for that answer
+/// rather than failing its edge over an outcome the upstream may never have.
+/// While the upstream is open, however often the dependent is settled, the
+/// upstream records nothing for it.
+#[tokio::test]
+async fn a_registration_refused_at_the_ceiling_stays_outstanding() {
+    let fx = fixture();
+    fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
+        .await
+        .expect("the upstream creates");
+    fill_the_registry(&fx, AGENT_TASK_MAX_DEPENDENTS).await;
+
+    // A real dependent now declares the edge against the full registry.
+    create_dependent(&fx, &task_scope(), AgentDependencyFailurePolicy::default()).await;
+    settle_all(&fx, &[task_scope()], 4).await;
+
+    let (status, edge, dependent) = dependent_at(&fx, &task_scope()).await;
+    assert!(
+        !edge.registration_settled,
+        "the ceiling is a bound the exchange waits out"
+    );
+    assert!(edge.outcome.is_none(), "the edge is not resolved failed");
+    assert_eq!(status, AgentTaskStatus::Blocked);
+    assert!(dependent
+        .task()
+        .expect("the dependent exists")
+        .cancellation
+        .is_none());
+    assert_eq!(refused_rows(&fx).await, 0, "no refusal is recorded");
+    let progress = fx
+        .settle_task_at(&task_scope())
+        .await
+        .expect("the pass settles");
+    assert_eq!(progress.outstanding, 1, "the registration is still owed");
+
+    let operation = dependency_registration_operation_id(
+        &tenant(),
+        upstream_scope().task(),
+        task_scope().task(),
+    )
+    .expect("the operation id derives");
+    let upstream = state_at(&fx, &upstream_scope()).await;
+    assert!(
+        upstream
+            .exchange_journal()
+            .applied_result(&operation, AgentExchangeKind::DependencyRegistration)
+            .expect("the journal reads")
+            .is_none(),
+        "the upstream memoizes nothing"
     );
     assert_eq!(
-        dependent_task.status,
-        AgentTaskStatus::Cancelled,
-        "the declared cancel-dependents policy applied"
+        upstream
+            .task()
+            .expect("the upstream exists")
+            .dependents
+            .len(),
+        AGENT_TASK_MAX_DEPENDENTS
+    );
+}
+
+/// The 33rd dependent waits while its upstream is open, and the first settle
+/// after the upstream completes gives it the completion, as the 32nd gets it
+/// from the upstream's notification.
+#[tokio::test]
+async fn the_thirty_third_dependent_gets_the_upstreams_completion_after_it_ends() {
+    let fx = fixture();
+    fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
+        .await
+        .expect("the upstream creates");
+    fill_the_registry(&fx, AGENT_TASK_MAX_DEPENDENTS - 1).await;
+    let thirty_second = scope_for("dependent-31");
+    create_dependent(&fx, &thirty_second, AgentDependencyFailurePolicy::default()).await;
+    settle_all(&fx, std::slice::from_ref(&thirty_second), 4).await;
+    create_dependent(&fx, &task_scope(), AgentDependencyFailurePolicy::default()).await;
+    settle_all(&fx, &[task_scope()], 4).await;
+
+    let (status, edge, _) = dependent_at(&fx, &thirty_second).await;
+    assert_eq!(status, AgentTaskStatus::Blocked);
+    assert!(edge.registration_settled, "the 32nd is registered");
+    assert!(edge.outcome.is_none());
+    let (status, edge, _) = dependent_at(&fx, &task_scope()).await;
+    assert_eq!(status, AgentTaskStatus::Blocked, "the 33rd waits");
+    assert!(
+        !edge.registration_settled,
+        "the 33rd still owes its registration"
+    );
+    assert!(edge.outcome.is_none());
+
+    complete_upstream(&fx).await;
+    settle_all(
+        &fx,
+        &[upstream_scope(), thirty_second.clone(), task_scope()],
+        8,
+    )
+    .await;
+
+    for (name, scope) in [("32nd", &thirty_second), ("33rd", &task_scope())] {
+        let (status, edge, _) = dependent_at(&fx, scope).await;
+        assert_eq!(
+            edge.outcome,
+            Some(AgentTaskDependencyOutcome::Completed),
+            "the {name} gets the completion"
+        );
+        assert!(
+            edge.registration_settled,
+            "the {name}'s registration settled"
+        );
+        assert_eq!(
+            status,
+            AgentTaskStatus::WaitingForInput,
+            "the {name} goes on"
+        );
+    }
+    let upstream = state_at(&fx, &upstream_scope()).await;
+    assert_eq!(
+        upstream
+            .task()
+            .expect("the upstream exists")
+            .dependents
+            .len(),
+        AGENT_TASK_MAX_DEPENDENTS,
+        "the ended upstream answered the 33rd without registering it"
+    );
+}
+
+/// The spec's upstream that does not complete: a human-owned upstream has no
+/// command that fails it, so it is cancelled. The 33rd dependent waits, and
+/// gets the upstream's true outcome only once the upstream has ended; the
+/// default policy cancels it then, not before.
+#[tokio::test]
+async fn the_thirty_third_dependent_gets_the_upstreams_cancellation_after_it_ends() {
+    let fx = fixture();
+    fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
+        .await
+        .expect("the upstream creates");
+    fill_the_registry(&fx, AGENT_TASK_MAX_DEPENDENTS).await;
+    create_dependent(&fx, &task_scope(), AgentDependencyFailurePolicy::default()).await;
+    settle_all(&fx, &[task_scope()], 4).await;
+
+    let (status, _, dependent) = dependent_at(&fx, &task_scope()).await;
+    assert_eq!(status, AgentTaskStatus::Blocked);
+    assert!(dependent
+        .task()
+        .expect("the dependent exists")
+        .cancellation
+        .is_none());
+
+    cancel_upstream(&fx).await;
+    settle_all(&fx, &[upstream_scope(), task_scope()], 8).await;
+
+    let (status, edge, dependent) = dependent_at(&fx, &task_scope()).await;
+    assert_eq!(edge.outcome, Some(AgentTaskDependencyOutcome::Cancelled));
+    assert_eq!(status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        dependent
+            .task()
+            .expect("the dependent exists")
+            .terminal_reason,
+        Some(AgentTaskTerminalReason::DependencyNotSatisfied {
+            dependency: upstream_scope().task().clone(),
+            outcome: AgentTaskDependencyOutcome::Cancelled,
+        })
+    );
+}
+
+/// A forged registration is the one refusal the dependent settles as
+/// definitive: no re-drive will be accepted, so the edge resolves failed in
+/// the same transition, the refusal is recorded with its code, and the edge's
+/// default policy cancels the dependent.
+#[tokio::test]
+async fn a_forged_registration_refusal_resolves_the_dependents_edge() {
+    let fx = fixture();
+    create_dependent(&fx, &task_scope(), AgentDependencyFailurePolicy::default()).await;
+
+    let forged = scripted_router(
+        rakka_agent::AgentExchangeResult::rejected(
+            "dependency-registration-forged",
+            "the sender is not the dependent it claims to be",
+            AgentExchangePayload::empty(
+                rakka_agent::AGENT_DEPENDENCY_REGISTRATION_RECEIPT_PAYLOAD_TYPE,
+            ),
+        ),
+        50,
+    );
+    settle_dependent_with(&fx, &forged).await;
+
+    let (status, edge, dependent) = dependent_at(&fx, &task_scope()).await;
+    assert!(edge.registration_settled, "a forged refusal settles");
+    assert_eq!(edge.outcome, Some(AgentTaskDependencyOutcome::Failed));
+    assert_eq!(status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        dependent
+            .task()
+            .expect("the dependent exists")
+            .terminal_reason,
+        Some(AgentTaskTerminalReason::DependencyNotSatisfied {
+            dependency: upstream_scope().task().clone(),
+            outcome: AgentTaskDependencyOutcome::Failed,
+        })
+    );
+    let details: Vec<String> = common::ended_run::task_history(&fx)
+        .await
+        .into_iter()
+        .chain(dependent.pending_history().iter().cloned())
+        .filter(|entry| entry.kind == AgentTaskHistoryKind::DependentRegistrationRefused)
+        .map(|entry| entry.detail)
+        .collect();
+    assert_eq!(
+        details,
+        ["dependency-registration-forged"],
+        "one row, with its code"
     );
     let progress = fx
         .settle_task_at(&task_scope())
         .await
         .expect("the pass settles");
     assert_eq!(progress.outstanding, 0, "nothing is left owed");
+}
+
+/// A `ContinueWithEvidence` edge past the ceiling waits too, and proceeds
+/// with the upstream's true outcome, never a failure the upstream did not
+/// have.
+#[tokio::test]
+async fn a_continue_with_evidence_dependent_past_the_ceiling_waits_for_the_true_outcome() {
+    let fx = fixture();
+    fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
+        .await
+        .expect("the upstream creates");
+    fill_the_registry(&fx, AGENT_TASK_MAX_DEPENDENTS).await;
+    create_dependent(
+        &fx,
+        &task_scope(),
+        AgentDependencyFailurePolicy::ContinueWithEvidence,
+    )
+    .await;
+    settle_all(&fx, &[task_scope()], 4).await;
+
+    let (status, edge, _) = dependent_at(&fx, &task_scope()).await;
+    assert_eq!(status, AgentTaskStatus::Blocked);
+    assert!(edge.outcome.is_none(), "no failure is carried as evidence");
+
+    complete_upstream(&fx).await;
+    settle_all(&fx, &[upstream_scope(), task_scope()], 8).await;
+
+    let (status, edge, _) = dependent_at(&fx, &task_scope()).await;
+    assert_eq!(edge.outcome, Some(AgentTaskDependencyOutcome::Completed));
+    assert_eq!(status, AgentTaskStatus::WaitingForInput);
+    assert_eq!(refused_rows(&fx).await, 0);
 }
 
 /// A task whose forward edges and dependents both sit at their ceilings
@@ -709,8 +1019,9 @@ async fn a_terminal_task_notifies_every_dependent_past_the_pending_bound() {
     );
 }
 
-/// The thirty-third dependent is refused definitively, and the refusal is
-/// recorded at the upstream with its exact code.
+/// The thirty-third dependent is refused with its exact code, and the
+/// registry stays at its ceiling. The refusal is outstanding, not definitive
+/// (`a_registration_refused_at_the_ceiling_stays_outstanding`).
 #[tokio::test]
 async fn the_dependents_ceiling_refuses_the_thirty_third_registration() {
     let fx = fixture();

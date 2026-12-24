@@ -708,7 +708,14 @@ leaves behind is the same either way.
      task does, so settle the run, then the task.
    - The loop needs a bound. A lost delivery keeps `outstanding` above 0 until
      a later pass gets through, and a refusal no retry can settle, which
-     `unsettleable` counts, keeps it there. A run that has not ended keeps the
+     `unsettleable` counts, keeps it there. A dependency registration that its upstream refused
+     because it is full (`task-dependents-exhausted`), too large
+     (`task-state-too-large`) or not created yet (`task-not-created`) is
+     counted there too, but no delivery will ever settle it: its upstream owes
+     the dependent nothing. Only a later pass of the dependent asks again, and
+     the first pass after the upstream ends gets the upstream's outcome. So
+     bound the loop, but settle a `Blocked` task again later, periodically or
+     once its upstream has ended. A run that has not ended keeps the
      ledger open, such as one parked on a call whose outcome is unknown, which
      waits for a person.
 
