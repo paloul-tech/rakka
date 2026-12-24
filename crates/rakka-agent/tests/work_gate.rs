@@ -13,8 +13,10 @@
 //! The decision keeps its order: the agent's own refusals come first (a
 //! terminated agent still cancels its task), and exhausted assignments still
 //! end the task (that case lives in `task_entity.rs`, beside the refusing run
-//! probe it needs). A goal's deadline still ends a held task, and a hold never
-//! applies the goal's exhaustion policy.
+//! probe it needs). A decision those steps settle is made without asking, so
+//! a pending handoff on a task with no assignment left resolves exhausted
+//! under a hold and under a fault alike. A goal's deadline still ends a held
+//! task, and a hold never applies the goal's exhaustion policy.
 //!
 //! A gate that cannot answer (an error, or a hold code out of bound) decides
 //! nothing and fails nothing: a command's own transition commits undecided
@@ -53,7 +55,7 @@ use rakka_agent::{
     AgentOperationId, AgentOperationKind, AgentRunStatus, AgentSchemaPolicy, AgentTask,
     AgentTaskContent, AgentTaskCreation, AgentTaskDefinition, AgentTaskEntityCommand,
     AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
-    AgentTaskHistoryKind, AgentTaskId, AgentTaskOwnership, AgentTaskResultCheck,
+    AgentTaskHistoryKind, AgentTaskId, AgentTaskLimits, AgentTaskOwnership, AgentTaskResultCheck,
     AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason,
     AgentToolCallId, AgentToolCallRequest, AgentWorkOrigin, ScheduleRevision, VersionedAgentRecord,
     AGENT_TASK_DETAIL_MAX_LENGTH, AGENT_WORK_HELD_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
@@ -416,6 +418,73 @@ async fn a_hold_on_a_handoff_resolves_it_refused_work_held() {
     let source = fx.run_snapshot().await.expect("the source run exists");
     assert_eq!(source.scope.agent().as_str(), AGENT);
     assert_eq!(source.status, AgentRunStatus::Completed);
+}
+
+/// The code a transfer on a task with no assignment left resolves refused
+/// under, with or without a gate.
+const HANDOFF_EXHAUSTED: &str = "handoff-assignments-exhausted";
+
+/// Drives the handoff world over `gate` on a task with one assignment: the
+/// source's run spends it and hands off, so the transfer's target can never
+/// be offered the task. Every pass after the transfer has run.
+async fn hand_off_an_exhausted_task(gate: &Arc<ScriptedWorkGate>) -> Fixture {
+    let fx = handoff_fixture().with_work_gate(gate.clone());
+    let executor = ApplyingHandoffExecutor::over(&fx);
+    let _ = fx.dispatcher.clone().with_a2a_handoff_executor(executor);
+    fx.instantiate_agent().await;
+    fx.instantiate_agent_at(handoff_target_scope()).await;
+    fx.apply_task_command(goal_task_creation_command(
+        handoff_task_definition().with_limits(AgentTaskLimits::new().with_max_assignments(1)),
+        goal_spec_draft(goal_spec_with_handoff(), true),
+    ))
+    .await
+    .expect("the goal task creates");
+    fx.pump().await.expect("the loop converges");
+    for _round in 0..2 {
+        settle(&fx).await;
+    }
+    fx
+}
+
+/// Asserts the transfer on the one-assignment task resolved refused
+/// `handoff-assignments-exhausted`, as it does with no gate wired, the source
+/// finished the task itself, and the gate was never asked about the target.
+async fn assert_exhausted_handoff_resolved(fx: &Fixture, gate: &ScriptedWorkGate) {
+    let task = stored_task(fx).await;
+    let handoff = task.handoff.as_deref().expect("the transfer is recorded");
+    assert_eq!(
+        handoff.status,
+        AgentTaskHandoffStatus::Refused {
+            code: HANDOFF_EXHAUSTED.to_string()
+        },
+        "the exhausted limit resolves the transfer whatever the gate would say"
+    );
+    assert_eq!(handoff.target_generation, None);
+    assert_eq!(
+        task.assignment_generation.get(),
+        1,
+        "only the source's generation was spent"
+    );
+    assert!(task.last_refusal.is_none());
+    assert_eq!(task.status, AgentTaskStatus::Completed);
+    assert!(
+        gate.requests()
+            .iter()
+            .all(|request| request.origin != AgentWorkOrigin::HandoffTarget),
+        "no answer could change the transfer, so the gate is not asked about it: {:?}",
+        gate.requests()
+    );
+}
+
+#[tokio::test]
+async fn a_hold_on_an_exhausted_handoff_resolves_it_exhausted_not_held() {
+    let gate = ScriptedWorkGate::new(starting());
+    gate.answer_for(
+        AgentWorkOrigin::HandoffTarget,
+        ScriptedWorkAnswer::Hold(HOLD.to_string()),
+    );
+    let fx = hand_off_an_exhausted_task(&gate).await;
+    assert_exhausted_handoff_resolved(&fx, &gate).await;
 }
 
 // --- goals -------------------------------------------------------------------
@@ -886,6 +955,20 @@ async fn a_handoff_during_a_fault_records_the_transfer_and_offers_the_target_lat
         "the target is offered the task"
     );
     assert_eq!(task.assignment_generation.get(), 2);
+}
+
+#[tokio::test]
+async fn a_gate_fault_does_not_delay_an_exhausted_handoff() {
+    // The transfer cannot be offered whatever the gate says, so a gate that
+    // cannot answer must not leave the source waiting on it: the transfer
+    // resolves in its own decision, as with no gate wired.
+    let gate = ScriptedWorkGate::new(starting());
+    gate.answer_for(
+        AgentWorkOrigin::HandoffTarget,
+        ScriptedWorkAnswer::Fail("unreachable".to_string()),
+    );
+    let fx = hand_off_an_exhausted_task(&gate).await;
+    assert_exhausted_handoff_resolved(&fx, &gate).await;
 }
 
 // --- refusing a creation instead of holding it --------------------------------

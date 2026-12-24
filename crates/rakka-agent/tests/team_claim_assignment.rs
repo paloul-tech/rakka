@@ -621,6 +621,67 @@ async fn a_member_without_the_team_capability_is_refused_at_the_assignment_door(
     );
 }
 
+/// A deployment's work gate that cannot answer (issue #305) never delays a
+/// claim the decision refuses before it would ask: a member without the
+/// team capability is refused at the door, as with no gate wired, the
+/// board entry reopens, and the gate is never asked about the claim.
+#[tokio::test]
+async fn a_gate_fault_does_not_delay_a_claim_by_a_member_without_the_team_capability() {
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Fail("unreachable".to_string()));
+    let fx = fixture().with_work_gate(gate.clone());
+    let scope = AgentScope::new(tenant(), member(MEMBER_A)).expect("the member scope is valid");
+    fx.instantiate_agent_at(scope).await;
+    create_team(&fx).await;
+    create_board_task(&fx).await;
+    post_board_task(&fx).await;
+
+    fx.apply_team_command_at(
+        &team_scope(),
+        AgentTeamEntityCommand::Claim {
+            operation_id: op("claim-uncapable-fault"),
+            task: task_scope().task().clone(),
+            member: member(MEMBER_A),
+            expected_epoch: 0,
+        },
+    )
+    .await
+    .expect("the claim applies at the board");
+    settle_claim_round_trip(&fx).await;
+
+    let task = fx.task_snapshot().await;
+    assert!(task.assignment.is_none());
+    assert_eq!(
+        task.assignment_generation,
+        AgentAssignmentGeneration::default()
+    );
+    let claim = task.team_claim.expect("the claim provenance stands");
+    assert_eq!(
+        claim.status,
+        AgentTaskTeamClaimStatus::Refused {
+            code: "team-coordination-unauthorized".to_string()
+        },
+        "the door refuses the claim whatever the gate would say"
+    );
+    assert!(claim.result_settled, "the refusal reached the board");
+
+    let team = fx
+        .team_snapshot_at(&team_scope())
+        .await
+        .expect("the team snapshots");
+    let entry = board_entry(&team);
+    assert_eq!(entry.status, AgentTeamBoardEntryStatus::Open);
+    assert_eq!(
+        entry.last_code.as_deref(),
+        Some("team-coordination-unauthorized")
+    );
+    assert_eq!(
+        gate.calls(),
+        0,
+        "no answer could change the claim, so the gate is not asked about it: {:?}",
+        gate.requests()
+    );
+}
+
 #[tokio::test]
 async fn an_expired_lease_steal_supersedes_the_pending_claim_before_acceptance() {
     let fx = fixture();

@@ -179,6 +179,10 @@ After that read, the gate is asked when all of these hold:
 - the agent's own facts admit (`readiness.refusal()` is `None`);
 - the answer could matter: for a task that is not handing off or being
   claimed, its assignments are not exhausted.
+  As built (the final review's I1), "could matter" is narrower: it excludes
+  every decision an earlier step settles whatever the gate says, so a pending
+  handoff or claim is asked only while assignments are left, and a claim only
+  when its member may coordinate a team; a fault then never delays those.
 
 `CreateUnlessHeld` also asks it when the agent's own facts refuse, except for
 a terminated assignee, which `Create` already refuses `agent-terminated`

@@ -1595,10 +1595,13 @@ The gate is optional. With none wired, a task decides exactly as before.
 
 **When the task asks.** On both paths that can assign work: a command, and the
 settle pass, which an exchange delivery also reaches. It asks only when the
-agent's own facts already admit the work and the answer could matter: a handoff
-or a team claim is pending, or the task has assignments left. A human-owned
-task, and one with no assignee, is never asked. The decision runs in this
-order, and the first step that settles it wins:
+answer could change the decision: the agent's own facts already admit the work,
+the task has an assignment left, and a pending team claim's member holds the
+team-coordination capability. A decision that steps 1 to 3 below settle is made
+without asking, so a gate that cannot answer never delays it: an exhausted
+task still ends, and a pending handoff or claim on one still resolves. A
+human-owned task, and one with no assignee, is never asked. The decision runs
+in this order, and the first step that settles it wins:
 
 1. The agent's own refusals, such as a suspended or terminated agent.
 2. The team-coordination door.

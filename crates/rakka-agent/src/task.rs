@@ -10914,14 +10914,65 @@ fn creation_work_origin(creation: &AgentTaskCreation) -> AgentWorkOrigin {
     }
 }
 
-/// Whether asking the work gate about a decision on `task` could change it:
-/// a pending handoff or board claim always resolves one way or the other,
-/// and otherwise the task must have an assignment left, since an exhausted
-/// limit ends the task whatever the gate says.
-fn work_answer_could_matter(task: &AgentTask) -> bool {
-    task_handoff_pending(task)
-        || task_team_claim_pending(task)
-        || task.assignments < task.definition.limits.max_assignments
+/// What the deployment's work gate would be asked about one assignment
+/// decision (issue #305), and the facts of the task that decide whether its
+/// answer could change that decision.
+///
+/// Both readiness paths, a command's and the settle pass's, ask through
+/// [`Self::could_matter`], so the rule is written once.
+#[derive(Debug, Clone, Copy)]
+struct WorkQuestion {
+    /// Why the work arose, as the gate is told it.
+    origin: AgentWorkOrigin,
+    /// Whether the task has an assignment left to spend.
+    assignments_left: bool,
+    /// Whether a board claim is pending on the task.
+    team_claim_pending: bool,
+}
+
+impl WorkQuestion {
+    /// The question about a decision on `task` as it stands.
+    fn about_task(task: &AgentTask) -> Self {
+        Self::about(task, work_origin(task))
+    }
+
+    /// The question about the target a handoff recorded on `task` would be
+    /// offered. Recording the transfer spends no assignment and leaves any
+    /// claim as it is, so the task's facts before it are the decision's.
+    fn about_handoff_target(task: &AgentTask) -> Self {
+        Self::about(task, AgentWorkOrigin::HandoffTarget)
+    }
+
+    fn about(task: &AgentTask, origin: AgentWorkOrigin) -> Self {
+        Self {
+            origin,
+            assignments_left: task.assignments < task.definition.limits.max_assignments,
+            team_claim_pending: task_team_claim_pending(task),
+        }
+    }
+
+    /// The question about a creation. A task that does not exist yet has
+    /// spent no assignment, and a definition permits at least one; nothing
+    /// claims it yet.
+    fn about_creation(creation: &AgentTaskCreation) -> Self {
+        Self {
+            origin: creation_work_origin(creation),
+            assignments_left: true,
+            team_claim_pending: false,
+        }
+    }
+
+    /// Whether the gate's answer could change the decision `readiness` leads
+    /// to. It cannot when an earlier step of [`decide_assignment`] settles
+    /// the decision whatever the gate says: the agent's own refusal, the
+    /// board claim's team-coordination door, and an exhausted assignment
+    /// limit (which ends the task, or resolves a pending handoff or claim).
+    /// The gate is asked about nothing else.
+    fn could_matter(&self, readiness: &AgentAssignmentReadiness) -> bool {
+        readiness.refusal().is_none()
+            && !(self.team_claim_pending && !readiness.permits_team_coordination)
+            && self.assignments_left
+    }
 }
 
 /// What a [`AgentTaskEntityCommand::CreateUnlessHeld`] creation answers when
@@ -11179,7 +11230,10 @@ fn refuse_assignment(
 /// `work` is what the deployment's work gate answered (issue #305), and the
 /// decision reads it in this order: the agent's own refusals, the board
 /// claim's coordination door, the exhausted assignment limit, then the
-/// gate's hold, then the budget, then the assignment. A hold on a pending
+/// gate's hold, then the budget, then the assignment. Neither caller asks
+/// the gate about a decision the first three settle
+/// (`WorkQuestion::could_matter`), so the order matters only for a write
+/// that lands between the ask and this decision. A hold on a pending
 /// handoff or board claim resolves that transfer or claim refused
 /// `work-held`; a hold on the task's own assignment is recorded as a refusal
 /// with the gate's code, spends no generation, opens no escrow, and never
@@ -14018,12 +14072,21 @@ where
     /// Wires the deployment's work gate, asked before an assignment decision
     /// (issue #305).
     ///
-    /// The gate is asked on the command path and on every settle pass, once
-    /// the agent's own facts admit the work and an assignment is still
-    /// possible. A hold records the refusal `work-held` with the gate's code
-    /// and spends nothing; a pending handoff or board claim it holds resolves
-    /// refused `work-held`. The task waits on the gate inside its command and
-    /// settle paths, so the gate must bound its own latency.
+    /// The gate is asked on the command path and on every settle pass, only
+    /// when its answer could change the decision: the agent's own facts admit
+    /// the work, the task has an assignment left, and a pending board claim's
+    /// member may coordinate a team. A decision an earlier step settles
+    /// whatever the gate says (an exhausted limit ending the task or
+    /// resolving a pending handoff or claim, or a claim refused at the team
+    /// door) is made without asking, so a gate that cannot answer never
+    /// delays it. [`AgentTaskEntityCommand::CreateUnlessHeld`] is asked
+    /// about the creation itself (see its documentation). It may be asked any
+    /// number of times about the same work, and an answer decides one
+    /// attempt only ([`AgentWorkGate`]). A hold records the refusal
+    /// `work-held` with the gate's code and spends nothing; a pending
+    /// handoff or board claim it holds resolves refused `work-held`. The task
+    /// waits on the gate inside its command and settle paths, so the gate
+    /// must bound its own latency.
     ///
     /// Every driver of a task — this facade, the sharded actor, and any other
     /// caller that commits a task transition — must carry the same wiring: a
@@ -14914,8 +14977,10 @@ where
     /// The gate is asked about the work as it stands before the transition:
     /// a creation's origin comes from the creation, a handoff's is its
     /// target, and any other command's comes from the task. It is asked only
-    /// when the agent's own facts admit the work and the answer could matter
-    /// (a creation always has an assignment left). A
+    /// when its answer could change the decision
+    /// ([`WorkQuestion::could_matter`]): the agent's own facts admit the
+    /// work, a pending claim's member may coordinate a team, and the task
+    /// has an assignment left (a creation always has). A
     /// [`AgentTaskEntityCommand::CreateUnlessHeld`] is asked about the
     /// creation itself, so it is asked when the agent's own facts refuse
     /// too, unless the assignee is terminated: that creation is refused
@@ -14925,7 +14990,7 @@ where
         command: &AgentTaskEntityCommand,
         now: AgentTimestampMillis,
     ) -> AgentTaskResult<Option<AssignmentInputs>> {
-        let (assignee, definition, origin, could_matter) = match command {
+        let (assignee, definition, question) = match command {
             AgentTaskEntityCommand::Create { creation, .. }
             | AgentTaskEntityCommand::CreateUnlessHeld { creation, .. } => (
                 creation.assignee.clone(),
@@ -14933,8 +14998,7 @@ where
                     .definition
                     .is_agent_owned()
                     .then(|| creation.definition.clone()),
-                creation_work_origin(creation),
-                true,
+                WorkQuestion::about_creation(creation),
             ),
             // A handoff reads the *target's* readiness — the request names
             // it — so the transfer and the generation it offers the target
@@ -14952,8 +15016,7 @@ where
                     task.definition
                         .is_agent_owned()
                         .then(|| task.definition.clone()),
-                    AgentWorkOrigin::HandoffTarget,
-                    true,
+                    WorkQuestion::about_handoff_target(task),
                 )
             }
             // Wake transitions never change assignability, so they read no
@@ -14996,8 +15059,7 @@ where
                     task.definition
                         .is_agent_owned()
                         .then(|| task.definition.clone()),
-                    work_origin(task),
-                    work_answer_could_matter(task),
+                    WorkQuestion::about_task(task),
                 )
             }
         };
@@ -15009,8 +15071,8 @@ where
         let asked_about_the_creation =
             matches!(command, AgentTaskEntityCommand::CreateUnlessHeld { .. })
                 && !readiness.agent_terminated();
-        let work = if could_matter && (readiness.refusal().is_none() || asked_about_the_creation) {
-            self.ask_work_gate(&readiness.agent, origin).await
+        let work = if asked_about_the_creation || question.could_matter(&readiness) {
+            self.ask_work_gate(&readiness.agent, question.origin).await
         } else {
             AgentWorkAnswer::NotAsked
         };
@@ -16413,12 +16475,12 @@ where
     /// writes nothing and answers `false`, so the settle pass, and an
     /// exchange delivery's local progress, carry on past it.
     async fn decide_assignment(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<bool> {
-        let Some((assignee, definition, origin, could_matter)) = self.pending_assignment()? else {
+        let Some((assignee, definition, question)) = self.pending_assignment()? else {
             return Ok(false);
         };
         let readiness = self.read_readiness(&assignee, &definition, now).await?;
-        let work = if could_matter && readiness.refusal().is_none() {
-            self.ask_work_gate(&readiness.agent, origin).await
+        let work = if question.could_matter(&readiness) {
+            self.ask_work_gate(&readiness.agent, question.origin).await
         } else {
             AgentWorkAnswer::NotAsked
         };
@@ -16507,11 +16569,10 @@ where
     }
 
     /// The agent and definition a pending assignment decision reads, with
-    /// what the deployment's work gate would be asked about it: the work's
-    /// origin, and whether the answer could matter.
+    /// what the deployment's work gate would be asked about it.
     fn pending_assignment(
         &self,
-    ) -> AgentTaskResult<Option<(AgentId, AgentTaskDefinition, AgentWorkOrigin, bool)>> {
+    ) -> AgentTaskResult<Option<(AgentId, AgentTaskDefinition, WorkQuestion)>> {
         let Some(task) = self.state()?.task() else {
             return Ok(None);
         };
@@ -16522,8 +16583,7 @@ where
             (
                 assignee,
                 task.definition.clone(),
-                work_origin(task),
-                work_answer_could_matter(task),
+                WorkQuestion::about_task(task),
             )
         }))
     }
@@ -19578,7 +19638,10 @@ mod lifecycle_agent_tests {
         }
     }
 
-    fn handoff(scope: &AgentTaskScope, status: AgentTaskHandoffStatus) -> AgentTaskHandoff {
+    pub(super) fn handoff(
+        scope: &AgentTaskScope,
+        status: AgentTaskHandoffStatus,
+    ) -> AgentTaskHandoff {
         AgentTaskHandoff {
             handoff: AgentHandoffId::new("handoff-1").expect("the handoff id is valid"),
             source_assignment: Box::new(assignment(scope, "support")),
@@ -19596,7 +19659,7 @@ mod lifecycle_agent_tests {
         }
     }
 
-    fn claim(status: AgentTaskTeamClaimStatus) -> AgentTaskTeamClaim {
+    pub(super) fn claim(status: AgentTaskTeamClaimStatus) -> AgentTaskTeamClaim {
         AgentTaskTeamClaim {
             claim: AgentTeamClaimId::new("claim-1").expect("the claim id is valid"),
             team: AgentTeamScope::new(
@@ -20050,6 +20113,98 @@ mod lifecycle_agent_tests {
             idle_continuous_epoch_agent(&task),
             Some(agent("specialist"))
         );
+    }
+}
+
+#[cfg(test)]
+mod work_hold_order_tests {
+    //! Where a deployment's hold sits in the assignment decision (issue
+    //! #305): after the exhausted limit, which resolves a pending handoff or
+    //! board claim whatever the gate said. The task asks no gate once its
+    //! assignments are spent, so no flow brings a hold to an exhausted task
+    //! except a write that lands between the ask and the decision; only a
+    //! direct call can pin the order.
+
+    use super::lifecycle_agent_tests::{assigned_to_support, claim, handoff};
+    use super::*;
+
+    /// Readiness that admits `agent` for every path, a claim included.
+    fn admitting(agent: &str) -> AgentAssignmentReadiness {
+        AgentAssignmentReadiness {
+            status: Some(AgentLifecycleStatus::Active),
+            definition_revision: Some(AgentRevisionNumber::INITIAL),
+            settings_revision: Some(AgentRevisionNumber::INITIAL),
+            permits_task_definition: true,
+            permits_operation_class: true,
+            declares_required_skills: true,
+            permits_team_coordination: true,
+            admission_refusal: None,
+            ..AgentAssignmentReadiness::not_instantiated(
+                AgentId::new(agent).expect("the agent id is valid"),
+            )
+        }
+    }
+
+    /// `task` in its state, with every assignment it may take spent.
+    fn exhausted(scope: AgentTaskScope, mut task: AgentTask) -> AgentTaskState {
+        task.assignments = task.definition.limits.max_assignments;
+        assert!(task.awaits_assignment());
+        let mut state = AgentTaskState::uncreated(scope, AgentTimestampMillis::new(1));
+        state.task = Some(task);
+        state
+    }
+
+    fn held() -> AgentWorkAnswer {
+        AgentWorkAnswer::Hold("monthly-allowance".to_string())
+    }
+
+    #[test]
+    fn a_hold_on_an_exhausted_handoff_resolves_it_exhausted() {
+        let (scope, mut task) = assigned_to_support();
+        task.handoff = Some(Box::new(handoff(&scope, AgentTaskHandoffStatus::Initiated)));
+        task.assignee = Some(AgentId::new("billing").expect("the agent id is valid"));
+        let mut state = exhausted(scope, task);
+
+        decide_assignment(
+            &mut state,
+            &admitting("billing"),
+            &held(),
+            AgentTimestampMillis::new(5),
+        )
+        .expect("the decision applies");
+
+        let task = state.task.expect("the task exists");
+        assert_eq!(
+            task.handoff.expect("the transfer stands").status,
+            AgentTaskHandoffStatus::Refused {
+                code: "handoff-assignments-exhausted".to_string()
+            }
+        );
+        assert!(task.last_refusal.is_none());
+    }
+
+    #[test]
+    fn a_hold_on_an_exhausted_claim_resolves_it_exhausted() {
+        let (scope, mut task) = assigned_to_support();
+        task.team_claim = Some(Box::new(claim(AgentTaskTeamClaimStatus::Initiated)));
+        let mut state = exhausted(scope, task);
+
+        decide_assignment(
+            &mut state,
+            &admitting("support"),
+            &held(),
+            AgentTimestampMillis::new(5),
+        )
+        .expect("the decision applies");
+
+        let task = state.task.expect("the task exists");
+        assert_eq!(
+            task.team_claim.expect("the claim stands").status,
+            AgentTaskTeamClaimStatus::Refused {
+                code: "team-claim-assignments-exhausted".to_string()
+            }
+        );
+        assert!(task.last_refusal.is_none());
     }
 }
 
