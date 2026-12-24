@@ -148,8 +148,8 @@ use crate::observability::{
     LINK_KIND_PARKED_WAIT, LINK_KIND_RESUME_REQUEST, METRIC_AGENT_DEPENDENCY_OUTCOMES,
     METRIC_AGENT_EPOCHS, METRIC_AGENT_GOAL_LIFECYCLE, METRIC_AGENT_GOAL_STAGNATION,
     METRIC_AGENT_GOAL_STATUS, METRIC_AGENT_HUMAN_RESULTS, METRIC_AGENT_WAKE_DISPOSITIONS,
-    SEGMENT_ATTR_WAIT_KIND, SEGMENT_ATTR_WAIT_RESOLUTION, SEGMENT_ATTR_WAKE_DISPOSITION,
-    SEGMENT_ATTR_WAKE_TRIGGER,
+    METRIC_AGENT_WORK_GATE_FAULTS, SEGMENT_ATTR_WAIT_KIND, SEGMENT_ATTR_WAIT_RESOLUTION,
+    SEGMENT_ATTR_WAKE_DISPOSITION, SEGMENT_ATTR_WAKE_TRIGGER,
 };
 use crate::schema::{
     AgentRecordKind, AgentSchemaError, AgentSchemaPolicy, VersionedAgentRecord,
@@ -11163,8 +11163,10 @@ fn refuse_assignment(
 /// handoff or board claim resolves that transfer or claim refused
 /// `work-held`; a hold on the task's own assignment is recorded as a refusal
 /// with the gate's code, spends no generation, opens no escrow, and never
-/// consults the goal's exhaustion policy. A gate fault decides nothing: the
-/// decision returns at once and never takes it for a start.
+/// consults the goal's exhaustion policy. A gate fault decides nothing: both
+/// callers skip the decision on one (the command's transition and the settle
+/// pass), so none reaches here, and one that did would return at once,
+/// never taken for a start.
 ///
 /// The transition is idempotent on the task's own state: a task that already has
 /// an assignment is not assignable, so a replay produces no second generation.
@@ -11180,7 +11182,8 @@ fn decide_assignment(
         return Ok(Vec::new());
     }
     if work.is_fault() {
-        // A fault decides nothing, and is never taken for a start.
+        // Every caller skips the decision on a fault (issue #305); one that
+        // forgot would decide nothing, and never take the fault for a start.
         debug_assert!(
             false,
             "a work gate fault reached the assignment decision: {work:?}"
@@ -14978,19 +14981,41 @@ where
     /// the task's content. A hold whose code
     /// [`validate_work_hold_code`] refuses is the gate's fault, not a hold:
     /// the task never stores an unbounded string it was handed.
+    ///
+    /// A fault is reported here, once per ask: a tracing warning naming the
+    /// task, the agent and the origin (never the gate's message, which is
+    /// the deployment's text), and one count on
+    /// [`METRIC_AGENT_WORK_GATE_FAULTS`]. The caller skips the decision.
     async fn ask_work_gate(&self, agent: &AgentId, origin: AgentWorkOrigin) -> AgentWorkAnswer {
         let Some(gate) = self.work_gate.as_ref() else {
             return AgentWorkAnswer::NotAsked;
         };
         let request = AgentWorkRequest::new(self.scope.clone(), agent.clone(), origin);
-        match gate.admit(&request).await {
+        let answer = match gate.admit(&request).await {
             Ok(AgentWorkAdmission::Start { ceilings }) => AgentWorkAnswer::Start(ceilings),
             Ok(AgentWorkAdmission::Hold { code }) => match validate_work_hold_code(&code) {
                 Ok(()) => AgentWorkAnswer::Hold(code),
                 Err(error) => AgentWorkAnswer::Fault(error.message().to_string()),
             },
             Err(error) => AgentWorkAnswer::Fault(error.message().to_string()),
+        };
+        if answer.is_fault() {
+            tracing::warn!(
+                task = self.scope.task().as_str(),
+                agent = agent.as_str(),
+                origin = origin.as_label(),
+                "the deployment's work gate gave no usable answer; the assignment decision \
+                 is skipped and asked again on the next settle pass"
+            );
+            record_agent_domain_counter(
+                self.metrics.as_ref(),
+                METRIC_AGENT_WORK_GATE_FAULTS,
+                1,
+                &[],
+            )
+            .ok();
         }
+        answer
     }
 
     /// The bounded durable read of [specification 9.8](../../../docs/plans/rakka-agent/spec.md):
@@ -16337,6 +16362,9 @@ where
     /// And it is where a task the deployment's work gate held is asked again
     /// (issue #305): while the gate holds under the same code the skip below
     /// writes nothing, and when it answers "start" this pass assigns the task.
+    /// A gate that gives no usable answer decides nothing here: this step
+    /// writes nothing and answers `false`, so the settle pass, and an
+    /// exchange delivery's local progress, carry on past it.
     async fn decide_assignment(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<bool> {
         let Some((assignee, definition, origin, could_matter)) = self.pending_assignment()? else {
             return Ok(false);
@@ -16347,6 +16375,12 @@ where
         } else {
             AgentWorkAnswer::NotAsked
         };
+        if work.is_fault() {
+            // A work-gate fault decides nothing and is no error of the pass
+            // (issue #305): nothing is recorded or cleared, every later step
+            // runs, and the next pass asks again.
+            return Ok(false);
+        }
         if self.state()?.task().is_some_and(|task| {
             pending_assignment_refusal(task, &readiness, &work).is_some_and(|(reason, detail)| {
                 assignment_refusal_is_current(
@@ -16490,7 +16524,14 @@ where
                         // together: the task can never be durably assigned and have
                         // forgotten to tell the run. A wake admission owes its epoch's
                         // creation exchange the same way.
-                        if let Some(inputs) = &inputs {
+                        //
+                        // A work-gate fault decides nothing and fails nothing
+                        // (issue #305): the command's own transition commits as
+                        // if no answer had been read, and its settle pass asks
+                        // again.
+                        if let Some(inputs) =
+                            inputs.as_ref().filter(|inputs| !inputs.work.is_fault())
+                        {
                             owed.extend(decide_assignment(
                                 state,
                                 &inputs.readiness,
@@ -17669,6 +17710,10 @@ where
 /// verdict derived from the record's own fences, which by construction wrote
 /// nothing — is re-answered.
 ///
+/// A work-gate fault (issue #305) is listed beside the agent read as the
+/// fault it is, not a refusal: the gate could not answer, and a re-read of
+/// the record would not make it.
+///
 /// A post-commit fault this list does not name, such as a history sequence
 /// that already holds a different entry or a wake-timer store fault, is
 /// still re-driven. Since issue #277 the `Duplicate` that answers the
@@ -17684,6 +17729,7 @@ fn task_refusal_may_be_stale(error: &AgentTaskError) -> bool {
             | AgentTaskError::Choreography(_)
             | AgentTaskError::Persistence(_)
             | AgentTaskError::AgentRead { .. }
+            | AgentTaskError::WorkGate { .. }
     )
 }
 
@@ -17982,6 +18028,20 @@ pub enum AgentTaskError {
         /// The failure detail.
         message: String,
     },
+    /// The deployment's work gate (issue #305) gave no usable answer about
+    /// work for `agent`: it failed, or answered a hold code out of bound. A
+    /// fault, not a refusal, and nothing was committed.
+    ///
+    /// Only a `CreateUnlessHeld` creation returns it, because it cannot know
+    /// whether to refuse. Everywhere else a fault decides nothing and fails
+    /// nothing: the decision is skipped and asked again on the next settle
+    /// pass.
+    WorkGate {
+        /// The agent the work was asked about.
+        agent: AgentId,
+        /// The gate's message, bounded like a refusal detail.
+        message: String,
+    },
     /// A result was decoded under a different task definition than it was
     /// accepted under.
     DefinitionMismatch {
@@ -18063,6 +18123,7 @@ impl AgentTaskError {
             Self::HistoryWindowExpired { .. } => "task-history-window-expired",
             Self::HistoryBacklog { .. } => "task-history-backlog",
             Self::AgentRead { .. } => "task-agent-read-failed",
+            Self::WorkGate { .. } => "task-work-gate-failed",
             Self::DefinitionMismatch { .. } => "task-definition-mismatch",
             Self::SchemaMismatch { .. } => "task-schema-mismatch",
             Self::ResultBehindArtifact => "task-result-behind-artifact",
@@ -18231,6 +18292,10 @@ impl Display for AgentTaskError {
             Self::AgentRead { agent, message } => write!(
                 f,
                 "the durable admission state of agent {agent} could not be read: {message}"
+            ),
+            Self::WorkGate { agent, message } => write!(
+                f,
+                "the deployment's work gate gave no usable answer about work for agent {agent}: {message}"
             ),
             Self::DefinitionMismatch { expected, actual } => write!(
                 f,
