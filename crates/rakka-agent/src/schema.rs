@@ -64,9 +64,10 @@ pub const CURRENT_AGENT_SETTINGS_SCHEMA_VERSION: StateSchemaVersion = StateSchem
 pub const CURRENT_AGENT_SETUP_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
 
 /// The schema version of an [`crate::task::AgentTaskState`] that holds none of
-/// what version 2 added. A new task is stored at it, unless its definition, or
-/// its continuous goal's epoch definition, allows retries: that one is stamped
-/// version 2 in its first write.
+/// what versions 2 and 3 added. A new task is stored at it, unless its
+/// definition, or its continuous goal's epoch definition, allows retries: that
+/// one is stamped version 2 in its first write. A task a work gate holds is
+/// stamped version 3.
 pub const INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
 
 /// Current schema version of the durable [`crate::task::AgentTaskState`].
@@ -77,16 +78,22 @@ pub const INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSch
 /// ([`crate::task::AgentTaskLimits::max_run_retries`], issue #254). An older
 /// build cannot decode the new terminal reason, and would drop the two numbers
 /// when it re-persisted the record: a task keeps accepting settlement, and
-/// nothing would write them back. Under the N/N+1 policy a version-1 binary
-/// fails closed on a version-2 record instead of rewriting it.
+/// nothing would write them back.
+///
+/// Version 3 adds the `work-held` assignment refusal
+/// ([`crate::task::AgentAssignmentRefusalReason::WorkHeld`], issue #305): a
+/// task a deployment's work gate holds records it in `last_refusal`, and a
+/// build that predates the reason cannot decode it. Under the N/N+1 policy a
+/// build behind the record fails closed on it instead of rewriting it.
 ///
 /// A record is stamped by what it holds: the participant raises the version in
 /// the write that first gives the record any of that content, and never lowers
 /// it. A task that holds none of it stays at version 1, encodes byte for byte
-/// as before, and both generations keep reading and writing it. The run state
-/// follows the same rule from its version 3
+/// as before, and every generation keeps reading and writing it. The task kind
+/// reads versions 1 through 3, which is why its window is an exception to the
+/// N/N+1 default, as the run state's is
 /// ([`CURRENT_AGENT_RUN_STATE_SCHEMA_VERSION`]).
-pub const CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(2);
+pub const CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(3);
 
 /// Current schema version of a persisted [`crate::task::AgentTaskDefinition`].
 pub const CURRENT_AGENT_TASK_DEFINITION_SCHEMA_VERSION: StateSchemaVersion =
@@ -694,8 +701,9 @@ impl AgentSchemaPolicy {
     /// backfill checks this same policy, and must keep reading the records it
     /// exists to repair. The escrow ledger is the same: its version 3 would
     /// stop reading version 1, which most tasks still hold, and its versions 2
-    /// and 3 change nothing about how a version-1 ledger decodes. Every other
-    /// kind keeps N/N+1.
+    /// and 3 change nothing about how a version-1 ledger decodes. The task state is the same: its version 3 (issue
+    /// #305) must not stop reading the version-1 and version-2 records most
+    /// tasks hold. Every other kind keeps N/N+1.
     #[must_use]
     pub const fn n_plus_one() -> Self {
         let mut windows = [AgentSchemaCompatibility::n_plus_one(StateSchemaVersion::new(1));
@@ -718,6 +726,13 @@ impl AgentSchemaPolicy {
                 AgentRecordKind::EscrowLedger,
                 AgentSchemaCompatibility::new(
                     CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
+                    StateSchemaVersion::new(1),
+                ),
+            )
+            .with_compatibility(
+                AgentRecordKind::TaskState,
+                AgentSchemaCompatibility::new(
+                    CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION,
                     StateSchemaVersion::new(1),
                 ),
             )

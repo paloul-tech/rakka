@@ -14,6 +14,14 @@
 //! asked, and the task acts on the run's end by issue #254's rule, unless its
 //! own ledger is empty too.
 //!
+//! A deployment's work gate can cap each run as well (issue #305). Its
+//! "start" carries ceilings that compose with the agent's by minimum in the
+//! same three places: the run's request, its limits and its escrow cap. The
+//! run's escrow records, per capped dimension, whose figure the cap is: the
+//! agent's, the deployment's, or both when they are equal. A run stopped at
+//! its cap says whose it was on the task, its snapshot and its goal-view node,
+//! and neither that nor the escrow's record stamps the task's version.
+//!
 //! Every test drives real task, agent and run entities over durable stores.
 //! Between them they cover each way a run is assigned: the first run, a retry
 //! after the agent was republished, a handoff's target, a board claim and an
@@ -30,7 +38,10 @@ use common::ended_run::{
     twist, Twist,
 };
 use common::*;
-use rakka_agent::testkit::{DeterministicModelAdapter, ExchangeFault, ScriptedDispatcher};
+use rakka_agent::testkit::{
+    DeterministicModelAdapter, ExchangeFault, ScriptedDispatcher, ScriptedWorkAnswer,
+    ScriptedWorkGate,
+};
 use rakka_agent::{
     assemble_agent_goal_view, assignment_operation_id, load_agent_run_state, run_id_for_assignment,
     AgentAssignmentGeneration, AgentAssignmentRefusalReason, AgentAssignmentStatus,
@@ -42,7 +53,7 @@ use rakka_agent::{
     AgentExchangeKind, AgentExchangePayload, AgentExchangeState, AgentExchangeTransport,
     AgentGoalExhaustionAction, AgentGoalId, AgentGoalState, AgentGoalStatus, AgentGoalTaskNode,
     AgentGoalTerminalReason, AgentGoalWaitReason, AgentId, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentRevisionNumber, AgentRunAssignment, AgentRunBudget,
+    AgentOperationKind, AgentRevisionNumber, AgentRunAssignment, AgentRunBudget, AgentRunCapBinder,
     AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentRunTerminalReason,
     AgentSchemaPolicy, AgentScope, AgentTask, AgentTaskContent, AgentTaskCreation,
     AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskError,
@@ -50,7 +61,7 @@ use rakka_agent::{
     AgentTaskOutcome, AgentTaskSnapshot, AgentTaskStatus, AgentTaskTerminalReason,
     AgentTeamCreation, AgentTeamEntityCommand, AgentTeamId, AgentTeamPolicy, AgentTeamScope,
     AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentWakePolicy, AgentWakeScanOutcome,
-    AgentWakeTriggerKind, InMemoryAgentRunEffectSink, ScheduleRevision,
+    AgentWakeTriggerKind, AgentWorkOrigin, InMemoryAgentRunEffectSink, ScheduleRevision,
     AGENT_BUDGET_LEDGER_OUTCOME_PAYLOAD_TYPE, AGENT_BUDGET_TOP_UP_PAYLOAD_TYPE,
     AGENT_RUN_ASSIGNMENT_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
@@ -443,6 +454,17 @@ fn handoff_definition(tool_calls: u32) -> AgentTaskDefinition {
         .with_run_allocation(per_run)
 }
 
+/// The world a transfer runs in: the first run hands off, and the next
+/// proposes.
+fn handoff_world() -> Fixture {
+    Fixture::new(ScriptedDispatcher::with_adapter(
+        DeterministicModelAdapter::new()
+            .with_turn(handoff_turn())
+            .with_turn(proposing_turn()),
+    ))
+    .with_delegation(handoff_config())
+}
+
 /// A goal task whose run under the `source` agent hands off to the `target`
 /// agent, driven until the transfer resolves.
 async fn hand_off(
@@ -450,12 +472,16 @@ async fn hand_off(
     target: AgentBudgetCeilings,
     tool_calls: u32,
 ) -> Fixture {
-    let fx = Fixture::new(ScriptedDispatcher::with_adapter(
-        DeterministicModelAdapter::new()
-            .with_turn(handoff_turn())
-            .with_turn(proposing_turn()),
-    ))
-    .with_delegation(handoff_config());
+    hand_off_in(handoff_world(), source, target, tool_calls).await
+}
+
+/// [`hand_off`], in `fx`, a [`handoff_world`] a test has wired further.
+async fn hand_off_in(
+    fx: Fixture,
+    source: AgentBudgetCeilings,
+    target: AgentBudgetCeilings,
+    tool_calls: u32,
+) -> Fixture {
     let executor = ApplyingHandoffExecutor::over(&fx);
     let _ = fx.dispatcher.clone().with_a2a_handoff_executor(executor);
     agent(&fx, source).await;
@@ -2106,4 +2132,412 @@ async fn a_redelivered_assignment_carries_the_same_bound_grant() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The deployment's cap (issue #305)
+// ---------------------------------------------------------------------------
+
+/// Ceilings that bound cost alone.
+fn cost(limit: u64) -> AgentBudgetCeilings {
+    AgentBudgetCeilings {
+        max_cost_micros: Some(limit),
+        ..AgentBudgetCeilings::unbounded()
+    }
+}
+
+/// A work gate that starts every run under `ceilings`.
+fn capping(ceilings: AgentBudgetCeilings) -> Arc<ScriptedWorkGate> {
+    ScriptedWorkGate::new(ScriptedWorkAnswer::Start(ceilings))
+}
+
+/// The escrow key of the run `number`.
+fn child_of(number: u64) -> AgentEscrowChildId {
+    AgentEscrowChildId::for_run(run_of(number).run()).expect("the child id derives")
+}
+
+/// The cost `run` holds.
+async fn cost_of(fx: &Fixture, run: &AgentRunScope) -> Option<u64> {
+    grant_of(fx, run)
+        .await
+        .allocation()
+        .get(AgentBudgetDimension::Cost)
+}
+
+/// A run under an agent and a task that set no cost limit takes the
+/// deployment's figure, in its grant and in the cap its escrow records, and
+/// the deployment's elapsed limit as well (the host's proof 4).
+#[tokio::test]
+async fn a_run_with_no_cost_limit_takes_the_deployments_cap() {
+    let gate = capping(AgentBudgetCeilings {
+        max_cost_micros: Some(300),
+        max_wall_clock_millis: Some(30_000),
+        ..AgentBudgetCeilings::unbounded()
+    });
+    let fx = Fixture::new(ScriptedDispatcher::new()).with_work_gate(gate.clone());
+    agent(&fx, AgentBudgetCeilings::unbounded()).await;
+    fx.create_task_with(definition(AgentBudgetCeilings::unbounded()))
+        .await;
+
+    assert_eq!(cost_of(&fx, &run_of(1)).await, Some(300));
+    assert_eq!(
+        grant_of(&fx, &run_of(1))
+            .await
+            .limits()
+            .max_wall_clock_millis,
+        Some(30_000),
+        "the deployment's elapsed limit binds the run too"
+    );
+    let task = task(&fx).await;
+    let escrow = task
+        .escrow
+        .child(&child_of(1))
+        .expect("the run's escrow is out");
+    assert_eq!(
+        escrow.cap(),
+        Some(&AgentBudgetAllocation {
+            cost_micros: Some(300),
+            ..AgentBudgetAllocation::unbounded()
+        })
+    );
+    assert_eq!(
+        escrow.cap_bound_by(AgentBudgetDimension::Cost),
+        AgentRunCapBinder::Deployment
+    );
+    assert_eq!(gate.requests()[0].origin, AgentWorkOrigin::Root);
+}
+
+/// An agent that caps cost below the deployment keeps its own figure, and the
+/// cap is its own: the escrow records no binder for it.
+#[tokio::test]
+async fn a_lower_limit_of_its_own_keeps_its_own_figure() {
+    let fx = Fixture::new(ScriptedDispatcher::new()).with_work_gate(capping(cost(300)));
+    agent(&fx, cost(100)).await;
+    fx.create_task_with(definition(AgentBudgetCeilings::unbounded()))
+        .await;
+
+    assert_eq!(cost_of(&fx, &run_of(1)).await, Some(100));
+    let task = task(&fx).await;
+    let escrow = task
+        .escrow
+        .child(&child_of(1))
+        .expect("the run's escrow is out");
+    assert_eq!(
+        escrow
+            .cap()
+            .and_then(|cap| cap.get(AgentBudgetDimension::Cost)),
+        Some(100)
+    );
+    assert_eq!(
+        escrow.cap_bound_by(AgentBudgetDimension::Cost),
+        AgentRunCapBinder::Agent
+    );
+    let stored = stored_task(&fx).await;
+    assert!(
+        stored["task"]["escrow"]["outstanding"][RUN_KEY]
+            .get("cap_bound_by")
+            .is_none(),
+        "the agent's own cap needs no record of whose it is"
+    );
+}
+
+/// A task held while the deployment changes its cap takes the cap in force
+/// when it is started, with nothing republished (the host's proof 4).
+#[tokio::test]
+async fn a_task_waiting_while_the_cap_changes_takes_the_new_cap() {
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Hold("monthly-allowance".into()));
+    let fx = Fixture::new(ScriptedDispatcher::new()).with_work_gate(gate.clone());
+    agent(&fx, AgentBudgetCeilings::unbounded()).await;
+    fx.create_task_with(definition(AgentBudgetCeilings::unbounded()))
+        .await;
+    assert!(task(&fx).await.assignment.is_none(), "the task is held");
+
+    gate.answer(ScriptedWorkAnswer::Start(cost(200)));
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+
+    let task = task(&fx).await;
+    let escrow = task
+        .escrow
+        .child(&child_of(1))
+        .expect("the run's escrow is out");
+    assert_eq!(escrow.allocated().cost_micros, Some(200));
+    assert_eq!(
+        escrow.cap_bound_by(AgentBudgetDimension::Cost),
+        AgentRunCapBinder::Deployment
+    );
+    assert_eq!(cost_of(&fx, &run_of(1)).await, Some(200));
+}
+
+/// Drives a goal task whose run makes one tool call and asks for a second,
+/// under an agent with `agent` ceilings and a cap of one tool call, the
+/// agent's, the deployment's or both, until the run has stopped at that cap.
+/// Returns the stopped task.
+async fn stop_at_the_cap(fx: &Fixture, agent: AgentBudgetCeilings) -> AgentTask {
+    call_the_tool(fx, 3);
+    create_goal_task(
+        fx,
+        agent,
+        definition(tool_calls(20)),
+        tool_call_allocation(20),
+    )
+    .await;
+    assert_eq!(
+        end_the_run_on_its_budget(fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    let stopped = task(fx).await;
+    assert_eq!(stopped.agent_cap_stop, Some(generation(1)));
+    assert_eq!(
+        goal_of(&stopped).wait(),
+        None,
+        "the goal's policy is not asked"
+    );
+    assert_eq!(goal_of(&stopped).status(), AgentGoalStatus::Active);
+    assert_eq!(
+        stopped.escrow.available(AgentBudgetDimension::ToolCalls),
+        Some(19),
+        "the task's ledger had more to give"
+    );
+    stopped
+}
+
+/// A run stopped at a cap the deployment set says so: the task, its
+/// snapshot and its goal-view node all say the deployment bound it, and the
+/// goal's policy is not asked (the host's proof 4). That holds under an
+/// agent with no tool-call limit and under one whose limit is wider than the
+/// deployment's: its top-ups are held to the deployment's one call either
+/// way.
+#[tokio::test]
+async fn a_stop_at_the_deployments_cap_says_the_deployment_bound_it() {
+    for agent in [AgentBudgetCeilings::unbounded(), tool_calls(5)] {
+        let fx = tool_world().with_work_gate(capping(tool_calls(1)));
+        let stopped = stop_at_the_cap(&fx, agent).await;
+        assert_eq!(
+            stopped.cap_stop_bound_by,
+            Some(AgentRunCapBinder::Deployment),
+            "{agent:?}"
+        );
+        assert_eq!(
+            stopped.escrow.consumed().tool_calls,
+            1,
+            "{agent:?}: the run made the deployment's one call and no more"
+        );
+
+        let (snapshot, node) = read_surfaces(&fx).await;
+        assert_eq!(snapshot.agent_cap_stop, Some(generation(1)));
+        assert_eq!(
+            snapshot.cap_stop_bound_by,
+            Some(AgentRunCapBinder::Deployment)
+        );
+        assert_eq!(node.agent_cap_stop, Some(generation(1)));
+        assert_eq!(node.cap_stop_bound_by, Some(AgentRunCapBinder::Deployment));
+
+        settle_the_task(&fx).await;
+        assert_ended_with_its_run(&fx, 1, "budget-exhausted").await;
+        let (snapshot, node) = read_surfaces(&fx).await;
+        assert_eq!(
+            (snapshot.cap_stop_bound_by, node.cap_stop_bound_by),
+            (
+                Some(AgentRunCapBinder::Deployment),
+                Some(AgentRunCapBinder::Deployment)
+            ),
+            "{agent:?}: the ended task still says whose cap it was"
+        );
+    }
+}
+
+/// The agent and the deployment both allow one tool call: the stop says both
+/// bound it, since widening either alone would not have helped.
+#[tokio::test]
+async fn a_stop_at_equal_figures_says_both_bound_it() {
+    let fx = tool_world().with_work_gate(capping(tool_calls(1)));
+    let stopped = stop_at_the_cap(&fx, tool_calls(1)).await;
+    assert_eq!(stopped.cap_stop_bound_by, Some(AgentRunCapBinder::Both));
+
+    let (snapshot, node) = read_surfaces(&fx).await;
+    assert_eq!(snapshot.cap_stop_bound_by, Some(AgentRunCapBinder::Both));
+    assert_eq!(node.cap_stop_bound_by, Some(AgentRunCapBinder::Both));
+}
+
+/// With no gate the agent's cap stops the run, as before: the surfaces say
+/// the agent bound it, and the record carries no binder, so it is exactly the
+/// record an earlier build wrote.
+#[tokio::test]
+async fn a_stop_at_the_agents_cap_still_says_the_agent() {
+    let fx = tool_world();
+    let stopped = stop_at_the_cap(&fx, tool_calls(1)).await;
+    assert_eq!(stopped.cap_stop_bound_by, None);
+
+    let (snapshot, node) = read_surfaces(&fx).await;
+    assert_eq!(snapshot.cap_stop_bound_by, Some(AgentRunCapBinder::Agent));
+    assert_eq!(node.cap_stop_bound_by, Some(AgentRunCapBinder::Agent));
+    let stored = stored_task(&fx).await;
+    assert_eq!(stored["task"]["agent_cap_stop"], json!(1));
+    assert!(
+        stored["task"].get("cap_stop_bound_by").is_none(),
+        "the agent's stop is stored as before: {}",
+        stored["task"]
+    );
+}
+
+/// A handoff's target is asked as such, and its run takes the deployment's
+/// cap (the host's proof 2).
+#[tokio::test]
+async fn a_handoffs_target_takes_the_deployments_cap() {
+    let gate = ScriptedWorkGate::starting();
+    gate.answer_for(
+        AgentWorkOrigin::HandoffTarget,
+        ScriptedWorkAnswer::Start(tool_calls(1)),
+    );
+    let fx = Box::pin(hand_off_in(
+        handoff_world().with_work_gate(gate.clone()),
+        tool_calls(8),
+        AgentBudgetCeilings::unbounded(),
+        20,
+    ))
+    .await;
+
+    assert_transferred(&fx).await;
+    assert_eq!(tool_calls_of(&fx, &run_scope()).await, Some(8));
+    assert_eq!(
+        tool_calls_of(&fx, &handoff_target_run_scope()).await,
+        Some(1),
+        "the target's run holds the deployment's figure"
+    );
+    assert!(gate
+        .requests()
+        .iter()
+        .any(|request| request.origin == AgentWorkOrigin::HandoffTarget));
+}
+
+/// A task that retries after its run failed asks the gate again, as root
+/// work, and the new run takes the cap in force then, not the first run's
+/// (review focus 4).
+#[tokio::test]
+async fn a_retry_after_a_failed_run_is_asked_again_and_takes_the_cap_in_force() {
+    let gate = capping(cost(300));
+    let fx = the_first_run_fails().with_work_gate(gate.clone());
+    agent(&fx, AgentBudgetCeilings::unbounded()).await;
+    fx.create_task_with(
+        definition(AgentBudgetCeilings::unbounded()).with_limits(
+            AgentTaskLimits::new()
+                .with_max_assignments(3)
+                .with_max_run_retries(1),
+        ),
+    )
+    .await;
+    assert_eq!(cost_of(&fx, &run_of(1)).await, Some(300));
+
+    gate.answer(ScriptedWorkAnswer::Start(cost(200)));
+    let asked = gate.calls();
+    Box::pin(drive_to_rest(&fx, &[run_of(1), run_of(2)])).await;
+
+    let task = task(&fx).await;
+    assert_eq!(task.status, AgentTaskStatus::Completed);
+    assert_eq!((task.assignments, task.run_retries), (2, 1));
+    assert_eq!(cost_of(&fx, &run_of(2)).await, Some(200));
+    let requests = gate.requests();
+    assert!(requests.len() > asked, "the retry asks the gate again");
+    assert!(requests[asked..]
+        .iter()
+        .all(|request| request.origin == AgentWorkOrigin::Root));
+}
+
+/// A deployment that starts a run with no cost to spend starts it, and its
+/// first model call is stopped at the deployment's cap before it goes out
+/// (review focus 2): nothing is spent past the figure, and the record says
+/// whose cap it was.
+#[tokio::test]
+async fn a_zero_cost_start_stops_the_run_at_its_first_model_call() {
+    let fx = Fixture::new(ScriptedDispatcher::new().with_turn(proposing_turn()))
+        .with_work_gate(capping(cost(0)));
+    agent(&fx, AgentBudgetCeilings::unbounded()).await;
+    fx.create_task_with(definition(AgentBudgetCeilings::unbounded()))
+        .await;
+    assert!(
+        task(&fx).await.last_refusal.is_none(),
+        "the run is started, not refused"
+    );
+    assert_eq!(cost_of(&fx, &run_of(1)).await, Some(0));
+
+    fx.pump().await.expect("the run comes to rest");
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(run.status, AgentRunStatus::Failed);
+    match run.terminal_reason {
+        Some(AgentRunTerminalReason::BudgetExhausted { exhaustion }) => {
+            assert_eq!(exhaustion.dimension, AgentBudgetDimension::Cost);
+            assert_eq!(exhaustion.limit, 0, "the deployment's figure");
+        }
+        other => panic!("the run ends out of cost, not {other:?}"),
+    }
+    assert_eq!(fx.dispatcher.model_calls(), 0, "the call never went out");
+    let task = task(&fx).await;
+    assert_eq!(task.agent_cap_stop, Some(generation(1)));
+    assert_eq!(task.cap_stop_bound_by, Some(AgentRunCapBinder::Deployment));
+    assert_eq!(task.escrow.consumed().cost_micros, 0);
+}
+
+/// The deployment's cap and its attribution are additive fields an earlier
+/// build ignores, so neither stamps the task's record: it keeps version 1
+/// while its run's escrow says whose cap it holds, and after the run stops
+/// there.
+#[tokio::test]
+async fn a_capped_runs_record_is_not_stamped() {
+    let fx = tool_world().with_work_gate(capping(tool_calls(1)));
+    call_the_tool(&fx, 3);
+    create_goal_task(
+        &fx,
+        AgentBudgetCeilings::unbounded(),
+        definition(tool_calls(20)),
+        tool_call_allocation(20),
+    )
+    .await;
+    let stored = stored_task(&fx).await;
+    assert_eq!(stored["schema_version"], json!(1));
+    assert_eq!(
+        stored["task"]["escrow"]["outstanding"][RUN_KEY]["cap_bound_by"],
+        json!({ "tool-calls": "deployment" })
+    );
+
+    assert_eq!(
+        end_the_run_on_its_budget(&fx, 1).await,
+        AgentBudgetDimension::ToolCalls
+    );
+    let stored = stored_task(&fx).await;
+    assert_eq!(stored["schema_version"], json!(1));
+    assert_eq!(stored["task"]["cap_stop_bound_by"], json!("deployment"));
+}
+
+/// The settle pass predicts the decision from the request the deployment's
+/// cap narrows too. The task's ledger holds no tool calls: under an
+/// unbounded start the run is refused, once. When the deployment caps tool
+/// calls at zero, the run asks for none, and the next pass assigns it; a
+/// prediction from the agent's figure alone would still see the refusal on
+/// record, and skip the decision.
+#[tokio::test]
+async fn the_settle_pass_predicts_the_decision_under_the_deployments_cap() {
+    let gate = ScriptedWorkGate::starting();
+    let fx = Fixture::new(ScriptedDispatcher::new()).with_work_gate(gate.clone());
+    agent(&fx, AgentBudgetCeilings::unbounded()).await;
+    fx.create_task_with(definition(tool_calls(0))).await;
+    let refused = task(&fx).await;
+    assert_eq!(
+        refused.last_refusal.map(|refusal| refusal.reason),
+        Some(AgentAssignmentRefusalReason::BudgetUnavailable)
+    );
+    assert_eq!(refusals(&fx).await, 1);
+
+    gate.answer(ScriptedWorkAnswer::Start(tool_calls(0)));
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+    let assigned = task(&fx).await;
+    assert!(
+        assigned.assignment.is_some(),
+        "the pass decides, and assigns"
+    );
+    assert!(assigned.last_refusal.is_none());
+    assert_eq!(tool_calls_of(&fx, &run_scope()).await, Some(0));
 }

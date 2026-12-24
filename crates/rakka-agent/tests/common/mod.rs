@@ -1107,6 +1107,10 @@ pub struct Fixture<
     /// The metrics recorder the run entity is wired with, when a test enables
     /// it. Absent by default, so the run records no metrics.
     pub metrics: Option<Arc<dyn rakka_core::MetricsRecorder>>,
+    /// The deployment work gate every driver of the fixture's tasks asks
+    /// before an assignment decision (issue #305), when a test wires one.
+    /// Absent by default, so every decision runs as it did before the gate.
+    pub work_gate: Option<Arc<dyn rakka_agent::AgentWorkGate>>,
     /// The delegation wiring the run entity serves, when a test enables it.
     /// Absent by default, so the run refuses the coordination tool.
     pub delegation: Option<rakka_agent::AgentRunDelegationConfig>,
@@ -1223,6 +1227,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             decision_vocabulary: rakka_agent::AgentDecisionEventVocabulary::Version1,
             segments: None,
             metrics: None,
+            work_gate: None,
             delegation: None,
             workflow_tools: None,
         }
@@ -1305,6 +1310,45 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
         self.run_transport.install_metrics(metrics.clone());
         self.metrics = Some(metrics);
         self
+    }
+
+    /// Wires every driver of the fixture's tasks with a deployment work gate
+    /// (issue #305), under the same every-driver rule as
+    /// [`Self::with_segments`]: the facades below, the exchange transport an
+    /// epoch's creation and a board claim reach a task through, and the
+    /// scanner's delivery.
+    #[must_use]
+    pub fn with_work_gate(mut self, gate: Arc<dyn rakka_agent::AgentWorkGate>) -> Self {
+        self.task_transport.install_work_gate(gate.clone());
+        self.wake_delivery.install_work_gate(gate.clone());
+        self.work_gate = Some(gate);
+        self
+    }
+
+    /// A task entity at `scope`, wired the way every driver of the fixture's
+    /// tasks is: the wake-timer parker, and the segment sink, metrics
+    /// recorder and work gate a test enabled.
+    pub fn task_store_at(
+        &self,
+        scope: AgentTaskScope,
+    ) -> AgentTaskEntityStore<TaskStore, AgentStore, InMemoryAgentTaskHistoryStore> {
+        let mut task = AgentTaskEntityStore::new(
+            scope,
+            self.tasks.clone(),
+            self.agents.clone(),
+            self.history.clone(),
+        )
+        .with_wake_timers(self.rewake_parker.clone());
+        if let Some(segments) = &self.segments {
+            task = task.with_segments(segments.clone());
+        }
+        if let Some(metrics) = &self.metrics {
+            task = task.with_metrics(metrics.clone());
+        }
+        if let Some(gate) = &self.work_gate {
+            task = task.with_work_gate(gate.clone());
+        }
+        task
     }
 
     pub fn now(&self) -> AgentTimestampMillis {
@@ -1478,19 +1522,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
         definition: AgentTaskDefinition,
         telemetry: rakka_agent_workflow::AgentTelemetryContext,
     ) {
-        let mut task = AgentTaskEntityStore::new(
-            task_scope(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
-        task = task.with_wake_timers(self.rewake_parker.clone());
-        if let Some(segments) = &self.segments {
-            task = task.with_segments(segments.clone());
-        }
-        if let Some(metrics) = &self.metrics {
-            task = task.with_metrics(metrics.clone());
-        }
+        let mut task = self.task_store_at(task_scope());
         let now = self.now();
         task.recover(now).await.expect("the task should recover");
         let _reply = task
@@ -1547,19 +1579,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
 
     /// Creates the continuous root control task under an explicit goal mode.
     pub async fn create_continuous_task_with_mode(&self, goal_mode: AgentGoalMode) {
-        let mut task = AgentTaskEntityStore::new(
-            task_scope(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
-        task = task.with_wake_timers(self.rewake_parker.clone());
-        if let Some(segments) = &self.segments {
-            task = task.with_segments(segments.clone());
-        }
-        if let Some(metrics) = &self.metrics {
-            task = task.with_metrics(metrics.clone());
-        }
+        let mut task = self.task_store_at(task_scope());
         let now = self.now();
         task.recover(now).await.expect("the task should recover");
         let _reply = task
@@ -1602,19 +1622,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
         &self,
         command: AgentTaskEntityCommand,
     ) -> Result<rakka_agent::AgentTaskEntityReply, rakka_agent::AgentTaskError> {
-        let mut task = AgentTaskEntityStore::new(
-            task_scope(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
-        task = task.with_wake_timers(self.rewake_parker.clone());
-        if let Some(segments) = &self.segments {
-            task = task.with_segments(segments.clone());
-        }
-        if let Some(metrics) = &self.metrics {
-            task = task.with_metrics(metrics.clone());
-        }
+        let mut task = self.task_store_at(task_scope());
         let now = self.now();
         task.recover(now).await?;
         task.apply(command, &self.router, self.now()).await
@@ -1682,19 +1690,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
         scope: &AgentTaskScope,
         command: AgentTaskEntityCommand,
     ) -> Result<rakka_agent::AgentTaskEntityReply, rakka_agent::AgentTaskError> {
-        let mut task = AgentTaskEntityStore::new(
-            scope.clone(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
-        task = task.with_wake_timers(self.rewake_parker.clone());
-        if let Some(segments) = &self.segments {
-            task = task.with_segments(segments.clone());
-        }
-        if let Some(metrics) = &self.metrics {
-            task = task.with_metrics(metrics.clone());
-        }
+        let mut task = self.task_store_at(scope.clone());
         let now = self.now();
         task.recover(now).await?;
         task.apply(command, &self.router, self.now()).await
@@ -1706,19 +1702,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
         &self,
         scope: &AgentTaskScope,
     ) -> Result<rakka_agent::AgentTaskProgress, String> {
-        let mut task = AgentTaskEntityStore::new(
-            scope.clone(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
-        task = task.with_wake_timers(self.rewake_parker.clone());
-        if let Some(segments) = &self.segments {
-            task = task.with_segments(segments.clone());
-        }
-        if let Some(metrics) = &self.metrics {
-            task = task.with_metrics(metrics.clone());
-        }
+        let mut task = self.task_store_at(scope.clone());
         let now = self.now();
         task.recover(now)
             .await
@@ -1971,19 +1955,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
     pub async fn pump(&self) -> Result<(), String> {
         for _round in 0..64 {
             let now = self.now();
-            let mut task = AgentTaskEntityStore::new(
-                task_scope(),
-                self.tasks.clone(),
-                self.agents.clone(),
-                self.history.clone(),
-            );
-            task = task.with_wake_timers(self.rewake_parker.clone());
-            if let Some(segments) = &self.segments {
-                task = task.with_segments(segments.clone());
-            }
-            if let Some(metrics) = &self.metrics {
-                task = task.with_metrics(metrics.clone());
-            }
+            let mut task = self.task_store_at(task_scope());
             task.recover(now)
                 .await
                 .map_err(|error| error.code().to_string())?;
@@ -2072,19 +2044,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
     }
 
     pub async fn task_snapshot(&self) -> AgentTaskSnapshot {
-        let mut task = AgentTaskEntityStore::new(
-            task_scope(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
-        task = task.with_wake_timers(self.rewake_parker.clone());
-        if let Some(segments) = &self.segments {
-            task = task.with_segments(segments.clone());
-        }
-        if let Some(metrics) = &self.metrics {
-            task = task.with_metrics(metrics.clone());
-        }
+        let mut task = self.task_store_at(task_scope());
         let now = self.now();
         task.recover(now).await.expect("the task should recover");
         task.snapshot()
@@ -2439,6 +2399,9 @@ pub struct ApplyingHandoffExecutor {
     agents: AgentStore,
     history: rakka_agent::InMemoryAgentTaskHistoryStore,
     rewake: Arc<dyn rakka_agent::AgentWakeRewakeParker>,
+    /// The fixture's work gate, so the transfer's own decision asks it as
+    /// every other driver of the task does (issue #305).
+    work_gate: Option<Arc<dyn rakka_agent::AgentWorkGate>>,
     clock: Arc<AtomicU64>,
     pub seen: std::sync::Mutex<Vec<rakka_agent::AgentHandoffRecord>>,
 }
@@ -2450,6 +2413,7 @@ impl ApplyingHandoffExecutor {
             agents: fixture.agents.clone(),
             history: fixture.history.clone(),
             rewake: fixture.rewake_parker.clone(),
+            work_gate: fixture.work_gate.clone(),
             clock: fixture.clock.clone(),
             seen: std::sync::Mutex::new(Vec::new()),
         })
@@ -2499,6 +2463,9 @@ impl ApplyingHandoffExecutor {
             self.history.clone(),
         )
         .with_wake_timers(self.rewake.clone());
+        if let Some(gate) = &self.work_gate {
+            store = store.with_work_gate(gate.clone());
+        }
         let now = rakka_agent_workflow::AgentTimestampMillis::new(
             self.clock.fetch_add(1, Ordering::SeqCst),
         );

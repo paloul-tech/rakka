@@ -28,7 +28,7 @@ use rakka_agent::{
     AgentSchemaPolicy, AgentScope, AgentTaskEntityCommand, AgentTaskEntityReply,
     AgentTaskEntityStore, AgentTaskHistoryStore, AgentTaskId, AgentTaskScope, AgentTaskSnapshot,
     AgentTaskState, AgentTeamEntityReply, AgentTeamEntityStore, AgentTeamHistoryStore,
-    AgentTeamScope, AgentTeamState, TenantId, AGENT_GOAL_VIEW_MAX_TASKS,
+    AgentTeamScope, AgentTeamState, AgentWorkGate, TenantId, AGENT_GOAL_VIEW_MAX_TASKS,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, PrincipalRef};
 use rakka_core::{MetricsRecorder, NoopMetricsRecorder};
@@ -145,6 +145,9 @@ pub struct RakkaAgentA2AService<
     metrics: Arc<dyn MetricsRecorder>,
     decision_events: Option<Arc<dyn AgentDecisionEventSink>>,
     segments: Option<Arc<dyn rakka_agent::AgentSegmentSink>>,
+    /// The deployment's work gate, applied to every task store this service
+    /// builds (issue #305).
+    work_gate: Option<Arc<dyn AgentWorkGate>>,
     goal_claims: Option<Arc<dyn AgentGoalClaimSource>>,
     /// The chain the ingress boundary evaluates, when a deployment installed
     /// one; attested on the authority through
@@ -212,6 +215,7 @@ where
             metrics: Arc::new(NoopMetricsRecorder),
             decision_events: None,
             segments: None,
+            work_gate: None,
             goal_claims: None,
             ingress_guardrails: None,
         }
@@ -247,6 +251,10 @@ where
     /// The ingress segment sink rides along: a cancel commits against a task
     /// and runs its settle pass, which can end a continuous root's wake wait
     /// (issue #225).
+    ///
+    /// So does the deployment's work gate (issue #305): every creation and
+    /// every settle pass here can decide an assignment, and a store built
+    /// without the gate would start work the deployment holds.
     fn task_store(&self, scope: AgentTaskScope) -> AgentTaskEntityStore<Tasks, Agents, History> {
         let store = AgentTaskEntityStore::new(
             scope,
@@ -255,8 +263,12 @@ where
             self.history.clone(),
         )
         .with_metrics(self.metrics.clone());
-        match &self.segments {
+        let store = match &self.segments {
             Some(sink) => store.with_segments(Arc::clone(sink)),
+            None => store,
+        };
+        match &self.work_gate {
+            Some(gate) => store.with_work_gate(Arc::clone(gate)),
             None => store,
         }
     }
@@ -324,6 +336,20 @@ where
     #[must_use]
     pub fn with_segments(mut self, sink: Arc<dyn rakka_agent::AgentSegmentSink>) -> Self {
         self.segments = Some(sink);
+        self
+    }
+
+    /// Asks `gate` before any task this service drives is assigned a run
+    /// (issue #305).
+    ///
+    /// The service builds its own task stores, so a gate wired only into the
+    /// sharded task entity would miss every task created or settled here: a
+    /// plain `message/send` and a delegated child's creation among them.
+    /// Every store the service builds carries the gate. A deployment wires
+    /// the same gate here and into its sharded task entity.
+    #[must_use]
+    pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
+        self.work_gate = Some(gate);
         self
     }
 

@@ -791,6 +791,43 @@ impl AgentEscrowChildId {
     }
 }
 
+/// Whose figure a run's escrow cap is in one dimension (issue #305).
+///
+/// A run is capped by the smaller of its agent's figure and the figure the
+/// deployment's work gate started it under ([`crate::AgentWorkAdmission`]).
+/// This names which of the two that was, so a person reading a run stopped at
+/// its cap knows what to widen: the agent's figure lifts the cap only under
+/// [`Self::Agent`], or under [`Self::Both`] with the deployment's widened too.
+///
+/// It is stored without a record version stamp (on an escrow child and on the
+/// task), so a variant added later is content an earlier build cannot decode:
+/// it would need a version stamp on the record that carries it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentRunCapBinder {
+    /// The agent's figure: the deployment set none in the dimension, or a
+    /// larger one.
+    Agent,
+    /// The deployment's figure: the agent set none in the dimension, or a
+    /// larger one.
+    Deployment,
+    /// Both: the two figures are equal.
+    Both,
+}
+
+impl AgentRunCapBinder {
+    /// Stable kebab-case label.
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Deployment => "deployment",
+            Self::Both => "both",
+        }
+    }
+}
+
 /// A parent's record of one outstanding child allocation.
 ///
 /// It is what makes the ordering rule of the module documentation enforceable
@@ -805,6 +842,11 @@ pub struct AgentChildEscrow {
     settled: Option<AgentBudgetConsumption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cap: Option<AgentBudgetAllocation>,
+    /// Whose figure the cap is, in each dimension where it is not the agent's
+    /// alone (issue #305). Escrows recorded before this field load without
+    /// any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cap_bound_by: BTreeMap<AgentBudgetDimension, AgentRunCapBinder>,
 }
 
 impl AgentChildEscrow {
@@ -830,6 +872,23 @@ impl AgentChildEscrow {
     #[must_use]
     pub const fn cap(&self) -> Option<&AgentBudgetAllocation> {
         self.cap.as_ref()
+    }
+
+    /// Whose figure [`Self::cap`] is in `dimension` (issue #305): the
+    /// agent's, the deployment's, or both.
+    ///
+    /// It is [`AgentRunCapBinder::Agent`] wherever nothing else was recorded:
+    /// a cap opened with no deployment figure, every cap opened before issue
+    /// #305 among them, and a dimension the cap does not bound. The record
+    /// does not stamp the ledger. A build that predates it ignores it and
+    /// drops it on its next rewrite, which leaves the cap enforced and only
+    /// its attribution read as the agent's.
+    #[must_use]
+    pub fn cap_bound_by(&self, dimension: AgentBudgetDimension) -> AgentRunCapBinder {
+        self.cap_bound_by
+            .get(&dimension)
+            .copied()
+            .unwrap_or(AgentRunCapBinder::Agent)
     }
 
     /// What the child settled, once it has.
@@ -981,6 +1040,26 @@ impl AgentEscrowLedger {
         request: &AgentBudgetAllocation,
         cap: Option<AgentBudgetAllocation>,
     ) -> AgentEscrowResult<AgentBudgetAllocation> {
+        self.open_child_with_attributed_cap(child, request, cap, BTreeMap::new())
+    }
+
+    /// [`Self::open_child_with_cap`], recording whose figure the cap is in
+    /// each dimension (issue #305).
+    ///
+    /// `bound_by` names the binder of the dimensions `cap` bounds. Only a
+    /// [`AgentRunCapBinder::Deployment`] or [`AgentRunCapBinder::Both`] entry
+    /// for a dimension the cap bounds is kept: the agent's is what a child
+    /// with no entry reads ([`AgentChildEscrow::cap_bound_by`]), so a cap
+    /// that is the agent's alone is recorded exactly as before. The binders
+    /// do not raise the ledger's stamp, and a replay changes nothing, the
+    /// binders passed to it included.
+    pub fn open_child_with_attributed_cap(
+        &mut self,
+        child: AgentEscrowChildId,
+        request: &AgentBudgetAllocation,
+        cap: Option<AgentBudgetAllocation>,
+        bound_by: BTreeMap<AgentBudgetDimension, AgentRunCapBinder>,
+    ) -> AgentEscrowResult<AgentBudgetAllocation> {
         if let Some(escrow) = self.outstanding.get(&child) {
             return Ok(escrow.allocated);
         }
@@ -990,9 +1069,16 @@ impl AgentEscrowLedger {
             });
         }
         let mut allocated = request.narrowed_to(&self.available_allocation());
+        let mut cap_bound_by = BTreeMap::new();
         if let Some(cap) = &cap {
             allocated = allocated.narrowed_to(cap);
             self.schema_version = CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION;
+            cap_bound_by = bound_by
+                .into_iter()
+                .filter(|(dimension, binder)| {
+                    *binder != AgentRunCapBinder::Agent && cap.get(*dimension).is_some()
+                })
+                .collect();
         }
         self.outstanding.insert(
             child,
@@ -1002,6 +1088,7 @@ impl AgentEscrowLedger {
                 last_top_up: None,
                 settled: None,
                 cap,
+                cap_bound_by,
             },
         );
         Ok(allocated)
@@ -3058,5 +3145,106 @@ mod tests {
         );
         let decoded: AgentRunBudget = serde_json::from_value(value).expect("decodes");
         assert_eq!(decoded, budget);
+    }
+
+    /// A child's cap records whose figure it is only where that is not the
+    /// agent's alone, and only in a dimension the cap bounds; a replay changes
+    /// nothing; and an escrow written without the record reads as the
+    /// agent's everywhere (issue #305).
+    #[test]
+    fn an_attributed_cap_keeps_only_the_binders_that_are_not_the_agents_alone() {
+        let mut ledger = AgentEscrowLedger::new(AgentBudgetGrant::new(
+            AgentBudgetAllocation::unbounded(),
+            AgentBudgetLimits::unbounded(),
+        ));
+        let child = AgentEscrowChildId::new("run-1").expect("a valid child id");
+        let cap = AgentBudgetAllocation {
+            tool_calls: Some(3),
+            cost_micros: Some(5),
+            ..AgentBudgetAllocation::unbounded()
+        };
+        ledger
+            .open_child_with_attributed_cap(
+                child.clone(),
+                &AgentBudgetAllocation::unbounded(),
+                Some(cap),
+                BTreeMap::from([
+                    (
+                        AgentBudgetDimension::ToolCalls,
+                        AgentRunCapBinder::Deployment,
+                    ),
+                    (AgentBudgetDimension::Cost, AgentRunCapBinder::Agent),
+                    (AgentBudgetDimension::Tokens, AgentRunCapBinder::Both),
+                ]),
+            )
+            .expect("opening never errors");
+        let escrow = ledger.child(&child).expect("held");
+        assert_eq!(
+            escrow.cap_bound_by(AgentBudgetDimension::ToolCalls),
+            AgentRunCapBinder::Deployment
+        );
+        assert_eq!(
+            escrow.cap_bound_by(AgentBudgetDimension::Cost),
+            AgentRunCapBinder::Agent
+        );
+        assert_eq!(
+            escrow.cap_bound_by(AgentBudgetDimension::Tokens),
+            AgentRunCapBinder::Agent,
+            "the cap does not bound tokens"
+        );
+        let mut json = serde_json::to_value(&ledger).expect("encodes");
+        assert_eq!(
+            json["outstanding"]["run-1"]["cap_bound_by"],
+            serde_json::json!({ "tool-calls": "deployment" })
+        );
+        assert_eq!(
+            ledger.schema_version,
+            CURRENT_AGENT_ESCROW_LEDGER_SCHEMA_VERSION
+        );
+
+        let replayed = ledger.clone();
+        ledger
+            .open_child_with_attributed_cap(
+                child.clone(),
+                &AgentBudgetAllocation::unbounded(),
+                Some(cap),
+                BTreeMap::from([(AgentBudgetDimension::ToolCalls, AgentRunCapBinder::Both)]),
+            )
+            .expect("a replay answers");
+        assert_eq!(ledger, replayed, "a replay changes nothing");
+
+        json["outstanding"]["run-1"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("cap_bound_by");
+        let older: AgentEscrowLedger = serde_json::from_value(json).expect("decodes");
+        let escrow = older.child(&child).expect("held");
+        assert_eq!(escrow.cap(), Some(&cap), "the cap itself is kept");
+        assert_eq!(
+            escrow.cap_bound_by(AgentBudgetDimension::ToolCalls),
+            AgentRunCapBinder::Agent
+        );
+
+        let mut uncapped = AgentEscrowLedger::new(AgentBudgetGrant::new(
+            AgentBudgetAllocation::unbounded(),
+            AgentBudgetLimits::unbounded(),
+        ));
+        uncapped
+            .open_child_with_attributed_cap(
+                child.clone(),
+                &AgentBudgetAllocation::unbounded(),
+                None,
+                BTreeMap::from([(
+                    AgentBudgetDimension::ToolCalls,
+                    AgentRunCapBinder::Deployment,
+                )]),
+            )
+            .expect("opening never errors");
+        let json = serde_json::to_value(&uncapped).expect("encodes");
+        assert!(json["outstanding"]["run-1"].get("cap_bound_by").is_none());
+        assert_eq!(
+            uncapped.schema_version, INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
+            "binders without a cap stamp nothing"
+        );
     }
 }

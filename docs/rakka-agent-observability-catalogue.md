@@ -58,6 +58,7 @@ without re-bucketing.
 | `rakka.agent.wake.dispositions` | Counter | `{wake}` | `outcome`, `trigger` | — | Wake dispositions the continuous controller durably recorded. |
 | `rakka.agent.wakes` | Counter | `{wake}` | `outcome`, `trigger` | — | Wake delivery attempts made by the shared scanner. |
 | `rakka.agent.epochs` | Counter | `{epoch}` | `outcome` | — | Continuous-goal epoch admissions, results, refused creations and stranded results: `admitted`, `completed`, `failed`, `cancelled`; `refused` for an epoch whose creation its target refused, settled as a failed epoch with an `epoch-settled` history entry whose detail is `creation-refused <wake> <code>` (issue #246); and `stranded` for an epoch whose result an older build refused for the root's size, settled as a cancelled epoch charged its whole allocation, with the detail `result-refused <wake> task-state-too-large` (issue #248). |
+| `rakka.agent.work_gate.faults` | Counter | `{fault}` | — | — | Work-gate answers that could not be used: an error or an out-of-bound hold code. A decision it would have made is skipped and asked again on the next settle pass; a `CreateUnlessHeld` fails instead. |
 | `rakka.agent.goal.lifecycle` | Counter | `{transition}` | `transition` | — | Continuous-goal lifecycle transitions at the admission gate. |
 | `rakka.agent.goal.status` | Counter | `{transition}` | `transition` | — | Goal-contract status transitions, by the status arrived at. |
 | `rakka.agent.goal.stagnation` | Counter | `{trip}` | `trigger` | — | Stagnation-threshold trips the wake controller detected. |

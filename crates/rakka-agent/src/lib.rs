@@ -96,6 +96,7 @@ pub mod tools;
 pub mod wake;
 pub mod wake_scanner;
 pub mod wake_timers;
+pub mod work_gate;
 pub mod workflow_tool;
 
 pub use admission::{
@@ -116,8 +117,8 @@ pub use agent::{
 pub use budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,
     AgentBudgetGrant, AgentBudgetLimits, AgentChildEscrow, AgentEscrowChildId, AgentEscrowError,
-    AgentEscrowLedger, AgentEscrowResult, AgentRunBudget, AGENT_ESCROW_CHILD_CAPACITY,
-    AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
+    AgentEscrowLedger, AgentEscrowResult, AgentRunBudget, AgentRunCapBinder,
+    AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
 };
 pub use checkpoints::{
     AgentApprovalDecision, AgentCheckpoint, AgentCheckpointDecision, AgentCheckpointDecisionOption,
@@ -299,11 +300,11 @@ pub use observability::{
     METRIC_AGENT_TEAM_OPERATIONS, METRIC_AGENT_TELEMETRY_EXPORT_DROPS,
     METRIC_AGENT_TELEMETRY_EXPORT_QUEUE, METRIC_AGENT_TELEMETRY_EXPORT_UNMAPPABLE,
     METRIC_AGENT_TELEMETRY_FLUSH_FAILURES, METRIC_AGENT_TURN_DURATION,
-    METRIC_AGENT_WAKE_DISPOSITIONS, METRIC_AGENT_WORKFLOW_RESULTS, SEGMENT_ATTR_CHECKPOINT_KIND,
-    SEGMENT_ATTR_EFFECT_ATTEMPT, SEGMENT_ATTR_EFFECT_STATUS, SEGMENT_ATTR_FAN_IN_POLICY,
-    SEGMENT_ATTR_FAN_IN_RESOLUTION, SEGMENT_ATTR_LOOP_TRANSITIONS, SEGMENT_ATTR_SETTINGS_REVISION,
-    SEGMENT_ATTR_WAIT_KIND, SEGMENT_ATTR_WAIT_RESOLUTION, SEGMENT_ATTR_WAKE_DISPOSITION,
-    SEGMENT_ATTR_WAKE_TRIGGER,
+    METRIC_AGENT_WAKE_DISPOSITIONS, METRIC_AGENT_WORKFLOW_RESULTS, METRIC_AGENT_WORK_GATE_FAULTS,
+    SEGMENT_ATTR_CHECKPOINT_KIND, SEGMENT_ATTR_EFFECT_ATTEMPT, SEGMENT_ATTR_EFFECT_STATUS,
+    SEGMENT_ATTR_FAN_IN_POLICY, SEGMENT_ATTR_FAN_IN_RESOLUTION, SEGMENT_ATTR_LOOP_TRANSITIONS,
+    SEGMENT_ATTR_SETTINGS_REVISION, SEGMENT_ATTR_WAIT_KIND, SEGMENT_ATTR_WAIT_RESOLUTION,
+    SEGMENT_ATTR_WAKE_DISPOSITION, SEGMENT_ATTR_WAKE_TRIGGER,
 };
 #[cfg(feature = "otel")]
 pub use otel::{
@@ -605,6 +606,11 @@ pub use tools::{
     AGENT_EVALUATED_GUARDRAIL_BOUNDARIES, AGENT_LIFECYCLE_REFUSAL_REASON,
     AGENT_MEMORY_ATTESTED_GUARDRAIL_BOUNDARIES, AGENT_TOOL_DESCRIPTION_MAX_LENGTH,
     AGENT_TOOL_PARAMETERS_MAX_BYTES, AGENT_TOOL_REGISTRY_MAX_TOOLS,
+};
+pub use work_gate::{
+    validate_work_hold_code, AgentWorkAdmission, AgentWorkGate, AgentWorkGateError,
+    AgentWorkGateFuture, AgentWorkOrigin, AgentWorkRequest, AGENT_WORK_HELD_CODE,
+    AGENT_WORK_HOLD_CODE_MAX_BYTES,
 };
 pub use workflow_tool::{
     child_workflow_run_id, workflow_cancel_command, workflow_cancel_command_id,

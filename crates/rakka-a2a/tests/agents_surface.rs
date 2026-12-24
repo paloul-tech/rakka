@@ -5,8 +5,9 @@
 //! real task, agent, and run entity facades over in-memory durable stores,
 //! the in-process exchange transports, and the deterministic model adapter,
 //! then drives every command through [`RakkaAgentA2AService`] exactly as an
-//! external A2A caller would. The management extension and the typed client
-//! facade are proven over the same wiring.
+//! external A2A caller would. The management extension, the typed client
+//! facade and the service's wiring of a deployment work gate (issue #305)
+//! are proven over the same wiring.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,22 +26,22 @@ use rakka_a2a::mapping::{A2AHeaderTenantResolver, META_PRINCIPAL_REF};
 use rakka_a2a::projection::InMemoryA2ATaskProjectionStore;
 use rakka_agent::testkit::{
     sweep_crash_points, CrashingStateStore, DeferredExchangeRouter, InProcessRunEntityTransport,
-    InProcessTaskEntityTransport, ScriptedDispatcher,
+    InProcessTaskEntityTransport, ScriptedDispatcher, ScriptedWorkAnswer, ScriptedWorkGate,
 };
 use rakka_agent::InMemoryAgentTeamHistoryStore;
 use rakka_agent::{
-    run_id_for_assignment, AgentAssignmentGeneration, AgentAuthorityEnvelope,
-    AgentClientManagementCommand, AgentClientManagementResponse, AgentClientTaskRequest,
-    AgentClientTaskState, AgentDefinition, AgentDefinitionId, AgentEntityClass, AgentEntityCommand,
-    AgentEntityState, AgentEntityStore, AgentExchangeRouter, AgentId, AgentModelTurn,
-    AgentOperationId, AgentOperationKind, AgentRevisionNumber, AgentRevisionProvenance,
-    AgentRunEntityStore, AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId,
-    AgentSchemaRef, AgentScope, AgentSettings, AgentSettingsChange, AgentTaskContent,
-    AgentTaskDefinition, AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskHistoryCursor,
-    AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskId, AgentTaskLimits,
-    AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskState,
-    AgentTaskStatus, InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, RakkaAgentClient,
-    TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    run_id_for_assignment, AgentAssignmentGeneration, AgentAssignmentRefusalReason,
+    AgentAuthorityEnvelope, AgentClientManagementCommand, AgentClientManagementResponse,
+    AgentClientTaskRequest, AgentClientTaskState, AgentDefinition, AgentDefinitionId,
+    AgentEntityClass, AgentEntityCommand, AgentEntityState, AgentEntityStore, AgentExchangeRouter,
+    AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
+    AgentRevisionProvenance, AgentRunEntityStore, AgentRunScope, AgentRunState, AgentRunStatus,
+    AgentSchemaId, AgentSchemaRef, AgentScope, AgentSettings, AgentSettingsChange,
+    AgentTaskContent, AgentTaskDefinition, AgentTaskDefinitionId, AgentTaskEntityStore,
+    AgentTaskHistoryCursor, AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskId,
+    AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope,
+    AgentTaskState, AgentTaskStatus, AgentWorkGate, AgentWorkOrigin, InMemoryAgentRunEffectSink,
+    InMemoryAgentTaskHistoryStore, RakkaAgentClient, TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTimestampMillis, PrincipalRef};
 use rakka_persistence::InMemoryDurableStateStore;
@@ -143,6 +144,7 @@ struct Fixture {
     dispatcher: ScriptedDispatcher,
     clock: Arc<AtomicU64>,
     service: Arc<Service>,
+    work_gate: Option<Arc<dyn AgentWorkGate>>,
 }
 
 impl Fixture {
@@ -153,6 +155,21 @@ impl Fixture {
     fn with_segments(
         dispatcher: ScriptedDispatcher,
         segments: Option<Arc<dyn rakka_agent::AgentSegmentSink>>,
+    ) -> Self {
+        Self::build(dispatcher, segments, None)
+    }
+
+    /// A deployment that wires `gate` wherever a task is decided: the
+    /// service's own stores, the in-process task transport, and this
+    /// fixture's drivers (issue #305).
+    fn with_work_gate(dispatcher: ScriptedDispatcher, gate: Arc<dyn AgentWorkGate>) -> Self {
+        Self::build(dispatcher, None, Some(gate))
+    }
+
+    fn build(
+        dispatcher: ScriptedDispatcher,
+        segments: Option<Arc<dyn rakka_agent::AgentSegmentSink>>,
+        work_gate: Option<Arc<dyn AgentWorkGate>>,
     ) -> Self {
         let tasks = TaskStore::new();
         let agents = AgentStore::new();
@@ -169,6 +186,9 @@ impl Fixture {
             deferred.as_router(),
             clock.clone(),
         );
+        if let Some(gate) = &work_gate {
+            task_transport.install_work_gate(Arc::clone(gate));
+        }
         let run_transport = InProcessRunEntityTransport::new(
             runs.clone(),
             effects.clone(),
@@ -182,33 +202,31 @@ impl Fixture {
 
         let catalog =
             A2AStaticAgentCatalog::single(A2AAgentTarget::new(agent_id(), task_definition()));
-        let service = Arc::new(
-            Service::new(
-                tasks.clone(),
-                agents.clone(),
-                history.clone(),
-                runs.clone(),
-                TeamStore::default(),
-                InMemoryAgentTeamHistoryStore::new(),
-                ConversationStore::default(),
-                rakka_agent::InMemoryAgentConversationHistoryStore::new(),
-                router.clone(),
-                Arc::new(catalog),
-                Arc::new(InMemoryA2ATaskProjectionStore::local()),
-                Arc::new(A2AHeaderTenantResolver),
-                Arc::new(AllowAllAuthorizer),
-            )
-            .with_clock(Arc::new(TestClock(clock.clone())))
-            .with_default_tenant(TENANT),
-        );
+        let service = Service::new(
+            tasks.clone(),
+            agents.clone(),
+            history.clone(),
+            runs.clone(),
+            TeamStore::default(),
+            InMemoryAgentTeamHistoryStore::new(),
+            ConversationStore::default(),
+            rakka_agent::InMemoryAgentConversationHistoryStore::new(),
+            router.clone(),
+            Arc::new(catalog),
+            Arc::new(InMemoryA2ATaskProjectionStore::local()),
+            Arc::new(A2AHeaderTenantResolver),
+            Arc::new(AllowAllAuthorizer),
+        )
+        .with_clock(Arc::new(TestClock(clock.clone())))
+        .with_default_tenant(TENANT);
         let service = match segments {
-            Some(sink) => Arc::new(
-                Arc::try_unwrap(service)
-                    .unwrap_or_else(|_| unreachable!("the service is not yet shared"))
-                    .with_segments(sink),
-            ),
+            Some(sink) => service.with_segments(sink),
             None => service,
         };
+        let service = Arc::new(match &work_gate {
+            Some(gate) => service.with_work_gate(Arc::clone(gate)),
+            None => service,
+        });
 
         Self {
             tasks,
@@ -220,6 +238,7 @@ impl Fixture {
             dispatcher,
             clock,
             service,
+            work_gate,
         }
     }
 
@@ -281,12 +300,16 @@ impl Fixture {
         &self,
         task_id: &str,
     ) -> AgentTaskEntityStore<TaskStore, AgentStore, InMemoryAgentTaskHistoryStore> {
-        AgentTaskEntityStore::new(
+        let store = AgentTaskEntityStore::new(
             self.task_scope(task_id),
             self.tasks.clone(),
             self.agents.clone(),
             self.history.clone(),
-        )
+        );
+        match &self.work_gate {
+            Some(gate) => store.with_work_gate(Arc::clone(gate)),
+            None => store,
+        }
     }
 
     fn run(&self, task_id: &str) -> AgentRunEntityStore<RunStore, InMemoryAgentRunEffectSink> {
@@ -1274,4 +1297,64 @@ async fn cancelling_an_idle_continuous_root_closes_its_wake_wait_resolve() {
         Some(ROOT_PARENT),
         "a child of the root's own context"
     );
+}
+
+/// The host's proof 7 (issue #305): a store built through the service asks
+/// the deployment's work gate. `message/send` creates its task through the
+/// service's own task store, so the hold lands on the task the send created:
+/// `work-held` with the gate's code, nothing assigned and no generation
+/// spent, and every request the gate saw names that task, the catalog's
+/// target agent and the origin of plain work.
+#[tokio::test]
+async fn a_store_built_through_the_service_asks_the_gate() {
+    const HOLD: &str = "monthly-allowance";
+
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Hold(HOLD.to_string()));
+    let fixture = Fixture::with_work_gate(
+        ScriptedDispatcher::new().with_turn(valid_turn("resolved")),
+        gate.clone(),
+    );
+    fixture.instantiate_agent().await;
+
+    let task = fixture
+        .service
+        .send_message(&params(), &send_request(&task_message("msg-held-1")))
+        .await
+        .expect("a held send still creates its task");
+
+    let mut store = fixture.task(&task.id);
+    store
+        .recover(fixture.now())
+        .await
+        .expect("the task should recover");
+    let snapshot = store
+        .snapshot()
+        .expect("the snapshot should read")
+        .expect("the task exists");
+    assert_eq!(snapshot.status, AgentTaskStatus::Created);
+    assert!(snapshot.assignment.is_none(), "nothing is assigned");
+    assert_eq!(
+        snapshot.assignment_generation.get(),
+        0,
+        "no generation is spent"
+    );
+    let refusal = snapshot.last_refusal.expect("the hold is on record");
+    assert_eq!(refusal.agent, agent_id());
+    assert_eq!(refusal.reason, AgentAssignmentRefusalReason::WorkHeld);
+    assert_eq!(refusal.reason.code(), "work-held");
+    assert_eq!(refusal.detail, HOLD);
+
+    // The command's decision and its settle pass each ask, so twice; every
+    // request is this task's plain work for the target agent.
+    let requests = gate.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the command's decision and its settle pass each ask"
+    );
+    for request in &requests {
+        assert_eq!(request.task, fixture.task_scope(&task.id));
+        assert_eq!(request.agent, agent_id());
+        assert_eq!(request.origin, AgentWorkOrigin::Root);
+    }
 }

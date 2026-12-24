@@ -1154,12 +1154,12 @@ async fn a_verdict_that_crowds_out_the_result_still_decides() {
     let (epoch, run) = hold_epoch(&fx, 5).await;
     let (_, refusal, _) = evaluate(&fx, &run, "1").await;
     assert_eq!(refusal, None, "the epoch kept the verdict");
-    // Just under the reserve line: the verdict fits, a result of ~7.8 KiB
-    // does not.
+    // Past the reserve line, as far as the growth an admitted task may still
+    // make can take it: the verdict fits, a result of ~7.8 KiB does not.
     pad_to(
         &fx,
         &epoch,
-        AGENT_TASK_MATERIALIZED_MAX_BYTES - AGENT_TASK_STATE_GROWTH_RESERVE_BYTES - 64,
+        AGENT_TASK_MATERIALIZED_MAX_BYTES - 6 * 1024 - 64,
     )
     .await;
 

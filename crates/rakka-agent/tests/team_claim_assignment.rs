@@ -12,7 +12,9 @@
 mod common;
 
 use common::{task_scope, tenant, Fixture, TENANT};
-use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
+use rakka_agent::testkit::{
+    DeterministicModelAdapter, ScriptedDispatcher, ScriptedWorkAnswer, ScriptedWorkGate,
+};
 use rakka_agent::{
     team_claim_operation_id, AgentAssignmentGeneration, AgentAssignmentStatus, AgentEntityAddress,
     AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeTransport,
@@ -20,7 +22,8 @@ use rakka_agent::{
     AgentTaskContent, AgentTaskCreation, AgentTaskEntityCommand, AgentTaskTeamClaimStatus,
     AgentTeamBoardEntryStatus, AgentTeamClaimAction, AgentTeamClaimCommand, AgentTeamCreation,
     AgentTeamEntityCommand, AgentTeamEntityReply, AgentTeamEntityStore, AgentTeamId,
-    AgentTeamPolicy, AgentTeamScope, AGENT_TEAM_CLAIM_PAYLOAD_TYPE,
+    AgentTeamPolicy, AgentTeamScope, AgentWorkOrigin, AGENT_TEAM_CLAIM_PAYLOAD_TYPE,
+    AGENT_WORK_HELD_CODE,
 };
 use rakka_agent_workflow::AgentCorrelationId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -472,6 +475,78 @@ async fn a_refused_claim_resolves_through_the_result_and_reopens_the_board() {
     );
 }
 
+/// A deployment's work gate that holds a claimant's work (issue #305) resolves
+/// the claim refused `work-held`, the single-attempt rule's other refusals'
+/// path: the board entry reopens rather than the task parking a claim the
+/// gate may never admit, and no generation is spent.
+#[tokio::test]
+async fn a_hold_on_a_team_claim_resolves_the_claim_refused_work_held() {
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Start(
+        rakka_agent::AgentBudgetCeilings::unbounded(),
+    ));
+    gate.answer_for(
+        AgentWorkOrigin::TeamClaim,
+        ScriptedWorkAnswer::Hold("monthly-allowance".to_string()),
+    );
+    let fx = fixture().with_work_gate(gate.clone());
+    claimable_world(&fx).await;
+    assert_eq!(
+        gate.calls(),
+        0,
+        "a board task with no claimant asks nothing"
+    );
+
+    fx.apply_team_command_at(
+        &team_scope(),
+        AgentTeamEntityCommand::Claim {
+            operation_id: op("claim-held"),
+            task: task_scope().task().clone(),
+            member: member(MEMBER_A),
+            expected_epoch: 0,
+        },
+    )
+    .await
+    .expect("the claim applies at the board");
+    settle_claim_round_trip(&fx).await;
+
+    let task = fx.task_snapshot().await;
+    assert!(task.assignment.is_none(), "no generation was offered");
+    assert_eq!(
+        task.assignment_generation,
+        AgentAssignmentGeneration::default(),
+        "and none was minted"
+    );
+    let claim = task.team_claim.expect("the claim provenance stands");
+    assert_eq!(
+        claim.status,
+        AgentTaskTeamClaimStatus::Refused {
+            code: AGENT_WORK_HELD_CODE.to_string()
+        }
+    );
+    assert!(claim.result_settled, "the refusal reached the board");
+    assert!(
+        task.last_refusal.is_none(),
+        "the hold resolved the claim; it is not the task's own refusal"
+    );
+
+    let requests = gate.requests();
+    assert!(!requests.is_empty(), "the claim's decision asked the gate");
+    for request in &requests {
+        assert_eq!(request.origin, AgentWorkOrigin::TeamClaim);
+        assert_eq!(request.agent, member(MEMBER_A));
+        assert_eq!(request.task, task_scope());
+    }
+
+    let team = fx
+        .team_snapshot_at(&team_scope())
+        .await
+        .expect("the team snapshots");
+    let entry = board_entry(&team);
+    assert_eq!(entry.status, AgentTeamBoardEntryStatus::Open);
+    assert!(entry.claim.is_none());
+    assert_eq!(entry.last_code.as_deref(), Some(AGENT_WORK_HELD_CODE));
+}
+
 #[tokio::test]
 async fn a_member_without_the_team_capability_is_refused_at_the_assignment_door() {
     // The M5 setup-cannot-widen bullet, with coordination as the dimension
@@ -543,6 +618,67 @@ async fn a_member_without_the_team_capability_is_refused_at_the_assignment_door(
     assert!(
         readiness_task.last_refusal.is_none(),
         "the claim's refusal is the claim's, not a standing refusal against the agent"
+    );
+}
+
+/// A deployment's work gate that cannot answer (issue #305) never delays a
+/// claim the decision refuses before it would ask: a member without the
+/// team capability is refused at the door, as with no gate wired, the
+/// board entry reopens, and the gate is never asked about the claim.
+#[tokio::test]
+async fn a_gate_fault_does_not_delay_a_claim_by_a_member_without_the_team_capability() {
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Fail("unreachable".to_string()));
+    let fx = fixture().with_work_gate(gate.clone());
+    let scope = AgentScope::new(tenant(), member(MEMBER_A)).expect("the member scope is valid");
+    fx.instantiate_agent_at(scope).await;
+    create_team(&fx).await;
+    create_board_task(&fx).await;
+    post_board_task(&fx).await;
+
+    fx.apply_team_command_at(
+        &team_scope(),
+        AgentTeamEntityCommand::Claim {
+            operation_id: op("claim-uncapable-fault"),
+            task: task_scope().task().clone(),
+            member: member(MEMBER_A),
+            expected_epoch: 0,
+        },
+    )
+    .await
+    .expect("the claim applies at the board");
+    settle_claim_round_trip(&fx).await;
+
+    let task = fx.task_snapshot().await;
+    assert!(task.assignment.is_none());
+    assert_eq!(
+        task.assignment_generation,
+        AgentAssignmentGeneration::default()
+    );
+    let claim = task.team_claim.expect("the claim provenance stands");
+    assert_eq!(
+        claim.status,
+        AgentTaskTeamClaimStatus::Refused {
+            code: "team-coordination-unauthorized".to_string()
+        },
+        "the door refuses the claim whatever the gate would say"
+    );
+    assert!(claim.result_settled, "the refusal reached the board");
+
+    let team = fx
+        .team_snapshot_at(&team_scope())
+        .await
+        .expect("the team snapshots");
+    let entry = board_entry(&team);
+    assert_eq!(entry.status, AgentTeamBoardEntryStatus::Open);
+    assert_eq!(
+        entry.last_code.as_deref(),
+        Some("team-coordination-unauthorized")
+    );
+    assert_eq!(
+        gate.calls(),
+        0,
+        "no answer could change the claim, so the gate is not asked about it: {:?}",
+        gate.requests()
     );
 }
 

@@ -203,12 +203,13 @@ pub(super) fn ended_run_answer(state: &AgentTaskState) -> Option<EndedRunAnswer>
 ///
 /// It never does:
 ///
-/// - for the run of `generation`, when a top-up stopped it at its agent's cap
-///   ([`AgentTask::agent_cap_stop`], issue #257). The owner decided the cap is
-///   a per-run limit, like the time limits: the goal's policy was never asked,
-///   and a person's top-up of the goal could not lift the cap. Without this,
-///   the second case would take a resume from before the run for a top-up
-///   meant for it, and start run after run that nobody asked for;
+/// - for the run of `generation`, when a top-up stopped it at its per-run cap,
+///   its agent's or the deployment's ([`AgentTask::agent_cap_stop`], issues
+///   #257 and #305). The owner decided the cap is a per-run limit, like the
+///   time limits: the goal's policy was never asked, and a person's top-up of
+///   the goal could not lift the cap. Without this, the second case would
+///   take a resume from before the run for a top-up meant for it, and start
+///   run after run that nobody asked for;
 /// - with no assignment left. A top-up could start nothing, so the task ends.
 fn waits_for_budget(
     task: &AgentTask,
@@ -263,10 +264,14 @@ fn may_retry(task: &AgentTask, end: Option<&AgentRunEndReport>) -> bool {
     end.is_some_and(|end| end.repeatable)
         && task.run_retries < limits.max_run_retries
         && task.assignments < limits.max_assignments
-        // The task's own run request, not the agent-bound one an assignment
-        // decision derives: this reads no agent. So it may decline a retry
-        // the bound decision would have assigned, where the agent caps at
-        // zero a dimension the ledger has run out of (issue #257).
+        // The task's own run request, not the bound one an assignment
+        // decision derives: this reads no agent and asks no gate. So it may
+        // decline a retry the bound decision would have assigned, where a
+        // cap narrows the request to what the ledger has left but the
+        // request itself asks more: the agent's cap at zero in a dimension
+        // the ledger has run out of (issue #257), or a deployment's cap
+        // (issue #305), in any dimension. Declining is conservative: it
+        // never spends past the ledger or a cap.
         && task_budget_refusal(task, &task.definition.run_allocation_request()).is_none()
         && task
             .goal_state

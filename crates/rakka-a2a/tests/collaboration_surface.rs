@@ -9,7 +9,8 @@
 //! durably created exactly once while the parent task's identity and
 //! ownership stay untouched. The fail-closed version matrix and the
 //! plain-client compatibility of specification 14.4 are proven over the same
-//! wiring.
+//! wiring, and so is a deployment work gate's hold on delegated children
+//! (issue #305).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -31,22 +32,25 @@ use rakka_a2a::projection::InMemoryA2ATaskProjectionStore;
 use rakka_agent::testkit::{
     run_entity, CrashPoint, CrashingStateStore, DeferredExchangeRouter, DeterministicModelAdapter,
     InProcessRunEntityTransport, InProcessTaskEntityTransport, ScriptedDispatcher,
+    ScriptedWorkAnswer, ScriptedWorkGate,
 };
 use rakka_agent::InMemoryAgentTeamHistoryStore;
 use rakka_agent::{
     delegation_id_for, effect_id_for, run_id_for_assignment, AgentA2aSendExecutor,
-    AgentA2aSendFinding, AgentAssignmentGeneration, AgentAuthorityEnvelope, AgentCapabilityId,
-    AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentDelegationRecord,
-    AgentDelegationStatus, AgentDelegationTarget, AgentDispatchError, AgentEffectSpec,
-    AgentEntityClass, AgentEntityCommand, AgentEntityState, AgentEntityStore, AgentExchangeRouter,
-    AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
-    AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect, AgentRunEffectRequest,
-    AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId, AgentSchemaRef, AgentScope,
-    AgentSettings, AgentTaskContent, AgentTaskDefinition, AgentTaskDefinitionId,
-    AgentTaskEntityStore, AgentTaskError, AgentTaskHistoryCursor, AgentTaskHistoryEntry,
-    AgentTaskHistoryFuture, AgentTaskHistoryPage, AgentTaskHistoryStore, AgentTaskId,
-    AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope,
-    AgentTaskState, AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    AgentA2aSendFinding, AgentAssignmentGeneration, AgentAssignmentRefusalReason,
+    AgentAuthorityEnvelope, AgentBudgetCeilings, AgentCapabilityId,
+    AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentDelegationCell,
+    AgentDelegationRecord, AgentDelegationStatus, AgentDelegationTarget, AgentDispatchError,
+    AgentEffectSpec, AgentEntityClass, AgentEntityCommand, AgentEntityState, AgentEntityStore,
+    AgentExchangeRouter, AgentId, AgentLoopPhase, AgentModelTurn, AgentOperationId,
+    AgentOperationKind, AgentRevisionNumber, AgentRevisionProvenance, AgentRunDelegationConfig,
+    AgentRunEffect, AgentRunEffectRequest, AgentRunScope, AgentRunState, AgentRunStatus,
+    AgentSchemaId, AgentSchemaRef, AgentScope, AgentSettings, AgentTaskContent,
+    AgentTaskDefinition, AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskError,
+    AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryPage,
+    AgentTaskHistoryStore, AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule,
+    AgentTaskRuleId, AgentTaskScope, AgentTaskSnapshot, AgentTaskState, AgentTaskStatus,
+    AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentWorkGate, AgentWorkOrigin,
     InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, StaticAgentDelegationCatalog,
     TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
@@ -121,6 +125,7 @@ const COORDINATOR_DEFINITION: &str = "coordinate-goal";
 const SPECIALIST_DEFINITION: &str = "translate-document";
 const SKILL: &str = "translation";
 const DELEGATION_TOOL: &str = "delegate";
+const FAN_IN_TOOL: &str = "await-children";
 const PARENT_TASK: &str = "goal-root";
 
 fn tenant() -> TenantId {
@@ -196,6 +201,7 @@ struct Fixture {
     delegation: AgentRunDelegationConfig,
     clock: Arc<AtomicU64>,
     service: Arc<Service>,
+    work_gate: Option<Arc<dyn AgentWorkGate>>,
 }
 
 impl Fixture {
@@ -206,6 +212,21 @@ impl Fixture {
     fn with_authorizer(
         adapter: DeterministicModelAdapter,
         authorizer: Arc<dyn rakka_a2a::auth::A2AAuthorizer>,
+    ) -> Self {
+        Self::build(adapter, authorizer, None)
+    }
+
+    /// A deployment that wires `gate` wherever a task is decided: the
+    /// service's own stores, the in-process task transport, and this
+    /// fixture's drivers (issue #305).
+    fn with_work_gate(adapter: DeterministicModelAdapter, gate: Arc<dyn AgentWorkGate>) -> Self {
+        Self::build(adapter, Arc::new(AllowAllAuthorizer), Some(gate))
+    }
+
+    fn build(
+        adapter: DeterministicModelAdapter,
+        authorizer: Arc<dyn rakka_a2a::auth::A2AAuthorizer>,
+        work_gate: Option<Arc<dyn AgentWorkGate>>,
     ) -> Self {
         let tasks = TaskStore::new();
         let agents = AgentStore::new();
@@ -222,6 +243,9 @@ impl Fixture {
             deferred.as_router(),
             clock.clone(),
         );
+        if let Some(gate) = &work_gate {
+            task_transport.install_work_gate(Arc::clone(gate));
+        }
         let run_transport = InProcessRunEntityTransport::new(
             runs.clone(),
             effects.clone(),
@@ -244,25 +268,27 @@ impl Fixture {
                 specialist(),
                 definition(SPECIALIST_DEFINITION, "/translation"),
             ));
-        let service = Arc::new(
-            Service::new(
-                tasks.clone(),
-                agents.clone(),
-                history.clone(),
-                runs.clone(),
-                TeamStore::default(),
-                InMemoryAgentTeamHistoryStore::new(),
-                ConversationStore::default(),
-                rakka_agent::InMemoryAgentConversationHistoryStore::new(),
-                router.clone(),
-                Arc::new(catalog),
-                Arc::new(InMemoryA2ATaskProjectionStore::local()),
-                Arc::new(A2AHeaderTenantResolver),
-                authorizer,
-            )
-            .with_clock(Arc::new(TestClock(clock.clone())))
-            .with_default_tenant(TENANT),
-        );
+        let service = Service::new(
+            tasks.clone(),
+            agents.clone(),
+            history.clone(),
+            runs.clone(),
+            TeamStore::default(),
+            InMemoryAgentTeamHistoryStore::new(),
+            ConversationStore::default(),
+            rakka_agent::InMemoryAgentConversationHistoryStore::new(),
+            router.clone(),
+            Arc::new(catalog),
+            Arc::new(InMemoryA2ATaskProjectionStore::local()),
+            Arc::new(A2AHeaderTenantResolver),
+            authorizer,
+        )
+        .with_clock(Arc::new(TestClock(clock.clone())))
+        .with_default_tenant(TENANT);
+        let service = Arc::new(match &work_gate {
+            Some(gate) => service.with_work_gate(Arc::clone(gate)),
+            None => service,
+        });
 
         // The outbound half: the model requests a skill; the application-owned
         // catalog resolves the specialist; the executor carries the send back
@@ -281,7 +307,11 @@ impl Fixture {
             ),
             std::collections::BTreeSet::from([AgentCoordinationCapabilityKind::Delegation]),
         )
-        .expect("the delegation configuration declares the capability");
+        .expect("the delegation configuration declares the capability")
+        // The await verb: a coordinator that calls it waits on its children,
+        // which is what lets a test see whether a child ever started.
+        .with_fan_in_tool(AgentToolId::new(FAN_IN_TOOL).expect("tool id should be valid"))
+        .expect("the fan-in tool id does not collide");
         run_transport.install_delegation(delegation.clone());
 
         let dispatcher = ScriptedDispatcher::with_adapter(adapter).with_a2a_send_executor(
@@ -299,6 +329,7 @@ impl Fixture {
             delegation,
             clock,
             service,
+            work_gate,
         }
     }
 
@@ -409,17 +440,64 @@ impl Fixture {
         AgentRunScope::new(tenant(), agent.clone(), run).expect("run scope should be valid")
     }
 
+    /// A task store as this deployment wires its drivers: with the work gate,
+    /// when there is one.
+    fn task_store(
+        &self,
+        task_id: &str,
+    ) -> AgentTaskEntityStore<TaskStore, AgentStore, SwitchableHistory> {
+        let store = AgentTaskEntityStore::new(
+            self.task_scope(task_id),
+            self.tasks.clone(),
+            self.agents.clone(),
+            self.history.clone(),
+        );
+        match &self.work_gate {
+            Some(gate) => store.with_work_gate(Arc::clone(gate)),
+            None => store,
+        }
+    }
+
+    /// Runs one settle pass over a task, the way any driver of it would.
+    async fn settle(&self, task_id: &str) {
+        let now = self.now();
+        let mut task = self.task_store(task_id);
+        task.recover(now).await.expect("the task should recover");
+        task.settle_side_effects(&self.router, now)
+            .await
+            .expect("the task should settle");
+    }
+
+    /// A task's snapshot, read from durable state.
+    async fn snapshot(&self, task_id: &str) -> AgentTaskSnapshot {
+        let mut task = self.task_store(task_id);
+        task.recover(self.now())
+            .await
+            .expect("the task should recover");
+        task.snapshot()
+            .expect("the snapshot reads")
+            .expect("the task exists")
+    }
+
+    /// The coordinator's first-generation run, read from durable state.
+    async fn parent_run_state(&self) -> AgentRunState {
+        let mut run = run_entity(
+            &self.run_scope(&coordinator(), PARENT_TASK),
+            &self.runs,
+            &self.effects,
+        );
+        run.recover(self.now())
+            .await
+            .expect("the parent run should recover");
+        run.state().expect("the parent run state reads").clone()
+    }
+
     /// Drives one task and its first-generation run under `agent` until the
     /// run is terminal or nothing moves.
     async fn pump(&self, agent: &AgentId, task_id: &str) {
         for _round in 0..64 {
             let now = self.now();
-            let mut task = AgentTaskEntityStore::new(
-                self.task_scope(task_id),
-                self.tasks.clone(),
-                self.agents.clone(),
-                self.history.clone(),
-            );
+            let mut task = self.task_store(task_id);
             task.recover(now).await.expect("the task should recover");
             task.settle_side_effects(&self.router, now)
                 .await
@@ -459,13 +537,7 @@ impl Fixture {
     /// Creates the coordinator's root task directly through the task entity,
     /// the way an application front end would institute it.
     async fn create_parent(&self) {
-        let scope = self.task_scope(PARENT_TASK);
-        let mut task = AgentTaskEntityStore::new(
-            scope.clone(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
+        let mut task = self.task_store(PARENT_TASK);
         let now = self.now();
         task.recover(now).await.expect("the task should recover");
         task.apply(
@@ -1980,4 +2052,314 @@ async fn a_definitive_refusal_with_no_child_stays_refused() {
         AgentA2aSendFinding::Refused { code, .. } => assert_eq!(code, "agent-terminated"),
         other => panic!("the refusal stands, got {other:?}"),
     }
+}
+
+/// The code the work-gate tests hold under.
+const HOLD: &str = "monthly-allowance";
+
+/// The coordinator delegates the translation and waits on the child in the
+/// same turn, so it can finish only once that child has run and reported.
+fn delegating_and_awaiting_turn() -> AgentModelTurn {
+    delegating_turn().with_tool_call(
+        AgentToolCallRequest::new(
+            AgentToolCallId::new("await-1").expect("call id should be valid"),
+            AgentToolId::new(FAN_IN_TOOL).expect("tool id should be valid"),
+            json!({}),
+        )
+        .expect("the tool call is bounded"),
+    )
+}
+
+/// A plain A2A send addressed to `agent`, with no collaboration extension.
+fn plain_message(message_id: &str, agent: &str) -> Message {
+    let mut message = Message::new(
+        Role::User,
+        vec![Part {
+            content: PartContent::Data(json!({ "text": "hello" })),
+            filename: None,
+            media_type: Some("application/json".to_string()),
+            metadata: None,
+        }],
+    );
+    message.message_id = message_id.to_string();
+    message.metadata = Some(
+        [(META_AGENT_ID.to_string(), Value::String(agent.to_string()))]
+            .into_iter()
+            .collect(),
+    );
+    message
+}
+
+/// The parent run's one delegation cell.
+fn only_cell(state: &AgentRunState) -> &AgentDelegationCell {
+    let loop_state = state.loop_state().expect("the parent loop state exists");
+    assert_eq!(loop_state.delegation_count(), 1);
+    loop_state
+        .delegations()
+        .values()
+        .next()
+        .expect("the cell exists")
+}
+
+/// The child a settled cell names.
+fn created_child(cell: &AgentDelegationCell) -> AgentTaskId {
+    let AgentDelegationStatus::ChildCreated { child_task, .. } = &cell.status else {
+        panic!(
+            "the delegation should settle child-created, not {:?}",
+            cell.status
+        );
+    };
+    child_task.clone()
+}
+
+/// Asserts the gate was asked about `child` and every request about it was
+/// delegated work for the specialist.
+fn assert_asked_as_delegated_child(gate: &ScriptedWorkGate, child: &AgentTaskScope) {
+    let requests: Vec<_> = gate
+        .requests()
+        .into_iter()
+        .filter(|request| request.task == *child)
+        .collect();
+    assert!(!requests.is_empty(), "the gate was asked about the child");
+    for request in &requests {
+        assert_eq!(request.origin, AgentWorkOrigin::DelegatedChild);
+        assert_eq!(request.agent, specialist());
+    }
+}
+
+/// The host's proof 3 (issue #305): with root work held, a delegated child,
+/// asked with origin `DelegatedChild` and answered "start", starts, and the
+/// parent waiting on it finishes. The A2A delegation executor creates the
+/// child through the service's own task store, so the service is what asks.
+/// A fresh plain send to the coordinator is still held.
+#[tokio::test]
+async fn a_delegated_child_starts_while_root_work_is_held() {
+    let gate = ScriptedWorkGate::starting();
+    let fixture = Fixture::with_work_gate(
+        DeterministicModelAdapter::new()
+            .with_turn(delegating_and_awaiting_turn())
+            .with_turn(proposing_turn("translation", "bonjour"))
+            .with_turn(proposing_turn("answer", "delegated and resolved")),
+        gate.clone(),
+    );
+    fixture
+        .instantiate(&coordinator(), "coordinator-v1", COORDINATOR_DEFINITION)
+        .await;
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    fixture.create_parent().await;
+    let first = gate.requests();
+    assert_eq!(first[0].task, fixture.task_scope(PARENT_TASK));
+    assert_eq!(first[0].origin, AgentWorkOrigin::Root);
+
+    // Root work is held from here on; delegated children still start.
+    gate.answer(ScriptedWorkAnswer::Hold(HOLD.to_string()));
+    gate.answer_for(
+        AgentWorkOrigin::DelegatedChild,
+        ScriptedWorkAnswer::Start(AgentBudgetCeilings::unbounded()),
+    );
+
+    // The coordinator delegates and waits on its child.
+    fixture.pump(&coordinator(), PARENT_TASK).await;
+    let state = fixture.parent_run_state().await;
+    let child_task = created_child(only_cell(&state));
+    assert_eq!(
+        state.loop_state().map(|loop_state| loop_state.phase()),
+        Some(AgentLoopPhase::AwaitingChildren)
+    );
+    assert_asked_as_delegated_child(&gate, &fixture.task_scope(child_task.as_str()));
+
+    // The child runs under the specialist; its settle pass carries its
+    // report to the parent.
+    fixture.pump(&specialist(), child_task.as_str()).await;
+    fixture.settle(child_task.as_str()).await;
+    let child = fixture.snapshot(child_task.as_str()).await;
+    assert_eq!(child.status, AgentTaskStatus::Completed);
+    assert_eq!(child.assignment_generation.get(), 1);
+    assert!(child.last_refusal.is_none());
+
+    // The parent resumes on its child's report and finishes.
+    fixture.pump(&coordinator(), PARENT_TASK).await;
+    let state = fixture.parent_run_state().await;
+    assert_eq!(state.status(), Some(AgentRunStatus::Completed));
+    assert_eq!(
+        only_cell(&state)
+            .result
+            .as_ref()
+            .map(|result| result.status),
+        Some(AgentTaskStatus::Completed),
+        "the parent finished on its child's report"
+    );
+    assert_eq!(
+        fixture.snapshot(PARENT_TASK).await.status,
+        AgentTaskStatus::Completed
+    );
+
+    // Root work is still held: a fresh plain send to the coordinator creates
+    // its task, and holds it.
+    let plain = fixture
+        .service
+        .send_message(
+            &params(),
+            &send_request(plain_message("plain-held-1", COORDINATOR)),
+        )
+        .await
+        .expect("a held send still creates its task");
+    let held = fixture.snapshot(&plain.id).await;
+    assert_eq!(held.status, AgentTaskStatus::Created);
+    assert_eq!(held.assignment_generation.get(), 0);
+    let refusal = held.last_refusal.expect("the hold is on record");
+    assert_eq!(refusal.agent, coordinator());
+    assert_eq!(refusal.reason, AgentAssignmentRefusalReason::WorkHeld);
+    assert_eq!(refusal.detail, HOLD);
+    let plain_scope = fixture.task_scope(&plain.id);
+    assert!(gate
+        .requests()
+        .iter()
+        .any(|request| request.task == plain_scope
+            && request.agent == coordinator()
+            && request.origin == AgentWorkOrigin::Root));
+}
+
+/// Review Focus 3 of issue #305: a gate that holds a delegated child holds it
+/// like root work, and the parent's delegation does not fail. The send still
+/// creates the child, held `work-held` with nothing assigned, so the parent's
+/// cell settles child-created and the parent keeps waiting on it: neither
+/// failed nor ended.
+#[tokio::test]
+async fn a_held_delegated_child_leaves_its_parents_delegation_open() {
+    let gate = ScriptedWorkGate::starting();
+    let fixture = Fixture::with_work_gate(
+        DeterministicModelAdapter::new().with_turn(delegating_and_awaiting_turn()),
+        gate.clone(),
+    );
+    fixture
+        .instantiate(&coordinator(), "coordinator-v1", COORDINATOR_DEFINITION)
+        .await;
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    fixture.create_parent().await;
+    gate.answer_for(
+        AgentWorkOrigin::DelegatedChild,
+        ScriptedWorkAnswer::Hold(HOLD.to_string()),
+    );
+
+    fixture.pump(&coordinator(), PARENT_TASK).await;
+    let child_task = created_child(only_cell(&fixture.parent_run_state().await));
+
+    // The child's own settle passes ask again, and it stays held.
+    fixture.settle(child_task.as_str()).await;
+    fixture.settle(child_task.as_str()).await;
+    let child = fixture.snapshot(child_task.as_str()).await;
+    assert_eq!(child.status, AgentTaskStatus::Created);
+    assert!(child.assignment.is_none(), "nothing is assigned");
+    assert_eq!(
+        child.assignment_generation.get(),
+        0,
+        "no generation is spent"
+    );
+    let refusal = child.last_refusal.expect("the hold is on record");
+    assert_eq!(refusal.agent, specialist());
+    assert_eq!(refusal.reason, AgentAssignmentRefusalReason::WorkHeld);
+    assert_eq!(refusal.detail, HOLD);
+    assert_asked_as_delegated_child(&gate, &fixture.task_scope(child_task.as_str()));
+
+    // The parent's delegation is open: settled on the child it created, not
+    // failed, with no report yet, and the parent still waits on it.
+    let state = fixture.parent_run_state().await;
+    let cell = only_cell(&state);
+    assert!(
+        matches!(cell.status, AgentDelegationStatus::ChildCreated { .. }),
+        "the delegation did not fail: {:?}",
+        cell.status
+    );
+    assert!(cell.result.is_none(), "the held child reported nothing");
+    assert_eq!(state.status(), Some(AgentRunStatus::Running));
+    assert_eq!(
+        state.loop_state().map(|loop_state| loop_state.phase()),
+        Some(AgentLoopPhase::AwaitingChildren)
+    );
+    assert!(!fixture.snapshot(PARENT_TASK).await.status.is_terminal());
+}
+
+/// Issue #305's fault path across A2A: a gate that cannot answer while the
+/// coordinator delegates fails nothing. The child's creation commits
+/// undecided, with nothing assigned and nothing refused, so the parent's
+/// cell settles child-created; a settle pass during the fault decides
+/// nothing, the first one after the gate answers "start" assigns the child,
+/// and the parent waiting on it finishes.
+#[tokio::test]
+async fn a_delegation_during_a_gate_fault_creates_its_child_and_starts_it_later() {
+    let gate = ScriptedWorkGate::starting();
+    let fixture = Fixture::with_work_gate(
+        DeterministicModelAdapter::new()
+            .with_turn(delegating_and_awaiting_turn())
+            .with_turn(proposing_turn("translation", "bonjour"))
+            .with_turn(proposing_turn("answer", "delegated and resolved")),
+        gate.clone(),
+    );
+    fixture
+        .instantiate(&coordinator(), "coordinator-v1", COORDINATOR_DEFINITION)
+        .await;
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    fixture.create_parent().await;
+    gate.answer(ScriptedWorkAnswer::Fail(
+        "the gate is unreachable".to_string(),
+    ));
+
+    fixture.pump(&coordinator(), PARENT_TASK).await;
+    let state = fixture.parent_run_state().await;
+    let child_task = created_child(only_cell(&state));
+    assert_eq!(state.status(), Some(AgentRunStatus::Running));
+    assert_eq!(
+        state.loop_state().map(|loop_state| loop_state.phase()),
+        Some(AgentLoopPhase::AwaitingChildren)
+    );
+    let child = fixture.snapshot(child_task.as_str()).await;
+    assert_eq!(child.status, AgentTaskStatus::Created);
+    assert!(child.assignment.is_none(), "the decision was skipped");
+    assert_eq!(child.assignment_generation.get(), 0);
+    assert!(child.last_refusal.is_none(), "a fault records no refusal");
+    assert_asked_as_delegated_child(&gate, &fixture.task_scope(child_task.as_str()));
+
+    // A settle pass while the gate still faults asks again and decides
+    // nothing.
+    let asked = gate.calls();
+    fixture.settle(child_task.as_str()).await;
+    assert!(gate.calls() > asked, "the settle pass asked the gate");
+    let child = fixture.snapshot(child_task.as_str()).await;
+    assert_eq!(child.assignment_generation.get(), 0);
+    assert!(child.last_refusal.is_none());
+
+    // The gate answers again, and the first settle pass decides the child.
+    gate.answer(ScriptedWorkAnswer::Start(AgentBudgetCeilings::unbounded()));
+    fixture.settle(child_task.as_str()).await;
+    let child = fixture.snapshot(child_task.as_str()).await;
+    assert_eq!(
+        child.assignment_generation.get(),
+        1,
+        "the child is assigned"
+    );
+    assert!(child.assignment.is_some());
+
+    // The child runs and reports, and the parent finishes.
+    fixture.pump(&specialist(), child_task.as_str()).await;
+    fixture.settle(child_task.as_str()).await;
+    assert_eq!(
+        fixture.snapshot(child_task.as_str()).await.status,
+        AgentTaskStatus::Completed
+    );
+    fixture.pump(&coordinator(), PARENT_TASK).await;
+    assert_eq!(
+        fixture.parent_run_state().await.status(),
+        Some(AgentRunStatus::Completed)
+    );
+    assert_eq!(
+        fixture.snapshot(PARENT_TASK).await.status,
+        AgentTaskStatus::Completed
+    );
 }

@@ -1232,6 +1232,16 @@ pub const METRIC_AGENT_WAKE_DISPOSITIONS: &str = "rakka.agent.wake.dispositions"
 /// cancelled with its whole allocation charged (issue #248).
 pub const METRIC_AGENT_EPOCHS: &str = "rakka.agent.epochs";
 
+/// Counter: answers from the deployment's work gate (issue #305) that a task
+/// could not use: an error, or a hold whose code is out of bound. No labels.
+///
+/// A fault decides nothing and fails nothing: the assignment decision is
+/// skipped, nothing is recorded, and the next settle pass asks again. Only a
+/// [`crate::AgentTaskEntityCommand::CreateUnlessHeld`] creation fails on one.
+/// This counter, with a tracing warning naming the task, the agent and the
+/// work's origin, is how an outage of the gate is seen.
+pub const METRIC_AGENT_WORK_GATE_FAULTS: &str = "rakka.agent.work_gate.faults";
+
 /// Counter: continuous-goal lifecycle transitions, labeled by the bounded
 /// transition (`suspended` / `resumed` / `renewed` / `expired` / `retired`).
 ///
@@ -1755,6 +1765,14 @@ pub const AGENT_DOMAIN_METRIC_INSTRUMENTS: &[AgentDomainMetricInstrument] = &[
         &["outcome"],
         &[],
         "Continuous-goal epoch admissions, results, refused creations and stranded results.",
+    ),
+    AgentDomainMetricInstrument::new(
+        METRIC_AGENT_WORK_GATE_FAULTS,
+        MetricKind::Counter,
+        "{fault}",
+        &[],
+        &[],
+        "Work-gate answers that could not be used: an error or an out-of-bound hold code. A decision it would have made is skipped and asked again on the next settle pass; a `CreateUnlessHeld` fails instead.",
     ),
     AgentDomainMetricInstrument::new(
         METRIC_AGENT_GOAL_LIFECYCLE,

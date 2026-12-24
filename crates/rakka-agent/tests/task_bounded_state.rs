@@ -41,7 +41,7 @@ use rakka_agent_workflow::{
     AgentAttributes, AgentAuditEventId, AgentCausationId, AgentCorrelationId, AgentTimestampMillis,
     ArtifactKind, ArtifactRef, PrincipalRef, RedactionStatus,
 };
-use rakka_persistence::InMemoryDurableStateStore;
+use rakka_persistence::{DurableStateStore, InMemoryDurableStateStore};
 
 mod common;
 
@@ -948,6 +948,598 @@ async fn an_admitted_task_reserves_growth_headroom_for_its_own_lifecycle() {
 
     assert!(admitted > 0, "the sweep starts below the admission bound");
     assert!(refused > 0, "the sweep crosses the admission bound");
+}
+
+// --- the growth reserve's worst case (issues #257 and #305) ------------------
+
+/// The worst case's tenant, agents and task: every id at its longest.
+struct WorstCaseIds {
+    tenant: TenantId,
+    source: AgentId,
+    target: AgentId,
+}
+
+impl WorstCaseIds {
+    fn new() -> Self {
+        let longest = rakka_agent::AGENT_IDENTITY_MAX_LENGTH;
+        Self {
+            tenant: TenantId::new("t".repeat(longest)),
+            source: AgentId::new("s".repeat(longest)).expect("the agent id is valid"),
+            target: AgentId::new("r".repeat(longest)).expect("the agent id is valid"),
+        }
+    }
+
+    /// A task scope whose id is the longest an agent-owned task may use,
+    /// filled with `fill`: the worst case's task and a probe of the same
+    /// width.
+    fn task(&self, fill: char) -> AgentTaskScope {
+        let id = fill.to_string().repeat(AGENT_TASK_ASSIGNABLE_ID_MAX_LENGTH);
+        AgentTaskScope::new(
+            self.tenant.clone(),
+            AgentTaskId::new(id).expect("the task id is valid"),
+        )
+        .expect("the task scope is valid")
+    }
+
+    fn run(&self, task: &AgentTaskScope, agent: &AgentId, generation: u64) -> AgentRunScope {
+        let run = rakka_agent::run_id_for_assignment(
+            task.task(),
+            AgentAssignmentGeneration::new(generation),
+        )
+        .expect("the run id derives");
+        AgentRunScope::new(self.tenant.clone(), agent.clone(), run).expect("the run scope is valid")
+    }
+}
+
+/// An agent's figure in every dimension a run's escrow can cap: the largest
+/// each field holds, so every cap the deployment's figure sets is as wide as
+/// a number gets.
+fn widest_agent_ceilings() -> rakka_agent::AgentBudgetCeilings {
+    rakka_agent::AgentBudgetCeilings {
+        max_loop_iterations: Some(u32::MAX),
+        max_model_calls: Some(u32::MAX),
+        max_tool_calls: Some(u32::MAX),
+        max_effects: Some(u32::MAX),
+        max_effect_attempts: Some(u32::MAX),
+        max_tokens: Some(u64::MAX),
+        max_cost_micros: Some(u64::MAX),
+        ..rakka_agent::AgentBudgetCeilings::unbounded()
+    }
+}
+
+/// The deployment's figure: one below the agent's in every conserved
+/// dimension, so each cap the run's escrow records is the deployment's.
+fn deployment_ceilings() -> rakka_agent::AgentBudgetCeilings {
+    rakka_agent::AgentBudgetCeilings {
+        max_loop_iterations: Some(u32::MAX - 1),
+        max_model_calls: Some(u32::MAX - 1),
+        max_tool_calls: Some(u32::MAX - 1),
+        max_effects: Some(u32::MAX - 1),
+        max_effect_attempts: Some(u32::MAX - 1),
+        max_tokens: Some(u64::MAX - 1),
+        max_cost_micros: Some(u64::MAX - 1),
+        ..rakka_agent::AgentBudgetCeilings::unbounded()
+    }
+}
+
+/// The worst case's rule: its id and pointer are as long as a rule's may
+/// be, and the proposal below fails it with the longest detail it can give.
+fn widest_rule() -> AgentTaskResultRule {
+    AgentTaskResultRule::new(
+        AgentTaskRuleId::new("w".repeat(rakka_agent::AGENT_IDENTITY_MAX_LENGTH))
+            .expect("the rule id is valid"),
+        AgentTaskResultCheck::IntegerRange {
+            pointer: widest_pointer(),
+            minimum: Some(i64::MAX),
+            maximum: None,
+        },
+    )
+}
+
+fn widest_pointer() -> String {
+    format!("/{}", "p".repeat(AGENT_TASK_RULE_POINTER_MAX_LENGTH - 1))
+}
+
+/// The worst case's definition: the widest rule, no ceiling of its own (so
+/// the ledger is unbounded, and every cap the run's escrow records binds),
+/// and room for the full set of dependencies and a handoff.
+fn worst_case_definition() -> AgentTaskDefinition {
+    AgentTaskDefinition::new(
+        AgentTaskDefinitionId::new(TASK_DEFINITION).expect("task definition id should be valid"),
+        "Resolve one customer support ticket.",
+        schema("ticket-input"),
+        schema("ticket-result"),
+    )
+    .expect("task definition should be valid")
+    .with_result_rule(widest_rule())
+}
+
+/// The worst case's creation: every dependency the task may declare, and an
+/// input `padding` bytes wide.
+fn worst_case_creation(ids: &WorstCaseIds, padding: usize) -> AgentTaskCreation {
+    AgentTaskCreation {
+        definition: worst_case_definition(),
+        input: AgentTaskContent::inline(serde_json::json!({ "ticket": "x".repeat(padding) }))
+            .expect("the input is inline-bounded"),
+        assignee: Some(ids.source.clone()),
+        team: None,
+        goal: None,
+        goal_mode: Default::default(),
+        goal_spec: None,
+        parent: None,
+        dependencies: (0..AGENT_TASK_MAX_DEPENDENCIES)
+            .map(|index| {
+                AgentTaskDependencyDeclaration::new(
+                    AgentTaskId::new(format!("upstream-{index:02}")).expect("the task id is valid"),
+                )
+            })
+            .collect(),
+        escrow: None,
+        wake: None,
+        delegation: None,
+        telemetry: Default::default(),
+    }
+}
+
+/// The worst-case world: the shared fixture's stores and routers, both
+/// agents instantiated with the widest figures, and a deployment gate.
+struct WorstCase {
+    fx: Fixture,
+    ids: WorstCaseIds,
+    gate: Arc<rakka_agent::testkit::ScriptedWorkGate>,
+    /// Delivers what the runs send their task, through a gated entity.
+    task_transport:
+        InProcessTaskEntityTransport<TaskStore, AgentStore, InMemoryAgentTaskHistoryStore>,
+    /// The largest materialized record seen, and the step it was seen at.
+    largest: (usize, &'static str),
+}
+
+impl WorstCase {
+    async fn new() -> Self {
+        let fx = Fixture::new();
+        let ids = WorstCaseIds::new();
+        let gate = rakka_agent::testkit::ScriptedWorkGate::new(
+            rakka_agent::testkit::ScriptedWorkAnswer::Start(deployment_ceilings()),
+        );
+        let task_transport = InProcessTaskEntityTransport::new(
+            fx.tasks.clone(),
+            fx.agents.clone(),
+            fx.history.clone(),
+            fx.task_router.clone(),
+            fx.clock.clone(),
+        );
+        task_transport.install_work_gate(gate.clone());
+        let world = Self {
+            fx,
+            ids,
+            gate,
+            task_transport,
+            largest: (0, "nothing yet"),
+        };
+        world.instantiate(&world.ids.source.clone()).await;
+        world.instantiate(&world.ids.target.clone()).await;
+        world
+    }
+
+    async fn instantiate(&self, agent: &AgentId) {
+        let scope = AgentScope::new(self.ids.tenant.clone(), agent.clone())
+            .expect("agent scope should be valid");
+        let mut envelope = AgentAuthorityEnvelope::empty();
+        envelope.task_definitions.insert(
+            AgentTaskDefinitionId::new(TASK_DEFINITION)
+                .expect("task definition id should be valid"),
+        );
+        envelope.budgets = widest_agent_ceilings();
+        let definition = AgentDefinition::new(
+            AgentDefinitionId::new("support-v1").expect("definition id should be valid"),
+            "Resolves customer support tickets end to end.",
+            envelope,
+        )
+        .expect("the agent definition should be valid");
+        let mut entity = AgentEntityStore::new(scope.clone(), self.fx.agents.clone());
+        entity.recover().await.expect("the agent should recover");
+        entity
+            .apply(AgentEntityCommand::Instantiate {
+                operation_id: AgentOperationId::for_agent(
+                    AgentOperationKind::DefinitionUpdate,
+                    &scope,
+                    "1",
+                )
+                .expect("operation id should be derivable"),
+                definition: Box::new(definition),
+                settings: Box::new(AgentSettings::default()),
+                provenance: Box::new(provenance(1)),
+            })
+            .await
+            .expect("the agent should instantiate");
+    }
+
+    /// A gated task entity over `scope`, recovered from durable state.
+    async fn entity(
+        &self,
+        scope: &AgentTaskScope,
+    ) -> AgentTaskEntityStore<TaskStore, AgentStore, InMemoryAgentTaskHistoryStore> {
+        let mut entity = AgentTaskEntityStore::new(
+            scope.clone(),
+            self.fx.tasks.clone(),
+            self.fx.agents.clone(),
+            self.fx.history.clone(),
+        )
+        .with_work_gate(self.gate.clone());
+        entity
+            .recover(self.fx.now())
+            .await
+            .expect("the task entity should recover");
+        entity
+    }
+
+    async fn apply(
+        &self,
+        scope: &AgentTaskScope,
+        command: AgentTaskEntityCommand,
+    ) -> Result<(), String> {
+        let mut entity = self.entity(scope).await;
+        entity
+            .apply(command, &self.fx.task_router, self.fx.now())
+            .await
+            .map(|_| ())
+            .map_err(|error| error.code().to_string())
+    }
+
+    /// Creates the task at `scope` with `padding` bytes of input. A refused
+    /// creation commits nothing, so a narrower one may retry under the same
+    /// operation id, whose width every dependency's record repeats.
+    async fn create(&self, scope: &AgentTaskScope, padding: usize) -> Result<(), String> {
+        let operation_id = AgentOperationId::new(
+            AgentOperationKind::TaskCreation,
+            [self.ids.tenant.as_str(), scope.task().as_str(), "1"],
+        )
+        .expect("operation id should be derivable");
+        self.apply(
+            scope,
+            AgentTaskEntityCommand::Create {
+                operation_id,
+                creation: Box::new(worst_case_creation(&self.ids, padding)),
+            },
+        )
+        .await
+    }
+
+    async fn stored(&self, scope: &AgentTaskScope) -> rakka_agent::AgentTask {
+        rakka_agent::load_agent_task_state(&self.fx.tasks, scope, &AgentSchemaPolicy::default())
+            .await
+            .expect("the durable read should succeed")
+            .expect("the task exists")
+            .task()
+            .expect("the task is created")
+            .clone()
+    }
+
+    /// Measures the record after `step`, keeps the largest, and holds it to
+    /// the materialized bound: a step that checks no bound must not take an
+    /// admitted record past it either.
+    async fn measure(&mut self, scope: &AgentTaskScope, step: &'static str) -> usize {
+        let size = self.stored(scope).await.materialized_size_bytes();
+        if size > self.largest.0 {
+            self.largest = (size, step);
+        }
+        assert!(
+            size <= AGENT_TASK_MATERIALIZED_MAX_BYTES,
+            "{step} took the record to {size} bytes, past the {AGENT_TASK_MATERIALIZED_MAX_BYTES}-byte \
+             bound; the largest seen is {} bytes, at {}",
+            self.largest.0,
+            self.largest.1
+        );
+        size
+    }
+
+    /// Fails the test on a step the task refused, naming the largest record
+    /// seen before it against the materialized bound.
+    fn refused(&self, step: &str, code: &str) -> ! {
+        panic!(
+            "{step} was refused {code}; the largest record seen is {} of \
+             {AGENT_TASK_MATERIALIZED_MAX_BYTES} bytes, at {}",
+            self.largest.0, self.largest.1
+        )
+    }
+
+    /// Delivers one exchange a run sends its task, as the run's transport
+    /// would, and answers the task's result.
+    async fn deliver(&self, envelope: &AgentExchangeEnvelope) -> rakka_agent::AgentExchangeResult {
+        use rakka_agent::AgentExchangeTransport as _;
+        self.task_transport
+            .deliver(envelope)
+            .await
+            .expect("the task answers")
+            .result()
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn the_growth_reserve_holds_the_worst_case_lifecycle() {
+    // Issue #305's final review (I2): the reserve promises that a task the
+    // entity admits is never refused its own lifecycle for want of room.
+    // This drives the widest lifecycle the reserve is said to cover, on a
+    // task admitted as close to the reserve line as admission allows: the
+    // longest tenant, agent and task ids; every dependency the task may
+    // declare, each registered and then resolved; a hold on record; a
+    // deployment cap binding every conserved dimension, so every cap records
+    // the deployment as its binder; a rejection; a handoff in flight, so two
+    // capped escrow children are open; a stop at the target's cap; and a
+    // cancellation under the longest reason.
+    //
+    // Measured on 2026-12-24, the lifecycle grows the record by 8,361 bytes
+    // (the largest record is 31,913 of 32,768 under the 9 KiB reserve). Under
+    // the earlier 6 KiB reserve the handoff was refused. The figure prints
+    // with `--nocapture`, and every failure message carries the largest seen.
+    let mut world = WorstCase::new().await;
+    let line = AGENT_TASK_MATERIALIZED_MAX_BYTES - AGENT_TASK_STATE_GROWTH_RESERVE_BYTES;
+
+    // Admission as close to the line as it allows. A probe of the same width
+    // measures the record, and the input's padding fills the rest: each byte
+    // of padding is one byte of record.
+    let probe = world.ids.task('q');
+    world.create(&probe, 0).await.expect("the probe admits");
+    let probed = world.stored(&probe).await.materialized_size_bytes();
+    assert!(probed < line, "the probe starts below the line: {probed}");
+    let scope = world.ids.task('k');
+    let mut padding = line - probed;
+    loop {
+        match world.create(&scope, padding).await {
+            Ok(()) => break,
+            Err(code) => {
+                assert_eq!(code, "task-state-too-large");
+                padding -= 1;
+            }
+        }
+    }
+    let admitted = world.measure(&scope, "admission").await;
+    assert!(
+        line - admitted <= 8,
+        "admitted at {admitted} bytes, within 8 of the {line}-byte line"
+    );
+
+    // Every edge's registration settles: each upstream's receipt sets the
+    // edge's marker, as a real upstream does. Written as that receipt would
+    // leave it, so this fixture needs no upstream entities.
+    let id = scope.persistence_id();
+    let record = world
+        .fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the store loads")
+        .expect("the record exists");
+    let mut encoded = serde_json::to_value(&record.state).expect("the state encodes");
+    for edge in encoded["task"]["dependencies"]
+        .as_object_mut()
+        .expect("the dependencies are a map")
+        .values_mut()
+    {
+        edge["registration_settled"] = serde_json::Value::Bool(true);
+    }
+    let state = serde_json::from_value(encoded).expect("the rewritten state decodes");
+    world
+        .fx
+        .tasks
+        .compare_and_set(&id, record.revision, state)
+        .await
+        .expect("the registered state is written");
+    world.measure(&scope, "every registration settled").await;
+
+    // Every dependency but the last resolves; the last one's resolution
+    // decides the assignment, and the gate holds it under the longest code.
+    for index in 0..AGENT_TASK_MAX_DEPENDENCIES {
+        let held = index + 1 == AGENT_TASK_MAX_DEPENDENCIES;
+        if held {
+            world
+                .gate
+                .answer(rakka_agent::testkit::ScriptedWorkAnswer::Hold(
+                    "h".repeat(rakka_agent::AGENT_WORK_HOLD_CODE_MAX_BYTES),
+                ));
+        }
+        let upstream = format!("upstream-{index:02}");
+        world
+            .apply(
+                &scope,
+                AgentTaskEntityCommand::RecordDependencyOutcome {
+                    operation_id: AgentOperationId::new(
+                        AgentOperationKind::Command,
+                        [world.ids.tenant.as_str(), scope.task().as_str(), &upstream],
+                    )
+                    .expect("operation id should be derivable"),
+                    dependency: AgentTaskId::new(&upstream).expect("the task id is valid"),
+                    outcome: AgentTaskDependencyOutcome::Completed,
+                },
+            )
+            .await
+            .unwrap_or_else(|code| world.refused("a dependency's resolution", &code));
+    }
+    let held = world.stored(&scope).await;
+    assert_eq!(
+        held.last_refusal
+            .as_ref()
+            .map(|refusal| refusal.reason.code()),
+        Some("work-held")
+    );
+    world
+        .measure(&scope, "every dependency resolved, held")
+        .await;
+
+    // The gate starts it under the deployment's cap: the source's run takes
+    // the task, and the run's escrow records every cap as the deployment's.
+    world
+        .gate
+        .answer(rakka_agent::testkit::ScriptedWorkAnswer::Start(
+            deployment_ceilings(),
+        ));
+    world
+        .entity(&scope)
+        .await
+        .settle_side_effects(&world.fx.task_router, world.fx.now())
+        .await
+        .unwrap_or_else(|error| world.refused("the source's assignment", error.code()));
+    let assigned = world.stored(&scope).await;
+    assert_eq!(assigned.status, AgentTaskStatus::InProgress);
+    let source_run = world.ids.run(&scope, &world.ids.source, 1);
+    world.measure(&scope, "the source's run assigned").await;
+
+    // The source's proposal is rejected, with the longest detail the rule
+    // gives and the longest causation id a rejection keeps.
+    let proposal_id =
+        rakka_agent::proposal_operation_id(&source_run, 1).expect("the proposal id derives");
+    let definition = worst_case_definition();
+    let key = widest_pointer()[1..].to_string();
+    let proposal = AgentTaskResultProposal {
+        proposal_id: proposal_id.clone(),
+        agent: world.ids.source.clone(),
+        run: source_run.run().clone(),
+        generation: AgentAssignmentGeneration::new(1),
+        definition_id: definition.definition_id.clone(),
+        definition_version: definition.version,
+        result_schema: definition.result_schema.clone(),
+        content: AgentTaskContent::inline(serde_json::json!({ key: i64::MIN }))
+            .expect("the result is inline-bounded"),
+        evidence: Vec::new(),
+        causation_id: AgentCausationId::new("c".repeat(rakka_agent::AGENT_IDENTITY_MAX_LENGTH)),
+        proposed_at: world.fx.now(),
+    };
+    let envelope = AgentExchangeEnvelope::new(
+        proposal_id.clone(),
+        AgentExchangeKind::ResultProposal,
+        AgentEntityAddress::Run(source_run.clone()),
+        AgentEntityAddress::Task(scope.clone()),
+        AgentExchangePayload::encode(AGENT_TASK_RESULT_PROPOSAL_PAYLOAD_TYPE, &proposal)
+            .expect("the proposal payload is bounded"),
+        AgentCorrelationId::new(proposal_id.as_str()),
+        world.fx.now(),
+    )
+    .expect("the proposal envelope should be valid");
+    let result = world.deliver(&envelope).await;
+    assert_eq!(
+        result.status().rejection_code(),
+        Some("integer-out-of-range"),
+        "the rule refuses the proposal: {result:?}"
+    );
+    let rejected = world.stored(&scope).await;
+    assert_eq!(rejected.rejection_count, 1, "the proposal was rejected");
+    world.measure(&scope, "a rejection on record").await;
+
+    // The source hands the task to the target. The source's escrow child
+    // stays open beside the target's, and both record the deployment's caps.
+    world
+        .apply(
+            &scope,
+            AgentTaskEntityCommand::RecordHandoff {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::Command,
+                    [world.ids.tenant.as_str(), scope.task().as_str(), "handoff"],
+                )
+                .expect("operation id should be derivable"),
+                request: Box::new(rakka_agent::AgentTaskHandoffRequest {
+                    handoff: rakka_agent::AgentHandoffId::new("handoff-1")
+                        .expect("the handoff id is valid"),
+                    source_agent: world.ids.source.clone(),
+                    source_run: source_run.run().clone(),
+                    source_generation: AgentAssignmentGeneration::new(1),
+                    target: world.ids.target.clone(),
+                    target_task_definition: definition.definition_id.clone(),
+                    result_schema: None,
+                    reason: "needs billing authority".to_string(),
+                    policy_revision: AgentRevisionNumber::INITIAL,
+                    context: Vec::new(),
+                    knowledge_spaces: BTreeSet::new(),
+                    read_capabilities: BTreeSet::new(),
+                }),
+            },
+        )
+        .await
+        .unwrap_or_else(|code| world.refused("the handoff", &code));
+    let handed = world.stored(&scope).await;
+    assert_eq!(
+        handed
+            .handoff
+            .as_deref()
+            .and_then(|handoff| handoff.target_generation)
+            .map(|generation| generation.get()),
+        Some(2),
+        "the target was offered the task"
+    );
+    assert_eq!(
+        handed.escrow.outstanding().count(),
+        2,
+        "two children are open"
+    );
+    world.measure(&scope, "a handoff in flight").await;
+
+    // The target's run stops at its cap while the ledger has more: the task
+    // records the stop, and that the deployment's figure bound it.
+    let target_run = world.ids.run(&scope, &world.ids.target, 2);
+    let request = rakka_agent::AgentBudgetTopUpRequest {
+        run: target_run.clone(),
+        generation: AgentAssignmentGeneration::new(2),
+        sequence: 1,
+        exhaustion: rakka_agent::AgentBudgetExhaustion::new(
+            rakka_agent::AgentBudgetDimension::LoopIterations,
+            u64::from(u32::MAX - 1),
+            u64::from(u32::MAX - 1),
+        ),
+    };
+    let operation_id = AgentOperationId::new(
+        AgentOperationKind::BudgetAllocation,
+        [world.ids.tenant.as_str(), target_run.run().as_str(), "1"],
+    )
+    .expect("the operation id derives");
+    let envelope = AgentExchangeEnvelope::new(
+        operation_id.clone(),
+        AgentExchangeKind::BudgetAllocation,
+        AgentEntityAddress::Run(target_run.clone()),
+        AgentEntityAddress::Task(scope.clone()),
+        AgentExchangePayload::encode(rakka_agent::AGENT_BUDGET_TOP_UP_PAYLOAD_TYPE, &request)
+            .expect("the request encodes"),
+        AgentCorrelationId::new(operation_id.as_str()),
+        world.fx.now(),
+    )
+    .expect("the envelope builds");
+    let result = world.deliver(&envelope).await;
+    assert!(
+        result.is_accepted(),
+        "the ledger answers the top-up: {result:?}"
+    );
+    let stopped = world.stored(&scope).await;
+    assert_eq!(
+        stopped.agent_cap_stop,
+        Some(AgentAssignmentGeneration::new(2))
+    );
+    assert_eq!(
+        stopped.cap_stop_bound_by,
+        Some(rakka_agent::AgentRunCapBinder::Deployment)
+    );
+    world.measure(&scope, "a stop at the target's cap").await;
+
+    // The task ends: a cancellation under the longest reason a task keeps.
+    world
+        .apply(
+            &scope,
+            AgentTaskEntityCommand::Cancel {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::Command,
+                    [world.ids.tenant.as_str(), scope.task().as_str(), "cancel"],
+                )
+                .expect("operation id should be derivable"),
+                reason: "c".repeat(rakka_agent::AGENT_TASK_DETAIL_MAX_LENGTH),
+            },
+        )
+        .await
+        .unwrap_or_else(|code| world.refused("the cancellation", &code));
+    world.measure(&scope, "a cancellation requested").await;
+
+    let (largest, step) = world.largest;
+    eprintln!(
+        "the worst case's largest record: {largest} of {AGENT_TASK_MATERIALIZED_MAX_BYTES} bytes, \
+         at {step}; admitted at {admitted}, reserve {AGENT_TASK_STATE_GROWTH_RESERVE_BYTES}"
+    );
 }
 
 /// [`Fixture::propose_rejected`], but surfacing delivery errors instead of
