@@ -43,8 +43,9 @@
    - An earlier root decodes the result and ignores `verdict`.
    - An earlier build rewriting an epoch task drops `epoch_verdict`.
    - A record or result with no verdict encodes with no new key.
-5. **A verdict that fails to decode.** The root must still settle the epoch from the rest of the payload (Task 2's decode fallback). Only a payload whose verdict-free part fails to decode is refused.
-6. **The epoch task's room.**
+5. **The root door's refusal leaves nothing behind.** A refused decision at the root's own door must leave the stored record exactly as it was before the report, including the gate and the goal.
+6. **A verdict that fails to decode.** The root must still settle the epoch from the rest of the payload (Task 2's decode fallback). Only a payload whose verdict-free part fails to decode is refused.
+7. **The epoch task's room.**
    - A kept verdict leaves the growth reserve.
    - A replaced verdict is measured after replacement.
    - A refusal for room stores nothing.
@@ -169,7 +170,7 @@ git commit -m "An epoch keeps its run's verdict and its result carries it (issue
     - It runs the goal-identity check: a mismatch refuses `task-goal-evaluation-forged`, with the message the root door uses today.
     - It maps outcome to reason, calls `to_evaluation_ref()`, and calls `apply_goal_decision` at the current status revision.
     - It mutates before it can fail, so callers pass a scratch copy.
-  - `apply_goal_evaluation` keeps its sender and goal-identity fences where they are, ahead of Task 1's epoch branch. Its root path then calls `decide_from_evaluation` and maps a refusal to `refuse(state, &refusal.code, refusal.message)`, so codes and messages are unchanged. (The pre-existing root door decides on the working state; see "Found alongside" at the end.)
+  - `apply_goal_evaluation` keeps its sender and goal-identity fences where they are, ahead of Task 1's epoch branch. Its root path then calls `decide_from_evaluation` and maps a refusal to `refuse(state, &refusal.code, refusal.message)`, so codes and messages are unchanged. The root path runs `decide_from_evaluation` on a boxed scratch copy and commits it only on success ("Found alongside" at the end; owner folded it in).
   - `fn try_epoch_verdict(state: &AgentTaskState, wake: &AgentWakeId, record: &AgentGoalEvaluationRecord, operation_id: &AgentOperationId, now: AgentTimestampMillis) -> Result<Box<AgentTaskState>, VerdictRefusal>`.
     - It clones `state` into a box and returns the decided copy.
     - When `task.escrow.child(&epoch_escrow_child(wake)?)` is `None`, it refuses `escrow-child-unknown` (`AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN`). An `epoch_escrow_child` error converts through `From<AgentTaskError>`.
@@ -213,6 +214,11 @@ git commit -m "An epoch keeps its run's verdict and its result carries it (issue
   - Hand the root an `EpochResult` whose payload JSON carries a `verdict` object that fails `AgentGoalEvaluationRecord`'s validation (for example an over-long `reason_code`) for an epoch it admitted.
   - Assert the reply is accepted, the goal is `Active`, the epoch's escrow is returned, and the detail ends with ` verdict-refused <the decode code>`. Pin the exact code the decode returns.
 - `the_root_of_an_epoch_with_no_goal_record_refuses_the_verdict`: Task 1's no-goal-record world run to the epoch's end. The detail ends with ` verdict-refused task-goal-not-coordinated`.
+- `a_root_door_decision_that_does_not_fit_leaves_the_goal_undecided` ("Found alongside"):
+  - A finite agent-owned root with `goal_spec_with_evaluator()`, padded past the line after creation (Sizing).
+  - Its own run evaluates with large evidence (`ArtifactEvaluator`).
+  - Assert the goal is still `Active` and the stored record is within `AGENT_TASK_MATERIALIZED_MAX_BYTES`.
+  - Assert the run's cell records `task-state-too-large`.
 - `a_verdict_from_an_epoch_the_root_never_admitted_is_refused`:
   - Hand the root (as `epoch_ownership.rs::hand_the_root` does) an `AgentEpochResult` for a wake it never admitted, with a `verdict` built from a real record.
   - Assert the reply is accepted, the goal is `Active`, and the detail ends with ` verdict-refused escrow-child-unknown`.
@@ -224,6 +230,7 @@ Expected:
 - The deciding tests fail on the goal status (`Active` where `Satisfied` or `Unsatisfied` is expected). The stagnation test sees `Failed`.
 - The refused-verdict tests fail on the missing ` verdict-refused` suffix.
 - The decode test sees the result refused.
+- The root-door test sees the goal stored `Satisfied` and over its bound.
 - Task 1's tests still pass.
 
 - [ ] **Step 3: Implement**
@@ -360,9 +367,9 @@ Expected:
 - the only warnings are the existing manifest and unused-dependency ones;
 - `cargo doc` adds no rustdoc warning (check the log for `warning: unresolved link` and similar).
 
-## Found alongside (owner's call)
+## Found alongside (folded in by the owner, 2026-12-23)
 
 The plan review found a pre-existing defect in the root's own door, not caused by this change. `apply_goal_evaluation` runs `apply_goal_decision` on the host's working state (`task.rs:8927-8944`). A decision that fails its `check_bounds(0)` has already run `decide` and `retire_by_policy`, and the host persists that mutated state with a refused reply (`choreography.rs:2246-2303`). A root near its size line whose evaluator returns large evidence would be stored decided and over its bound, while its run is told `task-state-too-large`. The command path is transactional (`tests/goal_contract.rs:296-335`). This is read from the code and not yet reproduced.
 
-If the owner folds it in: Task 2 first adds `a_root_door_decision_that_does_not_fit_leaves_the_goal_undecided` (the root pads past the line via Sizing, its own run evaluates with large evidence; assert the goal is still `Active`, the gate is not retired, the stored record is within its bound, and the run's cell records `task-state-too-large`). It is RED on today's code. Then the root path calls `decide_from_evaluation` on a boxed scratch copy and commits it only on success.
+The owner folded it into this branch: Task 2 first adds `a_root_door_decision_that_does_not_fit_leaves_the_goal_undecided` (the root pads past the line via Sizing, its own run evaluates with large evidence; assert the goal is still `Active`, the gate is not retired, the stored record is within its bound, and the run's cell records `task-state-too-large`). It is RED on today's code. Then the root path calls `decide_from_evaluation` on a boxed scratch copy and commits it only on success.
 
