@@ -186,6 +186,14 @@ impl TryFrom<&str> for McpServerId {
     }
 }
 
+impl std::str::FromStr for McpServerId {
+    type Err = McpRegistrationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
 impl<'de> Deserialize<'de> for McpServerId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

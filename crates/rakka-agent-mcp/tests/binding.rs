@@ -22,6 +22,19 @@ fn policy() -> McpToolPolicy {
 }
 
 #[test]
+fn a_server_id_parses_with_the_same_validation_as_construction() {
+    let parsed: McpServerId = "crm".parse().expect("a valid id parses");
+    assert_eq!(parsed, server("crm"));
+    assert_eq!(
+        "a/b"
+            .parse::<McpServerId>()
+            .expect_err("parsing refuses what construction refuses")
+            .code(),
+        "mcp-binding-invalid"
+    );
+}
+
+#[test]
 fn a_server_id_is_a_validated_identity_segment_without_dots() {
     assert_eq!(server("crm").as_str(), "crm");
     assert_eq!(

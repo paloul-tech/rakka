@@ -136,6 +136,14 @@ macro_rules! claim_id_type {
             }
         }
 
+        impl ::std::str::FromStr for $name {
+            type Err = rakka_agent::AgentIdentityError;
+
+            fn from_str(value: &str) -> AgentIdentityResult<Self> {
+                Self::new(value)
+            }
+        }
+
         impl ::std::fmt::Display for $name {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(&self.0)
@@ -1029,6 +1037,24 @@ mod tests {
             KnowledgeSpaceId::new("support-kb").expect("the space id is valid"),
         )
         .expect("the scope is valid")
+    }
+
+    #[test]
+    fn claim_ids_parse_with_the_same_validation_as_construction() {
+        let parsed: ClaimId = "claim-1".parse().expect("a valid id parses");
+        assert_eq!(
+            parsed,
+            ClaimId::new("claim-1").expect("the claim id is valid")
+        );
+        assert_eq!(
+            "a/b"
+                .parse::<ClaimPredicate>()
+                .expect_err("parsing refuses what construction refuses")
+                .code(),
+            ClaimPredicate::new("a/b")
+                .expect_err("construction refuses a reserved character")
+                .code()
+        );
     }
 
     fn provenance() -> ClaimProvenance {

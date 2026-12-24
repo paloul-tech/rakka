@@ -146,6 +146,14 @@ macro_rules! validated_id {
             }
         }
 
+        impl ::std::str::FromStr for $name {
+            type Err = $crate::identity::AgentIdentityError;
+
+            fn from_str(value: &str) -> $crate::identity::AgentIdentityResult<Self> {
+                Self::new(value)
+            }
+        }
+
         impl ::std::fmt::Display for $name {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(&self.0)

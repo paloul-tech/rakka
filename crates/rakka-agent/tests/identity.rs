@@ -75,6 +75,29 @@ fn identifiers_reject_values_that_cannot_key_a_composite_scope() {
 }
 
 #[test]
+fn identifiers_parse_with_the_same_validation_as_construction() {
+    let agent: AgentId = "support-agent".parse().expect("a valid id parses");
+    assert_eq!(agent, agent_from_new("support-agent"));
+    assert_eq!(
+        "tenant/agent"
+            .parse::<AgentId>()
+            .expect_err("parsing refuses what construction refuses")
+            .code(),
+        "reserved-identifier-character"
+    );
+    assert_eq!(
+        "".parse::<AgentTaskId>()
+            .expect_err("every validated id type parses the same way")
+            .code(),
+        "empty-identifier"
+    );
+}
+
+fn agent_from_new(value: &str) -> AgentId {
+    AgentId::new(value).expect("agent id should be valid")
+}
+
+#[test]
 fn identifiers_fail_closed_on_deserialization() {
     // A value that construction rejects must not sneak in through a durable
     // record or a remote envelope.
