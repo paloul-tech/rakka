@@ -162,6 +162,10 @@ use crate::wake::{
     AgentWakeStatusView, ScheduleRevision, AGENT_WAKE_ID_PREFIX,
 };
 use crate::wake_timers::{AgentWakeRewakeParker, AgentWakeTimerError};
+use crate::work_gate::{
+    validate_work_hold_code, AgentWorkAdmission, AgentWorkAnswer, AgentWorkGate, AgentWorkOrigin,
+    AgentWorkRequest, AGENT_WORK_HELD_CODE,
+};
 
 mod ended_run;
 
@@ -2758,6 +2762,16 @@ pub enum AgentAssignmentRefusalReason {
     BudgetUnavailable,
     /// The run refused the assignment.
     RunRefusedAssignment,
+    /// The deployment's work gate held the work (issue #305). The refusal's
+    /// detail is the gate's own hold code.
+    ///
+    /// The gate is asked only once the agent's own facts admit the work and
+    /// an assignment is still possible, so a hold never stands in for one of
+    /// the agent's own refusals. It is checked before the task's budget, so a
+    /// held task escrows nothing. Like the others it is not terminal: the
+    /// next decision asks the gate again, and an answer to start assigns the
+    /// task.
+    WorkHeld,
 }
 
 impl AgentAssignmentRefusalReason {
@@ -2773,6 +2787,7 @@ impl AgentAssignmentRefusalReason {
             Self::NotAdmitted => "agent-not-admitted",
             Self::BudgetUnavailable => "task-budget-unavailable",
             Self::RunRefusedAssignment => "run-refused-assignment",
+            Self::WorkHeld => "work-held",
         }
     }
 }
@@ -2790,6 +2805,11 @@ impl Display for AgentAssignmentRefusalReason {
 /// assignment attempt succeed without re-creating the task. A terminated agent
 /// is the exception: no attempt can succeed, and the task is cancelled instead
 /// (issue #231).
+///
+/// A hold by the deployment's work gate is recorded here too, under
+/// [`AgentAssignmentRefusalReason::WorkHeld`] with the gate's hold code as
+/// the detail (issue #305): the gate opening lets the next decision succeed
+/// the same way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAssignmentRefusal {
     /// The agent that was refused.
@@ -10807,6 +10827,60 @@ fn task_budget_refusal(
     ))
 }
 
+/// What one assignment decision is made against: the agent facts read from
+/// durable state, and what the deployment's work gate answered (issue #305).
+///
+/// The answer travels beside the readiness rather than inside it, so the
+/// public [`AgentAssignmentReadiness`] keeps its shape.
+#[derive(Debug)]
+struct AssignmentInputs {
+    /// The agent facts.
+    readiness: AgentAssignmentReadiness,
+    /// The gate's answer, or [`AgentWorkAnswer::NotAsked`].
+    work: AgentWorkAnswer,
+}
+
+/// Why the work an assignment decision on `task` would start arose, as the
+/// deployment's work gate is told it (issue #305). The first match wins: a
+/// pending handoff's target, a pending board claim, an epoch, a delegated
+/// child, and otherwise root work.
+fn work_origin(task: &AgentTask) -> AgentWorkOrigin {
+    if task_handoff_pending(task) {
+        AgentWorkOrigin::HandoffTarget
+    } else if task_team_claim_pending(task) {
+        AgentWorkOrigin::TeamClaim
+    } else if is_epoch(task) {
+        AgentWorkOrigin::Epoch
+    } else if task.delegation.is_some() || task.parent.is_some() {
+        AgentWorkOrigin::DelegatedChild
+    } else {
+        AgentWorkOrigin::Root
+    }
+}
+
+/// [`work_origin`] for a task that does not exist yet: the creation of an
+/// epoch carries its wake, and a delegated child its delegation or parent.
+/// A creation is never a handoff or a claim.
+fn creation_work_origin(creation: &AgentTaskCreation) -> AgentWorkOrigin {
+    if creation.wake.is_some() {
+        AgentWorkOrigin::Epoch
+    } else if creation.delegation.is_some() || creation.parent.is_some() {
+        AgentWorkOrigin::DelegatedChild
+    } else {
+        AgentWorkOrigin::Root
+    }
+}
+
+/// Whether asking the work gate about a decision on `task` could change it:
+/// a pending handoff or board claim always resolves one way or the other,
+/// and otherwise the task must have an assignment left, since an exhausted
+/// limit ends the task whatever the gate says.
+fn work_answer_could_matter(task: &AgentTask) -> bool {
+    task_handoff_pending(task)
+        || task_team_claim_pending(task)
+        || task.assignments < task.definition.limits.max_assignments
+}
+
 /// The refusal one assignment decision would record now, if it would record
 /// one.
 ///
@@ -10820,9 +10894,17 @@ fn task_budget_refusal(
 /// matters because an earlier build refused it — `agent-not-active`, "agent …
 /// is terminated" — so that refusal may be on record, and reporting it would
 /// let the settle pass skip the decision that now acts on it.
+///
+/// A hold by the deployment's work gate (issue #305) sits where the decision
+/// puts it, after the exhausted limit and before the budget: a hold on the
+/// task's own assignment reports `work-held` under the gate's code, and a
+/// hold on a pending handoff or board claim reports nothing, because
+/// resolving that transfer or claim is a change. A gate fault records
+/// nothing, so it reports nothing.
 fn pending_assignment_refusal(
     task: &AgentTask,
     readiness: &AgentAssignmentReadiness,
+    work: &AgentWorkAnswer,
 ) -> Option<(AgentAssignmentRefusalReason, String)> {
     if readiness.agent_terminated() {
         return None;
@@ -10832,6 +10914,16 @@ fn pending_assignment_refusal(
     }
     if task.assignments >= task.definition.limits.max_assignments {
         return None;
+    }
+    match work {
+        AgentWorkAnswer::Hold(code) => {
+            if task_handoff_pending(task) || task_team_claim_pending(task) {
+                return None;
+            }
+            return Some((AgentAssignmentRefusalReason::WorkHeld, code.clone()));
+        }
+        AgentWorkAnswer::Fault(_) => return None,
+        AgentWorkAnswer::NotAsked | AgentWorkAnswer::Start(_) => {}
     }
     task_budget_refusal(task, &agent_bound_request(task, readiness))
 }
@@ -10934,6 +11026,11 @@ fn assignment_refusal_is_current(
 /// decision could succeed for it, so [`decide_assignment`] requests the task's
 /// cancellation with reason `agent-terminated` instead of leaving it
 /// assignable (issue #231).
+///
+/// A hold by the deployment's work gate is recorded here as reason
+/// `work-held` with the gate's code as the detail (issue #305), and
+/// deduplicates the same way: a pass over a task still held under the same
+/// code writes nothing, and a changed code is a new fact, recorded once.
 fn refuse_assignment(
     state: &mut AgentTaskState,
     readiness: &AgentAssignmentReadiness,
@@ -10985,16 +11082,35 @@ fn refuse_assignment(
 /// agent, so a terminated one is refused like any other, and the transfer or
 /// the claim resolves.
 ///
+/// `work` is what the deployment's work gate answered (issue #305), and the
+/// decision reads it in this order: the agent's own refusals, the board
+/// claim's coordination door, the exhausted assignment limit, then the
+/// gate's hold, then the budget, then the assignment. A hold on a pending
+/// handoff or board claim resolves that transfer or claim refused
+/// `work-held`; a hold on the task's own assignment is recorded as a refusal
+/// with the gate's code, spends no generation, opens no escrow, and never
+/// consults the goal's exhaustion policy. A gate fault decides nothing: the
+/// decision returns at once and never takes it for a start.
+///
 /// The transition is idempotent on the task's own state: a task that already has
 /// an assignment is not assignable, so a replay produces no second generation.
 fn decide_assignment(
     state: &mut AgentTaskState,
     readiness: &AgentAssignmentReadiness,
+    work: &AgentWorkAnswer,
     now: AgentTimestampMillis,
 ) -> AgentTaskResult<Vec<AgentExchangeEnvelope>> {
     let scope = state.scope.clone();
     let task = state.task_mut()?;
     if !task.awaits_assignment() {
+        return Ok(Vec::new());
+    }
+    if work.is_fault() {
+        // A fault decides nothing, and is never taken for a start.
+        debug_assert!(
+            false,
+            "a work gate fault reached the assignment decision: {work:?}"
+        );
         return Ok(Vec::new());
     }
 
@@ -11081,6 +11197,29 @@ fn decide_assignment(
         // exactly this outcome: the reports the terminal task owes upward
         // are accurate now, and owed from this same compare-and-set.
         return owed_child_reports(state, now, 0);
+    }
+
+    // The deployment's hold (issue #305). It comes after the exhausted limit,
+    // which ends the task whatever the gate said, and before the budget, so
+    // a held task neither escrows nor consults its goal's exhaustion policy.
+    // A pending handoff or claim resolves refused, under the single-attempt
+    // rule its other refusals follow.
+    if let AgentWorkAnswer::Hold(code) = work {
+        if handoff_pending {
+            return resolve_handoff_refusal(state, AGENT_WORK_HELD_CODE, now);
+        }
+        if team_claim_pending {
+            return resolve_team_claim_refusal(state, AGENT_WORK_HELD_CODE, now);
+        }
+        return Ok(refuse_assignment(
+            state,
+            readiness,
+            AgentAssignmentRefusalReason::WorkHeld,
+            code.as_str(),
+            now,
+        )?
+        .into_iter()
+        .collect());
     }
 
     let (agent_definition_revision, agent_settings_revision) =
@@ -13646,6 +13785,7 @@ where
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
     segments: Option<Arc<dyn AgentSegmentSink>>,
+    work_gate: Option<Arc<dyn AgentWorkGate>>,
     recovered: bool,
 }
 
@@ -13687,6 +13827,7 @@ where
             rewake_parker: None,
             metrics: Arc::new(NoopMetricsRecorder),
             segments: None,
+            work_gate: None,
             recovered: false,
         }
     }
@@ -13736,6 +13877,26 @@ where
     #[must_use]
     pub fn with_wake_timers(mut self, parker: Arc<dyn AgentWakeRewakeParker>) -> Self {
         self.rewake_parker = Some(parker);
+        self
+    }
+
+    /// Wires the deployment's work gate, asked before an assignment decision
+    /// (issue #305).
+    ///
+    /// The gate is asked on the command path and on every settle pass, once
+    /// the agent's own facts admit the work and an assignment is still
+    /// possible. A hold records the refusal `work-held` with the gate's code
+    /// and spends nothing; a pending handoff or board claim it holds resolves
+    /// refused `work-held`. The task waits on the gate inside its command and
+    /// settle paths, so the gate must bound its own latency.
+    ///
+    /// Every driver of a task — this facade, the sharded actor, and any other
+    /// caller that commits a task transition — must carry the same wiring: a
+    /// driver without it decides as if no gate existed. An unwired store asks
+    /// nothing.
+    #[must_use]
+    pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
+        self.work_gate = Some(gate);
         self
     }
 
@@ -13951,8 +14112,9 @@ where
         // assignment, and record the run-creation command it owes in one
         // compare-and-set. Reading it is I/O, and a transition may not do I/O
         // ([specification 9.5](../../../docs/plans/rakka-agent/spec.md)); deciding
-        // on what was read is pure.
-        let readiness = self.resolve_readiness(&command, now).await?;
+        // on what was read is pure. The deployment's work gate is asked beside
+        // it, for the same reason (issue #305).
+        let inputs = self.resolve_readiness(&command, now).await?;
 
         // Bounded metric labels captured before the command moves. Renewal is
         // the one lifecycle transition the status difference across the
@@ -13992,11 +14154,12 @@ where
                 // already-created check in `create_task`, so a replay and an
                 // existing task answer as they always have, and the refusal
                 // writes nothing.
-                let terminated = readiness
+                let terminated = inputs
                     .as_ref()
+                    .map(|inputs| &inputs.readiness)
                     .filter(|readiness| readiness.agent_terminated())
                     .map(|readiness| readiness.agent.clone());
-                self.transition(now, readiness, records_decision, move |state| {
+                self.transition(now, inputs, records_decision, move |state| {
                     create_task(state, &operation_id, *creation, now)?;
                     if let Some(agent) = terminated {
                         return Err(AgentTaskError::AgentTerminated { agent });
@@ -14012,7 +14175,7 @@ where
                 operation_id,
                 declaration,
             } => {
-                self.transition(now, readiness, records_decision, move |state| {
+                self.transition(now, inputs, records_decision, move |state| {
                     declare_dependency(state, &operation_id, &declaration, now)?;
                     // The late edge registers with its upstream in this same
                     // compare-and-set, exactly as a creation-time edge does.
@@ -14028,7 +14191,7 @@ where
             } => {
                 let resolved_before = self.dependency_outcome_totals();
                 let reply = self
-                    .transition(now, readiness, records_decision, move |state| {
+                    .transition(now, inputs, records_decision, move |state| {
                         // A failed dependency requests the dependent's
                         // cancellation rather than terminalizing it: with no live
                         // generation that finalizes here, owing the terminal
@@ -14076,7 +14239,7 @@ where
                 operation_id,
                 request,
             } => {
-                self.transition(now, readiness, records_decision, move |state| {
+                self.transition(now, inputs, records_decision, move |state| {
                     // The transfer records, and — with the target's readiness
                     // read before the transition — the wrapper's inline
                     // assignment decision mints the target's generation in
@@ -14238,7 +14401,7 @@ where
             } => {
                 // Activation may make the task assignable, so the readiness
                 // read rides along and the assignment commits with it.
-                self.transition(now, readiness, records_decision, move |state| {
+                self.transition(now, inputs, records_decision, move |state| {
                     let owed = activate_goal(
                         state,
                         &operation_id,
@@ -14289,7 +14452,7 @@ where
             } => {
                 // Reactivation may make the task assignable again, so the
                 // readiness read rides along exactly as activation's does.
-                self.transition(now, readiness, records_decision, move |state| {
+                self.transition(now, inputs, records_decision, move |state| {
                     let owed = resume_goal(
                         state,
                         &operation_id,
@@ -14589,24 +14752,33 @@ where
     }
 
     /// Reads the agent facts an assignment decision would need, when this command
-    /// could make the task assignable.
+    /// could make the task assignable, and asks the deployment's work gate
+    /// beside them (issue #305).
     ///
     /// A task that is human-owned, already assigned, or terminal can never be
     /// assigned by this command, so its agent is not read at all. A
     /// creation's read also answers whether its assignee is terminated, which
     /// refuses the creation (issue #231).
+    ///
+    /// The gate is asked about the work as it stands before the transition:
+    /// a creation's origin comes from the creation, a handoff's is its
+    /// target, and any other command's comes from the task. It is asked only
+    /// when the agent's own facts admit the work and the answer could matter
+    /// (a creation always has an assignment left).
     async fn resolve_readiness(
         &self,
         command: &AgentTaskEntityCommand,
         now: AgentTimestampMillis,
-    ) -> AgentTaskResult<Option<AgentAssignmentReadiness>> {
-        let (assignee, definition) = match command {
+    ) -> AgentTaskResult<Option<AssignmentInputs>> {
+        let (assignee, definition, origin, could_matter) = match command {
             AgentTaskEntityCommand::Create { creation, .. } => (
                 creation.assignee.clone(),
                 creation
                     .definition
                     .is_agent_owned()
                     .then(|| creation.definition.clone()),
+                creation_work_origin(creation),
+                true,
             ),
             // A handoff reads the *target's* readiness — the request names
             // it — so the transfer and the generation it offers the target
@@ -14624,6 +14796,8 @@ where
                     task.definition
                         .is_agent_owned()
                         .then(|| task.definition.clone()),
+                    AgentWorkOrigin::HandoffTarget,
+                    true,
                 )
             }
             // Wake transitions never change assignability, so they read no
@@ -14666,6 +14840,8 @@ where
                     task.definition
                         .is_agent_owned()
                         .then(|| task.definition.clone()),
+                    work_origin(task),
+                    work_answer_could_matter(task),
                 )
             }
         };
@@ -14673,9 +14849,36 @@ where
         let (Some(assignee), Some(definition)) = (assignee, definition) else {
             return Ok(None);
         };
-        self.read_readiness(&assignee, &definition, now)
-            .await
-            .map(Some)
+        let readiness = self.read_readiness(&assignee, &definition, now).await?;
+        let work = if could_matter && readiness.refusal().is_none() {
+            self.ask_work_gate(&readiness.agent, origin).await
+        } else {
+            AgentWorkAnswer::NotAsked
+        };
+        Ok(Some(AssignmentInputs { readiness, work }))
+    }
+
+    /// Asks the deployment's work gate about one piece of work on this task
+    /// (issue #305), or answers [`AgentWorkAnswer::NotAsked`] when none is
+    /// wired.
+    ///
+    /// The request names the task, the agent and the origin, and nothing of
+    /// the task's content. A hold whose code
+    /// [`validate_work_hold_code`] refuses is the gate's fault, not a hold:
+    /// the task never stores an unbounded string it was handed.
+    async fn ask_work_gate(&self, agent: &AgentId, origin: AgentWorkOrigin) -> AgentWorkAnswer {
+        let Some(gate) = self.work_gate.as_ref() else {
+            return AgentWorkAnswer::NotAsked;
+        };
+        let request = AgentWorkRequest::new(self.scope.clone(), agent.clone(), origin);
+        match gate.admit(&request).await {
+            Ok(AgentWorkAdmission::Start { ceilings }) => AgentWorkAnswer::Start(ceilings),
+            Ok(AgentWorkAdmission::Hold { code }) => match validate_work_hold_code(&code) {
+                Ok(()) => AgentWorkAnswer::Hold(code),
+                Err(error) => AgentWorkAnswer::Fault(error.message().to_string()),
+            },
+            Err(error) => AgentWorkAnswer::Fault(error.message().to_string()),
+        }
     }
 
     /// The bounded durable read of [specification 9.8](../../../docs/plans/rakka-agent/spec.md):
@@ -16018,13 +16221,22 @@ where
     /// agent is terminated (issue #231). The skip below never holds such a
     /// task back, even under a refusal of that agent an earlier build
     /// recorded, because [`pending_assignment_refusal`] reports none for it.
+    ///
+    /// And it is where a task the deployment's work gate held is asked again
+    /// (issue #305): while the gate holds under the same code the skip below
+    /// writes nothing, and when it answers "start" this pass assigns the task.
     async fn decide_assignment(&mut self, now: AgentTimestampMillis) -> AgentTaskResult<bool> {
-        let Some((assignee, definition)) = self.pending_assignment()? else {
+        let Some((assignee, definition, origin, could_matter)) = self.pending_assignment()? else {
             return Ok(false);
         };
         let readiness = self.read_readiness(&assignee, &definition, now).await?;
+        let work = if could_matter && readiness.refusal().is_none() {
+            self.ask_work_gate(&readiness.agent, origin).await
+        } else {
+            AgentWorkAnswer::NotAsked
+        };
         if self.state()?.task().is_some_and(|task| {
-            pending_assignment_refusal(task, &readiness).is_some_and(|(reason, detail)| {
+            pending_assignment_refusal(task, &readiness, &work).is_some_and(|(reason, detail)| {
                 assignment_refusal_is_current(
                     task,
                     &readiness.agent,
@@ -16047,7 +16259,7 @@ where
         let goal_before = self.goal_contract_status();
         let committed = self
             .initiate_observing_wait(now, |state| {
-                match decide_assignment(state, &readiness, now) {
+                match decide_assignment(state, &readiness, &work, now) {
                     Ok(envelopes) => {
                         // The decision may instead have exhausted the task's
                         // assignments and owed its terminal reports; only a
@@ -16101,17 +16313,26 @@ where
         Ok(PublishedRows(flushed.len()))
     }
 
-    fn pending_assignment(&self) -> AgentTaskResult<Option<(AgentId, AgentTaskDefinition)>> {
+    /// The agent and definition a pending assignment decision reads, with
+    /// what the deployment's work gate would be asked about it: the work's
+    /// origin, and whether the answer could matter.
+    fn pending_assignment(
+        &self,
+    ) -> AgentTaskResult<Option<(AgentId, AgentTaskDefinition, AgentWorkOrigin, bool)>> {
         let Some(task) = self.state()?.task() else {
             return Ok(None);
         };
         if !task.awaits_assignment() {
             return Ok(None);
         }
-        Ok(task
-            .assignee
-            .clone()
-            .map(|assignee| (assignee, task.definition.clone())))
+        Ok(task.assignee.clone().map(|assignee| {
+            (
+                assignee,
+                task.definition.clone(),
+                work_origin(task),
+                work_answer_could_matter(task),
+            )
+        }))
     }
 
     /// Runs one bounded command transition and records its resolved operation id
@@ -16127,7 +16348,7 @@ where
     async fn transition<F>(
         &mut self,
         now: AgentTimestampMillis,
-        readiness: Option<AgentAssignmentReadiness>,
+        inputs: Option<AssignmentInputs>,
         decision: bool,
         transition: F,
     ) -> AgentTaskResult<AgentTaskEntityReply>
@@ -16157,8 +16378,13 @@ where
                         // together: the task can never be durably assigned and have
                         // forgotten to tell the run. A wake admission owes its epoch's
                         // creation exchange the same way.
-                        if let Some(readiness) = &readiness {
-                            owed.extend(decide_assignment(state, readiness, now)?);
+                        if let Some(inputs) = &inputs {
+                            owed.extend(decide_assignment(
+                                state,
+                                &inputs.readiness,
+                                &inputs.work,
+                                now,
+                            )?);
                         }
                         let mut result = state.outcome();
                         result.wake = extras.wake;

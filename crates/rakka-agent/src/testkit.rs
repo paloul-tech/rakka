@@ -895,6 +895,7 @@ where
     faults: Arc<Mutex<VecDeque<ExchangeFault>>>,
     acceptances: Arc<AtomicUsize>,
     segments: Arc<Mutex<Option<Arc<dyn crate::observability::AgentSegmentSink>>>>,
+    work_gate: Arc<Mutex<Option<Arc<dyn crate::work_gate::AgentWorkGate>>>>,
 }
 
 impl<Store, Agents, History> Clone for InProcessTaskEntityTransport<Store, Agents, History>
@@ -913,6 +914,7 @@ where
             faults: self.faults.clone(),
             acceptances: self.acceptances.clone(),
             segments: self.segments.clone(),
+            work_gate: self.work_gate.clone(),
         }
     }
 }
@@ -941,6 +943,7 @@ where
             faults: Arc::new(Mutex::new(VecDeque::new())),
             acceptances: Arc::new(AtomicUsize::new(0)),
             segments: Arc::new(Mutex::new(None)),
+            work_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -952,6 +955,17 @@ where
             .segments
             .lock()
             .expect("the segment slot should not be poisoned") = Some(sink);
+    }
+
+    /// Wires every task entity this transport builds with a deployment work
+    /// gate (issue #305), under the same shared-slot rule as
+    /// [`Self::install_segments`]: an epoch's creation and a board claim
+    /// reach their task through this transport, and are decided there.
+    pub fn install_work_gate(&self, gate: Arc<dyn crate::work_gate::AgentWorkGate>) {
+        *self
+            .work_gate
+            .lock()
+            .expect("the work-gate slot should not be poisoned") = Some(gate);
     }
 
     /// Queues a fault to inject into the next delivery.
@@ -1022,6 +1036,14 @@ where
                 .clone();
             if let Some(sink) = installed {
                 entity = entity.with_segments(sink);
+            }
+            let gate = self
+                .work_gate
+                .lock()
+                .expect("the work-gate slot should not be poisoned")
+                .clone();
+            if let Some(gate) = gate {
+                entity = entity.with_work_gate(gate);
             }
 
             self.acceptances.fetch_add(1, Ordering::SeqCst);
@@ -1397,6 +1419,7 @@ where
     deliveries: Arc<AtomicUsize>,
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     segments: Arc<Mutex<Option<Arc<dyn crate::observability::AgentSegmentSink>>>>,
+    work_gate: Arc<Mutex<Option<Arc<dyn crate::work_gate::AgentWorkGate>>>>,
 }
 
 impl<Store, Agents, History> Clone for InProcessWakeDelivery<Store, Agents, History>
@@ -1416,6 +1439,7 @@ where
             deliveries: self.deliveries.clone(),
             rewake_parker: self.rewake_parker.clone(),
             segments: self.segments.clone(),
+            work_gate: self.work_gate.clone(),
         }
     }
 }
@@ -1445,6 +1469,7 @@ where
             deliveries: Arc::new(AtomicUsize::new(0)),
             rewake_parker: None,
             segments: Arc::new(Mutex::new(None)),
+            work_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1456,6 +1481,16 @@ where
             .segments
             .lock()
             .expect("the segment slot should not be poisoned") = Some(sink);
+    }
+
+    /// Wires every task entity this delivery builds with a deployment work
+    /// gate (issue #305), under the same shared-slot rule as
+    /// [`InProcessTaskEntityTransport::install_segments`].
+    pub fn install_work_gate(&self, gate: Arc<dyn crate::work_gate::AgentWorkGate>) {
+        *self
+            .work_gate
+            .lock()
+            .expect("the work-gate slot should not be poisoned") = Some(gate);
     }
 
     /// Wires the wake-timer parker the delivered entities' settle passes park
@@ -1513,6 +1548,14 @@ where
             .clone();
         if let Some(sink) = installed {
             entity = entity.with_segments(sink);
+        }
+        let gate = self
+            .work_gate
+            .lock()
+            .expect("the work-gate slot should not be poisoned")
+            .clone();
+        if let Some(gate) = gate {
+            entity = entity.with_work_gate(gate);
         }
         self.deliveries.fetch_add(1, Ordering::SeqCst);
         let now = self.now();

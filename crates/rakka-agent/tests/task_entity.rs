@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use rakka_agent::testkit::{
     sweep_crash_points, CrashingStateStore, ExchangeFault, InProcessExchangeTransport,
-    RunAcceptanceProbe, RunAcceptanceProbeState,
+    RunAcceptanceProbe, RunAcceptanceProbeState, ScriptedWorkAnswer, ScriptedWorkGate,
 };
 use rakka_agent::{
     init_agent_task_entity_sharding, load_agent_task_state, passivate_agent_task_entity,
@@ -188,6 +188,9 @@ struct Fixture {
     router: AgentExchangeRouter,
     run_transport: InProcessExchangeTransport<RunAcceptanceProbe, RunStore>,
     clock: Arc<AtomicU64>,
+    /// The deployment work gate every task entity asks (issue #305), when a
+    /// test wires one.
+    work_gate: Option<Arc<dyn rakka_agent::AgentWorkGate>>,
 }
 
 impl Fixture {
@@ -212,6 +215,27 @@ impl Fixture {
             router,
             run_transport,
             clock,
+            work_gate: None,
+        }
+    }
+
+    /// Wires every task entity this fixture materializes with a work gate.
+    fn with_work_gate(mut self, gate: Arc<dyn rakka_agent::AgentWorkGate>) -> Self {
+        self.work_gate = Some(gate);
+        self
+    }
+
+    /// The task entity over the fixture's stores, not yet recovered.
+    fn entity(&self) -> TaskEntity {
+        let entity = AgentTaskEntityStore::new(
+            task_scope(),
+            self.tasks.clone(),
+            self.agents.clone(),
+            self.history.clone(),
+        );
+        match &self.work_gate {
+            Some(gate) => entity.with_work_gate(gate.clone()),
+            None => entity,
         }
     }
 
@@ -253,12 +277,7 @@ impl Fixture {
 
     /// Materializes the task entity from durable state alone.
     async fn task(&self) -> TaskEntity {
-        let mut entity = AgentTaskEntityStore::new(
-            task_scope(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
+        let mut entity = self.entity();
         entity
             .recover(self.now())
             .await
@@ -284,12 +303,7 @@ impl Fixture {
         &self,
         command: AgentTaskEntityCommand,
     ) -> Result<AgentTaskEntityReply, String> {
-        let mut entity = AgentTaskEntityStore::new(
-            task_scope(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
+        let mut entity = self.entity();
         entity
             .recover(self.now())
             .await
@@ -312,12 +326,7 @@ impl Fixture {
     /// what a sweep needs, because an armed crash point kills the owner
     /// mid-settle and the injected loss is the point, not a failure.
     async fn try_settle(&self) -> Result<rakka_agent::AgentTaskProgress, String> {
-        let mut entity = AgentTaskEntityStore::new(
-            task_scope(),
-            self.tasks.clone(),
-            self.agents.clone(),
-            self.history.clone(),
-        );
+        let mut entity = self.entity();
         entity
             .recover(self.now())
             .await
@@ -871,6 +880,47 @@ async fn an_assignments_exhausted_delegated_child_owes_its_delegation_result() {
         .expect("the re-drive reports the inability without failing the pass");
     assert_eq!(progress.failed, 1);
     assert_eq!(fx.run_transport.deliveries(), deliveries_before + 2);
+}
+
+/// Exhausted assignments end the task whatever a deployment's work gate
+/// would say (issue #305): the limit is checked before the gate's hold, and
+/// the decision that finds it does not ask the gate at all.
+#[tokio::test]
+async fn exhausted_assignments_end_the_task_even_when_the_gate_would_hold() {
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Start(
+        rakka_agent::AgentBudgetCeilings::unbounded(),
+    ));
+    let fx = Fixture::new(RunAcceptanceProbe::refusing()).with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+
+    // The creation decides generation one; two sweeps decide the second and
+    // third, each started by the gate and refused by the run.
+    applied(fx.apply(create_command(Vec::new())).await);
+    fx.settle().await;
+    fx.settle().await;
+    let before = fx.snapshot().await;
+    assert_eq!(before.assignment_generation.get(), 3);
+    assert_eq!(before.status, AgentTaskStatus::Created);
+
+    // The gate now holds, and the next decision finds the limit.
+    gate.answer(ScriptedWorkAnswer::Hold("monthly-allowance".to_string()));
+    let asked = gate.calls();
+    fx.settle().await;
+
+    let exhausted = fx.snapshot().await;
+    assert_eq!(exhausted.status, AgentTaskStatus::Failed);
+    assert_eq!(
+        exhausted
+            .terminal_reason
+            .as_ref()
+            .map(rakka_agent::AgentTaskTerminalReason::code),
+        Some("assignments-exhausted")
+    );
+    assert_eq!(
+        gate.calls(),
+        asked,
+        "the decision that found the limit did not ask the gate"
+    );
 }
 
 #[tokio::test]

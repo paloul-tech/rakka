@@ -162,8 +162,6 @@ pub fn validate_work_hold_code(code: &str) -> Result<(), AgentWorkGateError> {
 }
 
 /// What the task recorded of asking the gate.
-// Task 2's decision path reads this.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AgentWorkAnswer {
     /// No gate was asked.
@@ -176,9 +174,10 @@ pub(crate) enum AgentWorkAnswer {
     Fault(String),
 }
 
-#[allow(dead_code)]
 impl AgentWorkAnswer {
     /// The deployment ceilings, when the gate said start.
+    // The deployment's cap reads this once it is composed into the run.
+    #[allow(dead_code)]
     pub(crate) fn deployment_ceilings(&self) -> Option<&AgentBudgetCeilings> {
         match self {
             Self::Start(ceilings) => Some(ceilings),
