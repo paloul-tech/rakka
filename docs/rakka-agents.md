@@ -728,7 +728,10 @@ leaves behind is the same either way.
    the gate. The task waits on the gate's answer, so bound its latency and
    make it a lookup, not a computation. Rakka sweeps no tasks, so a held task is
    asked again only when a host settles it, as the rule above says ([A
-   deployment's work gate](#a-deployments-work-gate)).
+   deployment's work gate](#a-deployments-work-gate)). That includes a held
+   delegated child and a held epoch: each is its own task, under a derived
+   id, so a host that settles only its roots leaves the parent run or the
+   continuous goal waiting on it for good.
 
 Every step above is a durable write, and each is a boundary the fault-injection
 suites kill the owner at; the [fault-injection
@@ -1593,6 +1596,17 @@ task's first assignment, and a retry after a failed run), `delegated-child`,
 
 The gate is optional. With none wired, a task decides exactly as before.
 
+**What a gate must keep.** The gate may be asked any number of times about the
+same work: a held task on every settle pass, a creation that holds by its
+command and again by the settle pass that follows it, a refused
+`CreateUnlessHeld` twice, and a decision again after it lost a write race. An answer decides one attempt and
+promises nothing: a `Start` can still be refused by the task's budget check.
+So answer from what the deployment has recorded, and never count, reserve or
+debit anything on an answer; a gate that counts each `Start` counts the same
+work several times. The hold code is stored on the task (`last_refusal`) and
+in its history, and an error's message is returned to a `CreateUnlessHeld`
+caller, so neither may carry credentials or personal data.
+
 **When the task asks.** On both paths that can assign work: a command, and the
 settle pass, which an exchange delivery also reaches. It asks only when the
 answer could change the decision: the agent's own facts already admit the work,
@@ -1621,9 +1635,12 @@ task's pass writes nothing while the answer is the same.
 - The goal's exhaustion policy is not consulted, so a hold never fails or
   decides a goal. A goal deadline still ends the task, and a terminated agent's
   task still cancels.
-- A pending handoff resolves refused `work-held`, so the task goes back to its
-  source. A pending team claim resolves refused `work-held`, so the board
-  entry reopens.
+- A pending handoff resolves refused `work-held`, so the task goes back to the
+  source's run, which takes the refusal as its tool result. A pending team
+  claim resolves refused `work-held`, so the board entry reopens. The refused
+  claim still spends one of the task's claims (`max_team_claims`), and the
+  unclaimed wait (`max_unclaimed_millis`) starts again from the refusal, so a
+  hold that outlasts many claims can use up the task's claims.
 
 **A start narrows the run's budget.** `Start { ceilings }` is an
 `AgentBudgetCeilings`. The task takes the minimum of each dimension of the
@@ -1640,9 +1657,9 @@ stopped before it goes out, and nothing is spent.
 (issue #264). Beside it, `cap_stop_bound_by` on `AgentTask`, the task snapshot
 and the goal view's node is an `AgentRunCapBinder`: `Agent` (the agent's
 ceiling cut the run), `Deployment` (the gate's did) or `Both` (they were
-equal). It is `Some` exactly when `agent_cap_stop` is set. The task stores it
-only for `Deployment` and `Both`; a snapshot from a build before issue #305
-reads as `None`, which means the agent's. A person deciding whether to widen
+equal). A build with issue #305 sets it whenever `agent_cap_stop` is set. The
+task stores it only for `Deployment` and `Both`; a snapshot from a build before
+issue #305 reads as `None`, which means the agent's. A person deciding whether to widen
 the agent or ask the deployment reads it.
 
 **`CreateUnlessHeld` refuses work at creation.** The command
@@ -1672,7 +1689,10 @@ and commits nothing.
 
 **A delegated child** is asked as `delegated-child`. A held child leaves the
 parent's delegation `ChildCreated` and the parent run waiting, not failed. During
-a fault the child is created undecided and starts after the gate recovers.
+a fault the child is created undecided and starts after the gate recovers. A
+held child, like a held epoch, is asked again only when the host settles that
+task, whose id is derived, so a host must settle children and epochs as well
+as roots.
 
 **Testing.** `rakka_agent::testkit::ScriptedWorkGate` records each request and
 answers from a script (a `ScriptedWorkAnswer` per origin, else a default), and

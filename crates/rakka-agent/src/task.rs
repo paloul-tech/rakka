@@ -5161,9 +5161,11 @@ pub struct AgentTaskSnapshot {
     pub agent_cap_stop: Option<AgentAssignmentGeneration>,
     /// Whose figure the cap that stopped [`Self::agent_cap_stop`]'s run was
     /// (issue #305): the agent's, the deployment's work gate's, or both,
-    /// when they were equal. It is set exactly when `agent_cap_stop` is, and
-    /// a stop recorded before issue #305 reads as the agent's. Snapshots
-    /// persisted before this field load without one.
+    /// when they were equal. A build with issue #305 sets it whenever it sets
+    /// `agent_cap_stop`. `None` beside a set `agent_cap_stop` reads as the
+    /// agent's: a stop recorded before issue #305, or a reply from a replica
+    /// that predates it, carries none. Snapshots persisted before this field
+    /// load without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_stop_bound_by: Option<AgentRunCapBinder>,
     /// The nonterminal cancellation request it carries while its wind-down
@@ -11114,7 +11116,7 @@ fn agent_bound_limits(task: &AgentTask, ceilings: &AgentBudgetCeilings) -> Agent
 /// ledger's allocation, and unbounded where the ceiling is. Any other ledger,
 /// an epoch's included, is never widened, so its most is its allocation. A
 /// dimension the task's own run request asks none of is left out: no grant
-/// or top-up there can reach the agent's figure.
+/// or top-up there can reach that figure.
 ///
 /// Recording the cap only where it can bind keeps the ledger of a task no
 /// wider than its agent at the version an older build reads.
@@ -13699,9 +13701,6 @@ impl AgentExchangeParticipant for AgentTaskParticipant {
     }
 }
 
-/// Whether `task` holds anything an earlier build would drop or fail to read:
-/// the run-failed terminal reason, a retry count, or a retry limit in its own
-/// definition or in the epoch definition of its continuous goal (issue #254).
 /// Whether `task` holds a work-gate hold, which a build that predates the
 /// `work-held` reason cannot decode (issue #305).
 fn holds_version_3_content(task: &AgentTask) -> bool {
@@ -13710,6 +13709,9 @@ fn holds_version_3_content(task: &AgentTask) -> bool {
         .is_some_and(|refusal| refusal.reason == AgentAssignmentRefusalReason::WorkHeld)
 }
 
+/// Whether `task` holds anything an earlier build would drop or fail to read:
+/// the run-failed terminal reason, a retry count, or a retry limit in its own
+/// definition or in the epoch definition of its continuous goal (issue #254).
 fn holds_version_2_content(task: &AgentTask) -> bool {
     let epoch_opts_in = task
         .goal_mode

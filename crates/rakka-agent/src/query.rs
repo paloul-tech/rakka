@@ -1610,9 +1610,11 @@ pub struct AgentGoalTaskNode {
     pub agent_cap_stop: Option<AgentAssignmentGeneration>,
     /// Whose figure the cap that stopped [`Self::agent_cap_stop`]'s run was
     /// (issue #305): the agent's, the deployment's work gate's, or both,
-    /// when they were equal. It is set exactly when `agent_cap_stop` is, and
-    /// a stop recorded before issue #305 reads as the agent's. Nodes
-    /// assembled before the field existed load without one.
+    /// when they were equal. A build with issue #305 sets it whenever it sets
+    /// `agent_cap_stop`. `None` beside a set `agent_cap_stop` reads as the
+    /// agent's: a stop recorded before issue #305, or a reply from a replica
+    /// that predates it, carries none. Nodes assembled before the field
+    /// existed load without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_stop_bound_by: Option<AgentRunCapBinder>,
     /// How many result proposals deterministic rules have refused.

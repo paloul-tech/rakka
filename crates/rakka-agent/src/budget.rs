@@ -798,6 +798,10 @@ impl AgentEscrowChildId {
 /// This names which of the two that was, so a person reading a run stopped at
 /// its cap knows what to widen: the agent's figure lifts the cap only under
 /// [`Self::Agent`], or under [`Self::Both`] with the deployment's widened too.
+///
+/// It is stored without a record version stamp (on an escrow child and on the
+/// task), so a variant added later is content an earlier build cannot decode:
+/// it would need a version stamp on the record that carries it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

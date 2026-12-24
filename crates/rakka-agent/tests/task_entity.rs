@@ -1265,9 +1265,7 @@ fn gated_entity(
 async fn a_gate_wired_through_the_sharding_settings_is_asked() {
     let fx = Fixture::new(RunAcceptanceProbe::accepting());
     fx.instantiate_agent().await;
-    let gate = Arc::new(ScriptedWorkGate::new(ScriptedWorkAnswer::Hold(
-        "monthly-allowance".into(),
-    )));
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Hold("monthly-allowance".into()));
     let entity = gated_entity(&fx, &gate, "RakkaAgentTaskGated");
 
     let reply = entity
@@ -1295,9 +1293,7 @@ async fn a_gate_wired_through_the_sharding_settings_is_asked() {
 async fn a_sharded_create_unless_held_is_rejected_work_held() {
     let fx = Fixture::new(RunAcceptanceProbe::accepting());
     fx.instantiate_agent().await;
-    let gate = Arc::new(ScriptedWorkGate::new(ScriptedWorkAnswer::Hold(
-        "monthly-allowance".into(),
-    )));
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Hold("monthly-allowance".into()));
     let entity = gated_entity(&fx, &gate, "RakkaAgentTaskGatedRefusal");
 
     let reply = entity

@@ -1,9 +1,11 @@
 //! The deployment's work gate: the question the task entity asks before a
 //! decision that would assign a run.
 //!
-//! A deployment supplies an [`AgentWorkGate`]. The task entity asks it once per
-//! assignment decision; the answer is either to start the run with a set of
-//! budget ceilings, or to hold the work under a short code.
+//! A deployment supplies an [`AgentWorkGate`]. The task entity asks it before
+//! an assignment decision whose outcome the answer could change, as often as
+//! that decision is attempted; the answer is either to start the run with a
+//! set of budget ceilings, or to hold the work under a short code. The trait's
+//! documentation states the contract a gate must keep.
 //!
 //! A gate must bound its own latency, because the task waits on it. It sees no
 //! task content: the request names the task scope, the agent, and why the work
@@ -20,8 +22,11 @@ use crate::task::AGENT_TASK_DETAIL_MAX_LENGTH;
 /// The most bytes a hold code may carry.
 pub const AGENT_WORK_HOLD_CODE_MAX_BYTES: usize = 64;
 
-/// The code a task reports when its work is held and the gate gave no more
-/// specific reason.
+/// The stable code of every refusal a hold causes: the task's refusal reason,
+/// the code a held handoff or board claim resolves under, a
+/// [`AgentTaskEntityCommand::CreateUnlessHeld`](crate::AgentTaskEntityCommand::CreateUnlessHeld)
+/// creation's error, and the sharded entity's `Rejected` code. It is always
+/// this code; the gate's own hold code is the detail beside it.
 pub const AGENT_WORK_HELD_CODE: &str = "work-held";
 
 /// Boxed future returned by a work gate.
@@ -29,6 +34,29 @@ pub type AgentWorkGateFuture<'a> =
     Pin<Box<dyn Future<Output = Result<AgentWorkAdmission, AgentWorkGateError>> + Send + 'a>>;
 
 /// A deployment's gate on new work, asked before a run is assigned.
+///
+/// The contract a gate keeps:
+///
+/// - **It may be asked any number of times about the same work.** A held task
+///   is asked again on every settle pass; a creation that holds is asked by
+///   its command and again by the settle pass that follows it; a refused
+///   [`CreateUnlessHeld`](crate::AgentTaskEntityCommand::CreateUnlessHeld) is
+///   asked twice, because the refusal is re-answered once against durable
+///   state; and a decision that loses a write race is asked again when it is
+///   retried.
+/// - **An answer decides one attempt and promises nothing.** A
+///   [`AgentWorkAdmission::Start`] can still be refused by the task's own
+///   budget check, and a decision retried after a lost write race asks again
+///   and acts on the new answer.
+/// - **Answer from what the deployment has recorded.** Never count, reserve or
+///   debit anything on an answer: a gate that counts each `Start` counts the
+///   same work several times. Make the answer a lookup, not a computation, and
+///   bound its latency, because the task waits on it inside its command and
+///   settle paths.
+/// - **A hold code and an error message are stored and shown.** The hold code
+///   is recorded on the task (`last_refusal`) and in its history, and an
+///   error's message is returned to a `CreateUnlessHeld` caller, so neither
+///   may carry credentials or personal data.
 pub trait AgentWorkGate: Send + Sync {
     /// Answers whether the work may start, and under which ceilings.
     fn admit<'a>(&'a self, request: &'a AgentWorkRequest) -> AgentWorkGateFuture<'a>;
