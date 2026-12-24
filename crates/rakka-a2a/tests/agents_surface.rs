@@ -1344,10 +1344,14 @@ async fn a_store_built_through_the_service_asks_the_gate() {
     assert_eq!(refusal.reason.code(), "work-held");
     assert_eq!(refusal.detail, HOLD);
 
-    // The command's decision and its settle pass each ask; every request is
-    // this task's plain work for the target agent.
+    // The command's decision and its settle pass each ask, so twice; every
+    // request is this task's plain work for the target agent.
     let requests = gate.requests();
-    assert!(!requests.is_empty(), "the service's store asked the gate");
+    assert_eq!(
+        requests.len(),
+        2,
+        "the command's decision and its settle pass each ask"
+    );
     for request in &requests {
         assert_eq!(request.task, fixture.task_scope(&task.id));
         assert_eq!(request.agent, agent_id());

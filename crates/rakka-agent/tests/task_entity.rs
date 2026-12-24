@@ -1279,8 +1279,14 @@ async fn a_gate_wired_through_the_sharding_settings_is_asked() {
         .await
         .expect("the task entity should reply");
     assert_eq!(applied(reply).status, AgentTaskStatus::Created);
+    // Twice: the creation command decides, and holds, and the settle pass
+    // that follows it asks again about the task it left waiting.
     let requests = gate.requests();
-    assert!(!requests.is_empty(), "the gate was asked");
+    assert_eq!(
+        requests.len(),
+        2,
+        "the command and its settle pass each ask"
+    );
     assert!(
         requests
             .iter()

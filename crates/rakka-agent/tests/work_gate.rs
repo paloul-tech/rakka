@@ -53,12 +53,13 @@ use rakka_agent::{
     AgentAssignmentRefusalReason, AgentBudgetAllocation, AgentBudgetCeilings, AgentExchangeState,
     AgentGoalLifecycleStatus, AgentGoalStatus, AgentGoalTerminalReason, AgentModelTurn,
     AgentOperationId, AgentOperationKind, AgentRunStatus, AgentSchemaPolicy, AgentTask,
-    AgentTaskContent, AgentTaskCreation, AgentTaskDefinition, AgentTaskEntityCommand,
-    AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
-    AgentTaskHistoryKind, AgentTaskId, AgentTaskLimits, AgentTaskOwnership, AgentTaskResultCheck,
-    AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason,
-    AgentToolCallId, AgentToolCallRequest, AgentWorkOrigin, ScheduleRevision, VersionedAgentRecord,
-    AGENT_TASK_DETAIL_MAX_LENGTH, AGENT_WORK_HELD_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskContent, AgentTaskCreation, AgentTaskDefinition, AgentTaskDependencyDeclaration,
+    AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError,
+    AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskId, AgentTaskLimits, AgentTaskOwnership,
+    AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskStatus,
+    AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentWorkOrigin,
+    ScheduleRevision, VersionedAgentRecord, AGENT_TASK_DETAIL_MAX_LENGTH, AGENT_WORK_HELD_CODE,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_core::InMemoryMetricsRecorder;
 use serde_json::json;
@@ -1051,8 +1052,49 @@ async fn create_unless_held_is_refused_work_held_and_commits_nothing() {
 
     assert_work_held(&error);
     assert_nothing_committed(&fx).await;
+    // Twice: the command asks about the creation, and a `work-held` refusal
+    // is re-answered once against durable state, which asks again.
     let requests = gate.requests();
-    assert!(!requests.is_empty(), "the gate was asked");
+    assert_eq!(requests.len(), 2, "the command and its re-answer each ask");
+    for request in &requests {
+        assert_eq!(request.task, task_scope());
+        assert_eq!(request.agent, agent_id());
+        assert_eq!(request.origin, AgentWorkOrigin::Root);
+    }
+}
+
+#[tokio::test]
+async fn a_create_unless_held_that_would_wait_on_a_dependency_is_still_asked_and_refused() {
+    // A creation that declares a dependency waits for it, and assigns nothing
+    // whatever the gate says. `CreateUnlessHeld` is asked about the creation
+    // itself, so it is still asked, and a hold refuses it.
+    let gate = holding(HOLD);
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    fx.tasks.reset_writes();
+    let AgentTaskEntityCommand::Create {
+        operation_id,
+        mut creation,
+    } = creation_command()
+    else {
+        unreachable!("the command is a creation");
+    };
+    creation.dependencies = vec![AgentTaskDependencyDeclaration::new(
+        AgentTaskId::new("upstream").expect("the task id is valid"),
+    )];
+
+    let error = fx
+        .apply_task_command(AgentTaskEntityCommand::CreateUnlessHeld {
+            operation_id,
+            creation,
+        })
+        .await
+        .expect_err("the held creation is refused");
+
+    assert_work_held(&error);
+    assert_nothing_committed(&fx).await;
+    let requests = gate.requests();
+    assert_eq!(requests.len(), 2, "the command and its re-answer each ask");
     for request in &requests {
         assert_eq!(request.task, task_scope());
         assert_eq!(request.agent, agent_id());
@@ -1130,9 +1172,9 @@ async fn a_suspended_assignees_creation_is_still_asked_and_refused() {
     // (`the_agents_own_refusal_comes_first_and_the_gate_is_not_asked`); this
     // one is asked about the creation itself. (A `work-held` refusal is
     // re-answered once against durable state, as `agent-terminated` is, so
-    // the gate is asked once per answer.)
+    // the gate is asked once per answer: twice.)
     let requests = gate.requests();
-    assert!(!requests.is_empty(), "the gate was asked");
+    assert_eq!(requests.len(), 2, "the command and its re-answer each ask");
     for request in &requests {
         assert_eq!(request.agent, agent_id());
         assert_eq!(request.origin, AgentWorkOrigin::Root);

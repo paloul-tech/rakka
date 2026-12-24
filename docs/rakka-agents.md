@@ -1614,7 +1614,10 @@ the task has an assignment left, and a pending team claim's member holds the
 team-coordination capability. A decision that steps 1 to 3 below settle is made
 without asking, so a gate that cannot answer never delays it: an exhausted
 task still ends, and a pending handoff or claim on one still resolves. A
-human-owned task, and one with no assignee, is never asked. The decision runs
+command judges this from the record before its transition, so it can ask about
+work the transition leaves waiting, such as a creation that waits on its
+dependencies; that answer is not used. A human-owned task, and one with no
+assignee, is never asked. The decision runs
 in this order, and the first step that settles it wins:
 
 1. The agent's own refusals, such as a suspended or terminated agent.

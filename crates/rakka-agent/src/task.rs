@@ -14096,7 +14096,10 @@ where
     /// whatever the gate says (an exhausted limit ending the task or
     /// resolving a pending handoff or claim, or a claim refused at the team
     /// door) is made without asking, so a gate that cannot answer never
-    /// delays it. [`AgentTaskEntityCommand::CreateUnlessHeld`] is asked
+    /// delays it. A command judges this from the record before its
+    /// transition, so it can ask about work the transition leaves waiting,
+    /// such as a creation that waits on its dependencies; that answer is not
+    /// used. [`AgentTaskEntityCommand::CreateUnlessHeld`] is asked
     /// about the creation itself (see its documentation). It may be asked any
     /// number of times about the same work, and an answer decides one
     /// attempt only ([`AgentWorkGate`]). A hold records the refusal
