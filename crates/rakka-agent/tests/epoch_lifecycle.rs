@@ -431,6 +431,7 @@ async fn a_forged_epoch_result_is_refused_and_changes_nothing() {
         status: rakka_agent::AgentTaskStatus::Completed,
         consumed: AgentBudgetConsumption::zero(),
         result_digest: None,
+        verdict: None,
     };
     let forged = AgentExchangeEnvelope::new(
         operation_id.clone(),
@@ -525,6 +526,7 @@ async fn a_raced_manual_release_and_late_epoch_result_converge() {
         status: rakka_agent::AgentTaskStatus::Completed,
         consumed,
         result_digest: None,
+        verdict: None,
     };
     let late = AgentExchangeEnvelope::new(
         operation_id.clone(),

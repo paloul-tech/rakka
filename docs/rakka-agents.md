@@ -1151,6 +1151,53 @@ later steps empty the ledger, such as one that settles a refused epoch
 creation, ends it on the next pass. So does one that first takes back a waiting
 handoff whose run has already ended (issue #274).
 
+**Under an evaluator, an epoch's verdict decides a continuous goal** (issue
+#293). An evaluation decides a goal on its criteria only when it comes from a
+run the root can vouch for. For a finite goal that is the root's own assigned
+run. A continuous goal's work is its epochs, and an epoch's run may evaluate
+the goal too. So an agent-owned continuous root whose own run has ended, and a
+human-owned continuous root, which never has a run, can still be decided on
+their criteria.
+
+- **The epoch keeps the verdict.** Its run reports the evaluation to the epoch's
+  task, which keeps it while the epoch is open: the last one, if the run
+  evaluates more than once. An epoch that has ended refuses a report, since its
+  run is no longer assigned (`task-goal-evaluation-forged`). A verdict that would
+  leave the epoch less than its growth reserve is refused `task-state-too-large`,
+  and nothing is kept, not even an earlier verdict it would have replaced, so
+  the goal is never decided on a verdict the evaluator superseded. A kept
+  verdict can still leave the epoch no room for a large result: the epoch then
+  fails, and its verdict still decides.
+- **Both outcomes are terminal.** `NotSatisfied` from an epoch ends the
+  continuous goal `Unsatisfied` for good, and an agent-owned root is then
+  cancelled `goal-criteria-not-met`. An epoch run that evaluates after each
+  epoch must return `AgentGoalEvaluationFinding::Refused` for "not met yet, keep
+  working", as `AgentGoalEvaluationOutcome` says. A goal with no evaluator
+  configured is decided by an epoch's verdict too, as by its root's own run's.
+- **The root decides when the epoch's result arrives,** through the same fences
+  as its own door: criteria revision, evaluator, required evidence, and room. It
+  decides before the epoch's settlement reads the goal, so the decision retires
+  the gate, no parked wake is promoted, and no stagnation action is taken. An
+  agent-owned root then ends as described above, once nothing is out. The goal
+  of a root that has already ended, such as a human-owned root whose person
+  submitted its result while an epoch was out, is decided too; the root stays
+  as it ended.
+- **A verdict never refuses the result it rides on.** The root turns one down
+  when it judged criteria since revised, names another goal, does not fit the
+  root, fails to decode, comes from an epoch the root holds no budget out for,
+  or reaches a root with no goal record. The goal stays as it was, the result
+  settles the epoch as it would with no verdict, and the root's `epoch-settled`
+  history row ends ` verdict-refused <code>`.
+
+**Creation refuses an evaluator no run can reach** (issue #293). A human-owned
+root that names an evaluator and has no epochs, a finite one or a continuous one
+with no epoch spec, could never be decided on its criteria, so its creation is
+refused `task-goal-evaluator-without-run`, by command and by creation exchange.
+One gap remains: a human-owned continuous root whose person submits its result
+before any verdict lands, with no epoch out, is `Completed` with its goal still
+`Active`. An ended root admits no epoch, so no verdict can come; a cancel, a
+decision that needs no evaluation, or a deadline still ends that goal.
+
 **A task whose goal is decided cannot be handed off** (issue #274). The target
 could never be assigned, so the task refuses the handoff with
 `handoff-goal-decided`. The run is told and carries on, and the task ends with

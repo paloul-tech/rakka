@@ -123,6 +123,7 @@ fn epoch_result(
         status,
         consumed: AgentBudgetConsumption::zero(),
         result_digest,
+        verdict: None,
     };
     AgentExchangeEnvelope::new(
         operation_id.clone(),

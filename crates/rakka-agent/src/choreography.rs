@@ -460,14 +460,20 @@ pub enum AgentExchangeKind {
     BudgetReturn,
     /// A completed epoch task returning its terminal outcome, consumption, and
     /// evidence reference to the continuous root control task that admitted
-    /// its wake ([specification 8.2](../../../docs/plans/rakka-agent/spec.md)).
-    /// Initiated by the epoch task; the reply is the controller's release.
+    /// its wake ([specification 8.2](../../../docs/plans/rakka-agent/spec.md)),
+    /// and the goal evaluation its run reported, when it kept one: the root
+    /// decides its goal from that verdict (issue #293). Initiated by the epoch
+    /// task; the reply is the controller's release.
     EpochResult,
-    /// A completed goal evaluation carried to the coordinating root task
+    /// A completed goal evaluation carried from a run to its task
     /// ([specification 8.3](../../../docs/plans/rakka-agent/spec.md)).
-    /// Initiated by the run that committed the evaluation effect; the reply is
-    /// the decision door's acceptance or its refusal, and under a configured
-    /// evaluator this exchange is the only ingress a criteria decision has.
+    /// Initiated by the run that committed the evaluation effect. A
+    /// coordinating root task decides its goal from it, and the reply is the
+    /// decision door's acceptance or its refusal. An epoch's task keeps it
+    /// instead, for its [`Self::EpochResult`] to carry to the root, and its
+    /// acceptance means only that it kept it (issue #293). Under a configured
+    /// evaluator a criteria decision comes only from this exchange or from a
+    /// verdict an epoch's result carries.
     GoalEvaluation,
     /// A delegated child task returning its terminal outcome to the parent
     /// run that created it, as bounded references only

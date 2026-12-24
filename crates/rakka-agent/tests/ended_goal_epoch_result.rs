@@ -212,6 +212,7 @@ fn epoch_result_for(
         status,
         consumed,
         result_digest: None,
+        verdict: None,
     };
     AgentExchangeEnvelope::new(
         operation_id.clone(),

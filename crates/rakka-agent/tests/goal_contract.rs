@@ -709,6 +709,7 @@ async fn an_epoch_settlement_projects_an_observed_expiry_onto_the_goal() {
         status: AgentTaskStatus::Completed,
         consumed: AgentBudgetConsumption::zero(),
         result_digest: None,
+        verdict: None,
     };
     let envelope = AgentExchangeEnvelope::new(
         operation_id.clone(),

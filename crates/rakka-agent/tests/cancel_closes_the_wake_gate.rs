@@ -845,6 +845,7 @@ fn epoch_result_for(binding: &AgentWakeBinding) -> AgentExchangeEnvelope {
         status: AgentTaskStatus::Completed,
         consumed,
         result_digest: None,
+        verdict: None,
     };
     AgentExchangeEnvelope::new(
         operation_id.clone(),

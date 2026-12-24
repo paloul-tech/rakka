@@ -180,6 +180,7 @@ fn epoch_result(
         status,
         consumed: AgentBudgetConsumption::zero(),
         result_digest: None,
+        verdict: None,
     };
     AgentExchangeEnvelope::new(
         operation_id.clone(),
@@ -212,6 +213,7 @@ fn epoch_result_with_digest(
         status,
         consumed: AgentBudgetConsumption::zero(),
         result_digest,
+        verdict: None,
     };
     AgentExchangeEnvelope::new(
         operation_id.clone(),
