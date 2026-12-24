@@ -10924,6 +10924,26 @@ fn work_answer_could_matter(task: &AgentTask) -> bool {
         || task.assignments < task.definition.limits.max_assignments
 }
 
+/// What a [`AgentTaskEntityCommand::CreateUnlessHeld`] creation answers when
+/// the deployment's work gate did not tell it to start (issue #305):
+/// [`AgentTaskError::WorkHeld`] with the gate's code under a hold, and
+/// [`AgentTaskError::WorkGate`] with the gate's bounded message on a fault.
+/// `None` when the gate said start or was not asked.
+fn unstarted_creation_error(inputs: &AssignmentInputs) -> Option<AgentTaskError> {
+    let agent = inputs.readiness.agent.clone();
+    match &inputs.work {
+        AgentWorkAnswer::Hold(code) => Some(AgentTaskError::WorkHeld {
+            agent,
+            code: code.clone(),
+        }),
+        AgentWorkAnswer::Fault(message) => Some(AgentTaskError::WorkGate {
+            agent,
+            message: message.clone(),
+        }),
+        AgentWorkAnswer::NotAsked | AgentWorkAnswer::Start(_) => None,
+    }
+}
+
 /// The refusal one assignment decision would record now, if it would record
 /// one.
 ///
@@ -14257,9 +14277,14 @@ where
         let wait_before = self.read_wake_wait();
 
         let records_decision = command.records_decision();
+        let unless_held = matches!(command, AgentTaskEntityCommand::CreateUnlessHeld { .. });
         let reply = match command {
             AgentTaskEntityCommand::Describe => unreachable!("handled above"),
             AgentTaskEntityCommand::Create {
+                operation_id,
+                creation,
+            }
+            | AgentTaskEntityCommand::CreateUnlessHeld {
                 operation_id,
                 creation,
             } => {
@@ -14274,10 +14299,21 @@ where
                     .map(|inputs| &inputs.readiness)
                     .filter(|readiness| readiness.agent_terminated())
                     .map(|readiness| readiness.agent.clone());
+                // `CreateUnlessHeld` is refused at the same point when the
+                // deployment's work gate holds it, and fails there when the
+                // gate gave no usable answer (issue #305), so neither writes
+                // anything either.
+                let unstarted = inputs
+                    .as_ref()
+                    .filter(|_| unless_held)
+                    .and_then(unstarted_creation_error);
                 self.transition(now, inputs, records_decision, move |state| {
                     create_task(state, &operation_id, *creation, now)?;
                     if let Some(agent) = terminated {
                         return Err(AgentTaskError::AgentTerminated { agent });
+                    }
+                    if let Some(error) = unstarted {
+                        return Err(error);
                     }
                     // The declared forward edges register with their
                     // upstreams in this same compare-and-set.
@@ -14879,14 +14915,19 @@ where
     /// a creation's origin comes from the creation, a handoff's is its
     /// target, and any other command's comes from the task. It is asked only
     /// when the agent's own facts admit the work and the answer could matter
-    /// (a creation always has an assignment left).
+    /// (a creation always has an assignment left). A
+    /// [`AgentTaskEntityCommand::CreateUnlessHeld`] is asked about the
+    /// creation itself, so it is asked when the agent's own facts refuse
+    /// too, unless the assignee is terminated: that creation is refused
+    /// `agent-terminated` whatever the gate would say.
     async fn resolve_readiness(
         &self,
         command: &AgentTaskEntityCommand,
         now: AgentTimestampMillis,
     ) -> AgentTaskResult<Option<AssignmentInputs>> {
         let (assignee, definition, origin, could_matter) = match command {
-            AgentTaskEntityCommand::Create { creation, .. } => (
+            AgentTaskEntityCommand::Create { creation, .. }
+            | AgentTaskEntityCommand::CreateUnlessHeld { creation, .. } => (
                 creation.assignee.clone(),
                 creation
                     .definition
@@ -14965,7 +15006,10 @@ where
             return Ok(None);
         };
         let readiness = self.read_readiness(&assignee, &definition, now).await?;
-        let work = if could_matter && readiness.refusal().is_none() {
+        let asked_about_the_creation =
+            matches!(command, AgentTaskEntityCommand::CreateUnlessHeld { .. })
+                && !readiness.agent_terminated();
+        let work = if could_matter && (readiness.refusal().is_none() || asked_about_the_creation) {
             self.ask_work_gate(&readiness.agent, origin).await
         } else {
             AgentWorkAnswer::NotAsked
@@ -14985,7 +15029,10 @@ where
     /// A fault is reported here, once per ask: a tracing warning naming the
     /// task, the agent and the origin (never the gate's message, which is
     /// the deployment's text), and one count on
-    /// [`METRIC_AGENT_WORK_GATE_FAULTS`]. The caller skips the decision.
+    /// [`METRIC_AGENT_WORK_GATE_FAULTS`]. The caller decides nothing on it:
+    /// a decision is skipped and asked again on the next settle pass, and a
+    /// [`AgentTaskEntityCommand::CreateUnlessHeld`] creation fails and
+    /// commits nothing.
     async fn ask_work_gate(&self, agent: &AgentId, origin: AgentWorkOrigin) -> AgentWorkAnswer {
         let Some(gate) = self.work_gate.as_ref() else {
             return AgentWorkAnswer::NotAsked;
@@ -15004,8 +15051,8 @@ where
                 task = self.scope.task().as_str(),
                 agent = agent.as_str(),
                 origin = origin.as_label(),
-                "the deployment's work gate gave no usable answer; the assignment decision \
-                 is skipped and asked again on the next settle pass"
+                "the deployment's work gate gave no usable answer, so nothing was decided \
+                 on it"
             );
             record_agent_domain_counter(
                 self.metrics.as_ref(),
@@ -16868,7 +16915,34 @@ pub enum AgentTaskEntityCommand {
     /// The exchange reads no agent when it creates, so it is not refused; the
     /// task it creates is cancelled afterwards, as any task of a terminated
     /// agent is.
+    ///
+    /// A deployment's work gate (issue #305) never refuses it: a hold is
+    /// recorded on the created task, and a gate that cannot answer leaves the
+    /// task undecided. [`Self::CreateUnlessHeld`] refuses instead.
     Create {
+        /// The stable operation id this command deduplicates on.
+        operation_id: AgentOperationId,
+        /// What to create.
+        creation: Box<AgentTaskCreation>,
+    },
+    /// Create the task unless the deployment's work gate holds it (issue
+    /// #305). In every other respect it is [`Self::Create`], a decision
+    /// included.
+    ///
+    /// The gate is asked about the creation itself, so it is asked even when
+    /// the agent's own facts would refuse the assignment (a suspended agent)
+    /// or the task would wait on its dependencies. A hold refuses the
+    /// creation [`AgentTaskError::WorkHeld`], with the gate's code, and a gate
+    /// that gives no usable answer fails it [`AgentTaskError::WorkGate`];
+    /// neither commits anything. Both are answered after the replay probe, so
+    /// a creation that committed answers its first result, and after the
+    /// already-created check, so an existing task answers
+    /// `task-already-created`. A terminated assignee is refused
+    /// [`AgentTaskError::AgentTerminated`] first and is not asked about.
+    ///
+    /// A task a person will do, or one with no assignee, reads no agent and
+    /// is not asked about. With no gate wired, this is [`Self::Create`].
+    CreateUnlessHeld {
         /// The stable operation id this command deduplicates on.
         operation_id: AgentOperationId,
         /// What to create.
@@ -17126,6 +17200,7 @@ impl AgentTaskEntityCommand {
         matches!(
             self,
             Self::Create { .. }
+                | Self::CreateUnlessHeld { .. }
                 | Self::Cancel { .. }
                 | Self::ActivateGoal { .. }
                 | Self::RecordGoalDecision { .. }
@@ -17144,6 +17219,7 @@ impl AgentTaskEntityCommand {
     pub const fn operation_id(&self) -> Option<&AgentOperationId> {
         match self {
             Self::Create { operation_id, .. }
+            | Self::CreateUnlessHeld { operation_id, .. }
             | Self::DeclareDependency { operation_id, .. }
             | Self::RecordDependencyOutcome { operation_id, .. }
             | Self::Cancel { operation_id, .. }
@@ -17712,7 +17788,10 @@ where
 ///
 /// A work-gate fault (issue #305) is listed beside the agent read as the
 /// fault it is, not a refusal: the gate could not answer, and a re-read of
-/// the record would not make it.
+/// the record would not make it. A `work-held` creation refusal is not
+/// listed, like `agent-terminated`: a record another writer created under
+/// the same operation id would answer `Duplicate`, and under another one
+/// `task-already-created`, so it is re-answered, and the gate asked again.
 ///
 /// A post-commit fault this list does not name, such as a history sequence
 /// that already holds a different entry or a wake-timer store fault, is
@@ -17830,6 +17909,21 @@ pub enum AgentTaskError {
     AgentTerminated {
         /// The terminated assignee.
         agent: AgentId,
+    },
+    /// The deployment's work gate (issue #305) held the work a
+    /// [`AgentTaskEntityCommand::CreateUnlessHeld`] creation would have
+    /// assigned `agent`, so it was refused. Its code is
+    /// [`crate::AGENT_WORK_HELD_CODE`].
+    ///
+    /// Non-committing, and answered where [`Self::AgentTerminated`] is: after
+    /// the replay probe and the already-created check.
+    WorkHeld {
+        /// The assignee the work was held for.
+        agent: AgentId,
+        /// The gate's own hold code: 1 to
+        /// [`crate::AGENT_WORK_HOLD_CODE_MAX_BYTES`] bytes of lowercase ASCII
+        /// letters, digits and hyphens.
+        code: String,
     },
     /// A human-owned creation carried a team binding: a board claim exists to
     /// name the *agent* that serves a task, so it can never resolve a
@@ -18032,10 +18126,10 @@ pub enum AgentTaskError {
     /// work for `agent`: it failed, or answered a hold code out of bound. A
     /// fault, not a refusal, and nothing was committed.
     ///
-    /// Only a `CreateUnlessHeld` creation returns it, because it cannot know
-    /// whether to refuse. Everywhere else a fault decides nothing and fails
-    /// nothing: the decision is skipped and asked again on the next settle
-    /// pass.
+    /// Only a [`AgentTaskEntityCommand::CreateUnlessHeld`] creation returns
+    /// it, because it cannot know whether to refuse. Everywhere else a fault
+    /// decides nothing and fails nothing: the decision is skipped and asked
+    /// again on the next settle pass.
     WorkGate {
         /// The agent the work was asked about.
         agent: AgentId,
@@ -18088,6 +18182,7 @@ impl AgentTaskError {
             Self::Terminal { .. } => "task-terminal",
             Self::MissingAssignee => "task-missing-assignee",
             Self::AgentTerminated { .. } => AGENT_TERMINATED_CODE,
+            Self::WorkHeld { .. } => AGENT_WORK_HELD_CODE,
             Self::TeamNotAgentOwned => "task-team-not-agent-owned",
             Self::HandoffRefused { code, .. } => code,
             Self::SubmissionRefused { code, .. } => code,
@@ -18156,6 +18251,11 @@ impl Display for AgentTaskError {
             Self::AgentTerminated { agent } => write!(
                 f,
                 "agent {agent} is terminated, so no task may be created for it"
+            ),
+            Self::WorkHeld { agent, code } => write!(
+                f,
+                "the deployment's work gate holds work for agent {agent} ({code}), so the task \
+                 was not created"
             ),
             Self::TeamNotAgentOwned => write!(
                 f,

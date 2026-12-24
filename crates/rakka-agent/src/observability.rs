@@ -1237,9 +1237,9 @@ pub const METRIC_AGENT_EPOCHS: &str = "rakka.agent.epochs";
 ///
 /// A fault decides nothing and fails nothing: the assignment decision is
 /// skipped, nothing is recorded, and the next settle pass asks again. Only a
-/// `CreateUnlessHeld` creation fails on one. This counter, with a tracing
-/// warning naming the task, the agent and the work's origin, is how an
-/// outage of the gate is seen.
+/// [`crate::AgentTaskEntityCommand::CreateUnlessHeld`] creation fails on one.
+/// This counter, with a tracing warning naming the task, the agent and the
+/// work's origin, is how an outage of the gate is seen.
 pub const METRIC_AGENT_WORK_GATE_FAULTS: &str = "rakka.agent.work_gate.faults";
 
 /// Counter: continuous-goal lifecycle transitions, labeled by the bounded

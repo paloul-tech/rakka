@@ -22,6 +22,14 @@
 //! the skipped decision, nothing is recorded, and the next settle pass asks
 //! again. The fault is counted on `rakka.agent.work_gate.faults`.
 //!
+//! `CreateUnlessHeld` asks about the creation itself, even when the agent's
+//! own facts refuse (a terminated assignee is still refused
+//! `agent-terminated` first). A hold refuses it `work-held` and a fault fails
+//! it `task-work-gate-failed`, and neither commits anything. A replay still
+//! answers its first result and an existing task still answers
+//! `task-already-created`. A human-owned creation is not asked, and with no
+//! gate wired it is `Create`.
+//!
 //! Every test drives real entities over durable stores.
 
 mod common;
@@ -32,7 +40,7 @@ use common::{
     agent_id, continuous_goal_mode, epoch_scopes_for, goal_id, goal_spec, goal_spec_draft,
     goal_spec_with_handoff, goal_task_creation_command, handoff_config, handoff_target_id,
     handoff_target_scope, handoff_tool_id, scheduled_wake_binding, schema, task_definition,
-    task_definition_id, task_scope, wake_policy, ApplyingHandoffExecutor, Fixture, AGENT,
+    task_definition_id, task_scope, tenant, wake_policy, ApplyingHandoffExecutor, Fixture, AGENT,
     HANDOFF_SKILL, TASK, TENANT,
 };
 use rakka_agent::testkit::{
@@ -44,10 +52,11 @@ use rakka_agent::{
     AgentGoalLifecycleStatus, AgentGoalStatus, AgentGoalTerminalReason, AgentModelTurn,
     AgentOperationId, AgentOperationKind, AgentRunStatus, AgentSchemaPolicy, AgentTask,
     AgentTaskContent, AgentTaskCreation, AgentTaskDefinition, AgentTaskEntityCommand,
-    AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskHandoffStatus, AgentTaskHistoryKind,
-    AgentTaskOwnership, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope,
-    AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest,
-    AgentWorkOrigin, ScheduleRevision, AGENT_WORK_HELD_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
+    AgentTaskHistoryKind, AgentTaskId, AgentTaskOwnership, AgentTaskResultCheck,
+    AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason,
+    AgentToolCallId, AgentToolCallRequest, AgentWorkOrigin, ScheduleRevision, VersionedAgentRecord,
+    AGENT_TASK_DETAIL_MAX_LENGTH, AGENT_WORK_HELD_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_core::InMemoryMetricsRecorder;
 use serde_json::json;
@@ -877,4 +886,356 @@ async fn a_handoff_during_a_fault_records_the_transfer_and_offers_the_target_lat
         "the target is offered the task"
     );
     assert_eq!(task.assignment_generation.get(), 2);
+}
+
+// --- refusing a creation instead of holding it --------------------------------
+
+/// `command`, a plain creation, as the `CreateUnlessHeld` of the same
+/// operation and creation.
+fn unless_held(command: AgentTaskEntityCommand) -> AgentTaskEntityCommand {
+    let AgentTaskEntityCommand::Create {
+        operation_id,
+        creation,
+    } = command
+    else {
+        unreachable!("the command is a creation");
+    };
+    AgentTaskEntityCommand::CreateUnlessHeld {
+        operation_id,
+        creation,
+    }
+}
+
+#[test]
+fn create_unless_held_is_a_decision_named_create_unless_held() {
+    let command = unless_held(creation_command());
+    assert!(command.records_decision(), "a decision like `Create`");
+    assert_eq!(command.operation_id(), creation_command().operation_id());
+
+    let encoded = serde_json::to_value(&command).expect("the command encodes");
+    assert!(encoded.get("create-unless-held").is_some(), "{encoded}");
+    let decoded: AgentTaskEntityCommand =
+        serde_json::from_value(encoded).expect("the command decodes");
+    assert_eq!(decoded, command);
+}
+
+/// The fixture task's creation under a second operation id.
+fn second_creation_command() -> AgentTaskEntityCommand {
+    let AgentTaskEntityCommand::Create { creation, .. } = creation_command() else {
+        unreachable!("the command is a creation");
+    };
+    AgentTaskEntityCommand::Create {
+        operation_id: AgentOperationId::new(AgentOperationKind::TaskCreation, [TENANT, TASK, "2"])
+            .expect("the operation id derives"),
+        creation,
+    }
+}
+
+/// Asserts the fixture task was never written: no record, no history, no run,
+/// and no store write since `fx.tasks.reset_writes()`.
+async fn assert_nothing_committed(fx: &Fixture) {
+    assert_eq!(fx.tasks.writes(), 0, "the refusal wrote nothing");
+    assert!(task_revision(fx).await.is_none(), "no task record exists");
+    assert!(task_history(fx).await.is_empty(), "no history is published");
+    assert!(fx.run_snapshot().await.is_none(), "no run was created");
+}
+
+/// Asserts `error` is the fixture agent's creation refused under `HOLD`.
+fn assert_work_held(error: &AgentTaskError) {
+    assert_eq!(error.code(), "work-held");
+    assert!(
+        matches!(error, AgentTaskError::WorkHeld { agent, code } if *agent == agent_id() && code == HOLD),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(AGENT) && message.contains(HOLD),
+        "the message names the agent and the gate's code: {message}"
+    );
+}
+
+#[tokio::test]
+async fn create_unless_held_is_refused_work_held_and_commits_nothing() {
+    let gate = holding(HOLD);
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    fx.tasks.reset_writes();
+
+    let error = fx
+        .apply_task_command(unless_held(creation_command()))
+        .await
+        .expect_err("the held creation is refused");
+
+    assert_work_held(&error);
+    assert_nothing_committed(&fx).await;
+    let requests = gate.requests();
+    assert!(!requests.is_empty(), "the gate was asked");
+    for request in &requests {
+        assert_eq!(request.task, task_scope());
+        assert_eq!(request.agent, agent_id());
+        assert_eq!(request.origin, AgentWorkOrigin::Root);
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_create_unless_held_that_committed_answers_its_first_result() {
+    let gate = ScriptedWorkGate::new(starting());
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    let first = fx
+        .apply_task_command(unless_held(creation_command()))
+        .await
+        .expect("the started creation commits");
+    let AgentTaskEntityReply::Applied { outcome } = first else {
+        panic!("the creation applied, got {first:?}");
+    };
+    assert_eq!(
+        outcome.assignment_generation.get(),
+        1,
+        "the start assigned the task in the creation's own transition"
+    );
+
+    // The gate holds now, but the replay is answered before it is asked about.
+    gate.answer(ScriptedWorkAnswer::Hold(HOLD.to_string()));
+    let replay = fx
+        .apply_task_command(unless_held(creation_command()))
+        .await
+        .expect("the replay converges");
+
+    assert_eq!(replay, AgentTaskEntityReply::Duplicate { outcome });
+}
+
+#[tokio::test]
+async fn create_unless_held_of_an_existing_task_answers_already_created() {
+    let gate = ScriptedWorkGate::new(starting());
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    fx.apply_task_command(unless_held(creation_command()))
+        .await
+        .expect("the started creation commits");
+
+    gate.answer(ScriptedWorkAnswer::Hold(HOLD.to_string()));
+    let asked = gate.calls();
+    let error = fx
+        .apply_task_command(unless_held(second_creation_command()))
+        .await
+        .expect_err("the second creation is refused");
+
+    assert_eq!(error.code(), "task-already-created");
+    assert!(
+        gate.calls() > asked,
+        "the gate was asked, and its hold answered after the already-created check"
+    );
+}
+
+#[tokio::test]
+async fn a_suspended_assignees_creation_is_still_asked_and_refused() {
+    let gate = holding(HOLD);
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    fx.set_suspended(true, "suspend").await;
+    fx.tasks.reset_writes();
+
+    let error = fx
+        .apply_task_command(unless_held(creation_command()))
+        .await
+        .expect_err("the held creation is refused");
+
+    assert_work_held(&error);
+    assert_nothing_committed(&fx).await;
+    // A plain creation is not asked about while the agent's own facts refuse
+    // (`the_agents_own_refusal_comes_first_and_the_gate_is_not_asked`); this
+    // one is asked about the creation itself. (A `work-held` refusal is
+    // re-answered once against durable state, as `agent-terminated` is, so
+    // the gate is asked once per answer.)
+    let requests = gate.requests();
+    assert!(!requests.is_empty(), "the gate was asked");
+    for request in &requests {
+        assert_eq!(request.agent, agent_id());
+        assert_eq!(request.origin, AgentWorkOrigin::Root);
+    }
+}
+
+#[tokio::test]
+async fn a_terminated_assignees_create_unless_held_is_refused_agent_terminated_unasked() {
+    let gate = holding(HOLD);
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    fx.terminate_agent().await;
+    fx.tasks.reset_writes();
+
+    let error = fx
+        .apply_task_command(unless_held(creation_command()))
+        .await
+        .expect_err("the creation is refused");
+
+    assert_eq!(error.code(), "agent-terminated");
+    assert_nothing_committed(&fx).await;
+    assert_eq!(gate.calls(), 0, "a terminated assignee is not asked about");
+}
+
+#[tokio::test]
+async fn a_human_owned_create_unless_held_is_not_asked() {
+    let gate = holding(HOLD);
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+
+    let reply = fx
+        .apply_task_command(AgentTaskEntityCommand::CreateUnlessHeld {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::TaskCreation,
+                [TENANT, TASK, "1"],
+            )
+            .expect("the operation id derives"),
+            creation: Box::new(AgentTaskCreation {
+                definition: task_definition().with_ownership(AgentTaskOwnership::Human),
+                input: AgentTaskContent::inline(json!({ "ticket": 1 }))
+                    .expect("the input is inline-bounded"),
+                assignee: None,
+                team: None,
+                goal: None,
+                goal_mode: Default::default(),
+                goal_spec: None,
+                parent: None,
+                dependencies: Vec::new(),
+                escrow: None,
+                wake: None,
+                delegation: None,
+                telemetry: Default::default(),
+            }),
+        })
+        .await
+        .expect("the human-owned task creates");
+
+    assert!(
+        matches!(reply, AgentTaskEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
+    assert!(stored_task(&fx).await.last_refusal.is_none());
+    assert_eq!(
+        gate.calls(),
+        0,
+        "a task a person will do is not asked about"
+    );
+}
+
+#[tokio::test]
+async fn create_unless_held_during_a_fault_fails_and_commits_nothing() {
+    // A gate whose message is longer than a refusal detail may be.
+    let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Fail(
+        "x".repeat(AGENT_TASK_DETAIL_MAX_LENGTH * 2),
+    ));
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let fx = fixture()
+        .with_metrics(metrics.clone())
+        .with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    fx.tasks.reset_writes();
+
+    let error = fx
+        .apply_task_command(unless_held(creation_command()))
+        .await
+        .expect_err("the creation fails on the fault");
+
+    assert_eq!(error.code(), "task-work-gate-failed");
+    let AgentTaskError::WorkGate { agent, message } = &error else {
+        panic!("a work-gate fault, got {error:?}");
+    };
+    assert_eq!(*agent, agent_id());
+    assert!(!message.is_empty() && message.chars().all(|c| c == 'x'));
+    assert!(
+        message.len() <= AGENT_TASK_DETAIL_MAX_LENGTH,
+        "the message is bounded like a refusal detail"
+    );
+    assert_nothing_committed(&fx).await;
+    // A fault is not a refusal, so it is not re-answered: one ask, one count.
+    assert_eq!(gate.calls(), 1);
+    assert_eq!(metrics.snapshot().counter_total(FAULTS), 1.0);
+}
+
+/// `task`'s escrow ledger without the child ids, which are the run ids and
+/// so differ between two tasks.
+fn escrow_without_child_ids(task: &AgentTask) -> serde_json::Value {
+    let mut escrow = serde_json::to_value(&task.escrow).expect("the escrow serializes");
+    let children: Vec<serde_json::Value> = escrow["outstanding"]
+        .as_object()
+        .map(|children| children.values().cloned().collect())
+        .unwrap_or_default();
+    escrow["outstanding"] = json!(children);
+    escrow
+}
+
+#[tokio::test]
+async fn without_a_gate_create_unless_held_is_create() {
+    let fx = fixture();
+    fx.instantiate_agent().await;
+    let created = fx
+        .apply_task_command(creation_command())
+        .await
+        .expect("the plain creation commits");
+
+    // The same creation as `CreateUnlessHeld`, of a second task.
+    let other = AgentTaskScope::new(
+        tenant(),
+        AgentTaskId::new("ticket-2").expect("the task id is valid"),
+    )
+    .expect("the task scope is valid");
+    let AgentTaskEntityCommand::Create { creation, .. } = creation_command() else {
+        unreachable!("the command is a creation");
+    };
+    let mut store = fx.task_store_at(other.clone());
+    store.recover(fx.now()).await.expect("the task recovers");
+    let unless = store
+        .apply(
+            AgentTaskEntityCommand::CreateUnlessHeld {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::TaskCreation,
+                    [TENANT, "ticket-2", "1"],
+                )
+                .expect("the operation id derives"),
+                creation,
+            },
+            &fx.router,
+            fx.now(),
+        )
+        .await
+        .expect("the creation commits");
+
+    // The same reply, but for the run, whose id derives from the task's.
+    let (
+        AgentTaskEntityReply::Applied {
+            outcome: mut created,
+        },
+        AgentTaskEntityReply::Applied {
+            outcome: mut unless,
+        },
+    ) = (created, unless)
+    else {
+        panic!("both creations applied");
+    };
+    assert!(
+        created.run.is_some() && unless.run.is_some(),
+        "both assigned"
+    );
+    created.run = None;
+    unless.run = None;
+    assert_eq!(created, unless);
+
+    // The same stored record, on what does not derive from the task id.
+    let plain_state = stored_state(&fx).await;
+    let unless_state = load_agent_task_state(&fx.tasks, &other, &AgentSchemaPolicy::default())
+        .await
+        .expect("the task loads")
+        .expect("the task exists");
+    let plain = plain_state.task().expect("the task is created");
+    let unless = unless_state.task().expect("the task is created");
+    assert_eq!(plain.assignment_generation.get(), 1, "the setup assigns");
+    assert_eq!(plain.status, unless.status);
+    assert_eq!(plain.assignment_generation, unless.assignment_generation);
+    assert_eq!(plain.last_refusal, unless.last_refusal);
+    assert_eq!(
+        escrow_without_child_ids(plain),
+        escrow_without_child_ids(unless)
+    );
+    assert_eq!(plain_state.schema_version(), unless_state.schema_version());
 }
