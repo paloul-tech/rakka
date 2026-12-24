@@ -1117,6 +1117,7 @@ fn epoch_result_envelope(
         status,
         consumed: rakka_agent::AgentBudgetConsumption::zero(),
         result_digest: None,
+        verdict: None,
     };
     rakka_agent::AgentExchangeEnvelope::new(
         operation_id.clone(),
