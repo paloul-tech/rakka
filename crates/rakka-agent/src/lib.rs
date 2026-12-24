@@ -117,8 +117,8 @@ pub use agent::{
 pub use budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,
     AgentBudgetGrant, AgentBudgetLimits, AgentChildEscrow, AgentEscrowChildId, AgentEscrowError,
-    AgentEscrowLedger, AgentEscrowResult, AgentRunBudget, AGENT_ESCROW_CHILD_CAPACITY,
-    AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
+    AgentEscrowLedger, AgentEscrowResult, AgentRunBudget, AgentRunCapBinder,
+    AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
 };
 pub use checkpoints::{
     AgentApprovalDecision, AgentCheckpoint, AgentCheckpointDecision, AgentCheckpointDecisionOption,

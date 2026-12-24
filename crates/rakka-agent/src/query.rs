@@ -38,7 +38,9 @@ use rakka_agent_workflow::{
 use rakka_persistence::{DurableStateStore, Revision};
 use serde::{Deserialize, Serialize};
 
-use crate::budget::{AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension};
+use crate::budget::{
+    AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentRunCapBinder,
+};
 use crate::checkpoints::{
     AgentCheckpoint, AgentCheckpointDecisionOption, AgentCheckpointEffectBinding,
     AgentCheckpointKind, AgentCheckpointStatus,
@@ -1592,18 +1594,27 @@ pub struct AgentGoalTaskNode {
     pub has_accepted_result: bool,
     /// Why the task reached its terminal status, once it did.
     pub terminal_reason: Option<AgentTaskTerminalReason>,
-    /// The generation whose run its assigned agent's per-run budget cap
-    /// stopped while the task's own ledger still had more
+    /// The generation whose run a per-run budget cap stopped while the
+    /// task's own ledger still had more
     /// ([`crate::task::AgentTask::agent_cap_stop`], issue #257).
     ///
-    /// A run stopped here ran out of what its agent allows one run, not of the
-    /// goal's budget, so topping the goal up gives runs no more: widening the
-    /// agent does. The run of that generation carries the dimension and the
-    /// limit in its own terminal reason, unless something else, such as a time
-    /// limit or a cancellation, ended it first. Nodes assembled before the
-    /// field existed load without one.
+    /// A run stopped here ran out of what one run is allowed, not of the
+    /// goal's budget, so topping the goal up gives runs no more.
+    /// [`Self::cap_stop_bound_by`] says whose cap it was, and widening the
+    /// agent helps only when that says the agent, or both with the
+    /// deployment's figure widened too. The run of that generation carries the
+    /// dimension and the limit in its own terminal reason, unless something
+    /// else, such as a time limit or a cancellation, ended it first. Nodes
+    /// assembled before the field existed load without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_cap_stop: Option<AgentAssignmentGeneration>,
+    /// Whose figure the cap that stopped [`Self::agent_cap_stop`]'s run was
+    /// (issue #305): the agent's, the deployment's work gate's, or both,
+    /// when they were equal. It is set exactly when `agent_cap_stop` is, and
+    /// a stop recorded before issue #305 reads as the agent's. Nodes
+    /// assembled before the field existed load without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_stop_bound_by: Option<AgentRunCapBinder>,
     /// How many result proposals deterministic rules have refused.
     pub rejection_count: u32,
     /// The time of the task's last accepted transition.
@@ -2840,6 +2851,7 @@ where
                 has_accepted_result: task.accepted_result.is_some(),
                 terminal_reason: task.terminal_reason.clone(),
                 agent_cap_stop: task.agent_cap_stop,
+                cap_stop_bound_by: task.resolved_cap_stop_bound_by(),
                 rejection_count: task.rejection_count,
                 updated_at: snapshot.as_ref().map_or(task.created_at, |s| s.updated_at),
             });

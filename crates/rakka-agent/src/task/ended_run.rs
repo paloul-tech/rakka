@@ -203,12 +203,13 @@ pub(super) fn ended_run_answer(state: &AgentTaskState) -> Option<EndedRunAnswer>
 ///
 /// It never does:
 ///
-/// - for the run of `generation`, when a top-up stopped it at its agent's cap
-///   ([`AgentTask::agent_cap_stop`], issue #257). The owner decided the cap is
-///   a per-run limit, like the time limits: the goal's policy was never asked,
-///   and a person's top-up of the goal could not lift the cap. Without this,
-///   the second case would take a resume from before the run for a top-up
-///   meant for it, and start run after run that nobody asked for;
+/// - for the run of `generation`, when a top-up stopped it at its per-run cap,
+///   its agent's or the deployment's ([`AgentTask::agent_cap_stop`], issues
+///   #257 and #305). The owner decided the cap is a per-run limit, like the
+///   time limits: the goal's policy was never asked, and a person's top-up of
+///   the goal could not lift the cap. Without this, the second case would
+///   take a resume from before the run for a top-up meant for it, and start
+///   run after run that nobody asked for;
 /// - with no assignment left. A top-up could start nothing, so the task ends.
 fn waits_for_budget(
     task: &AgentTask,

@@ -176,8 +176,6 @@ pub(crate) enum AgentWorkAnswer {
 
 impl AgentWorkAnswer {
     /// The deployment ceilings, when the gate said start.
-    // The deployment's cap reads this once it is composed into the run.
-    #[allow(dead_code)]
     pub(crate) fn deployment_ceilings(&self) -> Option<&AgentBudgetCeilings> {
         match self {
             Self::Start(ceilings) => Some(ceilings),

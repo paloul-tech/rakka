@@ -110,7 +110,8 @@ use crate::agent::{
 use crate::budget::{
     AgentBudgetAllocation, AgentBudgetConsumption, AgentBudgetDimension, AgentBudgetExhaustion,
     AgentBudgetGrant, AgentBudgetLimits, AgentChildEscrow, AgentEscrowChildId, AgentEscrowError,
-    AgentEscrowLedger, AGENT_ESCROW_CHILD_CAPACITY, AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
+    AgentEscrowLedger, AgentRunCapBinder, AGENT_ESCROW_CHILD_CAPACITY,
+    AGENT_ESCROW_REFUSAL_CHILD_UNKNOWN,
 };
 use crate::choreography::{
     drive_exchanges, AgentChoreographyError, AgentChoreographyResult, AgentEntityAddress,
@@ -209,7 +210,9 @@ pub const AGENT_TASK_MATERIALIZED_MAX_BYTES: usize = 32 * 1024;
 /// individually bounded, and together under this reserve. Since issue #257 it
 /// may also grow by the cap an assignment's escrow child records (up to about
 /// 230 bytes per child: the live run's, and during a handoff its source's) and
-/// by [`AgentTask::agent_cap_stop`] (about 30 bytes). Creation and
+/// by [`AgentTask::agent_cap_stop`] (about 30 bytes). Since issue #305 the
+/// child may also record whose figure that cap is (up to about 200 bytes
+/// more), and the task whose cap stopped a run (about 35 bytes). Creation and
 /// post-creation dependency declarations therefore enforce the materialized
 /// bound *minus* this reserve: a task the entity admits can never later be
 /// refused its own assignment, rejection, or terminal reason because the
@@ -4345,12 +4348,20 @@ pub struct AgentTask {
     /// (issue #254). Records persisted before this field load with zero.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub run_retries: u32,
-    /// The generation whose run a top-up refused at its agent's cap, when one
-    /// was (issue #257). The run's report says only that its budget ran out,
-    /// and its escrow, which held the cap, is gone by the time the task acts
-    /// on how it ended; this is what tells that task the run stopped on its
-    /// agent's per-run limit and not on the goal's budget, so the goal's
-    /// policy is never asked and the run is not let go to wait for a top-up.
+    /// The generation whose run a top-up refused at its per-run cap while
+    /// the task's own ledger still had more, when one was (issue #257). The
+    /// run's report says only that its budget ran out, and its escrow, which
+    /// held the cap, is gone by the time the task acts on how it ended; this
+    /// is what tells the task the run stopped on a per-run limit and not on
+    /// the goal's budget, so the goal's policy is never asked and the run is
+    /// not let go to wait for a top-up.
+    ///
+    /// The cap is the smaller of the agent's figure and the one the
+    /// deployment's work gate started the run under (issue #305), and
+    /// [`Self::cap_stop_bound_by`] says whose it was. Topping the goal up
+    /// gives runs no more. Widening the agent helps only where the agent's
+    /// figure was the cap: when that says the agent, or both with the
+    /// deployment's figure widened too.
     ///
     /// It is tied to the generation, so a later generation never matches it.
     /// It is only ever set where the run's escrow held a cap, and a ledger a
@@ -4359,6 +4370,19 @@ pub struct AgentTask {
     /// Records persisted before this field load without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_cap_stop: Option<AgentAssignmentGeneration>,
+    /// Whose figure the cap that stopped [`Self::agent_cap_stop`]'s run was,
+    /// when it was not the agent's alone (issue #305):
+    /// [`AgentRunCapBinder::Deployment`] or [`AgentRunCapBinder::Both`], read
+    /// from the run's escrow in the dimension it ran out of. A stop at the
+    /// agent's own figure stores none, exactly as every stop recorded before
+    /// this field, and reads as the agent's
+    /// ([`AgentTaskSnapshot::cap_stop_bound_by`]).
+    ///
+    /// It does not stamp the record. A build that predates it ignores it and
+    /// drops it on its next rewrite, and the stop then reads as the agent's.
+    /// Records persisted before this field load without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_stop_bound_by: Option<AgentRunCapBinder>,
     /// The latest handoff, when one was recorded
     /// ([specification 8.9](../../../docs/plans/rakka-agent/spec.md)); the
     /// chain is history. Records persisted before this field load without
@@ -4456,6 +4480,14 @@ impl AgentTask {
         self.dependencies
             .values()
             .all(AgentTaskDependency::is_satisfied)
+    }
+
+    /// Whose cap stopped [`Self::agent_cap_stop`]'s run, as the read surfaces
+    /// show it (issue #305): the stored binder, or the agent's where none is
+    /// stored, and nothing when no cap stopped a run.
+    pub(crate) fn resolved_cap_stop_bound_by(&self) -> Option<AgentRunCapBinder> {
+        self.agent_cap_stop
+            .map(|_| self.cap_stop_bound_by.unwrap_or(AgentRunCapBinder::Agent))
     }
 
     /// The dependency that cancels this task, when one does.
@@ -4882,6 +4914,7 @@ impl AgentTaskState {
             accepted_result: task.accepted_result.clone(),
             terminal_reason: task.terminal_reason.clone(),
             agent_cap_stop: task.agent_cap_stop,
+            cap_stop_bound_by: task.resolved_cap_stop_bound_by(),
             cancellation: task.cancellation.clone(),
             outstanding_escrow: task.escrow.outstanding().count(),
             history_entries: self.next_history_sequence.get().saturating_sub(1),
@@ -5097,18 +5130,27 @@ pub struct AgentTaskSnapshot {
     pub accepted_result: Option<Box<AgentAcceptedResult>>,
     /// Why it reached its terminal status.
     pub terminal_reason: Option<AgentTaskTerminalReason>,
-    /// The generation whose run its assigned agent's per-run budget cap
-    /// stopped while the task's own ledger still had more
-    /// ([`AgentTask::agent_cap_stop`], issue #257).
+    /// The generation whose run a per-run budget cap stopped while the
+    /// task's own ledger still had more ([`AgentTask::agent_cap_stop`], issue
+    /// #257).
     ///
-    /// A run stopped here ran out of what its agent allows one run, not of the
-    /// goal's budget, so topping the goal up gives runs no more: widening the
-    /// agent does. The run of that generation carries the dimension and the
-    /// limit in its own terminal reason, unless something else, such as a time
-    /// limit or a cancellation, ended it first. Snapshots persisted before this
-    /// field load without one.
+    /// A run stopped here ran out of what one run is allowed, not of the
+    /// goal's budget, so topping the goal up gives runs no more.
+    /// [`Self::cap_stop_bound_by`] says whose cap it was, and widening the
+    /// agent helps only when that says the agent, or both with the
+    /// deployment's figure widened too. The run of that generation carries the
+    /// dimension and the limit in its own terminal reason, unless something
+    /// else, such as a time limit or a cancellation, ended it first. Snapshots
+    /// persisted before this field load without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_cap_stop: Option<AgentAssignmentGeneration>,
+    /// Whose figure the cap that stopped [`Self::agent_cap_stop`]'s run was
+    /// (issue #305): the agent's, the deployment's work gate's, or both,
+    /// when they were equal. It is set exactly when `agent_cap_stop` is, and
+    /// a stop recorded before issue #305 reads as the agent's. Snapshots
+    /// persisted before this field load without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_stop_bound_by: Option<AgentRunCapBinder>,
     /// The nonterminal cancellation request it carries while its wind-down
     /// propagates ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
     /// Snapshots persisted before this field load without one.
@@ -5765,6 +5807,7 @@ fn create_task(
         assignments: 0,
         run_retries: 0,
         agent_cap_stop: None,
+        cap_stop_bound_by: None,
         handoff: None,
         handoffs: 0,
         team: creation.team,
@@ -10925,41 +10968,61 @@ fn pending_assignment_refusal(
         AgentWorkAnswer::Fault(_) => return None,
         AgentWorkAnswer::NotAsked | AgentWorkAnswer::Start(_) => {}
     }
-    task_budget_refusal(task, &agent_bound_request(task, readiness))
+    task_budget_refusal(
+        task,
+        &agent_bound_request(task, &run_ceilings(readiness, work)),
+    )
+}
+
+/// The ceilings one assigned run is bound by: its agent's (issue #257),
+/// narrowed by minimum to the deployment's when the work gate said start
+/// (issue #305). With no gate asked they are the agent's alone; a hold or a
+/// fault never reaches an assignment.
+fn run_ceilings(
+    readiness: &AgentAssignmentReadiness,
+    work: &AgentWorkAnswer,
+) -> AgentBudgetCeilings {
+    work.deployment_ceilings()
+        .map_or(readiness.budgets, |deployment| {
+            readiness.budgets.narrowed_to(deployment)
+        })
 }
 
 /// The run request one assignment decision makes of the task's ledger: the
-/// task definition's run request, narrowed to the conserved ceilings of the
-/// agent the run is assigned to (issue #257).
+/// task definition's run request, narrowed to the conserved `ceilings` the
+/// run is bound by ([`run_ceilings`]): its agent's (issue #257), and the
+/// deployment's cap when there is one (issue #305).
 ///
 /// The decision derives it once and checks, predicts and debits that one
-/// request. A dimension the agent caps at zero is therefore asked for zero,
-/// and an empty ledger there refuses nothing.
-fn agent_bound_request(
-    task: &AgentTask,
-    readiness: &AgentAssignmentReadiness,
-) -> AgentBudgetAllocation {
+/// request. A dimension either caps at zero is therefore asked for zero, and
+/// an empty ledger there refuses nothing.
+fn agent_bound_request(task: &AgentTask, ceilings: &AgentBudgetCeilings) -> AgentBudgetAllocation {
     task.definition
         .run_allocation_request()
-        .narrowed_to(&AgentBudgetAllocation::from_ceilings(&readiness.budgets))
+        .narrowed_to(&AgentBudgetAllocation::from_ceilings(ceilings))
 }
 
 /// The limits one assigned run inherits: the task's own, narrowed to the
-/// agent's elapsed limit, active limit and limit on calls at once (issue
-/// #257). Each composes by minimum, the epoch deadline already in the task's
-/// limits included.
-fn agent_bound_limits(task: &AgentTask, readiness: &AgentAssignmentReadiness) -> AgentBudgetLimits {
+/// elapsed limit, active limit and limit on calls at once of the `ceilings`
+/// the run is bound by ([`run_ceilings`], issues #257 and #305). Each composes
+/// by minimum, the epoch deadline already in the task's limits included.
+fn agent_bound_limits(task: &AgentTask, ceilings: &AgentBudgetCeilings) -> AgentBudgetLimits {
     task.escrow
         .limits()
-        .narrowed_to(&AgentBudgetLimits::from_ceilings(&readiness.budgets))
+        .narrowed_to(&AgentBudgetLimits::from_ceilings(ceilings))
 }
 
-/// The cap one assigned run's escrow is held to, top-ups included: the
-/// agent's figure in each conserved dimension where it can bind, and `None`
-/// when it binds in none (issue #257).
+/// The cap one assigned run's escrow is held to, top-ups included, and whose
+/// figure it is in each dimension it bounds; `None` when it binds in none
+/// (issues #257 and #305).
 ///
-/// It can bind where the agent's figure is below the most this task's ledger
-/// could ever give one run. That most is unbounded where the ledger is. A
+/// Its figure in each conserved dimension is the smaller of the `agent`'s and
+/// the `deployment`'s, where either sets one. The binder says which: the
+/// agent's where the deployment sets none or a larger one, the deployment's
+/// where the agent sets none or a larger one, and both where they are equal.
+///
+/// It can bind where that figure is below the most this task's ledger could
+/// ever give one run. That most is unbounded where the ledger is. A
 /// task holding a goal can have its ledger widened up to its definition's
 /// ceiling (`resume_goal`), so its most is the larger of that ceiling and the
 /// ledger's allocation, and unbounded where the ceiling is. Any other ledger,
@@ -10971,16 +11034,24 @@ fn agent_bound_limits(task: &AgentTask, readiness: &AgentAssignmentReadiness) ->
 /// wider than its agent at the version an older build reads.
 fn agent_run_cap(
     task: &AgentTask,
-    readiness: &AgentAssignmentReadiness,
-) -> Option<AgentBudgetAllocation> {
-    let agent = AgentBudgetAllocation::from_ceilings(&readiness.budgets);
+    agent: &AgentBudgetCeilings,
+    deployment: Option<&AgentBudgetCeilings>,
+) -> Option<(AgentBudgetAllocation, AgentRunCapBinders)> {
+    let agent = AgentBudgetAllocation::from_ceilings(agent);
+    let deployment = deployment.map(AgentBudgetAllocation::from_ceilings);
     let asked = task.definition.run_allocation_request();
     let ceiling = AgentBudgetAllocation::from_ceilings(&task.definition.budgets);
     let mut cap = AgentBudgetAllocation::unbounded();
-    let mut binds = false;
+    let mut bound_by = AgentRunCapBinders::new();
     for dimension in AgentBudgetDimension::CONSERVED {
-        let Some(figure) = agent.get(dimension) else {
-            continue;
+        let offered = deployment.and_then(|deployment| deployment.get(dimension));
+        let (figure, binder) = match (agent.get(dimension), offered) {
+            (None, None) => continue,
+            (Some(own), None) => (own, AgentRunCapBinder::Agent),
+            (None, Some(offered)) => (offered, AgentRunCapBinder::Deployment),
+            (Some(own), Some(offered)) if own < offered => (own, AgentRunCapBinder::Agent),
+            (Some(own), Some(offered)) if offered < own => (offered, AgentRunCapBinder::Deployment),
+            (Some(own), Some(_)) => (own, AgentRunCapBinder::Both),
         };
         if asked.get(dimension) == Some(0) {
             continue;
@@ -10994,11 +11065,14 @@ fn agent_run_cap(
         });
         if most.is_none_or(|most| figure < most) {
             cap.set(dimension, Some(figure));
-            binds = true;
+            bound_by.insert(dimension, binder);
         }
     }
-    binds.then_some(cap)
+    (!bound_by.is_empty()).then_some((cap, bound_by))
 }
+
+/// Whose figure a run's escrow cap is, per dimension it bounds (issue #305).
+type AgentRunCapBinders = BTreeMap<AgentBudgetDimension, AgentRunCapBinder>;
 
 /// Whether the refusal on record already states this fact, so recording it
 /// again would add nothing.
@@ -11247,10 +11321,12 @@ fn decide_assignment(
     // the headroom, so this takes the same path a suspended agent's refusal
     // takes.
     //
-    // The request is bound to the agent the run is assigned to (issue #257):
+    // The request is bound to the agent the run is assigned to (issue #257),
+    // and to the deployment's cap when its work gate said start (issue #305):
     // derived once, it is what the refusal checks, what the settle pass
     // predicts, and what the ledger is debited.
-    let request = agent_bound_request(task, readiness);
+    let ceilings = run_ceilings(readiness, work);
+    let request = agent_bound_request(task, &ceilings);
     if let Some((reason, detail)) = task_budget_refusal(task, &request) {
         if handoff_pending {
             // The source's escrow child is still open — settlement travels
@@ -11278,13 +11354,21 @@ fn decide_assignment(
         }
         return Ok(refusal.into_iter().collect());
     }
-    // The cap holds the run's top-ups to its agent's figures, on the task's
-    // own record: a top-up is applied where the agent cannot be read.
-    let cap = agent_run_cap(task, readiness);
-    let allocation =
-        task.escrow
-            .open_child_with_cap(AgentEscrowChildId::for_run(&run)?, &request, cap)?;
-    let budget = AgentBudgetGrant::new(allocation, agent_bound_limits(task, readiness));
+    // The cap holds the run's top-ups to the smaller of its agent's figures
+    // and the deployment's, on the task's own record: a top-up is applied
+    // where neither can be read. The escrow records whose figure each
+    // dimension's cap is, for a stop at it to say (issue #305).
+    let (cap, bound_by) = agent_run_cap(task, &readiness.budgets, work.deployment_ceilings())
+        .map_or((None, AgentRunCapBinders::new()), |(cap, bound_by)| {
+            (Some(cap), bound_by)
+        });
+    let allocation = task.escrow.open_child_with_attributed_cap(
+        AgentEscrowChildId::for_run(&run)?,
+        &request,
+        cap,
+        bound_by,
+    )?;
+    let budget = AgentBudgetGrant::new(allocation, agent_bound_limits(task, &ceilings));
 
     let assignment = AgentTaskAssignment {
         generation,
@@ -12103,6 +12187,14 @@ fn apply_top_up(
             .child(&child)
             .and_then(AgentChildEscrow::cap)
             .is_some_and(|cap| cap.get(dimension).is_some());
+        // Whose figure that cap is, read while the escrow is still out
+        // (issue #305).
+        let bound_by = task
+            .escrow
+            .child(&child)
+            .map_or(AgentRunCapBinder::Agent, |escrow| {
+                escrow.cap_bound_by(dimension)
+            });
         if replay {
             // What the original grant caused, the goal's exhaustion policy or
             // the cap-stop record below, committed in the same compare-and-set
@@ -12115,12 +12207,15 @@ fn apply_top_up(
             // ledger may be empty by now, but the record says what the zero
             // was.
         } else if held != Some(0) && capped {
-            // The ledger had more, so the run's cap gave it nothing: its
-            // agent's per-run limit, not the goal's budget (issue #257). The
-            // goal's policy is not asked, and the task records the stop, so
-            // that when it acts on the run's end it does not take the run for
-            // one waiting for a person's top-up.
+            // The ledger had more, so the run's cap gave it nothing: a
+            // per-run limit, not the goal's budget (issue #257). The goal's
+            // policy is not asked, and the task records the stop, so that
+            // when it acts on the run's end it does not take the run for one
+            // waiting for a person's top-up. It records whose cap it was
+            // when that was not the agent's alone (issue #305), so a stop at
+            // the agent's figure is the record it was before.
             task.agent_cap_stop = Some(request.generation);
+            task.cap_stop_bound_by = (bound_by != AgentRunCapBinder::Agent).then_some(bound_by);
         } else {
             // Slice 4.1: the *goal* consults its exhaustion policy instead of
             // silently idling. The empty grant in the dimension the run ran
@@ -19836,9 +19931,11 @@ mod wake_wait_tests {
 #[cfg(test)]
 mod agent_run_cap_tests {
     //! Where the cap an assigned run's escrow records can bind, one row per
-    //! arm of [`agent_run_cap`] (issue #257). Every flow that reaches it
-    //! debits a first grant first, and in most of them the first grant is
-    //! already the agent's figure, so only a direct call can pin each arm.
+    //! arm of [`agent_run_cap`] (issue #257), and how the agent's figure
+    //! composes with the deployment's and whose the cap is (issue #305).
+    //! Every flow that reaches it debits a first grant first, and in most of
+    //! them the first grant is already the cap's figure, so only a direct
+    //! call can pin each arm.
 
     use super::*;
     use crate::definition::AgentPolicyRef;
@@ -20054,8 +20151,101 @@ mod agent_run_cap_tests {
             readiness.budgets = ceilings(row.agent);
 
             assert_eq!(
-                agent_run_cap(&task, &readiness),
+                agent_run_cap(&task, &readiness.budgets, None).map(|(cap, _)| cap),
                 row.cap.map(|cap| tool_calls(Some(cap))),
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    /// One composition case, in tool calls alone, on a plain ledger whose
+    /// allocation and definition ceiling are `ledger`.
+    struct Composed {
+        name: &'static str,
+        /// The agent's figure.
+        agent: Option<u32>,
+        /// The deployment's figure, when the gate said start under one.
+        deployment: Option<u32>,
+        /// The task's ledger allocation and definition ceiling.
+        ledger: Option<u32>,
+        /// The cap recorded, and whose figure it is.
+        cap: Option<(u64, AgentRunCapBinder)>,
+    }
+
+    const COMPOSED: [Composed; 7] = [
+        Composed {
+            name: "only the agent sets a figure",
+            agent: Some(3),
+            deployment: None,
+            ledger: None,
+            cap: Some((3, AgentRunCapBinder::Agent)),
+        },
+        Composed {
+            name: "only the deployment sets a figure",
+            agent: None,
+            deployment: Some(3),
+            ledger: None,
+            cap: Some((3, AgentRunCapBinder::Deployment)),
+        },
+        Composed {
+            name: "the agent's figure is the smaller",
+            agent: Some(3),
+            deployment: Some(5),
+            ledger: None,
+            cap: Some((3, AgentRunCapBinder::Agent)),
+        },
+        Composed {
+            name: "the deployment's figure is the smaller",
+            agent: Some(5),
+            deployment: Some(3),
+            ledger: None,
+            cap: Some((3, AgentRunCapBinder::Deployment)),
+        },
+        Composed {
+            name: "the figures are equal",
+            agent: Some(3),
+            deployment: Some(3),
+            ledger: None,
+            cap: Some((3, AgentRunCapBinder::Both)),
+        },
+        Composed {
+            name: "the deployment's figure binds under a ledger the agent's would not",
+            agent: Some(30),
+            deployment: Some(3),
+            ledger: Some(20),
+            cap: Some((3, AgentRunCapBinder::Deployment)),
+        },
+        Composed {
+            name: "neither binds under a ledger at the smaller figure",
+            agent: Some(30),
+            deployment: Some(20),
+            ledger: Some(20),
+            cap: None,
+        },
+    ];
+
+    /// The cap is the smaller of the agent's and the deployment's figures,
+    /// whether it can bind is asked of that figure, and the binder says whose
+    /// it is (issue #305).
+    #[test]
+    fn the_cap_takes_the_smaller_figure_and_says_whose_it_is() {
+        for row in COMPOSED {
+            let (_, mut task) = super::lifecycle_agent_tests::assigned_to_support();
+            task.definition = task.definition.clone().with_budgets(ceilings(row.ledger));
+            task.escrow = AgentEscrowLedger::new(AgentBudgetGrant::new(
+                tool_calls(row.ledger.map(u64::from)),
+                AgentBudgetLimits::unbounded(),
+            ));
+            task.goal_state = None;
+            let deployment = row.deployment.map(|figure| ceilings(Some(figure)));
+
+            assert_eq!(
+                agent_run_cap(&task, &ceilings(row.agent), deployment.as_ref()),
+                row.cap.map(|(figure, binder)| (
+                    tool_calls(Some(figure)),
+                    BTreeMap::from([(AgentBudgetDimension::ToolCalls, binder)]),
+                )),
                 "{}",
                 row.name
             );
