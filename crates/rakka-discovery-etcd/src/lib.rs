@@ -25,6 +25,15 @@
 //! yourself; feed the provider into the cluster runtime's discovery polling as
 //! usual.
 //!
+//! # Login and TLS
+//!
+//! [`EtcdDiscoveryConfig::with_login`] signs in with a username and password,
+//! so the node can use a login whose role reaches only its own prefix. With the
+//! `tls` feature, `EtcdDiscoveryConfig::with_tls` connects over TLS
+//! (`https://` endpoints) with a CA certificate and, optionally, a client
+//! certificate and key. Neither the password nor the client key is ever
+//! printed by `Debug`, and no getter returns them.
+//!
 //! [`EtcdDiscoverySession::leave`] revokes the lease so peers drop this node
 //! immediately — the **actuator** for peer-reachability self-fencing
 //! (`rakka_cluster::SelfFenceDetector` decides; this revokes).
@@ -32,7 +41,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use etcd_client::{Client, GetOptions, PutOptions};
+use etcd_client::{Client, ConnectOptions, GetOptions, PutOptions};
 use rakka_cluster::{
     ClusterError, ClusterNode, ClusterResult, DiscoveryProvider, DiscoverySnapshot,
 };
@@ -44,12 +53,153 @@ const PROVIDER: &str = "etcd";
 type MemberCache = Arc<RwLock<Vec<ClusterNode>>>;
 
 /// Configuration for [`connect`].
-#[derive(Debug, Clone)]
+///
+/// Its `Debug` output shows the username but never the password, and never a
+/// TLS client key.
+#[derive(Clone)]
 pub struct EtcdDiscoveryConfig {
     endpoints: Vec<String>,
     prefix: String,
     lease_ttl_seconds: i64,
     provider_name: String,
+    login: Option<EtcdLogin>,
+    #[cfg(feature = "tls")]
+    tls: Option<EtcdTls>,
+}
+
+/// A username and password for etcd's authentication.
+#[derive(Clone)]
+struct EtcdLogin {
+    username: String,
+    password: String,
+}
+
+impl std::fmt::Debug for EtcdLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EtcdLogin")
+            .field("username", &self.username)
+            .field("password", &Redacted)
+            .finish()
+    }
+}
+
+/// Prints `<redacted>` in place of a secret.
+struct Redacted;
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl std::fmt::Debug for EtcdDiscoveryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("EtcdDiscoveryConfig");
+        out.field("endpoints", &self.endpoints)
+            .field("prefix", &self.prefix)
+            .field("lease_ttl_seconds", &self.lease_ttl_seconds)
+            .field("provider_name", &self.provider_name)
+            .field("login", &self.login);
+        #[cfg(feature = "tls")]
+        out.field("tls", &self.tls);
+        out.finish()
+    }
+}
+
+/// TLS settings for [`EtcdDiscoveryConfig::with_tls`]: the CA certificate that
+/// signs etcd's server certificate and, optionally, a client certificate and
+/// key.
+///
+/// With a client certificate and etcd's `--client-cert-auth`, etcd can take
+/// the certificate's common name as the user, so no password is needed. Its
+/// `Debug` output shows the PEM sizes and never the key.
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+pub struct EtcdTls {
+    ca_certificate_pem: Vec<u8>,
+    client_identity: Option<(Vec<u8>, Vec<u8>)>,
+    domain_name: Option<String>,
+}
+
+#[cfg(feature = "tls")]
+impl EtcdTls {
+    /// Creates TLS settings that trust the CA certificate given as PEM.
+    #[must_use]
+    pub fn new(ca_certificate_pem: impl Into<Vec<u8>>) -> Self {
+        Self {
+            ca_certificate_pem: ca_certificate_pem.into(),
+            client_identity: None,
+            domain_name: None,
+        }
+    }
+
+    /// Presents a client certificate and its private key, both PEM.
+    #[must_use]
+    pub fn with_client_identity(
+        mut self,
+        certificate_pem: impl Into<Vec<u8>>,
+        key_pem: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.client_identity = Some((certificate_pem.into(), key_pem.into()));
+        self
+    }
+
+    /// Checks the server certificate against this name instead of the
+    /// endpoint's host.
+    #[must_use]
+    pub fn with_domain_name(mut self, name: impl Into<String>) -> Self {
+        self.domain_name = Some(name.into());
+        self
+    }
+
+    fn options(&self) -> etcd_client::TlsOptions {
+        let mut options = etcd_client::TlsOptions::new()
+            .ca_certificate(etcd_client::Certificate::from_pem(&self.ca_certificate_pem));
+        if let Some((certificate, key)) = &self.client_identity {
+            options = options.identity(etcd_client::Identity::from_pem(certificate, key));
+        }
+        if let Some(name) = &self.domain_name {
+            options = options.domain_name(name.clone());
+        }
+        options
+    }
+}
+
+/// Prints a PEM's size, not its content.
+#[cfg(feature = "tls")]
+struct PemSize(usize);
+
+#[cfg(feature = "tls")]
+impl std::fmt::Debug for PemSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl std::fmt::Debug for EtcdTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Identity<'a>(&'a [u8]);
+        impl std::fmt::Debug for Identity<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("ClientIdentity")
+                    .field("certificate", &PemSize(self.0.len()))
+                    .field("key", &Redacted)
+                    .finish()
+            }
+        }
+        f.debug_struct("EtcdTls")
+            .field("ca_certificate", &PemSize(self.ca_certificate_pem.len()))
+            .field(
+                "client_identity",
+                &self
+                    .client_identity
+                    .as_ref()
+                    .map(|(certificate, _)| Identity(certificate)),
+            )
+            .field("domain_name", &self.domain_name)
+            .finish()
+    }
 }
 
 impl EtcdDiscoveryConfig {
@@ -66,7 +216,32 @@ impl EtcdDiscoveryConfig {
             prefix: Self::DEFAULT_PREFIX.to_string(),
             lease_ttl_seconds: Self::DEFAULT_LEASE_TTL_SECONDS,
             provider_name: PROVIDER.to_string(),
+            login: None,
+            #[cfg(feature = "tls")]
+            tls: None,
         }
+    }
+
+    /// Signs in to etcd with this username and password.
+    ///
+    /// The session signs in again by itself when etcd stops accepting its
+    /// token. A changed password needs a new [`connect`].
+    #[must_use]
+    pub fn with_login(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
+        self.login = Some(EtcdLogin {
+            username: username.into(),
+            password: password.into(),
+        });
+        self
+    }
+
+    /// Connects over TLS with these settings. The endpoints must be
+    /// `https://`.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn with_tls(mut self, tls: EtcdTls) -> Self {
+        self.tls = Some(tls);
+        self
     }
 
     /// Sets the key prefix members register under (must be cluster-unique).
@@ -112,6 +287,29 @@ impl EtcdDiscoveryConfig {
     #[must_use]
     pub fn provider_name(&self) -> &str {
         &self.provider_name
+    }
+
+    /// The username this configuration signs in with, if any. The password
+    /// has no getter.
+    #[must_use]
+    pub fn login_username(&self) -> Option<&str> {
+        self.login.as_ref().map(|login| login.username.as_str())
+    }
+
+    /// etcd-client's connect options. They print the password through their
+    /// own `Debug`, so they are built here and never stored or printed.
+    fn connect_options(&self) -> Option<ConnectOptions> {
+        let mut options = None;
+        if let Some(login) = &self.login {
+            options = Some(
+                ConnectOptions::default().with_user(login.username.clone(), login.password.clone()),
+            );
+        }
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls {
+            options = Some(options.unwrap_or_default().with_tls(tls.options()));
+        }
+        options
     }
 }
 
@@ -269,7 +467,7 @@ pub async fn connect(
     config: EtcdDiscoveryConfig,
     local_node: &ClusterNode,
 ) -> ClusterResult<(EtcdDiscovery, EtcdDiscoverySession)> {
-    let mut client = Client::connect(&config.endpoints, None)
+    let mut client = Client::connect(&config.endpoints, config.connect_options())
         .await
         .map_err(|error| discovery_error(format!("connect failed: {error}")))?;
     let grant = client
@@ -370,6 +568,38 @@ mod tests {
         assert_eq!(decoded.id(), original.id());
         // Non-member bytes are ignored rather than failing the whole range.
         assert!(decode_member(b"not json").is_none());
+    }
+
+    #[test]
+    fn debug_never_shows_the_password() {
+        let config =
+            EtcdDiscoveryConfig::new(["http://127.0.0.1:2379"]).with_login("env-a", "s3cret-pass");
+        for printed in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(printed.contains("env-a"), "{printed}");
+            assert!(printed.contains("<redacted>"), "{printed}");
+            assert!(!printed.contains("s3cret-pass"), "{printed}");
+        }
+    }
+
+    #[test]
+    fn the_username_is_readable_and_a_clone_keeps_the_login() {
+        let config = EtcdDiscoveryConfig::new(["http://127.0.0.1:2379"]);
+        assert_eq!(config.login_username(), None);
+        let config = config.with_login("env-a", "s3cret-pass");
+        assert_eq!(config.clone().login_username(), Some("env-a"));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn debug_never_shows_the_client_key() {
+        let tls = EtcdTls::new(b"CA-PEM".to_vec())
+            .with_client_identity(b"CERT-PEM".to_vec(), b"KEY-MATERIAL-XYZ".to_vec())
+            .with_domain_name("etcd.local");
+        let config = EtcdDiscoveryConfig::new(["https://127.0.0.1:2379"]).with_tls(tls.clone());
+        for printed in [format!("{tls:?}"), format!("{config:#?}")] {
+            assert!(printed.contains("<redacted>"), "{printed}");
+            assert!(!printed.contains("KEY-MATERIAL-XYZ"), "{printed}");
+        }
     }
 
     #[test]

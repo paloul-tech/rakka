@@ -29,6 +29,7 @@ default = [
 ]
 cluster = ["dep:rakka-cluster"]
 discovery-etcd = ["dep:rakka-discovery-etcd", "cluster"]
+discovery-etcd-tls = ["discovery-etcd", "rakka-discovery-etcd?/tls"]
 agent-workflow = ["dep:rakka-agent-workflow"]
 agent = ["dep:rakka-agent", "agent-workflow"]
 agent-rig = ["agent", "rakka-agent?/rig"]
