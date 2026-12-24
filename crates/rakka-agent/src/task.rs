@@ -13493,12 +13493,21 @@ impl AgentExchangeParticipant for AgentTaskParticipant {
     /// Stamps the record with the schema version its content needs (issue
     /// #254): version 2 once it holds a [`AgentTaskTerminalReason::RunFailed`],
     /// a retry count, or a definition that opts in to retries, its own or its
-    /// continuous goal's epoch definition. It never lowers a version.
+    /// continuous goal's epoch definition; version 3 once its `last_refusal`
+    /// is a work-gate hold (issue #305). It never lowers a version.
     fn seal(&self, _before: &Self::State, after: &mut Self::State, _now: AgentTimestampMillis) {
-        if after.schema_version < CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION
-            && after.task.as_ref().is_some_and(holds_version_2_content)
-        {
-            after.schema_version = CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION;
+        let Some(task) = after.task.as_ref() else {
+            return;
+        };
+        let needed = if holds_version_3_content(task) {
+            CURRENT_AGENT_TASK_STATE_SCHEMA_VERSION
+        } else if holds_version_2_content(task) {
+            StateSchemaVersion::new(2)
+        } else {
+            return;
+        };
+        if after.schema_version < needed {
+            after.schema_version = needed;
         }
     }
 }
@@ -13506,6 +13515,14 @@ impl AgentExchangeParticipant for AgentTaskParticipant {
 /// Whether `task` holds anything an earlier build would drop or fail to read:
 /// the run-failed terminal reason, a retry count, or a retry limit in its own
 /// definition or in the epoch definition of its continuous goal (issue #254).
+/// Whether `task` holds a work-gate hold, which a build that predates the
+/// `work-held` reason cannot decode (issue #305).
+fn holds_version_3_content(task: &AgentTask) -> bool {
+    task.last_refusal
+        .as_ref()
+        .is_some_and(|refusal| refusal.reason == AgentAssignmentRefusalReason::WorkHeld)
+}
+
 fn holds_version_2_content(task: &AgentTask) -> bool {
     let epoch_opts_in = task
         .goal_mode
