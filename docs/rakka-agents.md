@@ -1380,7 +1380,7 @@ release frees the place there, and the budget stays reserved.
 
 **The record's bound in the wake path** (issue #248). A task's record is
 bounded at 32 KiB (`AGENT_TASK_MATERIALIZED_MAX_BYTES`), and admission keeps
-6 KiB of that in reserve (`AGENT_TASK_STATE_GROWTH_RESERVE_BYTES`) for the
+9 KiB of that in reserve (`AGENT_TASK_STATE_GROWTH_RESERVE_BYTES`) for the
 growth an admitted task can still make. A continuous root's epochs and wake
 deliveries hold only the wake controller's growth to that reserve. A
 transition that adds an occurrence, by admitting, promoting or parking one,

@@ -540,10 +540,27 @@ async fn a_refused_proposal_ends_its_task() {
     fx.instantiate_agent().await;
     fx.apply_task_command(creation_with_input(
         definition,
-        json!({ "ticket": "z".repeat(7_400) }),
+        json!({ "ticket": "z".repeat(5_000) }),
     ))
     .await
     .expect("the task is created under its bound");
+    // The record then grows past the reserve line, as far as the growth an
+    // admitted task may still make can take it: rewritten wider, it leaves
+    // the result no room.
+    let id = task_scope().persistence_id();
+    let record = fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the task record loads")
+        .expect("the task record exists");
+    let mut value = serde_json::to_value(&record.state).expect("the task state serializes");
+    value["task"]["input"] = json!({ "inline": { "ticket": "z".repeat(7_400) } });
+    let rewritten = serde_json::from_value(value).expect("the rewritten record deserializes");
+    fx.tasks
+        .compare_and_set(&id, record.revision, rewritten)
+        .await
+        .expect("the rewritten record persists");
     end_the_run(&fx).await;
     let Some(AgentRunTerminalReason::TaskRefusedProposal { code, .. }) = fx
         .run_snapshot()

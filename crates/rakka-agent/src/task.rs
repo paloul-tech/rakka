@@ -204,20 +204,35 @@ pub const AGENT_TASK_MATERIALIZED_MAX_BYTES: usize = 32 * 1024;
 /// Bytes of growth headroom an admitted task record keeps below
 /// [`AGENT_TASK_MATERIALIZED_MAX_BYTES`].
 ///
-/// After admission, the materialized record may still grow by at most one live
-/// assignment, one assignment refusal, one rejection decision, one terminal
-/// reason, and one resolution outcome per declared dependency — each of them
-/// individually bounded, and together under this reserve. Since issue #257 it
-/// may also grow by the cap an assignment's escrow child records (up to about
-/// 230 bytes per child: the live run's, and during a handoff its source's) and
-/// by [`AgentTask::agent_cap_stop`] (about 30 bytes). Since issue #305 the
-/// child may also record whose figure that cap is (up to about 200 bytes
-/// more), and the task whose cap stopped a run (about 35 bytes). Creation and
-/// post-creation dependency declarations therefore enforce the materialized
-/// bound *minus* this reserve: a task the entity admits can never later be
-/// refused its own assignment, rejection, or terminal reason because the
-/// record it was admitted with left no room. It is the same reservation
-/// [`AGENT_TASK_ASSIGNABLE_ID_MAX_LENGTH`] makes for derived run ids.
+/// After admission, the materialized record may still grow by one live
+/// assignment and its run's escrow child, one assignment refusal, one
+/// rejection decision, one terminal reason, each declared dependency's
+/// registration marker and resolution outcome, and, during a handoff, the
+/// transfer record with the target's assignment and escrow child beside the
+/// source's — each of them individually bounded, and together under this
+/// reserve. Since issue #257 an escrow child may also record its cap (up to
+/// about 230 bytes per child) and the task [`AgentTask::agent_cap_stop`]
+/// (about 30 bytes). Since issue #305 the child may also record whose figure
+/// each cap is (up to about 200 bytes more), and the task whose cap stopped a
+/// run (about 35 bytes).
+///
+/// Measured at its widest (the longest tenant, agent and task ids, every
+/// dependency the task may declare, a deployment cap in every conserved
+/// dimension, a handoff with a minimal transfer record, a cap stop and a
+/// cancellation under the longest reason), that lifecycle grows a record
+/// admitted at the line by 8,361 bytes: about 900 for the registration
+/// markers, 2,600 for the handoff, 1,800 for the rejection and 1,700 for
+/// the first assignment (`the_growth_reserve_holds_the_worst_case_lifecycle`
+/// in `tests/task_bounded_state.rs`). Issue #305 raised the reserve from
+/// 6 KiB to 9 KiB to hold it. A transfer record wider than the room left is
+/// refused by the handoff's own check against the full bound.
+///
+/// Creation and post-creation dependency declarations therefore enforce the
+/// materialized bound *minus* this reserve: a task the entity admits can
+/// never later be refused its own assignment, rejection, or terminal reason
+/// because the record it was admitted with left no room. It is the same
+/// reservation [`AGENT_TASK_ASSIGNABLE_ID_MAX_LENGTH`] makes for derived run
+/// ids.
 ///
 /// A continuous root's epochs and wake deliveries hold only the wake
 /// controller's growth to the reserve (issue #248). A transition that adds an
@@ -229,7 +244,7 @@ pub const AGENT_TASK_MATERIALIZED_MAX_BYTES: usize = 32 * 1024;
 /// takes its epochs' results. A release whose promotion would not fit within
 /// the reserve applies without it, and the occurrence stays parked. The
 /// goal's other commands keep the reserve.
-pub const AGENT_TASK_STATE_GROWTH_RESERVE_BYTES: usize = 6 * 1024;
+pub const AGENT_TASK_STATE_GROWTH_RESERVE_BYTES: usize = 9 * 1024;
 
 /// Default horizon, in milliseconds, a board-governed task may wait unclaimed
 /// before the settle pass expires it: one day.
