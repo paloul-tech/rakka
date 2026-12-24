@@ -75,6 +75,17 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// An etcd the tests talk to: one container or a cluster.
+pub trait EtcdUnderTest {
+    /// Its client endpoints.
+    fn endpoints(&self) -> Vec<String>;
+
+    /// Connect options for a client with no login.
+    fn options(&self) -> ConnectOptions {
+        ConnectOptions::default()
+    }
+}
+
 /// A directory of files a container mounts, removed when dropped.
 pub struct TestDir {
     path: PathBuf,
@@ -231,20 +242,29 @@ impl EtcdContainer {
     }
 
     async fn answers(&self) -> bool {
-        let options = ConnectOptions::default().with_connect_timeout(Duration::from_secs(1));
-        let Ok(mut client) = Client::connect([self.endpoint()], Some(options)).await else {
-            return false;
-        };
-        // tonic reports a refused or reset connection as a status too (code
-        // Unknown, "transport error"): only an answer etcd wrote counts, and
-        // etcd's own refusals start "etcdserver:".
-        match client.status().await {
-            Ok(_) => true,
-            Err(etcd_client::Error::GRpcStatus(status)) => {
-                status.message().starts_with("etcdserver:")
-            }
-            Err(_) => false,
-        }
+        answers(self.endpoint(), self.options()).await
+    }
+}
+
+/// Whether etcd at `endpoint` itself answers a request.
+async fn answers(endpoint: String, options: ConnectOptions) -> bool {
+    let options = options.with_connect_timeout(Duration::from_secs(1));
+    let Ok(mut client) = Client::connect([endpoint], Some(options)).await else {
+        return false;
+    };
+    // tonic reports a refused or reset connection as a status too (code
+    // Unknown, "transport error"): only an answer etcd wrote counts, and
+    // etcd's own refusals start "etcdserver:".
+    match client.status().await {
+        Ok(_) => true,
+        Err(etcd_client::Error::GRpcStatus(status)) => status.message().starts_with("etcdserver:"),
+        Err(_) => false,
+    }
+}
+
+impl EtcdUnderTest for EtcdContainer {
+    fn endpoints(&self) -> Vec<String> {
+        vec![self.endpoint()]
     }
 }
 
@@ -258,9 +278,9 @@ impl Drop for EtcdContainer {
 
 /// Adds root, grants it the root role, turns authentication on, and returns
 /// root's password.
-pub async fn enable_auth(container: &EtcdContainer) -> String {
+pub async fn enable_auth(etcd: &impl EtcdUnderTest) -> String {
     let root_password = format!("root-pass-{}", std::process::id());
-    let mut client = Client::connect([container.endpoint()], None)
+    let mut client = Client::connect(etcd.endpoints(), Some(etcd.options()))
         .await
         .expect("connect before auth");
     client
@@ -276,10 +296,19 @@ pub async fn enable_auth(container: &EtcdContainer) -> String {
 }
 
 /// A client signed in as root.
-pub async fn root_client(container: &EtcdContainer, root_password: &str) -> Client {
+pub async fn root_client(etcd: &impl EtcdUnderTest, root_password: &str) -> Client {
+    root_client_at(etcd, etcd.endpoints(), root_password).await
+}
+
+/// A client signed in as root that talks only to `endpoints`.
+pub async fn root_client_at(
+    etcd: &impl EtcdUnderTest,
+    endpoints: Vec<String>,
+    root_password: &str,
+) -> Client {
     Client::connect(
-        [container.endpoint()],
-        Some(ConnectOptions::default().with_user("root", root_password)),
+        endpoints,
+        Some(etcd.options().with_user("root", root_password)),
     )
     .await
     .expect("connect as root")
@@ -288,13 +317,13 @@ pub async fn root_client(container: &EtcdContainer, root_password: &str) -> Clie
 /// Adds `user` with `password`, and a role that reads and writes `prefix`
 /// and nothing else.
 pub async fn add_prefix_login(
-    container: &EtcdContainer,
+    etcd: &impl EtcdUnderTest,
     root_password: &str,
     user: &str,
     password: &str,
     prefix: &str,
 ) {
-    let mut root = root_client(container, root_password).await;
+    let mut root = root_client(etcd, root_password).await;
     let role = format!("{user}-role");
     root.role_add(role.clone()).await.expect("add role");
     root.role_grant_permission(role.clone(), Permission::read_write(prefix).with_prefix())
@@ -320,12 +349,12 @@ pub async fn member_present(observer: &mut Client, prefix: &str, node: &ClusterN
 /// just now: a client kept from before a restart or an auth change would be
 /// refused itself.
 pub async fn member_present_now(
-    container: &EtcdContainer,
+    etcd: &impl EtcdUnderTest,
     root_password: &str,
     prefix: &str,
     node: &ClusterNode,
 ) -> bool {
-    let mut observer = root_client(container, root_password).await;
+    let mut observer = root_client(etcd, root_password).await;
     member_present(&mut observer, prefix, node).await
 }
 
@@ -337,4 +366,111 @@ pub async fn member_count(observer: &mut Client, prefix: &str) -> usize {
         .expect("observer ranges the prefix")
         .kvs()
         .len()
+}
+
+/// Three etcd members on their own docker network, each with its own host
+/// client port. Dropping it removes the members and the network.
+pub struct EtcdCluster {
+    network: String,
+    members: Vec<(String, u16)>,
+}
+
+impl EtcdCluster {
+    /// Starts three members and waits until each serves.
+    pub async fn start() -> EtcdCluster {
+        let base = format!(
+            "rakka-etcd-test-{}-{}",
+            std::process::id(),
+            NEXT_NAME.fetch_add(1, Ordering::Relaxed)
+        );
+        let network = format!("{base}-net");
+        docker(&["network", "create", &network]);
+        let members: Vec<(String, u16)> = (0..3)
+            .map(|index| (format!("{base}-m{index}"), free_port()))
+            .collect();
+        let initial_cluster = members
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _))| format!("m{index}=http://{name}:2380"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let cluster = EtcdCluster { network, members };
+        let image = image();
+        for (index, (name, port)) in cluster.members.iter().enumerate() {
+            let member = format!("m{index}");
+            let publish = format!("127.0.0.1:{port}:2379");
+            let advertise = format!("http://127.0.0.1:{port}");
+            let peer = format!("http://{name}:2380");
+            docker(&[
+                "run",
+                "-d",
+                "--name",
+                name,
+                "--network",
+                &cluster.network,
+                "-p",
+                &publish,
+                &image,
+                "/usr/local/bin/etcd",
+                "--name",
+                &member,
+                "--data-dir",
+                "/etcd-data",
+                "--listen-client-urls",
+                "http://0.0.0.0:2379",
+                "--advertise-client-urls",
+                &advertise,
+                "--listen-peer-urls",
+                "http://0.0.0.0:2380",
+                "--initial-advertise-peer-urls",
+                &peer,
+                "--initial-cluster",
+                &initial_cluster,
+                "--initial-cluster-state",
+                "new",
+                "--initial-cluster-token",
+                &cluster.network,
+            ]);
+        }
+        for endpoint in cluster.endpoints() {
+            let deadline = Instant::now() + READY_WITHIN;
+            while !answers(endpoint.clone(), ConnectOptions::default()).await {
+                assert!(
+                    Instant::now() < deadline,
+                    "member {endpoint} did not serve within {READY_WITHIN:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        cluster
+    }
+
+    /// The client endpoint of member `index`.
+    pub fn endpoint(&self, index: usize) -> String {
+        format!("http://127.0.0.1:{}", self.members[index].1)
+    }
+
+    /// Stops member `index`; the other two keep a quorum.
+    pub fn stop_member(&self, index: usize) {
+        docker(&["stop", "-t", "1", &self.members[index].0]);
+    }
+}
+
+impl EtcdUnderTest for EtcdCluster {
+    fn endpoints(&self) -> Vec<String> {
+        (0..self.members.len())
+            .map(|index| self.endpoint(index))
+            .collect()
+    }
+}
+
+impl Drop for EtcdCluster {
+    fn drop(&mut self) {
+        for (name, _) in &self.members {
+            let _ = Command::new("docker").args(["rm", "-f", name]).output();
+        }
+        let _ = Command::new("docker")
+            .args(["network", "rm", &self.network])
+            .output();
+    }
 }
