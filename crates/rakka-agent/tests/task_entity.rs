@@ -35,7 +35,7 @@ use rakka_agent::{
     AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryKind, AgentTaskId,
     AgentTaskOutcome, AgentTaskOwnership, AgentTaskScope, AgentTaskSnapshot, AgentTaskState,
     AgentTaskStatus, AgentWakePolicy, AgentWakePolicyRevision, AgentWakeTriggerKind,
-    InMemoryAgentTaskHistoryStore, ScheduleRevision, TenantId,
+    AgentWorkOrigin, InMemoryAgentTaskHistoryStore, ScheduleRevision, TenantId,
     AGENT_TASK_CREATION_OUTCOME_PAYLOAD_TYPE, AGENT_TASK_CREATION_PAYLOAD_TYPE,
     CURRENT_AGENT_WAKE_POLICY_SCHEMA_VERSION, INITIAL_AGENT_ESCROW_LEDGER_SCHEMA_VERSION,
 };
@@ -1230,6 +1230,96 @@ async fn a_task_persists_passivates_and_recovers_on_another_owner() {
         .expect("the durable read should succeed")
         .expect("the task exists");
     assert_eq!(durable.status(), Some(AgentTaskStatus::InProgress));
+}
+
+/// Initializes sharding whose settings carry a gate that holds, and returns
+/// the registered entity for the fixture's task.
+fn gated_entity(
+    fx: &Fixture,
+    gate: &Arc<ScriptedWorkGate>,
+    name: &str,
+) -> rakka_agent::AgentTaskEntityRef {
+    let system = ActorSystem::new(name);
+    let sharding = ClusterSharding::get(&system);
+    let key = EntityTypeKey::new(name)
+        .with_number_of_shards(4)
+        .expect("entity type key should be valid");
+    let settings = AgentTaskEntityShardingSettings::new(key).with_work_gate(gate.clone());
+    assert!(
+        format!("{settings:?}").contains("work_gate: true"),
+        "the settings report a wired gate"
+    );
+    let registration = init_agent_task_entity_sharding(
+        &sharding,
+        fx.tasks.clone(),
+        fx.agents.clone(),
+        fx.history.clone(),
+        fx.router.clone(),
+        settings,
+    )
+    .expect("task entity sharding should initialize");
+    registered_agent_task_entity_ref(&registration, &task_scope())
+}
+
+#[tokio::test]
+async fn a_gate_wired_through_the_sharding_settings_is_asked() {
+    let fx = Fixture::new(RunAcceptanceProbe::accepting());
+    fx.instantiate_agent().await;
+    let gate = Arc::new(ScriptedWorkGate::new(ScriptedWorkAnswer::Hold(
+        "monthly-allowance".into(),
+    )));
+    let entity = gated_entity(&fx, &gate, "RakkaAgentTaskGated");
+
+    let reply = entity
+        .ask(
+            |reply_to| AgentTaskEntityMessage::Command {
+                command: Box::new(create_command(Vec::new())),
+                reply_to,
+            },
+            ASK_TIMEOUT,
+        )
+        .await
+        .expect("the task entity should reply");
+    assert_eq!(applied(reply).status, AgentTaskStatus::Created);
+    let requests = gate.requests();
+    assert!(!requests.is_empty(), "the gate was asked");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.origin == AgentWorkOrigin::Root),
+        "every question is a root assignment"
+    );
+}
+
+#[tokio::test]
+async fn a_sharded_create_unless_held_is_rejected_work_held() {
+    let fx = Fixture::new(RunAcceptanceProbe::accepting());
+    fx.instantiate_agent().await;
+    let gate = Arc::new(ScriptedWorkGate::new(ScriptedWorkAnswer::Hold(
+        "monthly-allowance".into(),
+    )));
+    let entity = gated_entity(&fx, &gate, "RakkaAgentTaskGatedRefusal");
+
+    let reply = entity
+        .ask(
+            |reply_to| AgentTaskEntityMessage::Command {
+                command: Box::new(AgentTaskEntityCommand::CreateUnlessHeld {
+                    operation_id: operation(AgentOperationKind::TaskCreation, "1"),
+                    creation: Box::new(creation(Vec::new())),
+                }),
+                reply_to,
+            },
+            ASK_TIMEOUT,
+        )
+        .await
+        .expect("the task entity should reply");
+    match reply {
+        AgentTaskEntityReply::Rejected { code, message } => {
+            assert_eq!(code, "work-held");
+            assert!(message.contains("monthly-allowance"), "{message}");
+        }
+        other => panic!("expected a rejection, got {other:?}"),
+    }
 }
 
 /// One full drive of the scenario-37 command sequence, exactly as the ingress

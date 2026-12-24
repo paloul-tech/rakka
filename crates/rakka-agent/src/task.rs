@@ -17411,6 +17411,14 @@ where
         self
     }
 
+    /// Wires the deployment's work gate the hosted entity asks before it
+    /// assigns a run ([`AgentTaskEntityStore::with_work_gate`]).
+    #[must_use]
+    pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
+        self.entity = self.entity.map(|store| store.with_work_gate(gate));
+        self
+    }
+
     /// Wires a metrics recorder for the hosted entity's bounded wake, epoch,
     /// and lifecycle counters.
     #[must_use]
@@ -17517,6 +17525,7 @@ pub struct AgentTaskEntityShardingSettings {
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
     segments: Option<Arc<dyn AgentSegmentSink>>,
+    work_gate: Option<Arc<dyn AgentWorkGate>>,
 }
 
 impl Debug for AgentTaskEntityShardingSettings {
@@ -17526,6 +17535,7 @@ impl Debug for AgentTaskEntityShardingSettings {
             .field("number_of_shards", &self.key.config().number_of_shards())
             .field("idle_passivation_timeout", &self.idle_passivation_timeout)
             .field("schema_policy", &self.schema_policy)
+            .field("work_gate", &self.work_gate.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -17545,7 +17555,16 @@ impl AgentTaskEntityShardingSettings {
             rewake_parker: None,
             metrics: Arc::new(NoopMetricsRecorder),
             segments: None,
+            work_gate: None,
         }
+    }
+
+    /// Wires the deployment's work gate every hosted entity asks before it
+    /// assigns a run ([`AgentTaskEntityStore::with_work_gate`]).
+    #[must_use]
+    pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
+        self.work_gate = Some(gate);
+        self
     }
 
     /// Wires the durable wake-timer parker every hosted entity's settle
@@ -17741,6 +17760,7 @@ where
     let rewake_parker = settings.rewake_parker.clone();
     let metrics = settings.metrics.clone();
     let segments = settings.segments.clone();
+    let work_gate = settings.work_gate.clone();
     let mut entity = Entity::of(settings.key.clone(), move |context: EntityContext<_>| {
         let mut entity = AgentTaskEntity::new(
             context.entity_id(),
@@ -17757,6 +17777,9 @@ where
         }
         if let Some(sink) = segments.clone() {
             entity = entity.with_segments(sink);
+        }
+        if let Some(gate) = work_gate.clone() {
+            entity = entity.with_work_gate(gate);
         }
         entity
     })
