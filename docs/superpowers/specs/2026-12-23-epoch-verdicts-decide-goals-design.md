@@ -19,8 +19,8 @@ The owner picked two of the issue's options:
 ## Goals
 
 - An epoch run's goal evaluation decides the root's goal, through the same decision core and the same contract fences the root's own door uses: criteria revision, evaluator identity, required evidence, terminality.
-- This works for an agent-owned continuous root whose own run has ended, and for a human-owned continuous root.
-- A human-owned root whose goal names an evaluator, and which will never have a run, is refused when it is created, directly or by delegation. The refusal comes with a stable code.
+- This works for an agent-owned continuous root whose own run has ended, and for a human-owned continuous root, while the root is open or an epoch it admitted is still out.
+- A human-owned root whose goal names an evaluator, and which will never have a run, is refused when it is created. The refusal comes with a stable code.
 - A verdict the root turns down is visible on the root.
 - Nothing stored changes shape for a record that has no verdict. Every new field is optional and left out when empty, so old records stay readable.
 
@@ -67,12 +67,12 @@ For option 2, the delivery route was the main choice:
 In `apply_goal_evaluation`, once the existing fences pass (the sender is the current assignment's run, and the record's goal is the task's goal), a task that is an **epoch** keeps the record instead of deciding. An epoch is a task with `wake: Some(_)` and no goal record (`goal_state: None`).
 
 - It takes the verdict only while it is **open**, that is, not terminal. A report reaching an epoch task that has ended is refused `task-terminal`. Its result has already been accepted or ended, and its epoch result may already be owed, so the verdict could no longer ride.
-  - In practice an accepted result clears the assignment, so the existing `task-goal-evaluation-forged` refusal answers first, as it does for a finite task.
-  - The explicit check covers an epoch that ended any other way, such as failed or cancelled with its assignment kept.
+  - In practice every end clears the assignment (`terminate`, the only code that sets a terminal status), so the existing `task-goal-evaluation-forged` refusal answers first, as it does for a finite task.
+  - The explicit check is defence for the invariant this design rests on: a verdict is kept only while the task is open. It is pinned by an in-crate unit test on a hand-built record, since no production path reaches it today.
 - It keeps the **whole record** (`AgentGoalEvaluationRecord`) in a new optional field on `AgentTask`, `epoch_verdict: Option<Box<AgentGoalEvaluationRecord>>`. A later verdict from the same open epoch replaces an earlier one, so the last verdict the epoch's task took is the one that rides.
 - Keeping the record must leave the lifecycle's growth reserve. The task checks `check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES)` after storing it.
   - When the record does not fit, nothing is stored and the report is refused `task-state-too-large` (`TASK_STATE_TOO_LARGE_CODE`). The run's evaluation cell records that code, as it records any door refusal.
-  - The epoch's later assignment, terminal-reason and result writes keep the room the reserve holds for them.
+  - The reserve holds room for the epoch's assignment and terminal-reason writes. It does not hold room for an accepted result: `accept_result_core` checks the full bound. So a kept verdict can leave too little room for a result that would otherwise fit. That result is refused `task-state-too-large`, the run ends, and the epoch ends `Failed`. Its result still carries the verdict, so the goal is decided all the same; see "My calls".
 - The reply is accepted, with the existing outcome payload type and `None` as its outcome: the goal's outcome is not known yet. The run's settle reads only accepted or refused.
 - The epoch task records no history row for it. Two records already show what happened: the run's cell shows the report was taken, and the root's rows show what came of it (sections 3 and 4).
 
@@ -87,7 +87,9 @@ A task with the goal binding and no `wake` (a delegated child) is unchanged: `ta
 
 ### 3. The root decides from it, before the settlement
 
-In `apply_epoch_result`, after the existing forgery fence and before `settle_epoch_end`, a result that carries a verdict is tried against the goal:
+In `apply_epoch_result`, after the existing forgery fence and before `settle_epoch_end`, a result that carries a verdict is tried against the goal.
+
+The forgery fence only proves the sender's id is the one the wake derives: any `wake-<x>` derives `epoch-<x>`, and a host-level `Create` command can make a task of that shape. That is harmless for a settlement, which the ledger makes idempotent; a verdict has no such backstop. So a verdict is tried only when **this result settles an escrow child the root still holds** (`task.escrow.child(&epoch_escrow_child(wake))` is present). Otherwise it is refused with the escrow's existing code, `escrow-child-unknown`. This also turns away a duplicate result re-owed after the journals forgot the first.
 
 - The core of `apply_goal_evaluation` is shared, not copied. It checks that the record's goal is the task's goal, maps outcome to reason (`Satisfied` → `CriteriaSatisfied`, `NotSatisfied` → `CriteriaNotMet`), builds `to_evaluation_ref()`, and decides with `apply_goal_decision`, with the status revision read in this same transition.
 - The attempt runs on its own scratch copy. On success the copy is kept: the goal is decided, a continuous gate is retired, and a `GoalDecided` row is recorded under the epoch result's operation id. On refusal the copy is dropped and the refusal's code is kept for the settlement's history row (section 4).
@@ -96,13 +98,13 @@ In `apply_epoch_result`, after the existing forgery fence and before `settle_epo
   - stagnation sees a goal that is no longer `Active` or `Waiting` and takes no action;
   - a decided agent-owned continuous root whose ledger this settlement emptied ends on its next settle pass (issue #273).
   A human-owned continuous root stays open, as it does today after any decision, and a person can still submit its result.
-- If `settle_epoch_end` itself refuses, the whole result is refused as today, decision included. The epoch task re-drives the identical envelope, and the verdict is tried again.
+- **A verdict never causes the result to be refused.** A refused epoch result is never re-sent: the epoch task settles the refusal, and the root answers any replay from its journal. A decision spends room on the root, and before #248 a spent reserve refused genuine epoch results. So if `settle_epoch_end` refuses on the decided copy, the decision is dropped. The settlement then runs again on the undecided copy, and the history detail names the settlement's code as the verdict's refusal. Only when that settlement refuses too is the result refused, as it would have been with no verdict at all.
 
 Both verdicts count, as at the root's own door: `NotSatisfied` decides the goal `Unsatisfied`, which is terminal. An evaluation is a proposal that the goal is complete (spec 8.3), and a continuous goal's epochs are held to the same rule as its root's run.
 
 ### 4. A verdict the root turns down
 
-A refused verdict leaves the goal as it was, and the epoch's result applies in full. Examples: stale criteria, a different evaluator, missing evidence, a goal already decided, a `Proposed` goal, or no room on the root.
+A refused verdict leaves the goal as it was, and the epoch's result applies in full. Examples: stale criteria, a different evaluator, missing evidence, a goal already decided, a `Proposed` goal, an escrow child the root no longer holds, or no room on the root.
 
 The refusal is visible on the root: the `EpochSettled` history row's detail gains ` verdict-refused <code>`. A result with no verdict, or with one that decided the goal, keeps the detail it has today, so no existing row changes.
 
@@ -114,7 +116,7 @@ In `create_task`, beside the #238 check, a creation is refused `task-goal-evalua
 - its goal spec names an evaluator;
 - it will never have a run to evaluate it, which means its goal mode is finite, or it is continuous with no epoch spec.
 
-`create_task` serves both the command and the delegated creation exchange, so a delegated creation is refused with the same code. A human-owned continuous root that declares an epoch is created as before: its epochs can evaluate.
+`create_task` serves both the `Create` command and the `Creation` exchange, so both are refused with the same code. A creation that carries delegation provenance and a goal spec is already refused `task-delegation-provenance-invalid`, ahead of this check (`tests/delegation_limits.rs` pins it), and keeps that code. A human-owned continuous root that declares an epoch is created as before: its epochs can evaluate.
 
 ### What does not change
 
@@ -148,11 +150,14 @@ New file `crates/rakka-agent/tests/epoch_goal_verdict.rs`. It builds on `tests/d
    - the epoch's budget is settled and the next occurrence is admitted.
 5. **Verdict and stagnation together.** A `Satisfied` verdict and a stagnation `Terminate` trip in the same result: the goal is `Satisfied`, not `Failed`.
 6. **Last verdict rides.** `NotSatisfied`, then `Satisfied`, from the same open epoch: the goal is `Satisfied`.
-7. **Late report.** A report reaching an epoch task that has ended is refused (`task-goal-evaluation-forged` after acceptance; `task-terminal` for a failed epoch). The run's cell records the code and the goal is untouched.
+7. **Late report.** A report reaching an epoch task that has ended is refused `task-goal-evaluation-forged`; the run's cell records the code and the goal is untouched. The `task-terminal` defence is pinned by an in-crate unit test on a hand-built open-assignment terminal record.
 8. **No room.** An epoch task whose input leaves no room for the record refuses the report `task-state-too-large`. Nothing is kept, and the epoch completes normally.
+8b. **The verdict crowds out the result.** A kept verdict that leaves no room for the epoch's result: the result is refused, the epoch ends `Failed`, and its result still decides the goal.
+8c. **A full root.** A deciding verdict reaching a root with no room for the decision: the epoch still settles, its budget comes home, and the detail names the refusal code.
+8d. **An unadmitted epoch.** An epoch-shaped task created by a command, never admitted, whose result carries a verdict: the goal is untouched, and the detail ends ` verdict-refused escrow-child-unknown`.
 9. **Delegated child.** A delegated child's run's report is still refused `task-goal-not-coordinated`.
 10. **Creation (b, finite).**
-    - A human-owned finite root with an evaluator is refused `task-goal-evaluator-without-run`, directly and by delegation.
+    - A human-owned finite root with an evaluator is refused `task-goal-evaluator-without-run`, by the `Create` command and by a `Creation` exchange without delegation provenance.
     - Without an evaluator it is created.
     - A human-owned continuous root with an epoch and an evaluator is created; with an evaluator and no epoch spec it is refused.
 11. **Bytes.** An `AgentEpochResult` and an `AgentTask` with no verdict encode to the same bytes as before the change (the #139 golden-bytes recipe).
@@ -163,8 +168,14 @@ New file `crates/rakka-agent/tests/epoch_goal_verdict.rs`. It builds on `tests/d
 - **The last verdict an open epoch's task took is the one that rides,** not the first.
 - **A verdict counts whatever the epoch's own outcome was** (completed, failed or cancelled). It assesses the goal's criteria against durable evidence, not the epoch.
 - **No history kind is added, and the epoch task records no row for a kept verdict.** A new kind would be a schema addition that an earlier build could not read back from the history sink. A `GoalDecided` row on a task with no goal would mislead.
+- **A kept verdict may crowd out the epoch's result** (section 1). The epoch then ends `Failed`, but its verdict still decides the goal, so a person whose evaluator answered still sees the goal decided. The failed epoch counts toward backoff only if the verdict is then refused.
+- **A verdict counts only from an epoch the root admitted and still holds budget for** (section 3), using the existing `escrow-child-unknown` code. This adds no error code.
 - **The run is not changed.** A failed epoch run whose report lands after its epoch task has ended loses the verdict, as a finite run's late verdict does today.
 - **The creation refusal also covers a human-owned continuous root that declares no epoch,** since it will never have a run either.
+
+## Residual
+
+A human-owned continuous root whose person submits its result before any epoch's verdict lands, with no epoch still out, is `Completed` with its goal `Active`. A terminal root admits no epoch, so no verdict can come. A cancel, a decision that needs no evaluation, or a deadline still ends that goal. This is documented, not fixed.
 
 ## Left to the builder
 
