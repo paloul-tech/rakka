@@ -5394,6 +5394,119 @@ impl CommunalClaimFixture {
     }
 }
 
+/// What a [`ScriptedWorkGate`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptedWorkAnswer {
+    /// Start under these ceilings.
+    Start(crate::definition::AgentBudgetCeilings),
+    /// Hold under this code.
+    Hold(String),
+    /// Fail with this message.
+    Fail(String),
+}
+
+/// A work gate that records each request and answers from a script: a
+/// per-origin answer when one is set, else the default.
+pub struct ScriptedWorkGate {
+    default: Mutex<ScriptedWorkAnswer>,
+    per_origin: Mutex<BTreeMap<crate::work_gate::AgentWorkOrigin, ScriptedWorkAnswer>>,
+    requests: Mutex<Vec<crate::work_gate::AgentWorkRequest>>,
+}
+
+impl ScriptedWorkGate {
+    /// A gate that answers `default` for every origin.
+    #[must_use]
+    pub fn new(default: ScriptedWorkAnswer) -> Arc<Self> {
+        Arc::new(Self {
+            default: Mutex::new(default),
+            per_origin: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A gate that starts every run, unbounded.
+    #[must_use]
+    pub fn starting() -> Arc<Self> {
+        Self::new(ScriptedWorkAnswer::Start(
+            crate::definition::AgentBudgetCeilings::unbounded(),
+        ))
+    }
+
+    /// Sets the default answer and clears every per-origin answer.
+    pub fn answer(&self, answer: ScriptedWorkAnswer) {
+        *self
+            .default
+            .lock()
+            .expect("the script lock is not poisoned") = answer;
+        self.per_origin
+            .lock()
+            .expect("the script lock is not poisoned")
+            .clear();
+    }
+
+    /// Sets the answer for one origin.
+    pub fn answer_for(
+        &self,
+        origin: crate::work_gate::AgentWorkOrigin,
+        answer: ScriptedWorkAnswer,
+    ) {
+        self.per_origin
+            .lock()
+            .expect("the script lock is not poisoned")
+            .insert(origin, answer);
+    }
+
+    /// Every request asked, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<crate::work_gate::AgentWorkRequest> {
+        self.requests
+            .lock()
+            .expect("the request lock is not poisoned")
+            .clone()
+    }
+
+    /// How many times the gate was asked.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.requests
+            .lock()
+            .expect("the request lock is not poisoned")
+            .len()
+    }
+}
+
+impl crate::work_gate::AgentWorkGate for ScriptedWorkGate {
+    fn admit<'a>(
+        &'a self,
+        request: &'a crate::work_gate::AgentWorkRequest,
+    ) -> crate::work_gate::AgentWorkGateFuture<'a> {
+        use crate::work_gate::{AgentWorkAdmission, AgentWorkGateError};
+        self.requests
+            .lock()
+            .expect("the request lock is not poisoned")
+            .push(request.clone());
+        let answer = self
+            .per_origin
+            .lock()
+            .expect("the script lock is not poisoned")
+            .get(&request.origin)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.default
+                    .lock()
+                    .expect("the script lock is not poisoned")
+                    .clone()
+            });
+        Box::pin(async move {
+            match answer {
+                ScriptedWorkAnswer::Start(ceilings) => Ok(AgentWorkAdmission::Start { ceilings }),
+                ScriptedWorkAnswer::Hold(code) => Ok(AgentWorkAdmission::Hold { code }),
+                ScriptedWorkAnswer::Fail(message) => Err(AgentWorkGateError::new(message)),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5416,6 +5529,54 @@ mod tests {
             AgentContextSnapshotRef::for_turn(&run_scope(), turn).expect("the reference derives"),
             turn,
         )
+    }
+
+    #[tokio::test]
+    async fn the_scripted_gate_answers_per_origin_and_records_requests() {
+        use crate::definition::AgentBudgetCeilings;
+        use crate::identity::AgentTaskId;
+        use crate::work_gate::{
+            AgentWorkAdmission, AgentWorkGate, AgentWorkOrigin, AgentWorkRequest,
+        };
+
+        let gate = ScriptedWorkGate::new(ScriptedWorkAnswer::Hold("monthly-allowance".into()));
+        gate.answer_for(
+            AgentWorkOrigin::DelegatedChild,
+            ScriptedWorkAnswer::Start(AgentBudgetCeilings::unbounded()),
+        );
+        let request = |origin| {
+            AgentWorkRequest::new(
+                AgentTaskScope::new(
+                    TenantId::new("acme"),
+                    AgentTaskId::new("task-1").expect("the task id is valid"),
+                )
+                .expect("the scope is valid"),
+                AgentId::new("support").expect("the agent id is valid"),
+                origin,
+            )
+        };
+        let root = request(AgentWorkOrigin::Root);
+        let child = request(AgentWorkOrigin::DelegatedChild);
+        assert_eq!(
+            gate.admit(&root).await.expect("answers"),
+            AgentWorkAdmission::Hold {
+                code: "monthly-allowance".into()
+            }
+        );
+        assert_eq!(
+            gate.admit(&child).await.expect("answers"),
+            AgentWorkAdmission::Start {
+                ceilings: AgentBudgetCeilings::unbounded()
+            }
+        );
+        assert_eq!(gate.calls(), 2);
+        assert_eq!(gate.requests(), vec![root.clone(), child.clone()]);
+
+        gate.answer(ScriptedWorkAnswer::Fail("down".into()));
+        for asked in [&root, &child] {
+            let error = gate.admit(asked).await.expect_err("fails");
+            assert_eq!(error.message(), "down");
+        }
     }
 
     #[tokio::test]

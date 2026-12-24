@@ -471,6 +471,33 @@ impl AgentBudgetCeilings {
         }
     }
 
+    /// These ceilings narrowed to `other`: per dimension, the smaller of two
+    /// bounds, else whichever is bounded.
+    #[must_use]
+    pub fn narrowed_to(&self, other: &Self) -> Self {
+        fn smaller<T: Ord + Copy>(left: Option<T>, right: Option<T>) -> Option<T> {
+            match (left, right) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            }
+        }
+        Self {
+            max_loop_iterations: smaller(self.max_loop_iterations, other.max_loop_iterations),
+            max_model_calls: smaller(self.max_model_calls, other.max_model_calls),
+            max_tool_calls: smaller(self.max_tool_calls, other.max_tool_calls),
+            max_effects: smaller(self.max_effects, other.max_effects),
+            max_effect_attempts: smaller(self.max_effect_attempts, other.max_effect_attempts),
+            max_tokens: smaller(self.max_tokens, other.max_tokens),
+            max_cost_micros: smaller(self.max_cost_micros, other.max_cost_micros),
+            max_wall_clock_millis: smaller(self.max_wall_clock_millis, other.max_wall_clock_millis),
+            max_active_millis: smaller(self.max_active_millis, other.max_active_millis),
+            max_concurrent_effects: smaller(
+                self.max_concurrent_effects,
+                other.max_concurrent_effects,
+            ),
+        }
+    }
+
     fn narrowing_violations(&self, candidate: &Self) -> Vec<AgentEnvelopeViolation> {
         let mut violations = Vec::new();
         let dimensions: [(&str, Option<u64>, Option<u64>); 10] = [
@@ -1663,6 +1690,26 @@ impl From<AgentIdentityError> for AgentDefinitionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ceilings_narrow_by_minimum_per_dimension() {
+        let agent = AgentBudgetCeilings {
+            max_cost_micros: Some(500),
+            max_tool_calls: Some(3),
+            ..AgentBudgetCeilings::unbounded()
+        };
+        let deployment = AgentBudgetCeilings {
+            max_cost_micros: Some(200),
+            max_tokens: Some(1_000),
+            ..AgentBudgetCeilings::unbounded()
+        };
+        let narrowed = agent.narrowed_to(&deployment);
+        assert_eq!(narrowed.max_cost_micros, Some(200));
+        assert_eq!(narrowed.max_tool_calls, Some(3));
+        assert_eq!(narrowed.max_tokens, Some(1_000));
+        assert_eq!(narrowed.max_wall_clock_millis, None);
+        assert_eq!(agent.narrowed_to(&AgentBudgetCeilings::unbounded()), agent);
+    }
 
     #[test]
     fn a_narrowed_envelope_cannot_widen_or_unbound_the_active_limit() {

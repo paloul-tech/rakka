@@ -96,6 +96,7 @@ pub mod tools;
 pub mod wake;
 pub mod wake_scanner;
 pub mod wake_timers;
+pub mod work_gate;
 pub mod workflow_tool;
 
 pub use admission::{
@@ -605,6 +606,11 @@ pub use tools::{
     AGENT_EVALUATED_GUARDRAIL_BOUNDARIES, AGENT_LIFECYCLE_REFUSAL_REASON,
     AGENT_MEMORY_ATTESTED_GUARDRAIL_BOUNDARIES, AGENT_TOOL_DESCRIPTION_MAX_LENGTH,
     AGENT_TOOL_PARAMETERS_MAX_BYTES, AGENT_TOOL_REGISTRY_MAX_TOOLS,
+};
+pub use work_gate::{
+    validate_work_hold_code, AgentWorkAdmission, AgentWorkGate, AgentWorkGateError,
+    AgentWorkGateFuture, AgentWorkOrigin, AgentWorkRequest, AGENT_WORK_HELD_CODE,
+    AGENT_WORK_HOLD_CODE_MAX_BYTES,
 };
 pub use workflow_tool::{
     child_workflow_run_id, workflow_cancel_command, workflow_cancel_command_id,
