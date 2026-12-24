@@ -5566,6 +5566,27 @@ fn create_task(
             definition: epoch.definition.definition_id.clone(),
         });
     }
+    // Under a configured evaluator, only the evaluator's verdict decides the
+    // goal on its criteria, and only a run sends one: the root's own, or an
+    // epoch's (issue #293). A human-owned root never has a run, so one with
+    // no epochs either could never be decided on its criteria.
+    if let Some(evaluator) = creation
+        .goal_spec
+        .as_deref()
+        .and_then(|draft| draft.spec.evaluator.as_ref())
+        .filter(|_| !creation.definition.is_agent_owned())
+        .filter(|_| {
+            creation
+                .goal_mode
+                .continuous()
+                .and_then(|spec| spec.epoch.as_deref())
+                .is_none()
+        })
+    {
+        return Err(AgentTaskError::GoalEvaluatorWithoutRun {
+            evaluator: evaluator.clone(),
+        });
+    }
     // The epoch definition lives inside the root's record, and decoding a
     // record validates it: one that fails here could be written but never
     // read back (issue #254).
@@ -17481,6 +17502,14 @@ pub enum AgentTaskError {
     },
     /// The goal contract itself refused the transition.
     Goal(AgentGoalError),
+    /// A human-owned root whose goal names an evaluator and that has no
+    /// epochs (issue #293). Under an evaluator only the evaluator's verdict
+    /// decides the goal on its criteria, and only a run sends one; such a
+    /// root never has a run of its own or an epoch's, so creation refuses it.
+    GoalEvaluatorWithoutRun {
+        /// The evaluator no run could reach.
+        evaluator: crate::definition::AgentPolicyRef,
+    },
     /// A goal command was delivered to a task that does not coordinate a goal.
     GoalNotCoordinated,
     /// A goal resume that widened nothing in the exhausted dimension.
@@ -17665,6 +17694,7 @@ impl AgentTaskError {
             Self::EpochUndefined => "task-epoch-undefined",
             Self::EpochNotAgentOwned { .. } => "task-epoch-not-agent-owned",
             Self::Goal(error) => error.code(),
+            Self::GoalEvaluatorWithoutRun { .. } => "task-goal-evaluator-without-run",
             Self::GoalNotCoordinated => "task-goal-not-coordinated",
             Self::GoalResumeUnrelieved { .. } => "task-goal-resume-unrelieved",
             Self::GoalWaitOwnedElsewhere { .. } => "task-goal-wait-owned-elsewhere",
@@ -17756,6 +17786,12 @@ impl Display for AgentTaskError {
                  and run, which only an agent-owned definition has"
             ),
             Self::Goal(error) => Display::fmt(error, f),
+            Self::GoalEvaluatorWithoutRun { evaluator } => write!(
+                f,
+                "the goal names evaluator {evaluator}, but a human-owned root with no epochs \
+                 never has a run to evaluate it, so its goal could never be decided on its \
+                 criteria"
+            ),
             Self::GoalNotCoordinated => write!(
                 f,
                 "a goal command addresses a task that does not coordinate a goal"
