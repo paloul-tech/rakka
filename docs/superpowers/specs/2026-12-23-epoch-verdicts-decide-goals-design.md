@@ -24,6 +24,8 @@ The owner picked two of the issue's options:
 - A verdict the root turns down is visible on the root.
 - Nothing stored changes shape for a record that has no verdict. Every new field is optional and left out when empty, so old records stay readable.
 
+**A root that has already ended** (owner, 2026-12-23): an epoch can still be out when its continuous root ends with its goal undecided. Examples: a person submits a human-owned root's result, or an agent-owned root's own run has its result accepted. That epoch's verdict still decides the goal when its result arrives. The verdict passes every fence, and otherwise the goal would stay undecided for good. The existing rule that "only a verdict that lands before the acceptance can decide a goal" keeps covering a root's own run. It does not cover an epoch.
+
 ## Non-goals
 
 - A verdict from a delegated child task. Such a task also carries the goal binding, and its run's report stays refused `task-goal-not-coordinated`. Spec 8.3: "Child-run or workflow completion is evidence for the parent. It is not by itself proof that the root goal is satisfied."
@@ -93,6 +95,7 @@ The forgery fence only proves the sender's id is the one the wake derives: any `
 
 - The core of `apply_goal_evaluation` is shared, not copied. It checks that the record's goal is the task's goal, maps outcome to reason (`Satisfied` → `CriteriaSatisfied`, `NotSatisfied` → `CriteriaNotMet`), builds `to_evaluation_ref()`, and decides with `apply_goal_decision`, with the status revision read in this same transition.
 - The attempt runs on its own scratch copy. On success the copy is kept: the goal is decided, a continuous gate is retired, and a `GoalDecided` row is recorded under the epoch result's operation id. On refusal the copy is dropped and the refusal's code is kept for the settlement's history row (section 4).
+- The verdict is tried before `settle_epoch_end` chooses between its live and ended paths, so a root that has already ended takes it too (see Intent). On an ended root the decision only records the goal's outcome, since nothing is admitted anyway.
 - Then `settle_epoch_end` runs as today. Because the decision retired the gate first:
   - the release promotes no parked occurrence;
   - stagnation sees a goal that is no longer `Active` or `Waiting` and takes no action;
@@ -143,6 +146,7 @@ New file `crates/rakka-agent/tests/epoch_goal_verdict.rs`. It builds on `tests/d
    - gate retired, and an occurrence parked behind the epoch is not admitted;
    - on the next settle pass the root ends `Cancelled` with code `goal-criteria-satisfied` (#273).
 2. **(b) continuous.** A human-owned continuous root with an evaluator. An epoch evaluates `Satisfied`. The goal is `Satisfied`, the root stays open, and a person's submission completes it.
+2b. **An ended root.** A human-owned continuous root whose person submits its result while an epoch is out: the root is `Completed` with its goal `Active`. The epoch then evaluates `Satisfied`, and when its result arrives the goal is `Satisfied`. The root stays `Completed`, and the epoch's budget comes home.
 3. **`NotSatisfied`** from an epoch decides the goal `Unsatisfied`.
 4. **Refused verdict.** Criteria revised between the evaluation and the epoch's end:
    - goal still `Active`;
