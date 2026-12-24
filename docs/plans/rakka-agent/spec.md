@@ -583,7 +583,10 @@ safely replayable triggers and authoritative shared state.
 An agent or model MAY propose that a goal is complete, but that declaration is
 not sufficient to transition the goal to `Satisfied`. The configured evaluator
 MUST assess the current success-criteria revision against durable evidence and
-produce a stable outcome and reason/evidence references.
+produce a stable outcome and reason/evidence references. Under a configured
+evaluator, the verdict comes from a run the root can vouch for: the root's
+assigned run or, for a continuous goal, an epoch's run, whose verdict the
+epoch's result carries to the root.
 
 Evidence MAY include verified artifacts, tool results, workflow outputs,
 authorized human decisions, external-state observations, and attributed
