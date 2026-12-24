@@ -593,7 +593,8 @@ leaves behind is the same either way.
      task's ledger comes from its wake policy's epoch budget, not from its
      own definition, so an epoch task can record a cap even where every task
      definition is narrowed to its agent.
-   - **A cap stop is the agent's per-run limit.** A run whose top-up the cap
+   - **A cap stop is a per-run limit, the agent's or a deployment's work
+     gate's.** A run whose top-up the cap
      alone cut to zero in the dimension it ran out of ends `BudgetExhausted`
      as it does on an empty escrow, and the task records the generation
      (`AgentTask::agent_cap_stop`). It never asks the goal's exhaustion
@@ -718,6 +719,16 @@ leaves behind is the same either way.
      once its upstream has ended. A run that has not ended keeps the
      ledger open, such as one parked on a call whose outcome is unknown, which
      waits for a person.
+
+   **Wire the work gate everywhere a task is created, and keep it cheap.** A
+   deployment that supplies an `AgentWorkGate` sets it on the task store
+   builder (`AgentTaskEntityStore::with_work_gate`), on the sharding settings
+   (`AgentTaskEntityShardingSettings::with_work_gate`) and on the A2A service
+   (`RakkaAgentA2AService::with_work_gate`). A place left out decides without
+   the gate. The task waits on the gate's answer, so bound its latency and
+   make it a lookup, not a computation. Rakka sweeps no tasks, so a held task is
+   asked again only when a host settles it, as the rule above says ([A
+   deployment's work gate](#a-deployments-work-gate)).
 
 Every step above is a durable write, and each is a boundary the fault-injection
 suites kill the owner at; the [fault-injection
@@ -1117,8 +1128,10 @@ from the beginning.
   goal ends `execution-failed`. Widen the agent by republishing its
   definition, and admit it again if it works unattended, rather than only
   topping up the goal. The task's snapshot and its node in the goal view tell
-  the two cases apart: `agent_cap_stop` is set only when the agent's cap
-  stopped the run, and when it is set, widen the agent.
+  the two cases apart: `agent_cap_stop` is set only when a per-run cap
+  stopped the run, and `cap_stop_bound_by` says whose: when it is `Agent` or
+  `Both`, widen the agent; when it is `Deployment`, the deployment's gate holds
+  the figure.
 - **Work can be done twice.** Child tasks the old run left open carry on under
   their own budgets. The new run neither waits for them nor cancels them, and
   it may delegate the same work again. To avoid that, cancel them before the
@@ -1566,6 +1579,101 @@ root's goal record, when this cancel decides it, is decided
 `root-task-cancelled`, and its `goal-decided` history entry says `cancelled
 root-task-cancelled`. So a reader deciding whether an agent's work has ended
 reads each task's status.
+
+## A deployment's work gate
+
+A deployment can decide whether new work starts, and under which ceilings,
+before a task assigns a run (issue #305). It supplies an `AgentWorkGate`, whose
+`admit` is given an `AgentWorkRequest` and answers an `AgentWorkAdmission`:
+`Start { ceilings }` or `Hold { code }`. The request names the task scope, the
+agent and the work's origin, and nothing else. No task content, input or
+credential reaches the gate. The origin is an `AgentWorkOrigin`: `root` (a
+task's first assignment, and a retry after a failed run), `delegated-child`,
+`epoch` (a continuous goal's next epoch), `handoff-target` or `team-claim`.
+
+The gate is optional. With none wired, a task decides exactly as before.
+
+**When the task asks.** On both paths that can assign work: a command, and the
+settle pass, which an exchange delivery also reaches. It asks only when the
+agent's own facts already admit the work and the answer could matter: a handoff
+or a team claim is pending, or the task has assignments left. A human-owned
+task, and one with no assignee, is never asked. The decision runs in this
+order, and the first step that settles it wins:
+
+1. The agent's own refusals, such as a suspended or terminated agent.
+2. The team-coordination door.
+3. Assignments exhausted.
+4. The gate. A hold ends the decision here.
+5. The budget check, against the ceilings the gate composed.
+6. The assignment, with the cap.
+
+**A hold assigns nothing and spends no assignment.** The task records
+`last_refusal` as `work-held` (`AgentAssignmentRefusalReason::WorkHeld`), with
+the gate's code as the detail. It is recorded once, and again only if the code
+changes. The task stays waiting and asks again on every settle pass; a held
+task's pass writes nothing while the answer is the same.
+
+- The code is 1 to `AGENT_WORK_HOLD_CODE_MAX_BYTES` (64) bytes of `a-z`, `0-9`
+  and `-`. Anything else is a fault (below).
+- The goal's exhaustion policy is not consulted, so a hold never fails or
+  decides a goal. A goal deadline still ends the task, and a terminated agent's
+  task still cancels.
+- A pending handoff resolves refused `work-held`, so the task goes back to its
+  source. A pending team claim resolves refused `work-held`, so the board
+  entry reopens.
+
+**A start narrows the run's budget.** `Start { ceilings }` is an
+`AgentBudgetCeilings`. The task takes the minimum of each dimension of the
+agent's own ceilings and the deployment's (`AgentBudgetCeilings::narrowed_to`)
+in the run's grant, in its limits and in its cap, so the deployment's figure
+binds each run the way the agent's per-run cap does (issue #257, part 4). A
+run whose agent states no figure takes the deployment's. A task that waited
+takes the cap in force when it starts, not when it was created, and a retry
+after a failed run is asked again and takes the current cap. A start whose
+ceilings leave nothing to spend still assigns the run; its first model call is
+stopped before it goes out, and nothing is spent.
+
+**A cap stop says whose cap it was.** The stop is `agent_cap_stop`, as before
+(issue #264). Beside it, `cap_stop_bound_by` on `AgentTask`, the task snapshot
+and the goal view's node is an `AgentRunCapBinder`: `Agent` (the agent's
+ceiling cut the run), `Deployment` (the gate's did) or `Both` (they were
+equal). It is `Some` exactly when `agent_cap_stop` is set. The task stores it
+only for `Deployment` and `Both`; a snapshot from a build before issue #305
+reads as `None`, which means the agent's. A person deciding whether to widen
+the agent or ask the deployment reads it.
+
+**`CreateUnlessHeld` refuses work at creation.** The command
+`AgentTaskEntityCommand::CreateUnlessHeld { operation_id, creation }` is
+`Create`, plus the gate is asked for every creation that has an assignee and a
+definition that is not human-owned, whether or not the agent is suspended or
+the creation waits on dependencies. A terminated assignee is refused
+`agent-terminated` first, as for `Create`. A hold refuses the creation
+`work-held` (`AgentTaskError::WorkHeld`) and commits nothing. The replay probe
+and the already-created answer come first, so a replay of a creation that
+committed answers its first result and an existing task answers
+`task-already-created`, with no ask. A refused creation is re-answered once
+against durable state, so the gate is asked twice. With no gate wired it is
+`Create`. A sharded caller sees `Rejected { code: "work-held" }`, with the
+gate's code only in the message.
+
+**A fault skips the decision and fails nothing, except at creation.** A gate
+that returns an error (`AgentWorkGateError`, its message bounded to
+`AGENT_TASK_DETAIL_MAX_LENGTH`) or a hold code out of bound is a fault. A
+command commits undecided, a settle pass returns its progress and runs every
+later step, and an exchange delivery replies. A recorded hold stays on record.
+The next settle after the gate recovers decides. Each fault logs a tracing
+warning that names the task, the agent and the origin, not the gate's message,
+and counts once on `rakka.agent.work_gate.faults`. Only `CreateUnlessHeld`
+fails, with `AgentTaskError::WorkGate` and the code `task-work-gate-failed`,
+and commits nothing.
+
+**A delegated child** is asked as `delegated-child`. A held child leaves the
+parent's delegation `ChildCreated` and the parent run waiting, not failed. During
+a fault the child is created undecided and starts after the gate recovers.
+
+**Testing.** `rakka_agent::testkit::ScriptedWorkGate` records each request and
+answers from a script (a `ScriptedWorkAnswer` per origin, else a default), and
+`InProcessTaskEntityTransport::install_work_gate` wires it.
 
 ## Memory
 

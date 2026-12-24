@@ -1772,7 +1772,7 @@ pub const AGENT_DOMAIN_METRIC_INSTRUMENTS: &[AgentDomainMetricInstrument] = &[
         "{fault}",
         &[],
         &[],
-        "Work-gate answers that could not be used: an error or an out-of-bound hold code. The decision is skipped and asked again on the next settle pass.",
+        "Work-gate answers that could not be used: an error or an out-of-bound hold code. A decision it would have made is skipped and asked again on the next settle pass; a `CreateUnlessHeld` fails instead.",
     ),
     AgentDomainMetricInstrument::new(
         METRIC_AGENT_GOAL_LIFECYCLE,

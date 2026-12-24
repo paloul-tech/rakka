@@ -2088,6 +2088,32 @@ Agent-domain telemetry names are a compatibility surface of their own, because a
     - An `AgentEpochResult` struct literal must add `verdict: None`, and an `AgentTask` literal `epoch_verdict: None`. A result or a task with none serializes to the same bytes as before.
   - **Mixed builds and rollback.** An epoch task on an earlier build refuses its run's report, as before. A root on an earlier build ignores the `verdict` field. An earlier build that rewrites an epoch task drops a kept verdict. In each case that verdict is lost and the goal stays undecided, as before. An earlier build still creates the refused root shapes.
   - **Not covered.** A human-owned continuous root whose person submits its result before any verdict lands, with no epoch out, is `Completed` with its goal `Active`. An ended root admits no epoch, so no verdict can come. A cancel, a decision that needs no evaluation, or a deadline still ends that goal.
+- Issue #305 ("a deployment cannot hold or cap the work a task assigns"): **a deployment can supply a work gate that a task asks before it assigns a run.** With no gate wired, nothing changes. A wired gate is behaviour-breaking for the work it holds, and the stored task moves to schema version 3, only where it holds something new. It is source-breaking for two public structs.
+
+  **What changes** (`rakka-agent`, `rakka-a2a`). `docs/rakka-agents.md` says when the gate is asked and what each answer does. New public items, re-exported from `rakka_agent` and `rakka::agent`:
+  - `AgentWorkGate`, `AgentWorkGateFuture`, `AgentWorkRequest`, `AgentWorkOrigin`, `AgentWorkAdmission`, `AgentWorkGateError`, `AGENT_WORK_HOLD_CODE_MAX_BYTES`, `AGENT_WORK_HELD_CODE` and `validate_work_hold_code`.
+  - `AgentBudgetCeilings::narrowed_to`, `AgentRunCapBinder` and `AgentChildEscrow::cap_bound_by`, and `AgentEscrowLedger::open_child_with_attributed_cap`.
+  - `AgentTaskEntityStore::with_work_gate`, `AgentTaskEntity::with_work_gate`, `AgentTaskEntityShardingSettings::with_work_gate` and `RakkaAgentA2AService::with_work_gate`.
+  - `AgentTaskEntityCommand::CreateUnlessHeld { operation_id, creation }`, serialized `create-unless-held`.
+  - `AgentAssignmentRefusalReason::WorkHeld`, `AgentTaskError::WorkHeld` and `AgentTaskError::WorkGate`.
+  - `cap_stop_bound_by` on `AgentTask`, `AgentTaskSnapshot` and `AgentGoalTaskNode`.
+  - The metric `rakka.agent.work_gate.faults`, and `ScriptedWorkGate` and `ScriptedWorkAnswer` in the testkit.
+
+  **Stable codes.** `work-held` is the refusal reason, the creation error and the sharded entity's `Rejected` code. `task-work-gate-failed` is a gate fault at `CreateUnlessHeld`. A hold code the gate chooses is its own, bounded to 64 bytes of `a-z`, `0-9` and `-`.
+
+  **The metric.** `rakka.agent.work_gate.faults` is a Counter, unit `{fault}`, with no labels. A fault is an error or an out-of-bound hold code.
+
+  **Compile.** `AgentTask` and `AgentTaskSnapshot` are not `#[non_exhaustive]`, so a struct literal of either must add `cap_stop_bound_by`. `AgentGoalTaskNode` is, so the field is additive there. `AgentChildEscrow` gains a private field. `AgentWorkRequest`, `AgentWorkOrigin`, `AgentWorkAdmission` and `AgentRunCapBinder` are `#[non_exhaustive]`, so a variant added later is additive.
+
+  **Stored records.**
+  - **The task state moves to version 3, and only a held task stamps it.** A `last_refusal` of `work-held` raises the record to version 3, and nothing lowers it. A task that was never held keeps the bytes and the version it had. The default policy reads task versions 1 to 3, a fourth exception beside the run state, the escrow ledger and the graph run state (the task state, above). A policy override that narrows the task window to N/N+1 refuses version-1 records, which most tasks still hold, as it does for the run state, so do not narrow it.
+  - **The cap's attribution is not stamped.** `cap_bound_by` on an escrow child and `cap_stop_bound_by` on a task are written only for a deployment's cap, and left out when empty, so a record with no deployment cap encodes as before. `AgentRunCapBinder` is stored without a stamp: a future variant would need one.
+
+  **Mixed builds and rollback.**
+  - **Rollback is gone once any task has been held.** A build before issue #305 refuses a held task with `schema-version-ahead`, because it cannot decode the new reason and would drop it on a rewrite.
+  - **An earlier build keeps the cap and drops its attribution.** It reads a task or a child that carries `cap_stop_bound_by` or `cap_bound_by`, drops the field when it rewrites the record, and goes on enforcing the cap. A cap stop then reads as the agent's.
+  - **A deployment cap is stored as the child's cap, and that stamps the escrow ledger version 3** (issue #257, part 4, unreleased since v0.2.0). Once a deployment-capped run has opened, rollback to a build before issue #257 is gone as well.
+  - **A gate wired on only some replicas** decides on those; the others assign as before.
 
 Run the default compatibility matrix:
 
