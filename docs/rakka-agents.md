@@ -1164,8 +1164,16 @@ their criteria.
   evaluates more than once. An epoch that has ended refuses a report, since its
   run is no longer assigned (`task-goal-evaluation-forged`). A verdict that would
   leave the epoch less than its growth reserve is refused `task-state-too-large`,
-  and nothing is kept. A kept verdict can still leave the epoch no room for a
-  large result: the epoch then fails, and its verdict still decides.
+  and nothing is kept, not even an earlier verdict it would have replaced, so
+  the goal is never decided on a verdict the evaluator superseded. A kept
+  verdict can still leave the epoch no room for a large result: the epoch then
+  fails, and its verdict still decides.
+- **Both outcomes are terminal.** `NotSatisfied` from an epoch ends the
+  continuous goal `Unsatisfied` for good, and an agent-owned root is then
+  cancelled `goal-criteria-not-met`. An epoch run that evaluates after each
+  epoch must return `AgentGoalEvaluationFinding::Refused` for "not met yet, keep
+  working", as `AgentGoalEvaluationOutcome` says. A goal with no evaluator
+  configured is decided by an epoch's verdict too, as by its root's own run's.
 - **The root decides when the epoch's result arrives,** through the same fences
   as its own door: criteria revision, evaluator, required evidence, and room. It
   decides before the epoch's settlement reads the goal, so the decision retires

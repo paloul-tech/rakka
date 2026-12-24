@@ -13,7 +13,8 @@
 //! executes it through an application-owned executor, and the completed record
 //! crosses back to the coordinating root task as the goal-evaluation exchange,
 //! where it becomes the [`crate::goal::AgentGoalEvaluationRef`] a criteria
-//! decision rests on. The record carries references and stable codes only —
+//! decision rests on. An epoch's run reports it to its epoch task instead,
+//! which keeps it for the epoch's result to carry to the root (issue #293). The record carries references and stable codes only —
 //! never model text, never hidden reasoning, never credential material.
 //!
 //! Also owns stagnation detection — repetition fingerprints and no-progress
@@ -458,7 +459,9 @@ impl AgentGoalEvaluationRequest {
 /// hidden reasoning, tool payloads, or credential material. It is produced by
 /// the dispatcher from an executor finding or an authorized human grant,
 /// persisted in the run's own state, and carried whole across the
-/// goal-evaluation exchange to the coordinating root task.
+/// goal-evaluation exchange to the coordinating root task, or, from an
+/// epoch's run, to the epoch's task, which keeps it and whose epoch result
+/// carries it to the root (issue #293).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentGoalEvaluationRecord {
     schema_version: StateSchemaVersion,

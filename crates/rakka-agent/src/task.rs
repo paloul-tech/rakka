@@ -9082,7 +9082,8 @@ fn is_epoch(task: &AgentTask) -> bool {
 /// the payload of an owed result must never change, so an ended epoch refuses
 /// the report. A later report from the same open epoch replaces an earlier
 /// one. The verdict must leave the growth reserve the epoch's own lifecycle
-/// needs; one that does not fit is refused, and nothing is kept.
+/// needs; one that does not fit is refused, and nothing is kept, not even an
+/// earlier verdict the refused one would have replaced.
 fn keep_epoch_verdict(
     state: &mut AgentTaskState,
     record: AgentGoalEvaluationRecord,
@@ -9096,11 +9097,16 @@ fn keep_epoch_verdict(
             status: task.status,
         }),
         Some(task) => {
-            let previous = task.epoch_verdict.replace(Box::new(record));
+            task.epoch_verdict = Some(Box::new(record));
             match task.check_bounds(AGENT_TASK_STATE_GROWTH_RESERVE_BYTES) {
                 Ok(()) => None,
                 Err(error) => {
-                    task.epoch_verdict = previous;
+                    // The earlier verdict goes too: the evaluator has since
+                    // reported a later one, so it must not decide the goal.
+                    // The refused transition's state is persisted, so the
+                    // epoch is stored holding no verdict, and the goal waits
+                    // for another.
+                    task.epoch_verdict = None;
                     Some(error)
                 }
             }

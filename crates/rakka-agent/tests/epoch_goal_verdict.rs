@@ -622,6 +622,52 @@ async fn a_report_to_an_ended_epoch_is_refused_as_forged() {
     );
 }
 
+/// A later verdict the epoch has no room for drops the earlier one too: the
+/// evaluator has superseded it, so it must not decide the goal. The goal
+/// stays undecided, for another verdict to decide.
+#[tokio::test]
+async fn a_later_verdict_with_no_room_drops_the_earlier_one() {
+    let fx = fixture(
+        Root::AgentOwned,
+        QueuedEvaluator::answering([
+            AgentGoalEvaluationOutcome::NotSatisfied,
+            AgentGoalEvaluationOutcome::Satisfied,
+        ]),
+    );
+    create_root(&fx, Root::AgentOwned).await;
+    let (epoch, run) = hold_epoch(&fx, 5).await;
+    let (_, first, _) = evaluate(&fx, &run, "1").await;
+    assert_eq!(first, None, "the epoch kept the first verdict");
+    // The epoch grows past its reserve line after it kept the first verdict,
+    // so a replacement of the same size no longer fits.
+    pad_to(
+        &fx,
+        &epoch,
+        AGENT_TASK_MATERIALIZED_MAX_BYTES - AGENT_TASK_STATE_GROWTH_RESERVE_BYTES + 128,
+    )
+    .await;
+
+    let (_, second, _) = evaluate(&fx, &run, "2").await;
+    assert_eq!(second.as_deref(), Some("task-state-too-large"));
+    assert!(
+        stored_task(&fx, &epoch).await.epoch_verdict.is_none(),
+        "the superseded verdict is not kept"
+    );
+
+    fx.pump_epoch(&epoch, &run)
+        .await
+        .expect("the epoch runs to its end");
+    assert_eq!(
+        status_at(&fx, &epoch).await,
+        Some(AgentTaskStatus::Completed)
+    );
+    assert_eq!(
+        root_goal(&fx).await,
+        (AgentGoalStatus::Active, None),
+        "the goal is not decided on a verdict the evaluator superseded"
+    );
+}
+
 /// A verdict the epoch has no room for is refused, and keeps nothing: the
 /// epoch's own lifecycle keeps the room its reserve holds.
 #[tokio::test]

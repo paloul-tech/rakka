@@ -571,11 +571,15 @@ pub struct AgentGoalEvaluationCell {
     pub exchange_operation_id: AgentOperationId,
     /// When the evaluation's outcome was applied.
     pub completed_at: AgentTimestampMillis,
-    /// Whether the exchange settled — the decision door accepted or refused.
+    /// Whether the exchange settled — the task accepted or refused it. For a
+    /// root's own run, acceptance is the decision door's: the goal was
+    /// decided. For an epoch's run it means only that the epoch's task kept
+    /// the verdict; the root decides when the epoch's result arrives, and may
+    /// still turn it down (issue #293).
     #[serde(default)]
     pub reported: bool,
-    /// The decision door's refusal code, when it refused. A refused
-    /// evaluation is settled, never re-driven: the caller re-evaluates.
+    /// The task's refusal code, when it refused. A refused evaluation is
+    /// settled, never re-driven: the caller re-evaluates.
     #[serde(default)]
     pub refusal: Option<String>,
 }

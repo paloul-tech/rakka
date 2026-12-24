@@ -701,7 +701,10 @@ pub struct AgentGoalSpec {
     /// no goal-scope narrowing; the definition envelope still governs.
     #[serde(default)]
     pub environments: BTreeSet<AgentEnvironmentRef>,
-    /// The completion evaluator reference (slice 4.2).
+    /// The completion evaluator reference (slice 4.2). Only a run sends its
+    /// verdict, so a human-owned root with no epochs, which never has a run,
+    /// is refused one at creation (`task-goal-evaluator-without-run`, issue
+    /// #293).
     #[serde(default)]
     pub evaluator: Option<AgentPolicyRef>,
     /// Evidence classes a completion evaluation must present (slice 4.2).
