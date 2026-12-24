@@ -371,7 +371,7 @@ impl DiscoveryProvider for EtcdDiscovery {
 /// Async driver that registers this node, keeps its lease alive, and refreshes
 /// the membership snapshot read by [`EtcdDiscovery`].
 pub struct EtcdDiscoverySession {
-    client: Client,
+    etcd: SignedInClient,
     lease_id: i64,
     key: String,
     value: Vec<u8>,
@@ -381,10 +381,16 @@ pub struct EtcdDiscoverySession {
 }
 
 impl EtcdDiscoverySession {
+    /// How many times this session has signed in again since [`connect`].
+    #[must_use]
+    pub fn sign_ins(&self) -> u64 {
+        self.etcd.sign_ins
+    }
+
     /// Renews the lease and refreshes the cached membership snapshot.
     pub async fn refresh(&mut self) -> ClusterResult<()> {
         self.renew_lease().await?;
-        let members = range_members(&mut self.client, &self.prefix).await?;
+        let members = range_members(&mut self.etcd, &self.prefix).await?;
         *self
             .cache
             .write()
@@ -398,8 +404,9 @@ impl EtcdDiscoverySession {
     /// This is the actuator for peer-reachability self-fencing and for graceful
     /// shutdown. After leaving, the session should be dropped.
     pub async fn leave(&mut self) -> ClusterResult<()> {
-        self.client
-            .lease_revoke(self.lease_id)
+        let lease_id = self.lease_id;
+        self.etcd
+            .call(async |client: &mut Client| client.lease_revoke(lease_id).await)
             .await
             .map_err(|error| discovery_error(format!("lease revoke failed: {error}")))?;
         Ok(())
@@ -429,23 +436,25 @@ impl EtcdDiscoverySession {
     async fn renew_lease(&mut self) -> ClusterResult<()> {
         // Try a keepalive first; if the lease has lapsed, grant a new one and
         // re-register so this node stays in membership.
-        if let Ok((mut keeper, _stream)) = self.client.lease_keep_alive(self.lease_id).await {
-            if keeper.keep_alive().await.is_ok() {
-                return Ok(());
-            }
+        let lease_id = self.lease_id;
+        let kept = self
+            .etcd
+            .call(async |client: &mut Client| {
+                let (mut keeper, _stream) = client.lease_keep_alive(lease_id).await?;
+                keeper.keep_alive().await
+            })
+            .await;
+        if kept.is_ok() {
+            return Ok(());
         }
+        let ttl = self.lease_ttl_seconds;
         let grant = self
-            .client
-            .lease_grant(self.lease_ttl_seconds, None)
+            .etcd
+            .call(async |client: &mut Client| client.lease_grant(ttl, None).await)
             .await
             .map_err(|error| discovery_error(format!("lease grant failed: {error}")))?;
         self.lease_id = grant.id();
-        self.client
-            .put(
-                self.key.clone(),
-                self.value.clone(),
-                Some(PutOptions::new().with_lease(self.lease_id)),
-            )
+        register(&mut self.etcd, &self.key, &self.value, self.lease_id)
             .await
             .map_err(|error| discovery_error(format!("member re-register failed: {error}")))?;
         Ok(())
@@ -457,6 +466,7 @@ impl std::fmt::Debug for EtcdDiscoverySession {
         f.debug_struct("EtcdDiscoverySession")
             .field("key", &self.key)
             .field("lease_id", &self.lease_id)
+            .field("sign_ins", &self.etcd.sign_ins)
             .finish_non_exhaustive()
     }
 }
@@ -467,31 +477,32 @@ pub async fn connect(
     config: EtcdDiscoveryConfig,
     local_node: &ClusterNode,
 ) -> ClusterResult<(EtcdDiscovery, EtcdDiscoverySession)> {
-    let mut client = Client::connect(&config.endpoints, config.connect_options())
+    let client = Client::connect(&config.endpoints, config.connect_options())
         .await
         .map_err(|error| discovery_error(format!("connect failed: {error}")))?;
-    let grant = client
-        .lease_grant(config.lease_ttl_seconds, None)
+    let mut etcd = SignedInClient {
+        client,
+        has_login: config.login.is_some(),
+        sign_ins: 0,
+    };
+    let ttl = config.lease_ttl_seconds;
+    let grant = etcd
+        .call(async |client: &mut Client| client.lease_grant(ttl, None).await)
         .await
         .map_err(|error| discovery_error(format!("lease grant failed: {error}")))?;
     let lease_id = grant.id();
     let key = member_key(&config.prefix, local_node);
     let value = serde_json::to_vec(local_node)
         .map_err(|error| discovery_error(format!("encode member failed: {error}")))?;
-    client
-        .put(
-            key.clone(),
-            value.clone(),
-            Some(PutOptions::new().with_lease(lease_id)),
-        )
+    register(&mut etcd, &key, &value, lease_id)
         .await
         .map_err(|error| discovery_error(format!("member register failed: {error}")))?;
 
-    let members = range_members(&mut client, &config.prefix).await?;
+    let members = range_members(&mut etcd, &config.prefix).await?;
     let cache: MemberCache = Arc::new(RwLock::new(members));
     let discovery = EtcdDiscovery::from_parts(&config.provider_name, cache.clone());
     let session = EtcdDiscoverySession {
-        client,
+        etcd,
         lease_id,
         key,
         value,
@@ -502,12 +513,83 @@ pub async fn connect(
     Ok((discovery, session))
 }
 
-async fn range_members(client: &mut Client, prefix: &str) -> ClusterResult<Vec<ClusterNode>> {
-    let response = client
-        .get(
-            prefix.as_bytes().to_vec(),
-            Some(GetOptions::new().with_prefix()),
-        )
+/// An etcd client that signs in again, once, when etcd refuses its token.
+struct SignedInClient {
+    client: Client,
+    /// Only a client with a login can sign in again.
+    has_login: bool,
+    /// How many times this client has signed in again.
+    sign_ins: u64,
+}
+
+impl SignedInClient {
+    /// Runs `call`. If etcd refuses the token and a login is configured, signs
+    /// in again and runs `call` once more. A failed sign-in, or a second
+    /// failure, is returned.
+    async fn call<T>(
+        &mut self,
+        mut call: impl AsyncFnMut(&mut Client) -> Result<T, etcd_client::Error>,
+    ) -> Result<T, etcd_client::Error> {
+        match call(&mut self.client).await {
+            Err(error) if self.has_login && needs_sign_in(&error) => {
+                self.client.refresh_token().await?;
+                self.sign_ins += 1;
+                call(&mut self.client).await
+            }
+            outcome => outcome,
+        }
+    }
+}
+
+/// Whether etcd refused the call because it no longer accepts the token, so
+/// signing in again could make it succeed.
+fn needs_sign_in(error: &etcd_client::Error) -> bool {
+    match error {
+        etcd_client::Error::GRpcStatus(status) => {
+            refusal_needs_sign_in(i32::from(status.code()), status.message())
+        }
+        _ => false,
+    }
+}
+
+/// The refusals etcd's own Go client signs in again for (`shouldRefreshToken`
+/// in `clientv3`): an invalid or expired token, a token older than the auth
+/// store's revision, and a request that arrived with no user.
+fn refusal_needs_sign_in(code: i32, message: &str) -> bool {
+    const UNAUTHENTICATED: i32 = 16;
+    const INVALID_ARGUMENT: i32 = 3;
+    code == UNAUTHENTICATED
+        || message == "etcdserver: invalid auth token"
+        || (code == INVALID_ARGUMENT
+            && matches!(
+                message,
+                "etcdserver: revision of auth store is old" | "etcdserver: user name is empty"
+            ))
+}
+
+/// Writes the member key under the lease.
+async fn register(
+    etcd: &mut SignedInClient,
+    key: &str,
+    value: &[u8],
+    lease_id: i64,
+) -> Result<(), etcd_client::Error> {
+    etcd.call(async |client: &mut Client| {
+        client
+            .put(key, value, Some(PutOptions::new().with_lease(lease_id)))
+            .await
+    })
+    .await
+    .map(|_| ())
+}
+
+async fn range_members(etcd: &mut SignedInClient, prefix: &str) -> ClusterResult<Vec<ClusterNode>> {
+    let response = etcd
+        .call(async |client: &mut Client| {
+            client
+                .get(prefix, Some(GetOptions::new().with_prefix()))
+                .await
+        })
         .await
         .map_err(|error| discovery_error(format!("range members failed: {error}")))?;
     Ok(response
@@ -600,6 +682,24 @@ mod tests {
             assert!(printed.contains("<redacted>"), "{printed}");
             assert!(!printed.contains("KEY-MATERIAL-XYZ"), "{printed}");
         }
+    }
+
+    #[test]
+    fn signs_in_again_only_for_the_refusals_etcd_names() {
+        assert!(refusal_needs_sign_in(16, "etcdserver: invalid auth token"));
+        assert!(refusal_needs_sign_in(16, "anything"));
+        assert!(refusal_needs_sign_in(2, "etcdserver: invalid auth token"));
+        assert!(refusal_needs_sign_in(
+            3,
+            "etcdserver: revision of auth store is old"
+        ));
+        assert!(refusal_needs_sign_in(3, "etcdserver: user name is empty"));
+        assert!(!refusal_needs_sign_in(
+            3,
+            "etcdserver: authentication failed, invalid user ID or password"
+        ));
+        assert!(!refusal_needs_sign_in(7, "etcdserver: permission denied"));
+        assert!(!refusal_needs_sign_in(14, "transport error"));
     }
 
     #[test]

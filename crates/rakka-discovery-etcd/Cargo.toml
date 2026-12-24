@@ -25,6 +25,8 @@ tokio.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Certificates and JWT signing keys for the live etcd tests.
+rcgen = "0.14"
 
 [lints]
 workspace = true

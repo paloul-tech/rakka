@@ -7,6 +7,7 @@
 //! default.
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -74,17 +75,74 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// A directory of files a container mounts, removed when dropped.
+pub struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    /// Creates an empty directory under the system temp dir.
+    pub fn new(tag: &str) -> TestDir {
+        let path = std::env::temp_dir().join(format!(
+            "rakka-etcd-test-{tag}-{}-{}",
+            std::process::id(),
+            NEXT_NAME.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("create the test dir");
+        TestDir { path }
+    }
+
+    /// Writes `contents` to `name` in the directory.
+    pub fn write(&self, name: &str, contents: &[u8]) {
+        std::fs::write(self.path.join(name), contents).expect("write a test file");
+    }
+
+    /// The directory's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Writes an ES256 key pair as `jwt.key` and `jwt.pub`, and returns the
+/// flag that makes etcd sign JWT tokens with it, mounted at `/keys`.
+pub fn jwt_keys(dir: &TestDir, ttl: &str) -> String {
+    // ES256 needs P-256; rcgen's default key is P-384.
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate a P-256 key");
+    dir.write("jwt.key", key.serialize_pem().as_bytes());
+    dir.write("jwt.pub", key.public_key_pem().as_bytes());
+    format!(
+        "--auth-token=jwt,pub-key=/keys/jwt.pub,priv-key=/keys/jwt.key,sign-method=ES256,ttl={ttl}"
+    )
+}
+
 /// One etcd container, removed when dropped.
 pub struct EtcdContainer {
     name: String,
     port: u16,
     extra_args: Vec<String>,
+    mount: Option<(PathBuf, String)>,
 }
 
 impl EtcdContainer {
     /// Starts a single-member etcd with `extra_args` added to its flags, and
     /// waits until it serves.
     pub async fn start(extra_args: &[String]) -> EtcdContainer {
+        Self::start_with_mount(extra_args, None).await
+    }
+
+    /// Starts etcd as [`start`](Self::start) does, with `dir` mounted
+    /// read-only at `at` inside the container.
+    pub async fn start_with_mount(
+        extra_args: &[String],
+        mount: Option<(&TestDir, &str)>,
+    ) -> EtcdContainer {
         let name = format!(
             "rakka-etcd-test-{}-{}",
             std::process::id(),
@@ -94,6 +152,7 @@ impl EtcdContainer {
             name,
             port: free_port(),
             extra_args: extra_args.to_vec(),
+            mount: mount.map(|(dir, at)| (dir.path().to_path_buf(), at.to_string())),
         };
         container.run();
         container.wait_until_serving().await;
@@ -105,14 +164,16 @@ impl EtcdContainer {
         let publish = format!("127.0.0.1:{port}:2379");
         let advertise = format!("http://127.0.0.1:{port}");
         let image = image();
-        let mut args = vec![
-            "run",
-            "-d",
-            "--name",
-            &self.name,
-            "-p",
-            &publish,
-            &image,
+        let volume = self
+            .mount
+            .as_ref()
+            .map(|(dir, at)| format!("{}:{at}:ro", dir.display()));
+        let mut args = vec!["run", "-d", "--name", &self.name, "-p", &publish];
+        if let Some(volume) = &volume {
+            args.extend(["-v", volume.as_str()]);
+        }
+        args.extend([
+            image.as_str(),
             "/usr/local/bin/etcd",
             "--name",
             "m0",
@@ -128,7 +189,7 @@ impl EtcdContainer {
             "http://127.0.0.1:2380",
             "--initial-cluster",
             "m0=http://127.0.0.1:2380",
-        ];
+        ]);
         args.extend(self.extra_args.iter().map(String::as_str));
         docker(&args);
     }
@@ -153,7 +214,7 @@ impl EtcdContainer {
         self.wait_until_serving().await;
     }
 
-    /// Waits until etcd answers a request: any answer but "unavailable".
+    /// Waits until etcd itself answers a request.
     pub async fn wait_until_serving(&self) {
         let deadline = Instant::now() + READY_WITHIN;
         loop {
@@ -174,10 +235,13 @@ impl EtcdContainer {
         let Ok(mut client) = Client::connect([self.endpoint()], Some(options)).await else {
             return false;
         };
+        // tonic reports a refused or reset connection as a status too (code
+        // Unknown, "transport error"): only an answer etcd wrote counts, and
+        // etcd's own refusals start "etcdserver:".
         match client.status().await {
             Ok(_) => true,
             Err(etcd_client::Error::GRpcStatus(status)) => {
-                i32::from(status.code()) != 14 // Unavailable
+                status.message().starts_with("etcdserver:")
             }
             Err(_) => false,
         }
@@ -250,6 +314,19 @@ pub async fn member_present(observer: &mut Client, prefix: &str, node: &ClusterN
         .expect("observer reads the member key")
         .count()
         > 0
+}
+
+/// Whether `node`'s member key is in etcd, read by a root client signed in
+/// just now: a client kept from before a restart or an auth change would be
+/// refused itself.
+pub async fn member_present_now(
+    container: &EtcdContainer,
+    root_password: &str,
+    prefix: &str,
+    node: &ClusterNode,
+) -> bool {
+    let mut observer = root_client(container, root_password).await;
+    member_present(&mut observer, prefix, node).await
 }
 
 /// Every member key under `prefix`, read by an observer's client.
