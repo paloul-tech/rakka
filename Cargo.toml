@@ -77,7 +77,7 @@ axum = { version = "0.8", features = ["ws"] }
 # Named only where a trait impl must spell the bounds of a dependency's own
 # signatures (rig's `HttpClientExt`), never to move bytes around by choice.
 bytes = "1"
-etcd-client = { version = "0.19", default-features = false }
+etcd-client = { version = "0.21", default-features = false }
 futures-util = "0.3"
 http-body-util = "0.1"
 # OpenTelemetry SDK, exporter, and `tracing` bridge. Used only by the

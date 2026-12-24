@@ -53,6 +53,15 @@ deliberately doesn't restart a node for losing etcd.
    The host's own crate pins etcd-client 0.19, so moving would leave it
    linking two copies.
 
+**As built: etcd-client moved to 0.21 after all.** The first live run under a
+prefix-limited login found that 0.19 attaches no token to any Lease call: its
+interceptor skips the `etcdserverpb.Lease` service. Grant and keepalive need no
+permission, but revoking a lease with a key attached does, so etcd refused
+`leave` with "user name is empty". 0.21.1 sends the token on Lease calls. That
+makes approach 3's premise false, so the build follows approach 3. The session
+still does its own sign-in handling; `with_auto_token_refresh` stays off. The
+host links two etcd-client copies until it moves its own pin from 0.19.
+
 0.19 already reads the first keepalive reply and fails `lease not found` for a
 lapsed lease (`rpc/lease.rs`, `keep_alive`). So today's grant-and-re-register
 path does notice a lapsed lease, and this change doesn't need 0.21 for that.
