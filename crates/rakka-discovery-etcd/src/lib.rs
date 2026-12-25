@@ -43,6 +43,17 @@
 //! needs a new [`connect`]. `docs/rakka-cluster-coordination-strategy.md`
 //! gives what each case does, as the live tests found it.
 //!
+//! # The member key
+//!
+//! [`EtcdDiscoverySession::refresh`] answers `Ok(())` only when the member read
+//! it just made found this node's key under the session's lease with the
+//! session's value, or after it wrote the key back. Something may delete the
+//! key, or a put from a `refresh` its caller cut short may land late and move
+//! the key to a lease nobody renews; the next `refresh` puts it back, and
+//! [`EtcdDiscoverySession::re_registrations`] counts every re-write. Deleting a
+//! running node's key therefore does not keep it out: stop it, or call
+//! [`EtcdDiscoverySession::leave`].
+//!
 //! # Several endpoints
 //!
 //! A session talks to one etcd member at a time, starting with the first

@@ -185,6 +185,36 @@ the same next member and signs in there. Following the first rule above
 keeps such moves rare: the session gives up on a hung member by itself,
 inside the bound.
 
+**The member key.** A `refresh` that answers `Ok(())` means the member read
+it just made found this node's key under the session's lease, with the
+session's value. When the read finds the key missing, under another lease or
+holding another value, `refresh` writes it back under the session's lease
+before it answers. A failed write is an error, and the cached snapshot stays
+as it was. The check rides on the read `refresh` already makes, so a refresh
+where the key is right writes nothing. The key goes missing when something
+deletes it. It moves when a put from a `refresh` its caller cut short lands
+late: that put carries a lease the session never adopted, which nobody
+renews. If the late put lands after a refresh has read the key, the next
+refresh puts it back; the other lease was just granted, so the key stays
+present meanwhile. `EtcdDiscoverySession::re_registrations()` counts every
+re-write since `connect`: after a lapsed lease, and after this check.
+Deleting a running node's key no longer keeps it out of membership: it is
+back within one refresh. To take a node out, stop it or call `leave`.
+
+**No keepalive setting.** A session sets no HTTP/2 keepalive. The call
+timeout already replaces a dead connection: a call on it gives up after the
+call timeout and runs again on a fresh connection, on the next member when
+there are several. A keepalive would only notice a dead connection between
+calls, and etcd's server does not allow that by default: its
+`GRPCKeepAliveMinTime` (default 5 seconds) expects pings only while a call is
+running. Measured through a relay with etcd-client 0.21.1 and
+`with_keep_alive_while_idle`, on etcd 3.5.17 and 3.6.8: a client pinging an
+idle connection every second had it ended after about 4 seconds, and one
+pinging every 6 seconds, past the 5-second minimum, after about 24 seconds.
+Its next call needed a new connection. On 3.5 etcd closed the connection; on
+3.6 the client closed it after etcd told it to go away. A client with no
+keepalive kept its one connection over the same 20 and 45 seconds.
+
 **Signing in again.** When etcd refuses the token, a session with a login
 signs in again on the same connection and retries that call, once per call.
 A failed sign-in, or a second failure, is returned by `connect`, `refresh` or
@@ -308,6 +338,32 @@ docker; the commands are in each file's header.
   (`a_refused_re_register_is_retried_until_the_member_key_is_back`). Before
   this, the session moved to the new lease first, so a failed put left it
   renewing a lease with no key while `refresh` returned `Ok`.
+- **A member key deleted, moved or overwritten** (`member_key_repaired.rs`).
+  A key deleted while its lease lives, moved by root to a lease of root's
+  own (standing in for a late put), or overwritten with another value under
+  the session's lease, is back under the session's lease with its value
+  after the next `refresh`, and `re_registrations()` reads 1. Revoking the
+  other lease afterwards leaves the key in place. Five refreshes where the
+  key is right leave its `mod_revision` unchanged. A lapsed lease counts one
+  re-write, not two. With a peer on the prefix, the cached members list the
+  peer, and this node once, as the session holds it. A repair the role cannot
+  write (the role made read-only) is an error naming "member re-register
+  failed" and "permission denied"; the cached members keep the last
+  snapshot, and the next `refresh` that can write puts the key back.
+- **A connection that stops passing bytes** (`dead_connection.rs`). A test
+  relay between the session and etcd stops passing bytes on the connections
+  it holds without closing them, which is how a connection whose far end died
+  looks; new connections still get through. With a 5-second lease, a
+  1-second call timeout and a refresh each second, no refresh failed, with
+  or without a login: the session reconnected, and an observer reading etcd
+  directly every 200 ms never saw the member key missing or on another
+  lease. With two endpoints whose first stops answering for good, the
+  session moved to the second, and a node connecting meanwhile connected to
+  the second. With 150 ms added to every chunk and a 2-second call timeout,
+  ten refreshes kept the one connection. With a single endpoint answering
+  nothing, `refresh` failed in at most 5 seconds (the worst case for one
+  endpoint and a 1-second call timeout is 3.5), and the first refresh once it
+  answered again succeeded.
 - **etcd emptied on the same address** (its data gone, auth off). The
   session neither hangs nor panics, and `refresh` registers the node again
   (`an_emptied_etcd_on_the_same_address_takes_the_node_back`).

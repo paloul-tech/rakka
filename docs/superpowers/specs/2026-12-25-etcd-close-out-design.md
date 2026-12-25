@@ -177,3 +177,36 @@ the A/B choice rested on a wrong fact: stop and ask the owner.
 - Names of the private helpers and of the relay's type.
 - How `range_members` returns the own-key state.
 - The test lease TTL and poll timings, within the goals above.
+
+## As built (2026-12-25)
+
+- **The keepalive fact, measured.** Throwaway probe, not committed:
+  etcd-client 0.21.1 through the test relay, one `get`, then idle, beside a
+  client with no keepalive on its own relay. Results:
+  - With `with_keep_alive(1 s, 1 s)` and `with_keep_alive_while_idle(true)`,
+    the idle connection was ended after 4.04 s on both etcd 3.5.17 and 3.6.8.
+  - At a 6 s interval, past etcd's 5 s `GRPCKeepAliveMinTime`, it was ended
+    after 24.2 s (3.5.17) and 24.3 s (3.6.8).
+  - On 3.5 etcd closed the TCP connection. On 3.6 the client closed it first,
+    after etcd's go-away, and etcd's close followed.
+  - Each time the pinging client's next call needed a new connection. The
+    client with no keepalive kept its one connection (20 s and 45 s), and its
+    next call reused it.
+  - The probe went past the plan in two ways: a 6 s interval, and counting
+    closes made by the client. Counting only closes made by etcd would have
+    read 3.6 as "not closed".
+- **`range_members`** reports the peers (every key but this node's, in key
+  order), where this node's key sorts among them, and this node's key as
+  read. `refresh` lists the session's own node at that place. `connect` lists
+  the node as its read found it.
+- **The peers test** overwrites the key's value rather than deleting it, so the
+  read still holds the stale key. A list that kept that entry beside the
+  session's own node would name this node twice. With a delete, "listed once"
+  held trivially.
+- **Every test was falsified:**
+  - each part of the key comparison (lease, value, absent);
+  - keeping the stale own entry among the peers;
+  - not counting our own timeout as "cannot answer";
+  - a 100 ms call timeout under the slow relay.
+
+  Each made its tests fail.
