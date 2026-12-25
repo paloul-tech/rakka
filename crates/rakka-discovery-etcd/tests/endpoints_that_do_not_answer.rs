@@ -22,8 +22,9 @@ fn node() -> ClusterNode {
     )
 }
 
-/// Every endpoint refuses: `connect` tries each, once, and fails in bounded
-/// time, with and without a login.
+/// Every endpoint refuses: `connect` fails in bounded time, with and without
+/// a login. With a login it signs in at each endpoint in turn; without one it
+/// connects lazily and its first call moves between them.
 #[tokio::test]
 async fn connect_tries_every_endpoint_and_fails_when_none_answers() {
     let endpoints = [closed_endpoint(), closed_endpoint(), closed_endpoint()];
@@ -38,6 +39,22 @@ async fn connect_tries_every_endpoint_and_fails_when_none_answers() {
         assert!(outcome.is_err(), "connect succeeded with no etcd");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
+}
+
+/// Every endpoint is checked at `connect`, not only the ones a failover
+/// reaches: a malformed one later in the list is refused at once, by name.
+#[tokio::test]
+async fn a_malformed_endpoint_later_in_the_list_is_refused_at_connect() {
+    let config = EtcdDiscoveryConfig::new([closed_endpoint(), "http://bad host:2379".to_string()])
+        .with_call_timeout(Duration::from_secs(1));
+    let error = connect(config, &node())
+        .await
+        .expect_err("a malformed endpoint");
+    let shown = error.to_string();
+    assert!(
+        shown.contains("connect failed") && shown.contains("http://bad host:2379"),
+        "{shown}"
+    );
 }
 
 /// No endpoints at all is refused with a plain reason.

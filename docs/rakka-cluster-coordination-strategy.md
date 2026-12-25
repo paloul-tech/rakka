@@ -92,8 +92,10 @@ prefix. `rakka-discovery-etcd` takes that login and, behind a feature, TLS:
   It needs the crate's `tls` feature, which is `discovery-etcd-tls` on the
   `rakka` facade.
 - `EtcdDiscoveryConfig::with_call_timeout(duration)` bounds each etcd call,
-  and each connect to a member with its sign-in. Default 5 seconds
-  (`DEFAULT_CALL_TIMEOUT`, etcdctl's command timeout); `connect` refuses zero.
+  and each connect to a member with its sign-in. Default 2 seconds
+  (`DEFAULT_CALL_TIMEOUT`, etcdctl's dial timeout); `connect` refuses zero.
+  Every call runs under a tokio timer, so the runtime needs its time driver
+  (`enable_time`, or `enable_all`).
 - `connect` refuses a TLS setting that holds no PEM block before it talks to
   etcd, naming the setting (the CA certificate, the client certificate or the
   client key) and never its bytes. A transport error from etcd-client shows
@@ -141,23 +143,52 @@ reconnect signs in on the new connection. A member cannot answer when:
 
 A call goes round the listed endpoints at most twice, one try at each per
 round, the member it was on last, with a 500 ms pause between rounds.
-`connect` goes round them the same way. With a single endpoint, a reconnect
-builds a new connection to it. Any other answer is etcd's, which another
-member would give too, and goes back to the caller. Once moved, a session
-stays on its new member until that one cannot answer: the session does not
-spread load. `EtcdDiscoverySession::endpoint()` names the member it talks to
-now, and `reconnects()` counts its reconnects since `connect`.
+`connect` first checks that every listed endpoint parses, as etcd-client
+did, and fails naming the one that does not; then it goes round them the
+same way. With a single endpoint, a reconnect builds a new connection to it.
+Any other answer goes back to the caller. Most are etcd's own, which another
+member would give too. A few come from one member's state and do not move
+either: code Internal from an HTTP/2 reset, code ResourceExhausted ("too
+many requests"), and a keepalive stream that ends with no answer. Each costs
+that call; if the member is gone, the next call meets a refused connection
+and moves. Once moved, a session stays on its new member until that one
+cannot answer: the session does not spread load.
+`EtcdDiscoverySession::endpoint()` names the member it talks to now, and
+`reconnects()` counts its reconnects since `connect`.
+
+**How long a call can take.** With `n` endpoints and call timeout `T`, one
+call takes at most `(1 + 2n) × T + 0.5 s` without a login. With a login each
+reconnect is a sign-in and then the call again, so at most
+`(1 + 4n) × T + 0.5 s`, and one more `T` if it also signs in again on a
+refused token. With three endpoints and the default 2 seconds, that is 14.5
+and 26.5 seconds. `leave` is one call, and `refresh` two to four. Two rules
+follow:
+
+- Set the call timeout to at most about half of any bound you put around
+  `refresh`. A call that waits on a hung member then gives up, moves, signs
+  in and runs the refresh's other calls inside the bound.
+- With `run`, keep the poll interval plus the call timeout under the lease
+  TTL. A hung member is left that long after the last renewal.
 
 **A call cut short.** A caller can bound a call by dropping it, as with
-`tokio::time::timeout` around `refresh`. The session notices: the next call
-reconnects to the next endpoint before it starts, rather than wait on the
-member the dropped call was waiting on. A call dropped for another reason
-costs one reconnect. Set the call timeout below any bound you put around
-`refresh`, so the session itself gives up on a hung member within it.
+`tokio::time::timeout` around `refresh`. The session notices: a call that
+started on a member and never finished makes the next call reconnect to the
+next endpoint before it starts, rather than wait on that member. A call
+dropped after it had already moved is not held against the member it moved
+to. The rule suspects a member on one dropped call, so a call dropped for
+another reason (a stalled caller, or one slow answer) also moves the session,
+and the member it moves to has not been checked: if that one is the member
+that is hung, the next `refresh` waits on it too, and the one after moves
+again. With a login every such move is a sign-in, and when etcd as a whole is
+slow enough that refreshes run past their bound, every node moves at once to
+the same next member and signs in there. Following the first rule above
+keeps such moves rare: the session gives up on a hung member by itself,
+inside the bound.
 
 **Signing in again.** When etcd refuses the token, a session with a login
-signs in again on the same connection and retries that call, once per call. A failed sign-in, or
-a second failure, is returned by `connect`, `refresh` or `leave`, and the next
+signs in again on the same connection and retries that call, once per call.
+A failed sign-in, or a second failure, is returned by `connect`, `refresh` or
+`leave`, and the next
 `refresh` tries again. A session with no login retries nothing. The refusals
 are the ones etcd's own Go client signs in again for:
 
@@ -205,24 +236,29 @@ docker; the commands are in each file's header.
   makes etcd refuse it ("revision of auth store is old"). The node signs in
   once per change and stays
   (`a_jwt_node_signs_in_again_when_users_and_roles_are_added`).
-- **A member of a three-member etcd stops** (`etcd_three_members.rs`; each
-  test finds the leader first and picks members by role):
+- **A member of a three-member etcd stops** (`etcd_three_members.rs`). Each
+  test finds the leader first and picks members by role, and runs twice:
+  with a login on a cluster with auth on, and with no login on a cluster
+  with auth off, where etcd-client connects lazily and the first call is
+  what finds a member down.
   - The node is given the leader's and a second member's endpoints, and the
-    leader stops. etcd hands leadership over as it stops. No refresh fails:
-    the next call moves to the second member and runs there. On 3.6, the
-    sign-in there can be refused once with "leader changed" during the
-    handover; the call's second round gets through. No token is refused,
-    since etcd agrees simple tokens through raft. Nodes that start during the
-    outage connect to the second member. When the stopped member is back,
-    the session stays on the second member; when that one stops, it moves
-    back (`a_node_moves_to_another_member_when_its_member_stops`).
+    leader stops with `docker stop`, which lets etcd hand leadership over. No
+    refresh fails: the next call moves to the second member and runs there.
+    On 3.6, the sign-in there can be refused once with "leader changed"
+    during the handover; the call's second round gets through. No token is
+    refused: each move signs in afresh on the new member. Nodes that start
+    during the outage connect to the second member. When the stopped member
+    is back, the session stays on the second member; when that one stops, it
+    moves back (`a_node_moves_to_another_member_when_its_member_stops`). A
+    leader killed outright, with no handover, was not measured; it is nearer
+    the hung leader below.
   - **A member that hangs** (it takes connections and answers nothing,
     tested with `docker pause` on a member that is not the leader) is left
     when a call to it runs past the call timeout. With a 1-second timeout,
     `refresh` moved to the next member and succeeded in about a second, and a
     node starting meanwhile connected in about a second
     (`a_hung_member_is_left_after_the_call_timeout`).
-  - **A call cut short.** With the default 5-second timeout and a caller
+  - **A call cut short.** With a 5-second call timeout and a caller
     bounding `refresh` at 1 second, the call to the hung member is dropped;
     the next `refresh` starts on the next member and succeeds within 3
     seconds (`a_call_cut_short_moves_the_next_call_to_the_next_member`).
@@ -230,9 +266,9 @@ docker; the commands are in each file's header.
     requests on every member: in a measurement, a request sent to another
     member just after the leader hung waited more than 3 seconds, and one
     sent 3.1 seconds after succeeded. No client gets such requests through,
-    so a `refresh` can fail once. In the test, refreshes once a second, each
-    bounded at 3 seconds, lost at most one, and the node stayed in membership
-    (`a_hung_leader_costs_at_most_one_refresh`).
+    so a `refresh` can fail once. In the test, with a 1-second call timeout,
+    refreshes once a second, each bounded at 3 seconds, lost at most one, and
+    the node stayed in membership (`a_hung_leader_costs_at_most_one_refresh`).
 - **JWT tokens** (`--auth-token=jwt,...`). A JWT expires at its own TTL,
   whether or not it is used. The node signs in again at the expiry and stays
   in membership (`a_jwt_token_is_replaced_when_it_expires`). A JWT is signed,

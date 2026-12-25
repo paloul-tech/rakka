@@ -48,12 +48,15 @@
 //! A session talks to one etcd member at a time, starting with the first
 //! listed endpoint that answers. A call whose member refuses or breaks the
 //! connection, answers that etcd is unavailable, or runs past
-//! [`EtcdDiscoveryConfig::with_call_timeout`] (default 5 seconds) reconnects
+//! [`EtcdDiscoveryConfig::with_call_timeout`] (default 2 seconds) reconnects
 //! to the next endpoint, signing in there with a login, and runs again: at
 //! most two rounds over the endpoints. A call the caller dropped, as with
 //! `tokio::time::timeout` around `refresh`, makes the next call reconnect
 //! before it starts. [`EtcdDiscoverySession::endpoint`] names the member in
-//! use, and [`EtcdDiscoverySession::reconnects`] counts the reconnects.
+//! use, and [`EtcdDiscoverySession::reconnects`] counts the reconnects. Every
+//! call runs under a tokio timer, so the runtime needs its time driver.
+//! `docs/rakka-cluster-coordination-strategy.md` gives how long a call can
+//! take, and how to set the call timeout against a bound around `refresh`.
 //!
 //! [`EtcdDiscoverySession::leave`] revokes the lease so peers drop this node
 //! immediately — the **actuator** for peer-reachability self-fencing
@@ -284,8 +287,12 @@ impl EtcdDiscoveryConfig {
     pub const DEFAULT_PREFIX: &'static str = "/rakka/members/";
     /// Default lease TTL (seconds) for a member registration.
     pub const DEFAULT_LEASE_TTL_SECONDS: i64 = 10;
-    /// Default bound on each etcd call: etcdctl's command timeout.
-    pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Default bound on each etcd call, and on each connect to a member with
+    /// its sign-in: etcdctl's dial timeout. A healthy member answers in
+    /// milliseconds. With the default 10-second lease and `refresh` called
+    /// every few seconds, a call that waits on a hung member gives up, moves
+    /// and renews inside one refresh.
+    pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// Creates a configuration from one or more etcd endpoints.
     #[must_use]
@@ -396,17 +403,25 @@ impl EtcdDiscoveryConfig {
     /// etcd-client's connect options. They print the password through their
     /// own `Debug`, so they are built here and never stored or printed.
     fn connect_options(&self) -> Option<ConnectOptions> {
-        let mut options = None;
-        if let Some(login) = &self.login {
-            options = Some(
-                ConnectOptions::default().with_user(login.username.clone(), login.password.clone()),
-            );
+        let options = self.connect_options_without_login();
+        match &self.login {
+            Some(login) => Some(
+                options
+                    .unwrap_or_default()
+                    .with_user(login.username.clone(), login.password.clone()),
+            ),
+            None => options,
         }
+    }
+
+    /// The connect options with no login. etcd-client signs in while it
+    /// connects only when given a user, so with these it does no I/O.
+    fn connect_options_without_login(&self) -> Option<ConnectOptions> {
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls {
-            options = Some(options.unwrap_or_default().with_tls(tls.options()));
+            return Some(ConnectOptions::default().with_tls(tls.options()));
         }
-        options
+        None
     }
 }
 
@@ -600,6 +615,22 @@ pub async fn connect(
         tls.check()
             .map_err(|reason| discovery_error(format!("connect failed: {reason}")))?;
     }
+    // The session reaches the later endpoints only when an earlier one cannot
+    // answer, so each is checked here, as etcd-client would have: a client for
+    // it with no login does no I/O.
+    for endpoint in &config.endpoints {
+        within(
+            config.call_timeout,
+            Client::connect([endpoint.as_str()], config.connect_options_without_login()),
+        )
+        .await
+        .map_err(|error| {
+            discovery_error(format!(
+                "connect failed: endpoint {endpoint}: {}",
+                error_text(&error)
+            ))
+        })?;
+    }
     let mut etcd = EtcdConnection::connect(config.clone())
         .await
         .map_err(|error| discovery_error(format!("connect failed: {}", error_text(&error))))?;
@@ -708,8 +739,9 @@ impl EtcdConnection {
         }))
     }
 
-    /// Starts a call. If the last call never finished, the member may be
-    /// hung, so this reconnects first; a false alarm costs one reconnect.
+    /// Starts a call. If the last call started on its member and never
+    /// finished, that member may be hung, so this reconnects first. A false
+    /// alarm moves the session to the next member unchecked.
     async fn begin_call(&mut self, attempt: &mut CallAttempt) {
         if self.call_in_flight {
             let _ = self.reconnect(attempt).await;
@@ -742,7 +774,13 @@ impl EtcdConnection {
             return Err(error);
         }
         match self.reconnect(attempt).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // A call now running on a member it has just connected to is
+                // no evidence against that member if it is dropped; only a
+                // call that started on a member and never finished is.
+                self.call_in_flight = false;
+                Ok(())
+            }
             Err(None) => Err(error),
             Err(Some(reconnect_error)) => Err(reconnect_error),
         }
@@ -813,8 +851,12 @@ async fn keep_alive_once(client: &mut Client, lease_id: i64) -> Result<(), etcd_
 }
 
 /// Whether the keepalive found the lease gone, so a new one is needed.
+/// etcd-client raises this error kind, "lease not found", for an answer with
+/// no time left; its only other source on this path is a send on a channel
+/// whose receiver it still holds. The kind is matched, not the message, so a
+/// reworded message cannot stop the session granting a new lease.
 fn lease_lapsed(error: &etcd_client::Error) -> bool {
-    matches!(error, etcd_client::Error::LeaseKeepAliveError(message) if message == "lease not found")
+    matches!(error, etcd_client::Error::LeaseKeepAliveError(_))
 }
 
 /// Whether a revoke found the lease already gone.
@@ -841,7 +883,9 @@ fn cannot_answer(error: &etcd_client::Error) -> bool {
 /// refused or broken connection (Unavailable, or Unknown from the transport),
 /// a deadline, and etcd's own Unavailable ("no leader", "request timed out",
 /// "leader changed"). An Unknown that etcd wrote ("etcdserver: ...") is an
-/// answer another member would give too.
+/// answer another member would give too. Code Internal (an HTTP/2 reset) and
+/// ResourceExhausted do not move either: the call fails, and if the member is
+/// gone, the next one meets a refused connection.
 fn member_cannot_answer(code: i32, message: &str) -> bool {
     const CANCELLED: i32 = 1;
     const UNKNOWN: i32 = 2;
@@ -1024,6 +1068,62 @@ mod tests {
         }
     }
 
+    fn timed_out() -> etcd_client::Error {
+        etcd_client::Error::IoError(std::io::Error::new(std::io::ErrorKind::TimedOut, "test"))
+    }
+
+    /// Two endpoints where nothing listens. With no login, etcd-client builds
+    /// a connection lazily, so connecting and moving between them do no I/O.
+    async fn two_lazy_members() -> EtcdConnection {
+        EtcdConnection::connect(EtcdDiscoveryConfig::new([
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:2",
+        ]))
+        .await
+        .expect("a lazy connection")
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_on_the_member_it_started_on_moves_the_next_call() {
+        let mut etcd = two_lazy_members().await;
+        etcd.begin_call(&mut CallAttempt::default()).await;
+        // Dropped here, waiting on member 0.
+        etcd.begin_call(&mut CallAttempt::default()).await;
+        assert_eq!((etcd.current, etcd.reconnects), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_after_it_moved_does_not_blame_the_new_member() {
+        let mut etcd = two_lazy_members().await;
+        let mut attempt = CallAttempt::default();
+        etcd.begin_call(&mut attempt).await;
+        etcd.recover(timed_out(), &mut attempt)
+            .await
+            .expect("moved to member 1");
+        assert_eq!((etcd.current, etcd.reconnects), (1, 1));
+        // Dropped here, on member 1, which the call has just connected to.
+        etcd.begin_call(&mut CallAttempt::default()).await;
+        assert_eq!(
+            (etcd.current, etcd.reconnects),
+            (1, 1),
+            "the next call left the member the last one moved to"
+        );
+    }
+
+    #[test]
+    fn any_keepalive_error_of_its_own_kind_means_the_lease_is_gone() {
+        // etcd-client raises it for an answer with no time left; a reworded
+        // message in a patch release must not stop the session granting.
+        for message in ["lease not found", "lease expired"] {
+            let error = etcd_client::Error::LeaseKeepAliveError(message.to_string());
+            assert!(lease_lapsed(&error), "{message}");
+        }
+        assert!(!lease_lapsed(&timed_out()));
+        assert!(!lease_lapsed(&etcd_client::Error::WatchError(
+            "failed to create lease keeper".to_string()
+        )));
+    }
+
     #[test]
     fn moves_to_another_member_only_when_this_one_cannot_answer() {
         // A refused connection, and etcd's "no leader", "request timed out"
@@ -1058,7 +1158,7 @@ mod tests {
         );
         assert_eq!(
             EtcdDiscoveryConfig::DEFAULT_CALL_TIMEOUT,
-            Duration::from_secs(5)
+            Duration::from_secs(2)
         );
         let config = config.with_call_timeout(Duration::from_millis(1500));
         assert_eq!(config.call_timeout(), Duration::from_millis(1500));

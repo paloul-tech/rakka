@@ -653,14 +653,15 @@ impl EtcdCluster {
     }
 
     /// The index of the member that leads the raft group now. With auth on,
-    /// etcd 3.6 answers a status request only from a signed-in user.
-    pub async fn leader(&self, root_password: &str) -> usize {
+    /// etcd 3.6 answers a status request only from a signed-in user, so pass
+    /// root's password; with auth off, pass `None`.
+    pub async fn leader(&self, root_password: Option<&str>) -> usize {
         let deadline = Instant::now() + READY_WITHIN;
         loop {
             for index in 0..self.members.len() {
-                let options = ConnectOptions::default().with_user("root", root_password);
-                let Ok(mut client) = Client::connect([self.endpoint(index)], Some(options)).await
-                else {
+                let options = root_password
+                    .map(|password| ConnectOptions::default().with_user("root", password));
+                let Ok(mut client) = Client::connect([self.endpoint(index)], options).await else {
                     continue;
                 };
                 if let Ok(status) = client.status().await {

@@ -28,7 +28,8 @@ until the host gives up, and the crate would never learn to leave it.
 - `connect` tries the endpoints in the order given. With a login, etcd-client signs in while it
   connects, which proves the member answers. Without one, the first call does.
 - Every etcd call runs under a call timeout. `EtcdDiscoveryConfig::with_call_timeout`; the default is
-  5 seconds, etcdctl's command timeout. A call that times out fails like a refused connection.
+  2 seconds, etcdctl's dial timeout (5 s, etcdctl's command timeout, until the final review). A call that
+  times out fails like a refused connection.
 - A call that fails as **unreachable** reconnects and runs again. Unreachable means:
   - code Unavailable, which covers a refused connection and etcd's "no leader", "request timed out"
     and "leader changed";
@@ -53,7 +54,8 @@ until the host gives up, and the crate would never learn to leave it.
 - The #306 rule stays: a refused token signs in again on the same connection, once per call.
 - **Cut short by the caller.** A flag is set while a call runs and cleared when it ends. A call that
   finds it set (the last call was dropped partway, as by the host's time budget) reconnects first.
-  A false alarm costs one reconnect.
+  A false alarm moves the session to the next member, unchecked. A successful reconnect inside a
+  call clears the flag, so a call dropped after it moved is not held against its new member.
 - `leave` counts "requested lease not found" as success: with the lease gone, so is the member key.
   A revoke that was applied but whose answer was lost is then not reported as a failure.
 - New public API: `EtcdDiscoverySession::reconnects()` and `endpoint()`;
@@ -73,3 +75,13 @@ until the host gives up, and the crate would never learn to leave it.
 4. The MSRV job also checks `-p rakka-discovery-etcd --all-targets --all-features`.
 5. The test gaps, 6. the port-retry message, 7. the two doc warnings, and 8. CONTRIBUTING, AGENTS and
    the facade rustdoc, as the issue lists them.
+
+## Final review fixes
+
+- `DEFAULT_CALL_TIMEOUT` lowered from 5 s to 2 s: with the default 10 s lease and a caller bound of a
+  third of it, 5 s never let the session leave a hung member by itself.
+- A successful reconnect inside a call clears the cut-short flag.
+- `connect` checks that every listed endpoint parses, as etcd-client did, before it starts.
+- The lapsed-lease rule matches etcd-client's error kind, not its message.
+- Every three-member test also runs with no login on a cluster with auth off (the host's mode).
+- The docs give how long a call can take, the two timing rules, and what a false alarm costs.

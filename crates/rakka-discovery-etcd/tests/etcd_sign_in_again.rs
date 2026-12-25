@@ -301,6 +301,33 @@ async fn a_failed_keepalive_keeps_the_lease_it_had() {
     );
 }
 
+/// A lease etcd no longer has counts as left, since its member key went with
+/// it: `leave` after the lease was revoked elsewhere succeeds, and so does
+/// `leave` twice (issue #319).
+#[tokio::test]
+async fn leave_counts_a_lease_already_gone_as_left() {
+    if !docker_gate() {
+        return;
+    }
+    let mut signed_in = SignedIn::start(EtcdContainer::start(&[]).await).await;
+    let lease = member_lease(&signed_in).await;
+    let mut root = root_client(&signed_in.etcd, &signed_in.root_password).await;
+    root.lease_revoke(lease)
+        .await
+        .expect("revoke the lease as root");
+    signed_in
+        .session
+        .leave()
+        .await
+        .expect("leave after the lease is gone");
+    signed_in
+        .session
+        .leave()
+        .await
+        .expect("leave a second time");
+    assert!(!signed_in.present().await);
+}
+
 /// Review Focus 1: a password changed while the node runs. etcd drops the
 /// user's tokens, the sign-in with the old password fails, each `refresh`
 /// reports it, and no error shows either password. The node stays a member.
