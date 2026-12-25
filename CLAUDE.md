@@ -61,6 +61,12 @@ RAKKA_POSTGRES_TEST_DSN=postgres://postgres:postgres@localhost:5432/postgres car
 RAKKA_POSTGRES_TEST_DSN=postgres://postgres:postgres@localhost:5432/postgres cargo test -p rakka-agent-workflow --features postgres --test postgres_query_index --test postgres_migration_rerun_locks
 RAKKA_RUN_MULTI_PROCESS_COMPATIBILITY=1 cargo test -p rakka-testkit --test compatibility_matrix -- --nocapture   # both multi-process gates
 RAKKA_K8S_SCENARIO_DRY_RUN=1 examples/kubernetes/local-cluster-scenario.sh         # preview, no cluster touched
+# etcd discovery's login, TLS and sign-in tests start their own etcd containers
+# with docker (the second line runs them on etcd 3.6). The older endpoint test
+# takes an etcd you already run.
+RAKKA_ETCD_TEST_DOCKER=1 cargo test -p rakka-discovery-etcd --all-features
+RAKKA_ETCD_TEST_DOCKER=1 RAKKA_ETCD_TEST_IMAGE=registry.k8s.io/etcd:3.6.8-0 cargo test -p rakka-discovery-etcd --all-features
+RAKKA_ETCD_TEST_ENDPOINTS=http://127.0.0.1:2379 cargo test -p rakka-discovery-etcd --test etcd_discovery
 RAKKA_K8S_VALIDATE_MANIFESTS=1 cargo test -p rakka-k8s optional_kubectl_manifest_validation_is_gated -- --nocapture
 # Agent Collector topology: kubectl objects, and the configs against the pinned
 # distribution (needs a container runtime). The second found two real defects.
