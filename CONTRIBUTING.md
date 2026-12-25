@@ -108,7 +108,19 @@ RAKKA_RUN_MULTI_PROCESS_COMPATIBILITY=1 \
   cargo test -p rakka-testkit --test compatibility_matrix -- --nocapture
 ```
 
-**etcd discovery.** Needs a reachable etcd:
+**etcd discovery.** The live tests of login, TLS, signing in again and
+moving between members start their own etcd containers with docker, on etcd
+3.5 by default; `RAKKA_ETCD_TEST_IMAGE` picks another image. The TLS tests
+need the `tls` feature, which `--all-features` turns on (`discovery-etcd-tls`
+on the `rakka` facade):
+
+```sh
+RAKKA_ETCD_TEST_DOCKER=1 cargo test -p rakka-discovery-etcd --all-features
+RAKKA_ETCD_TEST_DOCKER=1 RAKKA_ETCD_TEST_IMAGE=registry.k8s.io/etcd:3.6.8-0 \
+  cargo test -p rakka-discovery-etcd --all-features
+```
+
+The older endpoint test needs an etcd you already run:
 
 ```sh
 RAKKA_ETCD_TEST_ENDPOINTS=http://127.0.0.1:2379 \

@@ -1,5 +1,5 @@
 //! Live tests: the session signs in again when etcd stops accepting its token
-//! (issue #306).
+//! (issue #306), and keeps its lease through an outage (issue #319).
 //!
 //! Each test starts its own etcd container with docker. They are skipped
 //! unless `RAKKA_ETCD_TEST_DOCKER=1`; `RAKKA_ETCD_TEST_IMAGE` picks the image:
@@ -151,13 +151,23 @@ async fn a_node_signs_in_again_after_etcd_restarts() {
     }
     let mut signed_in = SignedIn::start(EtcdContainer::start(&[]).await).await;
     signed_in.etcd.restart().await;
-    signed_in.refresh_until_ok().await;
+    signed_in
+        .session
+        .refresh()
+        .await
+        .expect("the first refresh after a restart");
     assert!(signed_in.present().await);
-    assert!(signed_in.session.sign_ins() >= 1);
+    // The restarted etcd refuses the old token, so the session signs in
+    // again; or the call meets the old connection broken ("transport
+    // error"), so it reconnects, which signs in on the new connection.
+    let (sign_ins, reconnects) = (signed_in.session.sign_ins(), signed_in.session.reconnects());
+    eprintln!("after a restart: {sign_ins} sign-ins, {reconnects} reconnects");
+    assert!(sign_ins + reconnects >= 1);
 }
 
 /// Review Focus 2: `leave` right after a restart signs in and revokes, so the
-/// member key goes at once rather than when the lease runs out.
+/// member key goes at once rather than when the lease runs out. One call is
+/// enough: a broken connection is reconnected inside it (issue #319).
 #[tokio::test]
 async fn leave_after_a_restart_signs_in_and_removes_the_member_at_once() {
     if !docker_gate() {
@@ -165,14 +175,12 @@ async fn leave_after_a_restart_signs_in_and_removes_the_member_at_once() {
     }
     let mut signed_in = SignedIn::start(EtcdContainer::start(&[]).await).await;
     signed_in.etcd.restart().await;
-    // The first call after a restart can fail on the session's dead
-    // connection ("transport error"); the next one reconnects.
-    let deadline = Instant::now() + BACK_WITHIN;
-    while let Err(error) = signed_in.session.leave().await {
-        assert!(Instant::now() < deadline, "leave never succeeded: {error}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(signed_in.session.sign_ins() >= 1);
+    signed_in
+        .session
+        .leave()
+        .await
+        .expect("leave, once, after a restart");
+    assert!(signed_in.session.sign_ins() + signed_in.session.reconnects() >= 1);
     let mut observer = root_client(&signed_in.etcd, &signed_in.root_password).await;
     let deadline = Instant::now() + Duration::from_secs(1);
     while member_present(&mut observer, &signed_in.prefix, &signed_in.node).await {
@@ -245,9 +253,79 @@ async fn a_jwt_token_survives_an_etcd_restart() {
     let etcd = EtcdContainer::start_with_mount(&[flag], Some((&keys, "/keys"))).await;
     let mut signed_in = SignedIn::start(etcd).await;
     signed_in.etcd.restart().await;
-    signed_in.refresh_until_ok().await;
+    signed_in
+        .session
+        .refresh()
+        .await
+        .expect("the first refresh after a restart");
+    // A reconnect, if the call met the old connection broken, signs in on
+    // the new one; but etcd never refused the token.
     assert_eq!(signed_in.session.sign_ins(), 0);
     assert!(signed_in.present().await);
+}
+
+/// The lease the node's member key is on, read by a root client.
+async fn member_lease(signed_in: &SignedIn) -> i64 {
+    let mut root = root_client(&signed_in.etcd, &signed_in.root_password).await;
+    let key = format!("{}{}", signed_in.prefix, signed_in.node.id());
+    let response = root.get(key, None).await.expect("read the member key");
+    response.kvs().first().expect("the member key").lease()
+}
+
+/// While etcd is down, `refresh` reports the keepalive that failed, and does
+/// not try a new lease: only a lease etcd no longer has needs one. Once etcd
+/// is back, the node's member key is still on the lease it had (issue #319).
+#[tokio::test]
+async fn a_failed_keepalive_keeps_the_lease_it_had() {
+    if !docker_gate() {
+        return;
+    }
+    let mut signed_in = SignedIn::start(EtcdContainer::start(&[]).await).await;
+    let lease = member_lease(&signed_in).await;
+    signed_in.etcd.stop();
+    let error = signed_in.session.refresh().await.expect_err("etcd is down");
+    assert!(
+        error.to_string().contains("lease keepalive failed"),
+        "{error}"
+    );
+    signed_in.etcd.start_again().await;
+    signed_in
+        .session
+        .refresh()
+        .await
+        .expect("refresh once etcd is back");
+    assert_eq!(
+        member_lease(&signed_in).await,
+        lease,
+        "a new lease was granted"
+    );
+}
+
+/// A lease etcd no longer has counts as left, since its member key went with
+/// it: `leave` after the lease was revoked elsewhere succeeds, and so does
+/// `leave` twice (issue #319).
+#[tokio::test]
+async fn leave_counts_a_lease_already_gone_as_left() {
+    if !docker_gate() {
+        return;
+    }
+    let mut signed_in = SignedIn::start(EtcdContainer::start(&[]).await).await;
+    let lease = member_lease(&signed_in).await;
+    let mut root = root_client(&signed_in.etcd, &signed_in.root_password).await;
+    root.lease_revoke(lease)
+        .await
+        .expect("revoke the lease as root");
+    signed_in
+        .session
+        .leave()
+        .await
+        .expect("leave after the lease is gone");
+    signed_in
+        .session
+        .leave()
+        .await
+        .expect("leave a second time");
+    assert!(!signed_in.present().await);
 }
 
 /// Review Focus 1: a password changed while the node runs. etcd drops the
