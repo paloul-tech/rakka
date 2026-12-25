@@ -490,6 +490,7 @@ pub struct EtcdDiscoverySession {
     prefix: String,
     lease_ttl_seconds: i64,
     cache: MemberCache,
+    re_registrations: u64,
 }
 
 impl EtcdDiscoverySession {
@@ -508,6 +509,14 @@ impl EtcdDiscoverySession {
         self.etcd.reconnects
     }
 
+    /// How many times this session has written its member key again since
+    /// [`connect`]: after its lease lapsed, or after a [`refresh`](Self::refresh)
+    /// found the key missing, on another lease, or holding another value.
+    #[must_use]
+    pub fn re_registrations(&self) -> u64 {
+        self.re_registrations
+    }
+
     /// The endpoint this session talks to now.
     #[must_use]
     pub fn endpoint(&self) -> &str {
@@ -515,9 +524,28 @@ impl EtcdDiscoverySession {
     }
 
     /// Renews the lease and refreshes the cached membership snapshot.
+    ///
+    /// Answers `Ok(())` only when the member read it just made found this
+    /// node's key under this session's lease with this session's value, or
+    /// after it wrote the key back. A failed write is an error, and the cached
+    /// snapshot stays as it was. The key goes missing when something deletes
+    /// it, and moves to another lease when a put from a refresh its caller cut
+    /// short lands late; each repair counts in
+    /// [`re_registrations`](Self::re_registrations).
     pub async fn refresh(&mut self) -> ClusterResult<()> {
         self.renew_lease().await?;
-        let members = range_members(&mut self.etcd, &self.prefix).await?;
+        let read = range_members(&mut self.etcd, &self.prefix, &self.key).await?;
+        let found = read
+            .own
+            .as_ref()
+            .map(|(lease, value)| (*lease, value.as_slice()));
+        if !key_is_ours(found, self.lease_id, &self.value) {
+            register(&mut self.etcd, &self.key, &self.value, self.lease_id)
+                .await
+                .map_err(|error| discovery_error(format!("member re-register failed: {error}")))?;
+            self.re_registrations += 1;
+        }
+        let members = read.members(decode_member(&self.value));
         *self
             .cache
             .write()
@@ -578,6 +606,7 @@ impl EtcdDiscoverySession {
         register(&mut self.etcd, &self.key, &self.value, grant.id())
             .await
             .map_err(|error| discovery_error(format!("member re-register failed: {error}")))?;
+        self.re_registrations += 1;
         // Adopt the new lease only once the member key is on it. After a
         // failed put the session stays on the old lease: if that lease still
         // lives the key is on it, and if not, the next keepalive is refused
@@ -595,6 +624,7 @@ impl std::fmt::Debug for EtcdDiscoverySession {
             .field("endpoint", &self.endpoint())
             .field("sign_ins", &self.etcd.sign_ins)
             .field("reconnects", &self.etcd.reconnects)
+            .field("re_registrations", &self.re_registrations)
             .finish_non_exhaustive()
     }
 }
@@ -645,7 +675,12 @@ pub async fn connect(
         .await
         .map_err(|error| discovery_error(format!("member register failed: {error}")))?;
 
-    let members = range_members(&mut etcd, &config.prefix).await?;
+    let read = range_members(&mut etcd, &config.prefix, &key).await?;
+    let as_read = read
+        .own
+        .as_ref()
+        .and_then(|(_, value)| decode_member(value));
+    let members = read.members(as_read);
     let cache: MemberCache = Arc::new(RwLock::new(members));
     let discovery = EtcdDiscovery::from_parts(&config.provider_name, cache.clone());
     let session = EtcdDiscoverySession {
@@ -656,6 +691,7 @@ pub async fn connect(
         prefix: config.prefix,
         lease_ttl_seconds: config.lease_ttl_seconds,
         cache,
+        re_registrations: 0,
     };
     Ok((discovery, session))
 }
@@ -967,15 +1003,57 @@ async fn register(
     .map(|_| ())
 }
 
-async fn range_members(etcd: &mut EtcdConnection, prefix: &str) -> ClusterResult<Vec<ClusterNode>> {
+/// One range read of the member prefix.
+struct MemberRead {
+    /// The members decoded from every key but this node's, in key order.
+    peers: Vec<ClusterNode>,
+    /// How many of `peers` sort before this node's key.
+    own_position: usize,
+    /// This node's own key as etcd holds it: its lease and its value.
+    own: Option<(i64, Vec<u8>)>,
+}
+
+impl MemberRead {
+    /// The member list, with `own` at its key's place.
+    fn members(mut self, own: Option<ClusterNode>) -> Vec<ClusterNode> {
+        if let Some(own) = own {
+            self.peers.insert(self.own_position, own);
+        }
+        self.peers
+    }
+}
+
+async fn range_members(
+    etcd: &mut EtcdConnection,
+    prefix: &str,
+    own_key: &str,
+) -> ClusterResult<MemberRead> {
     let response = call_etcd!(etcd, |client| client
         .get(prefix, Some(GetOptions::new().with_prefix())))
     .map_err(|error| discovery_error(format!("range members failed: {error}")))?;
-    Ok(response
-        .kvs()
-        .iter()
-        .filter_map(|kv| decode_member(kv.value()))
-        .collect())
+    let own_key = own_key.as_bytes();
+    let mut read = MemberRead {
+        peers: Vec::new(),
+        own_position: 0,
+        own: None,
+    };
+    for kv in response.kvs() {
+        if kv.key() == own_key {
+            read.own = Some((kv.lease(), kv.value().to_vec()));
+        } else if let Some(member) = decode_member(kv.value()) {
+            if kv.key() < own_key {
+                read.own_position += 1;
+            }
+            read.peers.push(member);
+        }
+    }
+    Ok(read)
+}
+
+/// Whether this node's key, as a member read found it, is the one this
+/// session would write: under its lease, with its value.
+fn key_is_ours(found: Option<(i64, &[u8])>, lease_id: i64, value: &[u8]) -> bool {
+    found.is_some_and(|(lease, bytes)| lease == lease_id && bytes == value)
 }
 
 fn decode_member(value: &[u8]) -> Option<ClusterNode> {
@@ -1188,5 +1266,14 @@ mod tests {
         let key = member_key("/rakka/members/", &node("rakka-7"));
         assert!(key.starts_with("/rakka/members/"));
         assert!(key.contains("rakka-7"));
+    }
+
+    #[test]
+    fn only_this_sessions_lease_and_value_count_as_registered() {
+        let value = b"{\"me\":1}".as_slice();
+        assert!(key_is_ours(Some((7, value)), 7, value));
+        assert!(!key_is_ours(None, 7, value));
+        assert!(!key_is_ours(Some((8, value)), 7, value));
+        assert!(!key_is_ours(Some((7, b"{\"me\":2}".as_slice())), 7, value));
     }
 }
