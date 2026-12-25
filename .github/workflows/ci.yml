@@ -87,6 +87,11 @@ jobs:
       - name: Check workspace on MSRV
         run: cargo check --workspace --all-targets
 
+      # The workspace check above builds default features, so it never
+      # compiles etcd discovery's `tls` feature or its TLS tests (issue #319).
+      - name: Check etcd discovery with every feature on MSRV
+        run: cargo check -p rakka-discovery-etcd --all-targets --all-features
+
   package:
     name: Offline Package Check
     runs-on: ubuntu-latest

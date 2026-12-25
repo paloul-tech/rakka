@@ -211,7 +211,8 @@ pub mod cluster {
 }
 
 #[cfg(feature = "discovery-etcd")]
-/// etcd-backed external-arbiter discovery provider.
+/// etcd-backed external-arbiter discovery provider. A login is always
+/// available; TLS (`EtcdTls`) needs the `discovery-etcd-tls` feature.
 pub mod discovery_etcd {
     pub use rakka_discovery_etcd::*;
 }

@@ -35,13 +35,25 @@
 //! printed by `Debug`, and no getter returns them.
 //!
 //! When etcd stops accepting the session's token, a session with a login signs
-//! in again and retries that call once. etcd refuses a token after it restarts,
+//! in again and retries that call, once per call. etcd refuses a token after it restarts,
 //! when a simple token's TTL passes unused, and when a JWT expires or the auth
 //! store changes. A failed sign-in, or a second failure, is returned, and the
 //! next [`EtcdDiscoverySession::refresh`] tries again.
 //! [`EtcdDiscoverySession::sign_ins`] counts the sign-ins. A changed password
 //! needs a new [`connect`]. `docs/rakka-cluster-coordination-strategy.md`
 //! gives what each case does, as the live tests found it.
+//!
+//! # Several endpoints
+//!
+//! A session talks to one etcd member at a time, starting with the first
+//! listed endpoint that answers. A call whose member refuses or breaks the
+//! connection, answers that etcd is unavailable, or runs past
+//! [`EtcdDiscoveryConfig::with_call_timeout`] (default 5 seconds) reconnects
+//! to the next endpoint, signing in there with a login, and runs again: at
+//! most two rounds over the endpoints. A call the caller dropped, as with
+//! `tokio::time::timeout` around `refresh`, makes the next call reconnect
+//! before it starts. [`EtcdDiscoverySession::endpoint`] names the member in
+//! use, and [`EtcdDiscoverySession::reconnects`] counts the reconnects.
 //!
 //! [`EtcdDiscoverySession::leave`] revokes the lease so peers drop this node
 //! immediately — the **actuator** for peer-reachability self-fencing
