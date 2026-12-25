@@ -250,8 +250,9 @@ async fn a_jwt_token_survives_an_etcd_restart() {
     assert!(signed_in.present().await);
 }
 
-/// Review Focus 1: a password changed while the node runs. The sign-in fails,
-/// `refresh` reports it, and no error shows either password.
+/// Review Focus 1: a password changed while the node runs. etcd drops the
+/// user's tokens, the sign-in with the old password fails, each `refresh`
+/// reports it, and no error shows either password. The node stays a member.
 #[tokio::test]
 async fn a_changed_password_is_reported_without_showing_it() {
     if !docker_gate() {
@@ -262,17 +263,27 @@ async fn a_changed_password_is_reported_without_showing_it() {
     root.user_change_password("env-a", "second-pass-222")
         .await
         .expect("change the password");
-    for _ in 0..2 {
+    // Past the lease's 10 seconds, at a host's pace, so the test also sees
+    // where the node stands in membership.
+    for _ in 0..15 {
         let error = signed_in
             .session
             .refresh()
             .await
             .expect_err("the old password no longer signs in");
-        for printed in [format!("{error}"), format!("{error:?}")] {
+        let shown = error.to_string();
+        assert!(shown.contains("authentication failed"), "{shown}");
+        for printed in [shown, format!("{error:?}")] {
             assert!(!printed.contains(PASSWORD), "{printed}");
             assert!(!printed.contains("second-pass-222"), "{printed}");
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    assert_eq!(signed_in.session.sign_ins(), 0, "no sign-in succeeded");
+    // etcd renews the lease on a keepalive whatever the token, so the node
+    // stays a member while every refresh fails and its view of its peers is
+    // frozen. A host must reconnect it, or take it out.
+    assert!(signed_in.present().await, "still a member after a TTL");
 }
 
 /// Review Focus 3: etcd replaced by an empty member on the same address (no

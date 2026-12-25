@@ -92,8 +92,10 @@ prefix. `rakka-discovery-etcd` takes that login and, behind a feature, TLS:
   It needs the crate's `tls` feature, which is `discovery-etcd-tls` on the
   `rakka` facade.
 - `Debug` shows the username but never the password or the client key, and no
-  getter returns either. The crate never keeps etcd-client's `ConnectOptions`,
-  whose own `Debug` prints the password.
+  getter returns either. The crate never prints etcd-client's
+  `ConnectOptions`, whose own `Debug` shows the password. etcd-client's client
+  keeps the username and password for as long as the session lives, so that
+  it can sign in again; nothing prints them.
 
 The crate uses etcd-client 0.21. etcd-client 0.19 sent no token on lease
 calls, so under a login `leave` failed with "etcdserver: user name is empty".
@@ -114,7 +116,8 @@ are the ones etcd's own Go client signs in again for:
 `EtcdDiscoverySession::sign_ins()` counts the sign-ins since `connect`.
 
 **What each case does.** The live tests in `crates/rakka-discovery-etcd/tests`
-found these answers on etcd 3.5.17 and 3.6.8. Each starts its own etcd with
+found these answers on etcd 3.5.17 and 3.6.8, except where a point says it
+is not held by a test. Each starts its own etcd with
 docker; the commands are in each file's header.
 
 - **etcd restarts.** etcd keeps simple tokens (its default) in memory only, so
@@ -132,8 +135,9 @@ docker; the commands are in each file's header.
   (`--auth-token-ttl`, default 300 seconds) starts again on each use. A node
   calling every second kept a 2-second token for six calls, and signed in once
   after a longer pause
-  (`a_simple_token_lives_while_used_and_is_replaced_after_a_pause`). A node
-  calling every 3 seconds keeps its token unless the TTL is shorter than that.
+  (`a_simple_token_lives_while_used_and_is_replaced_after_a_pause`). From
+  that, but not tested at that pace: a node calling every 3 seconds should
+  keep its token unless the TTL is shorter than that.
 - **Users and roles added.** With simple tokens, nothing happens: no refusal,
   no sign-in, and the node stays in membership. etcd checks a simple token
   against the auth store as it is now
@@ -142,13 +146,23 @@ docker; the commands are in each file's header.
   makes etcd refuse it ("revision of auth store is old"). The node signs in
   once per change and stays
   (`a_jwt_node_signs_in_again_when_users_and_roles_are_added`).
-- **Moving to another member of a three-member etcd.** A node given two
-  members' endpoints carried on through the second when the first stopped,
-  with the same token and no sign-in. etcd agrees simple tokens through raft,
-  so every member knows them
-  (`a_node_keeps_its_token_when_its_etcd_member_stops`). Calls can fail while
-  the client moves, so give the node more than one endpoint and let the next
-  `refresh` carry on.
+- **A member of a three-member etcd stops.** etcd-client does not move from
+  one member to another. It spreads calls over every endpoint it was given,
+  and keeps a stopped member in that set. The test gives the node two
+  members' endpoints and stops one
+  (`a_node_keeps_its_token_when_its_etcd_member_stops`):
+  - While the member is down, refreshes once a second fail at random. In the
+    test's runs, 5 to 9 of 15 failed on each image. The node stays in
+    membership, because some refresh gets through within each lease TTL.
+  - No call needs a sign-in while the member is down. etcd agrees simple
+    tokens through raft, so the token is good on every member.
+  - A new client's first call nearly always goes to the stopped member, so a
+    node that starts during the outage cannot `connect`. In the test's runs,
+    10 of 10 attempts failed. List only members that are up, or retry
+    `connect` until the member is back. A measurement outside the test found
+    the same without a login (19 of 20 failed).
+  - When the member comes back, it has lost its simple tokens (it keeps them
+    in memory). The node signs in once, and a new `connect` works at once.
 - **JWT tokens** (`--auth-token=jwt,...`). A JWT expires at its own TTL,
   whether or not it is used. The node signs in again at the expiry and stays
   in membership (`a_jwt_token_is_replaced_when_it_expires`). A JWT is signed,
@@ -161,21 +175,32 @@ docker; the commands are in each file's header.
   `with_tls(EtcdTls::new(ca).with_client_identity(cert, key))` and no login.
   There is no token, so nothing to sign in again for: the node carried on
   across an etcd restart with `sign_ins() == 0`, and its role kept it inside
-  its prefix (`a_client_certificate_name_is_the_login`). etcd also turns on
-  client-certificate checking by itself whenever `--trusted-ca-file` is set:
-  its flag docs say so, and 3.5.17 refused a client without one ("certificate
-  required"). A server with a client CA needs every node to present a
-  certificate, password login or not.
+  its prefix (`a_client_certificate_name_is_the_login`). Not held by a test:
+  etcd's flag docs say `--trusted-ca-file` turns on client-certificate
+  checking by itself, and 3.5.17 refused a client without one ("certificate
+  required") while the tests were being built. A server with a client CA
+  likely needs every node to present a certificate, password login or not.
 - **TLS settings and an endpoint's scheme that disagree.** Both kinds of
   mismatch fail `connect` within 15 seconds: TLS settings with an `http://`
   endpoint, and an `https://` endpoint with no TLS settings
   (`tls_settings_and_endpoint_schemes_that_disagree_fail_connect_in_time`).
 - **A password changed while the node runs.** etcd drops the user's tokens
   when its password changes, so the next call is refused. The sign-in with
-  the old password then fails, and each `refresh` reports it. Neither
-  password appears in the error
-  (`a_changed_password_is_reported_without_showing_it`). The session never
-  re-reads its settings: the node needs a new `connect` with the new password.
+  the old password then fails ("authentication failed"), and each `refresh`
+  reports it. Neither password appears in the error. The node stays a member
+  all the while: etcd renews its lease on each keepalive, whatever the token.
+  Only reading its peers fails, so its view of them stays as it was
+  (`a_changed_password_is_reported_without_showing_it`, past a lease TTL, on
+  both images). `run` drops `refresh`'s errors, so nothing there shows it.
+  The session never re-reads its settings: give the node a new `connect` with
+  the new password, or take it out of service.
+- **A re-register that fails.** When the lease has lapsed, `refresh` grants
+  a new one and puts the member key under it. If that put fails, `refresh`
+  returns the error, and the session stays on its old lease until a put
+  succeeds. The next `refresh` that can write puts the key back
+  (`a_refused_re_register_is_retried_until_the_member_key_is_back`). Before
+  this, the session moved to the new lease first, so a failed put left it
+  renewing a lease with no key while `refresh` returned `Ok`.
 - **etcd emptied on the same address** (its data gone, auth off). The
   session neither hangs nor panics, and `refresh` registers the node again
   (`an_emptied_etcd_on_the_same_address_takes_the_node_back`).

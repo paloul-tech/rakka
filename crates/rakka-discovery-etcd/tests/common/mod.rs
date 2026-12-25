@@ -601,17 +601,30 @@ impl EtcdCluster {
                 member.1 = port;
             }
         }
-        for endpoint in cluster.endpoints() {
-            let deadline = Instant::now() + READY_WITHIN;
-            while !answers(endpoint.clone(), ConnectOptions::default()).await {
-                assert!(
-                    Instant::now() < deadline,
-                    "member {endpoint} did not serve within {READY_WITHIN:?}"
-                );
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+        for index in 0..cluster.members.len() {
+            cluster.wait_until_member_serves(index).await;
         }
         cluster
+    }
+
+    /// Waits until member `index` itself answers a request.
+    async fn wait_until_member_serves(&self, index: usize) {
+        let endpoint = self.endpoint(index);
+        let deadline = Instant::now() + READY_WITHIN;
+        while !answers(endpoint.clone(), ConnectOptions::default()).await {
+            assert!(
+                Instant::now() < deadline,
+                "member {endpoint} did not serve within {READY_WITHIN:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Starts member `index` again, on its old address, and waits until it
+    /// serves.
+    pub async fn start_member(&self, index: usize) {
+        docker(&["start", &self.members[index].0]);
+        self.wait_until_member_serves(index).await;
     }
 
     /// The client endpoint of member `index`.

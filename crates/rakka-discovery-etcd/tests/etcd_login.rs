@@ -13,12 +13,12 @@ mod common;
 
 use std::time::Duration;
 
-use etcd_client::{Client, ConnectOptions, GetOptions};
+use etcd_client::{Client, ConnectOptions, GetOptions, Permission};
 use rakka_discovery_etcd::{connect, EtcdDiscoveryConfig};
 
 use common::{
-    add_prefix_login, docker_gate, enable_auth, member_present, node, root_client, unique_prefix,
-    EtcdContainer,
+    add_prefix_login, docker_gate, enable_auth, member_present, member_present_now, node,
+    root_client, unique_prefix, EtcdContainer,
 };
 
 /// Proof 1: a node with a prefix-limited login registers, renews, reads its
@@ -135,4 +135,72 @@ async fn a_wrong_password_fails_connect_without_showing_it() {
     ] {
         assert!(!printed.contains("wrong-pass-123"), "{printed}");
     }
+}
+
+/// Final review I1: the lease lapses, and the put that re-registers the node
+/// under a new lease is refused. The session must not adopt the new, empty
+/// lease: once the put can succeed again, a `refresh` puts the member key back.
+#[tokio::test]
+async fn a_refused_re_register_is_retried_until_the_member_key_is_back() {
+    if !docker_gate() {
+        return;
+    }
+    let etcd = EtcdContainer::start(&[]).await;
+    let root_password = enable_auth(&etcd).await;
+    let prefix = unique_prefix("re-register");
+    add_prefix_login(&etcd, &root_password, "env-a", "pass-a-111", &prefix).await;
+    let local = node("rakka-0");
+    let (_view, mut session) = connect(
+        EtcdDiscoveryConfig::new([etcd.endpoint()])
+            .with_prefix(prefix.clone())
+            .with_lease_ttl_seconds(10)
+            .with_login("env-a", "pass-a-111"),
+        &local,
+    )
+    .await
+    .expect("the node connects");
+
+    let mut root = root_client(&etcd, &root_password).await;
+    let lease = root
+        .get(format!("{prefix}{}", local.id()), None)
+        .await
+        .expect("root reads the member key")
+        .kvs()
+        .first()
+        .expect("the member key exists")
+        .lease();
+    root.role_grant_permission(
+        "env-a-role",
+        Permission::read(prefix.as_str()).with_prefix(),
+    )
+    .await
+    .expect("make the role read-only");
+    root.lease_revoke(lease)
+        .await
+        .expect("revoke the node's lease");
+    assert!(!member_present_now(&etcd, &root_password, &prefix, &local).await);
+
+    let refused = session
+        .refresh()
+        .await
+        .expect_err("a read-only role cannot put the member key");
+    assert!(
+        refused.to_string().contains("permission denied"),
+        "{refused}"
+    );
+
+    root.role_grant_permission(
+        "env-a-role",
+        Permission::read_write(prefix.as_str()).with_prefix(),
+    )
+    .await
+    .expect("make the role read-write again");
+    session
+        .refresh()
+        .await
+        .expect("refresh once the put is allowed");
+    assert!(
+        member_present_now(&etcd, &root_password, &prefix, &local).await,
+        "refresh returned Ok, but the member key is not back"
+    );
 }

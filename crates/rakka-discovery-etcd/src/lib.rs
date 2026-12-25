@@ -478,10 +478,14 @@ impl EtcdDiscoverySession {
         let ttl = self.lease_ttl_seconds;
         let grant = signed_in!(&mut self.etcd, |client| client.lease_grant(ttl, None))
             .map_err(|error| discovery_error(format!("lease grant failed: {error}")))?;
-        self.lease_id = grant.id();
-        register(&mut self.etcd, &self.key, &self.value, self.lease_id)
+        register(&mut self.etcd, &self.key, &self.value, grant.id())
             .await
             .map_err(|error| discovery_error(format!("member re-register failed: {error}")))?;
+        // Adopt the new lease only once the member key is on it. After a
+        // failed put the session stays on the old lease: if that lease still
+        // lives the key is on it, and if not, the next keepalive is refused
+        // and the grant and put run again. The unused lease expires.
+        self.lease_id = grant.id();
         Ok(())
     }
 }
