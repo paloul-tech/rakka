@@ -78,6 +78,116 @@ feeds it to `SelfFenceDetector`, and on a fence the node calls
 by partitioning a peer at the `rakka-remote` layer while it keeps its etcd lease:
 the unreachable-from node self-fenced and left the arbiter's membership.
 
+### Login, TLS and signing in again
+
+A shared etcd gives each environment a login whose role reaches only its own
+prefix. `rakka-discovery-etcd` takes that login and, behind a feature, TLS:
+
+- `EtcdDiscoveryConfig::with_login(username, password)` signs in with a
+  username and password.
+- `EtcdDiscoveryConfig::with_tls(EtcdTls)` connects over TLS, to `https://`
+  endpoints. `EtcdTls::new(ca_pem)` trusts a CA certificate;
+  `with_client_identity(cert_pem, key_pem)` adds a client certificate and key,
+  and `with_domain_name` sets the name checked against the server certificate.
+  It needs the crate's `tls` feature, which is `discovery-etcd-tls` on the
+  `rakka` facade.
+- `Debug` shows the username but never the password or the client key, and no
+  getter returns either. The crate never keeps etcd-client's `ConnectOptions`,
+  whose own `Debug` prints the password.
+
+The crate uses etcd-client 0.21. etcd-client 0.19 sent no token on lease
+calls, so under a login `leave` failed with "etcdserver: user name is empty".
+
+**Signing in again.** Every etcd call the crate makes goes through one rule.
+That covers `connect`'s grant, put and range; `refresh`'s keepalive, grant,
+put and range; and `leave`'s revoke. When etcd refuses the token, a session
+with a login signs in again and retries that call once. A failed sign-in, or
+a second failure, is returned by `connect`, `refresh` or `leave`, and the next
+`refresh` tries again. A session with no login retries nothing. The refusals
+are the ones etcd's own Go client signs in again for:
+
+- code Unauthenticated, whatever the message;
+- "etcdserver: invalid auth token", whatever the code;
+- code InvalidArgument with "etcdserver: revision of auth store is old" or
+  "etcdserver: user name is empty".
+
+`EtcdDiscoverySession::sign_ins()` counts the sign-ins since `connect`.
+
+**What each case does.** The live tests in `crates/rakka-discovery-etcd/tests`
+found these answers on etcd 3.5.17 and 3.6.8. Each starts its own etcd with
+docker; the commands are in each file's header.
+
+- **etcd restarts.** etcd keeps simple tokens (its default) in memory only, so
+  a restart loses them. The next call is refused "invalid auth token", and
+  the session signs in and carries on with no new `connect`
+  (`a_node_signs_in_again_after_etcd_restarts`). The first call after a
+  restart can also fail with a transport error ("broken pipe") on the old
+  connection, before etcd sees it; the call after it reconnects.
+- **`leave` right after a restart** can hit that transport error once. Called
+  again, it signs in, revokes, and the member key goes at once
+  (`leave_after_a_restart_signs_in_and_removes_the_member_at_once`). A
+  shutdown that calls `leave` only once can miss, and then the key stays until
+  the lease runs out; retry `leave` for a few seconds.
+- **Token TTL, with calls every 3 seconds.** A simple token's TTL
+  (`--auth-token-ttl`, default 300 seconds) starts again on each use. A node
+  calling every second kept a 2-second token for six calls, and signed in once
+  after a longer pause
+  (`a_simple_token_lives_while_used_and_is_replaced_after_a_pause`). A node
+  calling every 3 seconds keeps its token unless the TTL is shorter than that.
+- **Users and roles added.** With simple tokens, nothing happens: no refusal,
+  no sign-in, and the node stays in membership. etcd checks a simple token
+  against the auth store as it is now
+  (`a_node_stays_in_membership_while_users_and_roles_are_added`). A JWT
+  carries the auth revision it was signed at, so each user or role added
+  makes etcd refuse it ("revision of auth store is old"). The node signs in
+  once per change and stays
+  (`a_jwt_node_signs_in_again_when_users_and_roles_are_added`).
+- **Moving to another member of a three-member etcd.** A node given two
+  members' endpoints carried on through the second when the first stopped,
+  with the same token and no sign-in. etcd agrees simple tokens through raft,
+  so every member knows them
+  (`a_node_keeps_its_token_when_its_etcd_member_stops`). Calls can fail while
+  the client moves, so give the node more than one endpoint and let the next
+  `refresh` carry on.
+- **JWT tokens** (`--auth-token=jwt,...`). A JWT expires at its own TTL,
+  whether or not it is used. The node signs in again at the expiry and stays
+  in membership (`a_jwt_token_is_replaced_when_it_expires`). A JWT is signed,
+  not stored, so it survives an etcd restart with no sign-in
+  (`a_jwt_token_survives_an_etcd_restart`). It is refused after users or
+  roles are added, as above.
+- **A client certificate as the user.** With `--client-cert-auth`, etcd takes
+  the client certificate's common name as the user of a request that carries
+  no token. Add that user with no password, give it a role, and connect with
+  `with_tls(EtcdTls::new(ca).with_client_identity(cert, key))` and no login.
+  There is no token, so nothing to sign in again for: the node carried on
+  across an etcd restart with `sign_ins() == 0`, and its role kept it inside
+  its prefix (`a_client_certificate_name_is_the_login`). etcd also turns on
+  client-certificate checking by itself whenever `--trusted-ca-file` is set:
+  its flag docs say so, and 3.5.17 refused a client without one ("certificate
+  required"). A server with a client CA needs every node to present a
+  certificate, password login or not.
+- **TLS settings and an endpoint's scheme that disagree.** Both kinds of
+  mismatch fail `connect` within 15 seconds: TLS settings with an `http://`
+  endpoint, and an `https://` endpoint with no TLS settings
+  (`tls_settings_and_endpoint_schemes_that_disagree_fail_connect_in_time`).
+- **A password changed while the node runs.** etcd drops the user's tokens
+  when its password changes, so the next call is refused. The sign-in with
+  the old password then fails, and each `refresh` reports it. Neither
+  password appears in the error
+  (`a_changed_password_is_reported_without_showing_it`). The session never
+  re-reads its settings: the node needs a new `connect` with the new password.
+- **etcd emptied on the same address** (its data gone, auth off). The
+  session neither hangs nor panics, and `refresh` registers the node again
+  (`an_emptied_etcd_on_the_same_address_takes_the_node_back`).
+
+**The role a shared etcd needs.** Read and write on the node's prefix, as a
+prefix range (`Permission::read_write(prefix).with_prefix()`). That was all
+proof 1 needed to register, renew, read its peers and leave
+(`a_prefix_limited_login_registers_renews_reads_peers_and_leaves`). It needed
+nothing beyond that: no root, and no permission on another range. The same
+login cannot read or write another prefix
+(`a_prefix_limited_login_cannot_reach_another_prefix`).
+
 ## Background: the three deltas from Akka
 
 Akka Cluster Sharding provides, and Rakka does not:
