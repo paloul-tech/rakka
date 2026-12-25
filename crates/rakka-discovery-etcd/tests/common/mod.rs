@@ -89,7 +89,10 @@ fn run_on_a_free_port(name: &str, args_for: impl Fn(u16) -> Vec<String>) -> u16 
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match try_docker(&args) {
             Ok(_) => return port,
-            Err(error) if error.contains("address already in use") => {
+            Err(error)
+                if error.contains("address already in use")
+                    || error.contains("port is already allocated") =>
+            {
                 // docker leaves the container created but not started.
                 let _ = Command::new("docker").args(["rm", "-f", name]).output();
             }
@@ -370,6 +373,18 @@ impl EtcdContainer {
         self.wait_until_serving().await;
     }
 
+    /// Stops the container; [`start_again`](Self::start_again) brings it
+    /// back with its data.
+    pub fn stop(&self) {
+        docker(&["stop", "-t", "1", &self.name]);
+    }
+
+    /// Starts the stopped container again and waits until it serves.
+    pub async fn start_again(&self) {
+        docker(&["start", &self.name]);
+        self.wait_until_serving().await;
+    }
+
     /// Replaces the container with a fresh, empty etcd on the same address:
     /// no data, no users, and authentication off.
     pub async fn replace_with_empty(&mut self) {
@@ -636,6 +651,41 @@ impl EtcdCluster {
     pub fn stop_member(&self, index: usize) {
         docker(&["stop", "-t", "1", &self.members[index].0]);
     }
+
+    /// The index of the member that leads the raft group now. With auth on,
+    /// etcd 3.6 answers a status request only from a signed-in user.
+    pub async fn leader(&self, root_password: &str) -> usize {
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            for index in 0..self.members.len() {
+                let options = ConnectOptions::default().with_user("root", root_password);
+                let Ok(mut client) = Client::connect([self.endpoint(index)], Some(options)).await
+                else {
+                    continue;
+                };
+                if let Ok(status) = client.status().await {
+                    let me = status.header().map(|header| header.member_id());
+                    if me == Some(status.leader()) {
+                        return index;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "no member leads");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Freezes member `index`: connections to it still open, but it answers
+    /// nothing, like a hung process.
+    pub fn pause_member(&self, index: usize) {
+        docker(&["pause", &self.members[index].0]);
+    }
+
+    /// Thaws member `index` and waits until it serves.
+    pub async fn unpause_member(&self, index: usize) {
+        docker(&["unpause", &self.members[index].0]);
+        self.wait_until_member_serves(index).await;
+    }
 }
 
 impl EtcdUnderTest for EtcdCluster {
@@ -649,6 +699,8 @@ impl EtcdUnderTest for EtcdCluster {
 impl Drop for EtcdCluster {
     fn drop(&mut self) {
         for (name, _) in &self.members {
+            // A frozen member is thawed first, so removing it cannot stall.
+            let _ = Command::new("docker").args(["unpause", name]).output();
             let _ = Command::new("docker").args(["rm", "-f", name]).output();
         }
         let _ = Command::new("docker")

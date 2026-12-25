@@ -105,10 +105,10 @@ async fn a_client_certificate_name_is_the_login() {
         &node("rakka-1"),
     )
     .await;
-    assert!(
-        refused.is_err(),
-        "the certificate's user reaches only its prefix"
-    );
+    let Err(error) = refused else {
+        panic!("the certificate's user reached another prefix");
+    };
+    assert!(error.to_string().contains("permission denied"), "{error}");
 
     etcd.restart().await;
     let deadline = Instant::now() + Duration::from_secs(30);

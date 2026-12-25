@@ -85,7 +85,10 @@ async fn a_prefix_limited_login_cannot_reach_another_prefix() {
         &node("rakka-0"),
     )
     .await;
-    assert!(refused.is_err(), "connect under another prefix fails");
+    let Err(error) = refused else {
+        panic!("connect under another prefix succeeded");
+    };
+    assert!(error.to_string().contains("permission denied"), "{error}");
 
     let mut client = Client::connect(
         [etcd.endpoint()],
