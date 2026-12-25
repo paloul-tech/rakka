@@ -133,12 +133,94 @@ pub fn jwt_keys(dir: &TestDir, ttl: &str) -> String {
     )
 }
 
+/// A CA, a server certificate for `127.0.0.1` and `localhost`, and client
+/// certificates on demand, all P-256.
+#[cfg(feature = "tls")]
+pub struct TestCertificates {
+    /// The CA certificate, PEM.
+    pub ca_pem: Vec<u8>,
+    /// The server certificate, PEM.
+    pub server_cert_pem: Vec<u8>,
+    /// The server's private key, PEM.
+    pub server_key_pem: Vec<u8>,
+    ca_params: rcgen::CertificateParams,
+    ca_key: rcgen::KeyPair,
+}
+
+#[cfg(feature = "tls")]
+impl TestCertificates {
+    /// Generates the CA and the server certificate.
+    pub fn new() -> TestCertificates {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyUsagePurpose,
+        };
+        let ca_key = p256_key();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "rakka etcd test CA");
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign the CA");
+
+        let server_key = p256_key();
+        let mut server_params =
+            CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+                .expect("server params");
+        server_params
+            .distinguished_name
+            .push(DnType::CommonName, "etcd");
+        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
+        let server_cert = server_params
+            .signed_by(&server_key, &issuer)
+            .expect("sign the server certificate");
+        TestCertificates {
+            ca_pem: ca_cert.pem().into_bytes(),
+            server_cert_pem: server_cert.pem().into_bytes(),
+            server_key_pem: server_key.serialize_pem().into_bytes(),
+            ca_params,
+            ca_key,
+        }
+    }
+
+    /// A client certificate and key whose common name is `common_name`.
+    pub fn client_identity(&self, common_name: &str) -> (Vec<u8>, Vec<u8>) {
+        use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer};
+        let key = p256_key();
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("client params");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let issuer = Issuer::from_params(&self.ca_params, &self.ca_key);
+        let cert = params
+            .signed_by(&key, &issuer)
+            .expect("sign the client certificate");
+        (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+    }
+}
+
+#[cfg(feature = "tls")]
+fn p256_key() -> rcgen::KeyPair {
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate a P-256 key")
+}
+
 /// One etcd container, removed when dropped.
 pub struct EtcdContainer {
     name: String,
     port: u16,
     extra_args: Vec<String>,
     mount: Option<(PathBuf, String)>,
+    scheme: &'static str,
+    #[cfg(feature = "tls")]
+    client_tls: Option<etcd_client::TlsOptions>,
+    _files: Option<TestDir>,
 }
 
 impl EtcdContainer {
@@ -164,6 +246,52 @@ impl EtcdContainer {
             port: free_port(),
             extra_args: extra_args.to_vec(),
             mount: mount.map(|(dir, at)| (dir.path().to_path_buf(), at.to_string())),
+            scheme: "http",
+            #[cfg(feature = "tls")]
+            client_tls: None,
+            _files: None,
+        };
+        container.run();
+        container.wait_until_serving().await;
+        container
+    }
+
+    /// Starts a single-member etcd serving TLS with `certs`. With
+    /// `client_cert_auth`, etcd requires a client certificate and takes its
+    /// common name as the user when a request carries no token; the harness's
+    /// own clients then present one for `root`.
+    #[cfg(feature = "tls")]
+    pub async fn start_tls(certs: &TestCertificates, client_cert_auth: bool) -> EtcdContainer {
+        let files = TestDir::new("tls");
+        files.write("ca.crt", &certs.ca_pem);
+        files.write("server.crt", &certs.server_cert_pem);
+        files.write("server.key", &certs.server_key_pem);
+        let mut extra_args = vec![
+            "--cert-file=/certs/server.crt".to_string(),
+            "--key-file=/certs/server.key".to_string(),
+        ];
+        let mut client_tls = etcd_client::TlsOptions::new()
+            .ca_certificate(etcd_client::Certificate::from_pem(&certs.ca_pem));
+        if client_cert_auth {
+            // A client CA alone already makes etcd require a client
+            // certificate ("certificate required"), so it comes only here.
+            extra_args.push("--trusted-ca-file=/certs/ca.crt".to_string());
+            extra_args.push("--client-cert-auth".to_string());
+            let (cert, key) = certs.client_identity("root");
+            client_tls = client_tls.identity(etcd_client::Identity::from_pem(cert, key));
+        }
+        let container = EtcdContainer {
+            name: format!(
+                "rakka-etcd-test-{}-{}",
+                std::process::id(),
+                NEXT_NAME.fetch_add(1, Ordering::Relaxed)
+            ),
+            port: free_port(),
+            extra_args,
+            mount: Some((files.path().to_path_buf(), "/certs".to_string())),
+            scheme: "https",
+            client_tls: Some(client_tls),
+            _files: Some(files),
         };
         container.run();
         container.wait_until_serving().await;
@@ -173,7 +301,8 @@ impl EtcdContainer {
     fn run(&self) {
         let port = self.port.to_string();
         let publish = format!("127.0.0.1:{port}:2379");
-        let advertise = format!("http://127.0.0.1:{port}");
+        let listen = format!("{}://0.0.0.0:2379", self.scheme);
+        let advertise = format!("{}://127.0.0.1:{port}", self.scheme);
         let image = image();
         let volume = self
             .mount
@@ -191,7 +320,7 @@ impl EtcdContainer {
             "--data-dir",
             "/etcd-data",
             "--listen-client-urls",
-            "http://0.0.0.0:2379",
+            &listen,
             "--advertise-client-urls",
             &advertise,
             "--listen-peer-urls",
@@ -207,7 +336,7 @@ impl EtcdContainer {
 
     /// The client endpoint.
     pub fn endpoint(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("{}://127.0.0.1:{}", self.scheme, self.port)
     }
 
     /// Restarts the container, keeping its data and address, and waits until
@@ -265,6 +394,14 @@ async fn answers(endpoint: String, options: ConnectOptions) -> bool {
 impl EtcdUnderTest for EtcdContainer {
     fn endpoints(&self) -> Vec<String> {
         vec![self.endpoint()]
+    }
+
+    fn options(&self) -> ConnectOptions {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.client_tls {
+            return ConnectOptions::default().with_tls(tls.clone());
+        }
+        ConnectOptions::default()
     }
 }
 
