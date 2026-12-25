@@ -52,7 +52,8 @@
 //! the key to a lease nobody renews; the next `refresh` puts it back, and
 //! [`EtcdDiscoverySession::re_registrations`] counts every re-write. Deleting a
 //! running node's key therefore does not keep it out: stop it, or call
-//! [`EtcdDiscoverySession::leave`].
+//! [`EtcdDiscoverySession::leave`] and stop refreshing, since a `refresh`
+//! after `leave` registers the node again.
 //!
 //! # Several endpoints
 //!

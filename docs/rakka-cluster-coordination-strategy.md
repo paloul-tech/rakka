@@ -195,11 +195,17 @@ where the key is right writes nothing. The key goes missing when something
 deletes it. It moves when a put from a `refresh` its caller cut short lands
 late: that put carries a lease the session never adopted, which nobody
 renews. If the late put lands after a refresh has read the key, the next
-refresh puts it back; the other lease was just granted, so the key stays
-present meanwhile. `EtcdDiscoverySession::re_registrations()` counts every
-re-write since `connect`: after a lapsed lease, and after this check.
-Deleting a running node's key no longer keeps it out of membership: it is
-back within one refresh. To take a node out, stop it or call `leave`.
+refresh puts it back. The other lease was granted when the dropped refresh
+ran, not when its put landed, so the key stays present only if that next
+refresh comes before the other lease runs out. A put held up longer than the
+lease TTL less the poll interval leaves the key missing until the next
+refresh puts it back: in the final review's measurement, with a 6-second
+lease, a refresh every 4 seconds and the put held 5 seconds, the key was
+missing for about 2.5 seconds. `EtcdDiscoverySession::re_registrations()`
+counts every re-write since `connect`: after a lapsed lease, and after this
+check. Deleting a running node's key no longer keeps it out of membership:
+it is back within one refresh. To take a node out, stop it, or call `leave`
+and stop refreshing: a `refresh` after `leave` registers the node again.
 
 **No keepalive setting.** A session sets no HTTP/2 keepalive. The call
 timeout already replaces a dead connection: a call on it gives up after the

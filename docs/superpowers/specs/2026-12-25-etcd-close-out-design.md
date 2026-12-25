@@ -180,6 +180,18 @@ the A/B choice rested on a wrong fact: stop and ask the owner.
 
 ## As built (2026-12-25)
 
+- **Correction to "Order against a late put"** (final review, Important 2).
+  - The orphan lease was granted when the dropped refresh ran, not when its
+    put lands. So the key stays present only if the next refresh comes before
+    that lease runs out.
+  - The reviewer measured a put held 5 s, with a 6 s lease and a refresh every
+    4 s, on 3.5.17. The key was missing for about 2.5 s, then put back.
+  - The docs say so. The repair itself holds.
+- **Correction to "What an operator sees"** (final review, re-graded from
+  Minor). `leave()` alone does not take a running node out: a `refresh` after
+  it registers the node again. The docs say "call `leave` and stop
+  refreshing".
+
 - **The keepalive fact, measured.** Throwaway probe, not committed:
   etcd-client 0.21.1 through the test relay, one `get`, then idle, beside a
   client with no keepalive on its own relay. Results:

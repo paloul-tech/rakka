@@ -334,7 +334,13 @@ async fn a_refused_repair_is_an_error_and_the_next_refresh_repairs() {
     .await
     .expect("the node connects");
 
+    // A peer that joins after the last good snapshot: a failed refresh must
+    // not let it into the cache, and the next good one must.
     let mut root = root_client(&etcd, &root_password).await;
+    let peer = node("rakka-1");
+    root.put(key(&prefix, &peer), encoded(&peer), None)
+        .await
+        .expect("root registers a peer");
     root.role_grant_permission(
         "env-a-role",
         Permission::read(prefix.as_str()).with_prefix(),
@@ -353,8 +359,8 @@ async fn a_refused_repair_is_an_error_and_the_next_refresh_repairs() {
     assert!(text.contains("member re-register failed"), "{text}");
     assert!(text.contains("permission denied"), "{text}");
     assert!(
-        view.cached_members().iter().any(|n| n.id() == local.id()),
-        "a failed repair must leave the last snapshot in place"
+        !view.cached_members().iter().any(|n| n.id() == peer.id()),
+        "a failed repair must leave the last snapshot in place, not the read it made"
     );
 
     root.role_grant_permission(
@@ -372,4 +378,8 @@ async fn a_refused_repair_is_an_error_and_the_next_refresh_repairs() {
         "refresh returned Ok, but the member key is not back"
     );
     assert_eq!(session.re_registrations(), 1);
+    assert!(
+        view.cached_members().iter().any(|n| n.id() == peer.id()),
+        "the refresh that repaired must cache the read it made"
+    );
 }
