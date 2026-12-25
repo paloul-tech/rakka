@@ -62,17 +62,41 @@ pub fn free_port() -> u16 {
 }
 
 fn docker(args: &[&str]) -> String {
+    try_docker(args).unwrap_or_else(|error| panic!("docker {} failed: {error}", args.join(" ")))
+}
+
+fn try_docker(args: &[&str]) -> Result<String, String> {
     let output = Command::new("docker")
         .args(args)
         .output()
         .expect("docker runs");
-    assert!(
-        output.status.success(),
-        "docker {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
+}
+
+/// Runs `docker run` for container `name` on a free host port and returns the
+/// port. Another test or program can take a port between `free_port` and
+/// docker's bind, so a port docker finds taken is replaced and the run tried
+/// again.
+fn run_on_a_free_port(name: &str, args_for: impl Fn(u16) -> Vec<String>) -> u16 {
+    const TRIES: usize = 5;
+    for _ in 0..TRIES {
+        let port = free_port();
+        let args = args_for(port);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match try_docker(&args) {
+            Ok(_) => return port,
+            Err(error) if error.contains("address already in use") => {
+                // docker leaves the container created but not started.
+                let _ = Command::new("docker").args(["rm", "-f", name]).output();
+            }
+            Err(error) => panic!("docker {} failed: {error}", args.join(" ")),
+        }
+    }
+    panic!("no free host port for {name} after {TRIES} tries");
 }
 
 /// An etcd the tests talk to: one container or a cluster.
@@ -241,9 +265,9 @@ impl EtcdContainer {
             std::process::id(),
             NEXT_NAME.fetch_add(1, Ordering::Relaxed)
         );
-        let container = EtcdContainer {
+        let mut container = EtcdContainer {
             name,
-            port: free_port(),
+            port: 0,
             extra_args: extra_args.to_vec(),
             mount: mount.map(|(dir, at)| (dir.path().to_path_buf(), at.to_string())),
             scheme: "http",
@@ -251,7 +275,7 @@ impl EtcdContainer {
             client_tls: None,
             _files: None,
         };
-        container.run();
+        container.port = run_on_a_free_port(&container.name, |port| container.run_args(port));
         container.wait_until_serving().await;
         container
     }
@@ -280,26 +304,26 @@ impl EtcdContainer {
             let (cert, key) = certs.client_identity("root");
             client_tls = client_tls.identity(etcd_client::Identity::from_pem(cert, key));
         }
-        let container = EtcdContainer {
+        let mut container = EtcdContainer {
             name: format!(
                 "rakka-etcd-test-{}-{}",
                 std::process::id(),
                 NEXT_NAME.fetch_add(1, Ordering::Relaxed)
             ),
-            port: free_port(),
+            port: 0,
             extra_args,
             mount: Some((files.path().to_path_buf(), "/certs".to_string())),
             scheme: "https",
             client_tls: Some(client_tls),
             _files: Some(files),
         };
-        container.run();
+        container.port = run_on_a_free_port(&container.name, |port| container.run_args(port));
         container.wait_until_serving().await;
         container
     }
 
-    fn run(&self) {
-        let port = self.port.to_string();
+    /// The `docker run` arguments for this container on host `port`.
+    fn run_args(&self, port: u16) -> Vec<String> {
         let publish = format!("127.0.0.1:{port}:2379");
         let listen = format!("{}://0.0.0.0:2379", self.scheme);
         let advertise = format!("{}://127.0.0.1:{port}", self.scheme);
@@ -331,7 +355,7 @@ impl EtcdContainer {
             "m0=http://127.0.0.1:2380",
         ]);
         args.extend(self.extra_args.iter().map(String::as_str));
-        docker(&args);
+        args.into_iter().map(str::to_string).collect()
     }
 
     /// The client endpoint.
@@ -350,7 +374,8 @@ impl EtcdContainer {
     /// no data, no users, and authentication off.
     pub async fn replace_with_empty(&mut self) {
         docker(&["rm", "-f", &self.name]);
-        self.run();
+        let args = self.run_args(self.port);
+        docker(&args.iter().map(String::as_str).collect::<Vec<_>>());
         self.wait_until_serving().await;
     }
 
@@ -522,52 +547,59 @@ impl EtcdCluster {
         );
         let network = format!("{base}-net");
         docker(&["network", "create", &network]);
-        let members: Vec<(String, u16)> = (0..3)
-            .map(|index| (format!("{base}-m{index}"), free_port()))
-            .collect();
-        let initial_cluster = members
+        let names: Vec<String> = (0..3).map(|index| format!("{base}-m{index}")).collect();
+        let initial_cluster = names
             .iter()
             .enumerate()
-            .map(|(index, (name, _))| format!("m{index}=http://{name}:2380"))
+            .map(|(index, name)| format!("m{index}=http://{name}:2380"))
             .collect::<Vec<_>>()
             .join(",");
-        let cluster = EtcdCluster { network, members };
+        let mut cluster = EtcdCluster {
+            network,
+            members: Vec::new(),
+        };
         let image = image();
-        for (index, (name, port)) in cluster.members.iter().enumerate() {
-            let member = format!("m{index}");
-            let publish = format!("127.0.0.1:{port}:2379");
-            let advertise = format!("http://127.0.0.1:{port}");
-            let peer = format!("http://{name}:2380");
-            docker(&[
-                "run",
-                "-d",
-                "--name",
-                name,
-                "--network",
-                &cluster.network,
-                "-p",
-                &publish,
-                &image,
-                "/usr/local/bin/etcd",
-                "--name",
-                &member,
-                "--data-dir",
-                "/etcd-data",
-                "--listen-client-urls",
-                "http://0.0.0.0:2379",
-                "--advertise-client-urls",
-                &advertise,
-                "--listen-peer-urls",
-                "http://0.0.0.0:2380",
-                "--initial-advertise-peer-urls",
-                &peer,
-                "--initial-cluster",
-                &initial_cluster,
-                "--initial-cluster-state",
-                "new",
-                "--initial-cluster-token",
-                &cluster.network,
-            ]);
+        for (index, name) in names.into_iter().enumerate() {
+            // Listed before it runs, so dropping the cluster removes it
+            // whatever happens to the run.
+            cluster.members.push((name.clone(), 0));
+            let port = run_on_a_free_port(&name, |port| {
+                [
+                    "run",
+                    "-d",
+                    "--name",
+                    &name,
+                    "--network",
+                    &cluster.network,
+                    "-p",
+                    &format!("127.0.0.1:{port}:2379"),
+                    &image,
+                    "/usr/local/bin/etcd",
+                    "--name",
+                    &format!("m{index}"),
+                    "--data-dir",
+                    "/etcd-data",
+                    "--listen-client-urls",
+                    "http://0.0.0.0:2379",
+                    "--advertise-client-urls",
+                    &format!("http://127.0.0.1:{port}"),
+                    "--listen-peer-urls",
+                    "http://0.0.0.0:2380",
+                    "--initial-advertise-peer-urls",
+                    &format!("http://{name}:2380"),
+                    "--initial-cluster",
+                    &initial_cluster,
+                    "--initial-cluster-state",
+                    "new",
+                    "--initial-cluster-token",
+                    &cluster.network,
+                ]
+                .map(str::to_string)
+                .to_vec()
+            });
+            if let Some(member) = cluster.members.last_mut() {
+                member.1 = port;
+            }
         }
         for endpoint in cluster.endpoints() {
             let deadline = Instant::now() + READY_WITHIN;
