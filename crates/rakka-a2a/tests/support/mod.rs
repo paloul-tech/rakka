@@ -1,8 +1,11 @@
-//! Guardrail stages the surface proofs install at the A2A boundaries.
+//! Guardrail stages the surface proofs install at the A2A boundaries, and
+//! stores they can make fail ([`stores`]).
 
 // Each integration-test binary compiles this module independently; what one
 // binary leaves unused is not dead code.
 #![allow(dead_code)]
+
+pub mod stores;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

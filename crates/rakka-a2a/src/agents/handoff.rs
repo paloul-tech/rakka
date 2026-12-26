@@ -366,6 +366,9 @@ fn handoff_echo_id(task: &Task) -> Option<&str> {
 /// an authorization or normalization failure — become findings; store and
 /// read failures become retryable attempt errors under the effect's
 /// idempotent attempt bound, which the derived deduplication key makes safe.
+/// That includes a task error that committed nothing and may pass
+/// ([`task_error_is_transient`]): an agent read that fails, or a full
+/// history outbox (issue #307).
 fn finding_for_error(
     error: RakkaAgentA2AError,
 ) -> Result<AgentA2aHandoffFinding, AgentDispatchError> {
@@ -379,7 +382,7 @@ fn finding_for_error(
             reason: None,
         }),
         RakkaAgentA2AError::Task(error) => {
-            if task_error_is_ambiguous(&error) {
+            if task_error_is_ambiguous(&error) || task_error_is_transient(&error) {
                 Err(AgentDispatchError::Invocation {
                     code: error.code(),
                     message: error.to_string(),
@@ -592,6 +595,25 @@ pub(super) fn task_error_is_ambiguous(error: &AgentTaskError) -> bool {
     }
 }
 
+/// Whether a task-entity error is a fault that committed nothing on this
+/// attempt and may pass: the assignee agent's durable state could not be
+/// read, or the task owes its history sink more rows than it may hold.
+///
+/// It is not [`task_error_is_ambiguous`]: no write may have landed, so
+/// there is nothing to probe for. It is not a refusal either: the command
+/// was never judged, and the task entity itself counts both as faults
+/// rather than refusals. The derived deduplication key makes a re-send safe,
+/// so the attempt stays retryable under the effect's bound (issue #307). A
+/// full outbox normally surfaces as the failed flush's own store error,
+/// which is ambiguous; this arm covers the backlog answer itself. Shared
+/// with the delegation executor.
+pub(super) fn task_error_is_transient(error: &AgentTaskError) -> bool {
+    matches!(
+        error,
+        AgentTaskError::AgentRead { .. } | AgentTaskError::HistoryBacklog { .. }
+    )
+}
+
 /// Whether a service error leaves the send's outcome unknown: a store or
 /// read failure that may have struck after the durable commit.
 fn error_is_retryable(error: &RakkaAgentA2AError) -> bool {
@@ -601,5 +623,48 @@ fn error_is_retryable(error: &RakkaAgentA2AError) -> bool {
         | RakkaAgentA2AError::Run(_)
         | RakkaAgentA2AError::Projection(_) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #307: a task error that commits nothing and may pass, an agent
+    /// read that fails or a full history outbox, is a retryable attempt under
+    /// its own code, never a refusal. A refusal of the command itself is
+    /// still settled as one.
+    #[test]
+    fn transient_task_errors_are_retryable_attempts() {
+        let agent = rakka_agent::AgentId::new("billing-agent").expect("the agent id is valid");
+        for (error, code) in [
+            (
+                AgentTaskError::AgentRead {
+                    agent,
+                    message: "the agent store is unavailable".to_string(),
+                },
+                "task-agent-read-failed",
+            ),
+            (
+                AgentTaskError::HistoryBacklog {
+                    pending: 64,
+                    maximum: 64,
+                },
+                "task-history-backlog",
+            ),
+        ] {
+            let finding = finding_for_error(RakkaAgentA2AError::Task(error));
+            assert!(
+                matches!(&finding, Err(AgentDispatchError::Invocation { code: found, .. }) if *found == code),
+                "{code} is a retryable attempt, got {finding:?}"
+            );
+        }
+        let refused = finding_for_error(RakkaAgentA2AError::Task(AgentTaskError::Terminal {
+            status: rakka_agent::AgentTaskStatus::Cancelled,
+        }));
+        assert!(
+            matches!(&refused, Ok(AgentA2aHandoffFinding::Refused { code, .. }) if code == "task-terminal"),
+            "a terminal task's refusal stands, got {refused:?}"
+        );
     }
 }

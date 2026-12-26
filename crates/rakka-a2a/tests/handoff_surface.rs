@@ -39,30 +39,30 @@ use rakka_agent::{
     AgentAssignmentGeneration, AgentAssignmentStatus, AgentAuthorityEnvelope, AgentCapabilityId,
     AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentDelegationTarget,
     AgentDispatchError, AgentEffectPolicies, AgentEntityClass, AgentEntityCommand,
-    AgentEntityState, AgentEntityStore, AgentExchangeRouter, AgentHandoffPolicy,
-    AgentHandoffRecord, AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect,
-    AgentRunEffectRequest, AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId,
-    AgentSchemaRef, AgentScope, AgentSettings, AgentTaskContent, AgentTaskDefinition,
-    AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
-    AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryPage,
-    AgentTaskHistoryStore, AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule,
-    AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentToolCallId, AgentToolCallRequest,
-    AgentToolId, InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore,
-    StaticAgentDelegationCatalog, TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentEntityStore, AgentExchangeRouter, AgentHandoffPolicy, AgentHandoffRecord, AgentId,
+    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
+    AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect, AgentRunEffectRequest,
+    AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId, AgentSchemaRef, AgentScope,
+    AgentSettings, AgentTaskContent, AgentTaskDefinition, AgentTaskDefinitionId,
+    AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryCursor,
+    AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryPage, AgentTaskHistoryStore,
+    AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId,
+    AgentTaskScope, AgentTaskState, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, StaticAgentDelegationCatalog,
+    TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEffectId, AgentTimestampMillis};
-use rakka_persistence::InMemoryDurableStateStore;
+use rakka_persistence::{DurableError, InMemoryDurableStateStore};
 
 mod support;
 
 type TaskStore = CrashingStateStore<AgentTaskState>;
-type AgentStore = InMemoryDurableStateStore<AgentEntityState>;
+type AgentStore = support::stores::ReadFailingAgents;
 type RunStore = CrashingStateStore<AgentRunState>;
 type Service = RakkaAgentA2AService<
     TaskStore,
     AgentStore,
-    ConflictingHistory,
+    SwitchableHistory,
     RunStore,
     TeamStore,
     InMemoryAgentTeamHistoryStore,
@@ -72,18 +72,20 @@ type Service = RakkaAgentA2AService<
 type TeamStore = InMemoryDurableStateStore<rakka_agent::AgentTeamState>;
 type ConversationStore = InMemoryDurableStateStore<rakka_agent::AgentConversationState>;
 
-/// A task history sink that can be made to refuse every append as a sequence
-/// that already holds a different entry (issue #277's review). Reads pass
-/// through.
+/// A task history sink that can be taken down or made to refuse every
+/// append as a sequence that already holds a different entry (issue #277's
+/// review). While it is down every append fails with a store error, the way
+/// a history-sink outage does (issue #299). Reads pass through.
 #[derive(Clone, Default)]
-struct ConflictingHistory {
+struct SwitchableHistory {
     inner: InMemoryAgentTaskHistoryStore,
+    down: Arc<AtomicBool>,
     conflicting: Arc<AtomicBool>,
 }
 
-impl AgentTaskHistoryStore for ConflictingHistory {
+impl AgentTaskHistoryStore for SwitchableHistory {
     fn backend_name(&self) -> &'static str {
-        "conflicting-history"
+        "switchable-history"
     }
 
     fn append<'a>(
@@ -94,6 +96,14 @@ impl AgentTaskHistoryStore for ConflictingHistory {
         if self.conflicting.load(Ordering::SeqCst) {
             let sequence = entry.sequence;
             return Box::pin(async move { Err(AgentTaskError::HistoryConflict { sequence }) });
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(AgentTaskError::Persistence(DurableError::store(
+                    "switchable-history",
+                    "the history sink is down",
+                )))
+            });
         }
         self.inner.append(scope, entry)
     }
@@ -192,7 +202,7 @@ struct Fixture {
     tasks: TaskStore,
     agents: AgentStore,
     runs: RunStore,
-    history: ConflictingHistory,
+    history: SwitchableHistory,
     effects: InMemoryAgentRunEffectSink,
     router: AgentExchangeRouter,
     dispatcher: ScriptedDispatcher,
@@ -232,7 +242,7 @@ impl Fixture {
         let tasks = TaskStore::new();
         let agents = AgentStore::new();
         let runs = RunStore::new();
-        let history = ConflictingHistory::default();
+        let history = SwitchableHistory::default();
         let effects = InMemoryAgentRunEffectSink::new();
         let clock = Arc::new(AtomicU64::new(1));
 
@@ -332,6 +342,12 @@ impl Fixture {
 
     fn now(&self) -> AgentTimestampMillis {
         AgentTimestampMillis::new(self.clock.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Makes every read of `agent`'s durable state fail, or pass again
+    /// (issue #307).
+    fn agent_reads_fail(&self, agent: &AgentId, on: bool) {
+        self.agents.fail_reads_of(&tenant(), agent, on);
     }
 
     async fn instantiate(&self, agent: &AgentId) {
@@ -1517,5 +1533,145 @@ async fn a_handoff_whose_settle_pass_meets_a_history_conflict_answers_recorded()
         snapshot.handoff.as_deref().map(|held| held.handoff.clone()),
         Some(handoff),
         "the transfer is recorded"
+    );
+}
+
+/// A handoff record from `scope`, which serves `source_generation`, for this
+/// fixture's task toward the target, at `turn`, slot 0.
+fn handoff_record(scope: &AgentRunScope, turn: u64, source_generation: u64) -> AgentHandoffRecord {
+    let handoff = handoff_id_for(scope, turn, 0).expect("the handoff id derives");
+    AgentHandoffRecord {
+        handoff: handoff.clone(),
+        goal: None,
+        task: AgentTaskId::new(TASK).expect("the task id is valid"),
+        source_run: scope.clone(),
+        source_generation: AgentAssignmentGeneration::new(source_generation),
+        requested_skill: AgentCapabilityId::new(HANDOFF_SKILL).expect("the skill id is valid"),
+        resolved: AgentDelegationTarget::new(
+            target(),
+            AgentTaskDefinitionId::new(TASK_DEFINITION).expect("the definition id is valid"),
+        ),
+        reason: "needs billing authority".to_string(),
+        policy_revision: AgentRevisionNumber::INITIAL,
+        definition_revision: AgentRevisionNumber::INITIAL,
+        settings_revision: AgentRevisionNumber::INITIAL,
+        context: Vec::new(),
+        a2a_message_id: handoff.as_str().to_string(),
+        deduplication_key: handoff.as_str().to_string(),
+        turn,
+        slot: 0,
+        effect: AgentEffectId::new(format!("effect-{turn}")),
+        call_id: AgentToolCallId::new(format!("call-{turn}")).expect("the call id is valid"),
+        telemetry: Default::default(),
+        created_at: AgentTimestampMillis::new(1),
+    }
+}
+
+/// The send effect carrying `record`, for direct executor calls: the executor
+/// reads only the record, and the request round-trips through serde, the path
+/// a durable replay takes.
+fn handoff_intent(scope: &AgentRunScope, record: &AgentHandoffRecord) -> AgentRunEffect {
+    let request: AgentRunEffectRequest =
+        serde_json::from_value(json!({ "a2a-handoff": { "handoff": record } }))
+            .expect("the request round-trips");
+    let spec = AgentEffectPolicies::default().spec_for(&request).clone();
+    AgentRunEffect::new(
+        scope,
+        record.turn,
+        0,
+        request,
+        &spec,
+        AgentRevisionNumber::INITIAL,
+        AgentTimestampMillis::new(1),
+    )
+    .expect("the intent builds")
+}
+
+impl Fixture {
+    /// Recovers the task and runs its settle pass `rounds` times, as the
+    /// tests above drive the source's acceptance.
+    async fn settle_task(&self, rounds: usize) {
+        for _ in 0..rounds {
+            let now = self.now();
+            let mut task = AgentTaskEntityStore::new(
+                self.task_scope(),
+                self.tasks.clone(),
+                self.agents.clone(),
+                self.history.clone(),
+            );
+            task.recover(now).await.expect("the task recovers");
+            let _ = task.settle_side_effects(&self.router, self.now()).await;
+        }
+    }
+
+    /// The handoff the task's durable cell names, when it names one.
+    async fn held_handoff(&self) -> Option<String> {
+        let mut task = AgentTaskEntityStore::new(
+            self.task_scope(),
+            self.tasks.clone(),
+            self.agents.clone(),
+            self.history.clone(),
+        );
+        task.recover(self.now()).await.expect("the task recovers");
+        task.snapshot()
+            .expect("the snapshot reads")
+            .expect("the task exists")
+            .handoff
+            .as_deref()
+            .map(|held| held.handoff.as_str().to_string())
+    }
+}
+
+/// Issue #307: a handoff whose target's agent read fails commits nothing,
+/// and the task error that says so is retried, not settled as a refusal.
+/// Every attempt while the read fails is retryable and writes nothing to the
+/// task; once the read passes, the re-send records the transfer.
+#[tokio::test]
+async fn a_handoff_whose_target_agent_read_fails_retries_and_records() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    fixture.settle_task(4).await;
+    let scope = fixture.run_scope(&source(), 1);
+    let record = handoff_record(&scope, 7, 1);
+    let intent = handoff_intent(&scope, &record);
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    fixture.agent_reads_fail(&target(), true);
+    fixture.tasks.reset_writes();
+    for attempt in 1..=3 {
+        let answer = executor.execute(&scope, &intent, &record, None).await;
+        assert!(
+            matches!(
+                &answer,
+                Err(AgentDispatchError::Invocation { code, .. }) if *code == "task-agent-read-failed"
+            ),
+            "attempt {attempt} stays retryable, got {answer:?}"
+        );
+    }
+    assert_eq!(
+        fixture.tasks.writes(),
+        0,
+        "a failed agent read records nothing"
+    );
+    assert_eq!(
+        fixture.held_handoff().await,
+        None,
+        "no transfer is recorded"
+    );
+
+    fixture.agent_reads_fail(&target(), false);
+    let finding = executor
+        .execute(&scope, &intent, &record, None)
+        .await
+        .expect("the re-send executes");
+    assert!(
+        matches!(finding, AgentA2aHandoffFinding::Recorded { .. }),
+        "the re-send records the transfer, got {finding:?}"
+    );
+    assert_eq!(
+        fixture.held_handoff().await.as_deref(),
+        Some(record.handoff.as_str())
     );
 }
