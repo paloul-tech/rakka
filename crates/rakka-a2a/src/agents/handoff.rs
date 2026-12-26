@@ -19,13 +19,16 @@
 //! provenance names this handoff proves the transfer was durably recorded —
 //! the finding is `Recorded`, converged exactly as an in-window replay would
 //! have been — while an *unresolved* transfer under a different identity is
-//! the explicit conflict. The probe never answers definitively in the
-//! negative: an absent record at read time cannot prove the ambiguously
-//! failed write will never land, so that case — like a probe that cannot
-//! answer at all — leaves the attempt as a retryable error, and the
-//! deduplicated re-send converges on the recorded transfer or records it
+//! the explicit conflict. On an open task the probe never answers
+//! definitively in the negative: an absent record at read time cannot prove
+//! the ambiguously failed write will never land, so that case — like a probe
+//! that cannot answer at all — leaves the attempt as a retryable error, and
+//! the deduplicated re-send converges on the recorded transfer or records it
 //! fresh. When the attempt budget spends out, the source run parks
-//! indeterminate rather than resuming beside a possibly-live transfer.
+//! indeterminate rather than resuming beside a possibly-live transfer. On a
+//! task that has ended, nothing lands any more, and the probe refuses
+//! `task-terminal` when the task holds no pending or accepted transfer under
+//! this handoff (issue #299).
 
 use std::sync::Arc;
 
@@ -223,6 +226,22 @@ where
     /// that failed ambiguously may still land after this read, so the
     /// caller keeps the attempt retryable rather than resuming the source;
     /// `Err` means the probe itself could not answer.
+    ///
+    /// One absence is definitive: a task that has **ended** and holds no
+    /// pending or accepted transfer under this handoff answers
+    /// `Refused { code: "task-terminal" }` (issue #299). Nothing records a
+    /// transfer on an ended task, so no late write can land. That is read
+    /// from durable facts only: the task holds no transfer cell, or its cell
+    /// names another handoff made from a generation no later than this
+    /// record's `source_generation`. Recording this handoff writes a cell
+    /// from this record's generation. A hop that later replaces it from the
+    /// *same* generation comes only after this one was refused and the task
+    /// restored its source (the restore keeps the generation), so this hop
+    /// was then never recorded, or recorded and refused; either way no
+    /// transfer under it is pending or accepted. A hop made from a *later*
+    /// generation (the target's, or a reassignment's) may be hiding a
+    /// transfer this handoff recorded and the target accepted, so that cell
+    /// keeps the answer below it.
     async fn probe(
         &self,
         record: &AgentHandoffRecord,
@@ -239,11 +258,25 @@ where
             task: snapshot.status,
             run,
         }));
+        let cannot_hold_this_handoff = snapshot.handoff.as_deref().is_none_or(|held| {
+            held.handoff != record.handoff
+                && held.source_assignment.generation <= record.source_generation
+        });
         match snapshot.handoff.as_deref() {
             Some(held) if held.handoff == record.handoff => {
                 Ok(Some(AgentA2aHandoffFinding::Recorded {
                     target_generation: held.target_generation,
                     peer_status: peer_status.to_string(),
+                }))
+            }
+            _ if snapshot.status.is_terminal() && cannot_hold_this_handoff => {
+                Ok(Some(AgentA2aHandoffFinding::Refused {
+                    code: "task-terminal".to_string(),
+                    message: AgentTaskError::Terminal {
+                        status: snapshot.status,
+                    }
+                    .to_string(),
+                    reason: None,
                 }))
             }
             Some(held) if !held.is_settled() => Ok(Some(AgentA2aHandoffFinding::Conflict {
@@ -255,7 +288,10 @@ where
                 ),
             })),
             // No transfer, or a previous hop that already settled: history,
-            // not a conflict — this handoff was provably never recorded.
+            // not a conflict. On an open task the failed write may still
+            // land, so the absence is not definitive; on an ended task this
+            // is a cell from a later generation that may be hiding a
+            // transfer this handoff recorded.
             _ => Ok(None),
         }
     }
@@ -366,6 +402,9 @@ fn handoff_echo_id(task: &Task) -> Option<&str> {
 /// an authorization or normalization failure — become findings; store and
 /// read failures become retryable attempt errors under the effect's
 /// idempotent attempt bound, which the derived deduplication key makes safe.
+/// That includes a task error that committed nothing and may pass
+/// ([`task_error_is_transient`]): an agent read that fails, or a full
+/// history outbox (issue #307).
 fn finding_for_error(
     error: RakkaAgentA2AError,
 ) -> Result<AgentA2aHandoffFinding, AgentDispatchError> {
@@ -379,7 +418,7 @@ fn finding_for_error(
             reason: None,
         }),
         RakkaAgentA2AError::Task(error) => {
-            if task_error_is_ambiguous(&error) {
+            if task_error_is_ambiguous(&error) || task_error_is_transient(&error) {
                 Err(AgentDispatchError::Invocation {
                     code: error.code(),
                     message: error.to_string(),
@@ -496,8 +535,10 @@ where
                     // The ambiguous case: the send may or may not have
                     // committed. The probe answers definitively only in the
                     // affirmative — a recorded transfer, or a foreign
-                    // unresolved one. An *absent* record is not proof of
-                    // absence: the very write that failed ambiguously may
+                    // unresolved one — or for an ended task that cannot have
+                    // recorded it, which refuses `task-terminal` since
+                    // nothing lands on it any more (issue #299). On an open
+                    // task an *absent* record is not proof of absence: the very write that failed ambiguously may
                     // still land after the probe reads, so declaring the
                     // transfer definitively unrecorded would resume the
                     // source beside a live transfer. The attempt stays
@@ -531,15 +572,21 @@ where
                     // refusal would resume the source beside the transfer it
                     // recorded. So the task's durable state is read first,
                     // and a transfer recorded under this handoff answers
-                    // `Recorded`. Anything else leaves the refusal standing,
-                    // and a read that fails stays retryable, since a refusal
-                    // settled then could resume the source beside a transfer
-                    // the read could not see.
+                    // `Recorded`. An ended task that cannot have recorded it
+                    // answers the probe's `task-terminal` refusal, whatever
+                    // the pass met, so the source hears the task's own reason
+                    // (issue #299). Anything else leaves the error's own
+                    // reading standing: a refusal, or a retryable attempt for
+                    // a fault that committed nothing (issue #307). A read
+                    // that fails stays retryable, since a refusal settled
+                    // then could resume the source beside a transfer the
+                    // read could not see.
                     let refusal = finding_for_error(RakkaAgentA2AError::Task(error));
                     return match self.probe(handoff).await {
                         Ok(Some(recorded @ AgentA2aHandoffFinding::Recorded { .. })) => {
                             Ok(recorded)
                         }
+                        Ok(Some(refused @ AgentA2aHandoffFinding::Refused { .. })) => Ok(refused),
                         Ok(_) => refusal,
                         Err(probe_error) => Err(AgentDispatchError::Invocation {
                             code: probe_error.code(),
@@ -592,6 +639,29 @@ pub(super) fn task_error_is_ambiguous(error: &AgentTaskError) -> bool {
     }
 }
 
+/// Whether a task-entity error is a fault that committed nothing on this
+/// attempt and may pass: the assignee agent's durable state could not be
+/// read, or the task owes its history sink more rows than it may hold.
+///
+/// It is not [`task_error_is_ambiguous`]: the fault itself writes nothing.
+/// But the command it interrupted may have committed on an earlier attempt,
+/// and a retried send returns the error its settle pass meets in place of
+/// `Duplicate` (issue #277), so both callers read durable state first (the
+/// child at the derived address, or the task's transfer cell) and let this
+/// reading stand only when that read proves nothing. It is not a refusal
+/// either: the command was never judged, and the task entity itself counts
+/// both as faults rather than refusals. The derived deduplication key makes
+/// a re-send safe, so the attempt stays retryable under the effect's bound
+/// (issue #307). A full outbox normally surfaces as the failed flush's own
+/// store error, which is ambiguous; this arm covers the backlog answer
+/// itself. Shared with the delegation executor.
+pub(super) fn task_error_is_transient(error: &AgentTaskError) -> bool {
+    matches!(
+        error,
+        AgentTaskError::AgentRead { .. } | AgentTaskError::HistoryBacklog { .. }
+    )
+}
+
 /// Whether a service error leaves the send's outcome unknown: a store or
 /// read failure that may have struck after the durable commit.
 fn error_is_retryable(error: &RakkaAgentA2AError) -> bool {
@@ -601,5 +671,48 @@ fn error_is_retryable(error: &RakkaAgentA2AError) -> bool {
         | RakkaAgentA2AError::Run(_)
         | RakkaAgentA2AError::Projection(_) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #307: a task error that commits nothing and may pass, an agent
+    /// read that fails or a full history outbox, is a retryable attempt under
+    /// its own code, never a refusal. A refusal of the command itself is
+    /// still settled as one.
+    #[test]
+    fn transient_task_errors_are_retryable_attempts() {
+        let agent = rakka_agent::AgentId::new("billing-agent").expect("the agent id is valid");
+        for (error, code) in [
+            (
+                AgentTaskError::AgentRead {
+                    agent,
+                    message: "the agent store is unavailable".to_string(),
+                },
+                "task-agent-read-failed",
+            ),
+            (
+                AgentTaskError::HistoryBacklog {
+                    pending: 64,
+                    maximum: 64,
+                },
+                "task-history-backlog",
+            ),
+        ] {
+            let finding = finding_for_error(RakkaAgentA2AError::Task(error));
+            assert!(
+                matches!(&finding, Err(AgentDispatchError::Invocation { code: found, .. }) if *found == code),
+                "{code} is a retryable attempt, got {finding:?}"
+            );
+        }
+        let refused = finding_for_error(RakkaAgentA2AError::Task(AgentTaskError::Terminal {
+            status: rakka_agent::AgentTaskStatus::Cancelled,
+        }));
+        assert!(
+            matches!(&refused, Ok(AgentA2aHandoffFinding::Refused { code, .. }) if code == "task-terminal"),
+            "a terminal task's refusal stands, got {refused:?}"
+        );
     }
 }
