@@ -2131,7 +2131,8 @@ fn assert_asked_as_delegated_child(gate: &ScriptedWorkGate, child: &AgentTaskSco
 /// asked with origin `DelegatedChild` and answered "start", starts, and the
 /// parent waiting on it finishes. The A2A delegation executor creates the
 /// child through the service's own task store, so the service is what asks.
-/// A fresh plain send to the coordinator is still held.
+/// A fresh plain send to the coordinator is still held, while the child runs
+/// and after the parent has finished.
 #[tokio::test]
 async fn a_delegated_child_starts_while_root_work_is_held() {
     let gate = ScriptedWorkGate::starting();
@@ -2169,6 +2170,32 @@ async fn a_delegated_child_starts_while_root_work_is_held() {
         Some(AgentLoopPhase::AwaitingChildren)
     );
     assert_asked_as_delegated_child(&gate, &fixture.task_scope(child_task.as_str()));
+
+    // While the child is assigned and running, a fresh plain send to the
+    // coordinator is still held (issue #314): a running child opens no door
+    // for root work.
+    let running = fixture.snapshot(child_task.as_str()).await;
+    assert_eq!(
+        running.assignment_generation.get(),
+        1,
+        "the child is assigned"
+    );
+    assert!(!running.status.is_terminal(), "the child is still running");
+    let plain = fixture
+        .service
+        .send_message(
+            &params(),
+            &send_request(plain_message("plain-held-0", COORDINATOR)),
+        )
+        .await
+        .expect("a held send still creates its task");
+    let held = fixture.snapshot(&plain.id).await;
+    assert_eq!(held.assignment_generation.get(), 0);
+    assert_eq!(
+        held.last_refusal.map(|refusal| refusal.reason),
+        Some(AgentAssignmentRefusalReason::WorkHeld),
+        "root work is held while the child runs"
+    );
 
     // The child runs under the specialist; its settle pass carries its
     // report to the parent.
