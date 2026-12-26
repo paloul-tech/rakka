@@ -301,7 +301,9 @@ fn echoes_delegation(task: &Task, delegation: &AgentDelegationRecord) -> bool {
 /// Definitive answers — a version refusal, an authorization or normalization
 /// failure — become findings; store and read failures become retryable
 /// attempt errors under the effect's idempotent attempt bound, which the
-/// derived deduplication key makes safe. `task-already-created` never reaches
+/// derived deduplication key makes safe. That includes a task error that
+/// committed nothing and may pass (`task_error_is_transient`): an agent read
+/// that fails, or a full history outbox (issue #307). `task-already-created` never reaches
 /// this map from the send path: the executor disambiguates it against the
 /// held task's durable delegation provenance first, because the child's
 /// deduplication window is bounded and an aged-out replay of this
@@ -328,8 +330,15 @@ fn finding_for_error(error: RakkaAgentA2AError) -> Result<AgentA2aSendFinding, A
         // retryable error keeps the deduplicated send re-driving. The send
         // path reads the child's durable record before it falls back to
         // this classification, so a child that exists converges at once.
+        // A transient fault that committed nothing, an agent read that
+        // fails or a full history outbox, is retried for the same reason a
+        // store failure is: the command was never judged, and a refusal
+        // settled now would end the delegation over a fault that may pass
+        // (issue #307).
         RakkaAgentA2AError::Task(error) => {
-            if super::handoff::task_error_is_ambiguous(&error) {
+            if super::handoff::task_error_is_ambiguous(&error)
+                || super::handoff::task_error_is_transient(&error)
+            {
                 Err(AgentDispatchError::Invocation {
                     code: error.code(),
                     message: error.to_string(),
@@ -477,17 +486,20 @@ where
                     // pass meets, which a retried send now returns in place
                     // of `Duplicate` (a history-sequence conflict, an agent
                     // read that fails). Settling it from the error alone
-                    // would either wind the parent down beside a child it
-                    // durably created, after a bounded number of retries
-                    // that fail the same way while the fault lasts, or
-                    // refuse the delegation outright beside it. So the
+                    // would record the delegation as failed beside a child
+                    // it durably created, outright or after a bounded number
+                    // of retries that fail the same way while the fault
+                    // lasts: the parent's fan-in would count a child that
+                    // exists as one that failed to. So the
                     // executor reads the child at the address the send
                     // derived first, as the handoff executor does. Only a
                     // recorded child is proof. With none, the error's own
                     // reading stands: a store failure stays retryable, since
                     // the write that failed may still land and the
-                    // deduplicated re-send converges, and a refusal is
-                    // settled as one.
+                    // deduplicated re-send converges, a fault that committed
+                    // nothing (an agent read that fails, a full history
+                    // outbox) stays retryable too, and a refusal is settled
+                    // as one.
                     let unproven = finding_for_error(RakkaAgentA2AError::Task(error));
                     return match self.service.normalized_send(&ServiceParams::new(), &send) {
                         Ok(normalized) => {
@@ -554,6 +566,43 @@ mod tests {
         assert!(
             matches!(finding, Err(AgentDispatchError::Invocation { .. })),
             "a post-commit store failure is ambiguous, got {finding:?}"
+        );
+    }
+    /// Issue #307: a task error that commits nothing and may pass, an agent
+    /// read that fails or a full history outbox, is a retryable attempt under
+    /// its own code, never a refusal. A refusal of the command itself is
+    /// still settled as one.
+    #[test]
+    fn transient_task_errors_are_retryable_attempts() {
+        let agent = rakka_agent::AgentId::new("specialist").expect("the agent id is valid");
+        for (error, code) in [
+            (
+                AgentTaskError::AgentRead {
+                    agent,
+                    message: "the agent store is unavailable".to_string(),
+                },
+                "task-agent-read-failed",
+            ),
+            (
+                AgentTaskError::HistoryBacklog {
+                    pending: 64,
+                    maximum: 64,
+                },
+                "task-history-backlog",
+            ),
+        ] {
+            let finding = finding_for_error(RakkaAgentA2AError::Task(error));
+            assert!(
+                matches!(&finding, Err(AgentDispatchError::Invocation { code: found, .. }) if *found == code),
+                "{code} is a retryable attempt, got {finding:?}"
+            );
+        }
+        let refused = finding_for_error(RakkaAgentA2AError::Task(AgentTaskError::Terminal {
+            status: rakka_agent::AgentTaskStatus::Cancelled,
+        }));
+        assert!(
+            matches!(&refused, Ok(AgentA2aSendFinding::Refused { code, .. }) if code == "task-terminal"),
+            "a terminal task's refusal stands, got {refused:?}"
         );
     }
 }

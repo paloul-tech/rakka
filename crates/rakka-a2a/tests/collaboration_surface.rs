@@ -41,24 +41,26 @@ use rakka_agent::{
     AgentAuthorityEnvelope, AgentBudgetCeilings, AgentCapabilityId,
     AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentDelegationCell,
     AgentDelegationRecord, AgentDelegationStatus, AgentDelegationTarget, AgentDispatchError,
-    AgentEffectSpec, AgentEntityClass, AgentEntityCommand, AgentEntityState, AgentEntityStore,
-    AgentExchangeRouter, AgentId, AgentLoopPhase, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentRevisionNumber, AgentRevisionProvenance, AgentRunDelegationConfig,
-    AgentRunEffect, AgentRunEffectRequest, AgentRunScope, AgentRunState, AgentRunStatus,
-    AgentSchemaId, AgentSchemaRef, AgentScope, AgentSettings, AgentTaskContent,
-    AgentTaskDefinition, AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskError,
-    AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryPage,
-    AgentTaskHistoryStore, AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule,
-    AgentTaskRuleId, AgentTaskScope, AgentTaskSnapshot, AgentTaskState, AgentTaskStatus,
-    AgentToolCallId, AgentToolCallRequest, AgentToolId, AgentWorkGate, AgentWorkOrigin,
-    InMemoryAgentRunEffectSink, InMemoryAgentTaskHistoryStore, StaticAgentDelegationCatalog,
-    TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentEffectSpec, AgentEntityClass, AgentEntityCommand, AgentEntityStore, AgentExchangeRouter,
+    AgentId, AgentLoopPhase, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentRevisionNumber, AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect,
+    AgentRunEffectRequest, AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId,
+    AgentSchemaRef, AgentScope, AgentSettings, AgentTaskContent, AgentTaskDefinition,
+    AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskError, AgentTaskHistoryCursor,
+    AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryPage, AgentTaskHistoryStore,
+    AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId,
+    AgentTaskScope, AgentTaskSnapshot, AgentTaskState, AgentTaskStatus, AgentToolCallId,
+    AgentToolCallRequest, AgentToolId, AgentWorkGate, AgentWorkOrigin, InMemoryAgentRunEffectSink,
+    InMemoryAgentTaskHistoryStore, StaticAgentDelegationCatalog, TenantId,
+    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentTelemetryContext, AgentTimestampMillis};
 use rakka_persistence::{DurableError, DurableStateStore, InMemoryDurableStateStore};
 
+mod support;
+
 type TaskStore = CrashingStateStore<AgentTaskState>;
-type AgentStore = InMemoryDurableStateStore<AgentEntityState>;
+type AgentStore = support::stores::ReadFailingAgents;
 type RunStore = CrashingStateStore<AgentRunState>;
 type Service = RakkaAgentA2AService<
     TaskStore,
@@ -340,6 +342,12 @@ impl Fixture {
     /// Takes the task history sink down, or brings it back.
     fn history_down(&self, down: bool) {
         self.history.down.store(down, Ordering::SeqCst);
+    }
+
+    /// Makes every read of `agent`'s durable state fail, or pass again
+    /// (issue #307).
+    fn agent_reads_fail(&self, agent: &AgentId, on: bool) {
+        self.agents.fail_reads_of(&tenant(), agent, on);
     }
 
     /// Makes the task history sink refuse every append as a conflict, or
@@ -1976,6 +1984,121 @@ async fn an_ambiguous_send_that_created_nothing_stays_retryable() {
     assert!(
         matches!(finding, AgentA2aSendFinding::Sent { .. }),
         "the re-send creates the child, got {finding:?}"
+    );
+}
+
+/// Issue #307: a delegated child whose assignee's agent read fails commits
+/// nothing, and the task error that says so is retried, not settled as a
+/// refusal. Every attempt while the read fails is retryable and writes no
+/// task; once the read passes, the re-send creates the child.
+#[tokio::test]
+async fn a_delegation_send_whose_child_agent_read_fails_retries_and_creates_the_child() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture
+        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
+        .await;
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    fixture.agent_reads_fail(&specialist(), true);
+    fixture.tasks.reset_writes();
+    for attempt in 1..=3 {
+        let answer = executor.execute(&parent_run, &intent, &record, None).await;
+        assert!(
+            matches!(
+                &answer,
+                Err(AgentDispatchError::Invocation { code, .. }) if *code == "task-agent-read-failed"
+            ),
+            "attempt {attempt} stays retryable, got {answer:?}"
+        );
+    }
+    assert_eq!(
+        fixture.tasks.writes(),
+        0,
+        "a failed agent read creates nothing"
+    );
+
+    fixture.agent_reads_fail(&specialist(), false);
+    let finding = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the re-send executes");
+    let AgentA2aSendFinding::Sent { child_task, .. } = finding else {
+        panic!("the re-send creates the child, got {finding:?}");
+    };
+    let child_scope = AgentTaskScope::new(tenant(), child_task).expect("the child scope is valid");
+    let held = fixture
+        .tasks
+        .load(&child_scope.persistence_id())
+        .await
+        .expect("the child state loads")
+        .expect("the child exists");
+    assert_eq!(
+        held.state
+            .task()
+            .expect("the child is created")
+            .delegation
+            .as_deref()
+            .map(|provenance| provenance.delegation.clone()),
+        Some(record.delegation.clone())
+    );
+}
+
+/// A delegation whose earlier attempt created the child, and whose re-send
+/// then meets a failing agent read, converges on the child it created: the
+/// executor reads the child at the send's derived address before it falls
+/// back to the error's own reading (issue #307's review focus). The child is
+/// created while its assignee is not instantiated yet, so it still awaits an
+/// assignment, and the re-send's settle pass reads the assignee's admission
+/// state, which fails.
+#[tokio::test]
+async fn a_delegation_whose_child_exists_converges_through_a_failing_agent_read() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
+    let key = delegation_id_for(&parent_run, 9, 0)
+        .expect("the delegation id derives")
+        .into_string();
+    let record = delegation_record(&parent_run, 0, &key);
+    let intent = send_intent(&parent_run, &record);
+    let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
+
+    let first = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the first send executes");
+    assert!(
+        matches!(first, AgentA2aSendFinding::Sent { .. }),
+        "the child is created awaiting its assignee, got {first:?}"
+    );
+
+    fixture.agent_reads_fail(&specialist(), true);
+    let finding = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the re-send executes");
+    let AgentA2aSendFinding::Sent { child_task, .. } = finding else {
+        panic!("the re-send converges on the child it created, got {finding:?}");
+    };
+    let child_scope = AgentTaskScope::new(tenant(), child_task).expect("the child scope is valid");
+    let held = fixture
+        .tasks
+        .load(&child_scope.persistence_id())
+        .await
+        .expect("the child state loads")
+        .expect("the child exists");
+    assert_eq!(
+        held.state
+            .task()
+            .expect("the child is created")
+            .delegation
+            .as_deref()
+            .map(|provenance| provenance.delegation.clone()),
+        Some(record.delegation.clone())
     );
 }
 
