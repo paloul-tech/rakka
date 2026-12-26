@@ -315,6 +315,68 @@ async fn an_epoch_is_asked_with_the_epoch_origin() {
     );
 }
 
+#[tokio::test]
+async fn a_wake_the_scanner_delivers_asks_the_gate_about_a_held_root() {
+    // Issue #314: the scanner delivers a wake through its own delivery,
+    // which must be wired with the gate as every other driver is. An
+    // agent-owned continuous root whose own assignment is held is asked
+    // about again by that delivery, and stays held. A delivery that decided
+    // without the gate would assign it.
+    let gate = holding(HOLD);
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    fx.apply_task_command(AgentTaskEntityCommand::Create {
+        operation_id: AgentOperationId::new(AgentOperationKind::TaskCreation, [TENANT, TASK, "1"])
+            .expect("operation id should be derivable"),
+        creation: Box::new(AgentTaskCreation {
+            definition: roomy_definition(),
+            input: AgentTaskContent::inline(json!({ "ticket": 1 }))
+                .expect("the input is inline-bounded"),
+            assignee: Some(agent_id()),
+            team: None,
+            goal: Some(goal_id()),
+            goal_mode: continuous_goal_mode(wake_policy()),
+            goal_spec: Some(Box::new(goal_spec_draft(goal_spec(), true))),
+            parent: None,
+            dependencies: Vec::new(),
+            escrow: None,
+            wake: None,
+            delegation: None,
+            telemetry: Default::default(),
+        }),
+    })
+    .await
+    .expect("the goal task creates");
+    assert_held(&stored_task(&fx).await, HOLD);
+    let asked_before = gate.calls();
+
+    let due_at = 10_000;
+    fx.schedule_wake(due_at, ScheduleRevision::INITIAL).await;
+    fx.clock.store(due_at + 1_000, Ordering::SeqCst);
+    let scan = fx
+        .wake_scanner()
+        .scan_due()
+        .await
+        .expect("the scan pass runs");
+    assert_eq!(scan.outcomes.len(), 1, "{:?}", scan.outcomes);
+
+    assert!(
+        gate.requests()[asked_before..].iter().any(|request| {
+            request.task == task_scope() && request.origin == AgentWorkOrigin::Root
+        }),
+        "the delivery asked about the root's own assignment"
+    );
+    // The root funds the admitted epoch from its escrow, so only its own
+    // assignment is checked: still held.
+    let root = stored_task(&fx).await;
+    assert!(root.assignment.is_none(), "the root is not assigned");
+    assert_eq!(root.assignment_generation.get(), 0);
+    assert_eq!(
+        root.last_refusal.as_ref().map(|refusal| refusal.reason),
+        Some(AgentAssignmentRefusalReason::WorkHeld)
+    );
+}
+
 // --- the handoff world -------------------------------------------------------
 
 fn handoff_turn() -> AgentModelTurn {
