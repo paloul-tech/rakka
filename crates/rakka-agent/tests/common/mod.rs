@@ -1109,8 +1109,10 @@ pub struct Fixture<
     pub metrics: Option<Arc<dyn rakka_core::MetricsRecorder>>,
     /// The deployment work gate every driver of the fixture's tasks asks
     /// before an assignment decision (issue #305), when a test wires one.
-    /// Absent by default, so every decision runs as it did before the gate.
-    pub work_gate: Option<Arc<dyn rakka_agent::AgentWorkGate>>,
+    /// Empty by default, so every decision runs as it did before the gate.
+    /// A shared slot, like the in-process transports' (issue #314): a driver
+    /// made before [`Self::with_work_gate`] reads the gate wired after it.
+    pub work_gate: WorkGateSlot,
     /// The delegation wiring the run entity serves, when a test enables it.
     /// Absent by default, so the run refuses the coordination tool.
     pub delegation: Option<rakka_agent::AgentRunDelegationConfig>,
@@ -1227,7 +1229,7 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
             decision_vocabulary: rakka_agent::AgentDecisionEventVocabulary::Version1,
             segments: None,
             metrics: None,
-            work_gate: None,
+            work_gate: WorkGateSlot::default(),
             delegation: None,
             workflow_tools: None,
         }
@@ -1318,10 +1320,13 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
     /// epoch's creation and a board claim reach a task through, and the
     /// scanner's delivery.
     #[must_use]
-    pub fn with_work_gate(mut self, gate: Arc<dyn rakka_agent::AgentWorkGate>) -> Self {
+    pub fn with_work_gate(self, gate: Arc<dyn rakka_agent::AgentWorkGate>) -> Self {
         self.task_transport.install_work_gate(gate.clone());
         self.wake_delivery.install_work_gate(gate.clone());
-        self.work_gate = Some(gate);
+        *self
+            .work_gate
+            .lock()
+            .expect("the work-gate slot should not be poisoned") = Some(gate);
         self
     }
 
@@ -1345,8 +1350,8 @@ impl<A: AgentModelAdapter, S: AgentRunEffectSink> Fixture<A, S> {
         if let Some(metrics) = &self.metrics {
             task = task.with_metrics(metrics.clone());
         }
-        if let Some(gate) = &self.work_gate {
-            task = task.with_work_gate(gate.clone());
+        if let Some(gate) = wired_gate(&self.work_gate) {
+            task = task.with_work_gate(gate);
         }
         task
     }
@@ -2394,14 +2399,25 @@ impl ShardedWorld {
 /// cluster carries — and applies it to the task entity over the fixture's
 /// durable stores. The exchanges the transfer owes stay in the journal for
 /// the courier (`pump`) to drive, exactly as production drains an outbox.
+/// A shared slot for the fixture's work gate (issue #314).
+pub type WorkGateSlot = Arc<std::sync::Mutex<Option<Arc<dyn rakka_agent::AgentWorkGate>>>>;
+
+/// The gate in `slot`, if a test wired one.
+pub fn wired_gate(slot: &WorkGateSlot) -> Option<Arc<dyn rakka_agent::AgentWorkGate>> {
+    slot.lock()
+        .expect("the work-gate slot should not be poisoned")
+        .clone()
+}
+
 pub struct ApplyingHandoffExecutor {
     tasks: TaskStore,
     agents: AgentStore,
     history: rakka_agent::InMemoryAgentTaskHistoryStore,
     rewake: Arc<dyn rakka_agent::AgentWakeRewakeParker>,
-    /// The fixture's work gate, so the transfer's own decision asks it as
-    /// every other driver of the task does (issue #305).
-    work_gate: Option<Arc<dyn rakka_agent::AgentWorkGate>>,
+    /// The fixture's work-gate slot, so the transfer's own decision asks the
+    /// gate as every other driver of the task does (issue #305), even one
+    /// wired after this executor was made (issue #314).
+    work_gate: WorkGateSlot,
     clock: Arc<AtomicU64>,
     pub seen: std::sync::Mutex<Vec<rakka_agent::AgentHandoffRecord>>,
 }
@@ -2463,8 +2479,8 @@ impl ApplyingHandoffExecutor {
             self.history.clone(),
         )
         .with_wake_timers(self.rewake.clone());
-        if let Some(gate) = &self.work_gate {
-            store = store.with_work_gate(gate.clone());
+        if let Some(gate) = wired_gate(&self.work_gate) {
+            store = store.with_work_gate(gate);
         }
         let now = rakka_agent_workflow::AgentTimestampMillis::new(
             self.clock.fetch_add(1, Ordering::SeqCst),
@@ -3680,12 +3696,7 @@ impl AuthorityFixture {
     /// exchanges, the run cranks its loop and flushes its tickets.
     pub async fn settle(&self) {
         let now = self.fx.now();
-        let mut task = rakka_agent::AgentTaskEntityStore::new(
-            task_scope(),
-            self.fx.tasks.clone(),
-            self.fx.agents.clone(),
-            self.fx.history.clone(),
-        );
+        let mut task = self.fx.task_store_at(task_scope());
         task.recover(now).await.expect("the task recovers");
         task.settle_side_effects(&self.fx.router, now)
             .await
@@ -3829,12 +3840,7 @@ impl AuthorityFixture {
     /// mid-settle and the injected loss is the point, not a failure.
     pub async fn try_settle(&self) -> Result<(), String> {
         let now = self.fx.now();
-        let mut task = rakka_agent::AgentTaskEntityStore::new(
-            task_scope(),
-            self.fx.tasks.clone(),
-            self.fx.agents.clone(),
-            self.fx.history.clone(),
-        );
+        let mut task = self.fx.task_store_at(task_scope());
         task.recover(now)
             .await
             .map_err(|error| error.code().to_string())?;

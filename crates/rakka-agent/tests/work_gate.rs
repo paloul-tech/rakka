@@ -422,6 +422,85 @@ async fn a_hold_on_a_handoff_resolves_it_refused_work_held() {
     assert_eq!(source.status, AgentRunStatus::Completed);
 }
 
+#[tokio::test]
+async fn a_handoff_executor_made_before_the_gate_still_asks_it() {
+    // Issue #314: the applying executor shares the fixture's gate slot, so
+    // one made before `with_work_gate` drives the transfer through the gate
+    // all the same. A copy taken when it was made would drive it ungated,
+    // and a test of a held transfer would pass for the wrong reason.
+    let gate = ScriptedWorkGate::new(starting());
+    gate.answer_for(
+        AgentWorkOrigin::HandoffTarget,
+        ScriptedWorkAnswer::Hold(HOLD.to_string()),
+    );
+    let fx = handoff_fixture();
+    let executor = ApplyingHandoffExecutor::over(&fx);
+    let fx = fx.with_work_gate(gate.clone());
+    let _ = fx.dispatcher.clone().with_a2a_handoff_executor(executor);
+    fx.instantiate_agent().await;
+    fx.instantiate_agent_at(handoff_target_scope()).await;
+    fx.apply_task_command(goal_task_creation_command(
+        handoff_task_definition(),
+        goal_spec_draft(goal_spec_with_handoff(), true),
+    ))
+    .await
+    .expect("the goal task creates");
+
+    fx.pump().await.expect("the loop converges");
+    for _round in 0..2 {
+        settle(&fx).await;
+    }
+
+    let task = stored_task(&fx).await;
+    assert_eq!(
+        task.handoff
+            .as_deref()
+            .map(|handoff| handoff.status.clone()),
+        Some(AgentTaskHandoffStatus::Refused {
+            code: AGENT_WORK_HELD_CODE.to_string()
+        }),
+        "the gate held the transfer's target"
+    );
+}
+
+#[tokio::test]
+async fn the_authority_fixtures_settle_asks_the_fixtures_gate() {
+    // Issue #314: the authority fixture's settle drivers build the task
+    // through the fixture's own wiring, gate included. The creation commits
+    // undecided under a fault; the gate then holds, and the settle must
+    // record the hold. A settle that decided ungated would assign the task.
+    let gate = failing();
+    let mut authority = common::AuthorityFixture::new(
+        DeterministicModelAdapter::new().with_turn(proposing_turn()),
+        rakka_agent::AgentToolAuthority::new(rakka_agent::AgentToolRegistry::new()),
+        None,
+    );
+    authority.fx = authority.fx.with_work_gate(gate.clone());
+    authority.start().await;
+    let stored = || async {
+        load_agent_task_state(
+            &authority.fx.tasks,
+            &task_scope(),
+            &AgentSchemaPolicy::default(),
+        )
+        .await
+        .expect("the task loads")
+        .and_then(|state| state.task().cloned())
+        .expect("the task exists")
+    };
+    assert_undecided(&stored().await);
+
+    gate.answer(ScriptedWorkAnswer::Hold(HOLD.to_string()));
+    authority.settle().await;
+    assert_held(&stored().await, HOLD);
+
+    authority
+        .try_settle()
+        .await
+        .expect("the fallible settle settles too");
+    assert_held(&stored().await, HOLD);
+}
+
 /// The code a transfer on a task with no assignment left resolves refused
 /// under, with or without a gate.
 const HANDOFF_EXHAUSTED: &str = "handoff-assignments-exhausted";
@@ -1235,36 +1314,49 @@ async fn a_terminated_assignees_create_unless_held_is_refused_agent_terminated_u
     assert_eq!(gate.calls(), 0, "a terminated assignee is not asked about");
 }
 
+/// A `CreateUnlessHeld` of `definition` for `assignee`, under `team`.
+fn unless_held_creation(
+    definition: AgentTaskDefinition,
+    assignee: Option<rakka_agent::AgentId>,
+    team: Option<rakka_agent::AgentTeamId>,
+) -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::CreateUnlessHeld {
+        operation_id: AgentOperationId::new(AgentOperationKind::TaskCreation, [TENANT, TASK, "1"])
+            .expect("the operation id derives"),
+        creation: Box::new(AgentTaskCreation {
+            definition,
+            input: AgentTaskContent::inline(json!({ "ticket": 1 }))
+                .expect("the input is inline-bounded"),
+            assignee,
+            team,
+            goal: None,
+            goal_mode: Default::default(),
+            goal_spec: None,
+            parent: None,
+            dependencies: Vec::new(),
+            escrow: None,
+            wake: None,
+            delegation: None,
+            telemetry: Default::default(),
+        }),
+    }
+}
+
 #[tokio::test]
 async fn a_human_owned_create_unless_held_is_not_asked() {
+    // The ownership rule alone: the creation names an agent, but a task a
+    // person will do is never assigned to one (issue #314 split this from
+    // the no-assignee rule below).
     let gate = holding(HOLD);
     let fx = fixture().with_work_gate(gate.clone());
     fx.instantiate_agent().await;
 
     let reply = fx
-        .apply_task_command(AgentTaskEntityCommand::CreateUnlessHeld {
-            operation_id: AgentOperationId::new(
-                AgentOperationKind::TaskCreation,
-                [TENANT, TASK, "1"],
-            )
-            .expect("the operation id derives"),
-            creation: Box::new(AgentTaskCreation {
-                definition: task_definition().with_ownership(AgentTaskOwnership::Human),
-                input: AgentTaskContent::inline(json!({ "ticket": 1 }))
-                    .expect("the input is inline-bounded"),
-                assignee: None,
-                team: None,
-                goal: None,
-                goal_mode: Default::default(),
-                goal_spec: None,
-                parent: None,
-                dependencies: Vec::new(),
-                escrow: None,
-                wake: None,
-                delegation: None,
-                telemetry: Default::default(),
-            }),
-        })
+        .apply_task_command(unless_held_creation(
+            task_definition().with_ownership(AgentTaskOwnership::Human),
+            Some(agent_id()),
+            None,
+        ))
         .await
         .expect("the human-owned task creates");
 
@@ -1277,6 +1369,35 @@ async fn a_human_owned_create_unless_held_is_not_asked() {
         gate.calls(),
         0,
         "a task a person will do is not asked about"
+    );
+}
+
+#[tokio::test]
+async fn a_board_create_unless_held_with_no_assignee_is_not_asked() {
+    // The no-assignee rule alone: an agent-owned board task waits for a
+    // claim, and no agent would run it yet, so there is nothing to ask about.
+    let gate = holding(HOLD);
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+
+    let reply = fx
+        .apply_task_command(unless_held_creation(
+            task_definition(),
+            None,
+            Some(rakka_agent::AgentTeamId::new("support-team").expect("the team id is valid")),
+        ))
+        .await
+        .expect("the board task creates");
+
+    assert!(
+        matches!(reply, AgentTaskEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
+    assert!(stored_task(&fx).await.last_refusal.is_none());
+    assert_eq!(
+        gate.calls(),
+        0,
+        "a task no agent would run is not asked about"
     );
 }
 
