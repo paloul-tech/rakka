@@ -50,9 +50,10 @@ the source run. Two answers are sorted wrong:
 
 ## Anti-goals
 
-- A sender must never answer `Refused` for a handoff that may have been
-  recorded. Resuming the source beside a live or finished transfer is the
-  ambiguity the specification forbids.
+- A sender must never answer `Refused` for a handoff whose transfer may be
+  pending or accepted. Resuming the source beside a live or finished
+  transfer is the ambiguity the specification forbids. (Corrected from "may
+  have been recorded": see As built.)
 - No new public API.
 
 ## Approaches
@@ -175,3 +176,8 @@ Both callers already use the probe's answer:
 - **Tests that need a particular transfer cell write it into a really ended task's durable record.** That covers the generation boundary, a cell naming this handoff, and an unresolved transfer. The ended task itself comes from a real path: a cancel with the sink up, then the source run's end applied with the sink down. That leaves it `Cancelled` with one row owed and no cell, the world #299 measured.
 - **The arm order before `Recorded` is not load-bearing.** The terminal condition excludes a cell naming this handoff by itself. Falsified: with that self-exclusion removed and the arm moved first, the "cell names this handoff" test fails.
 - Review Focus 2 (an ended task with a full outbox) takes the outage test's path, since the failed flush answers `Persistence`, so it has no separate test.
+- **Correction from the final review: a spent delegation send does not wind its parent down.** Every committed delegation joins the run's fan-out group, and a failed or exhausted member send is a fan-in disposition the coordinator survives (`run.rs`, the `A2aSendCall` failure arm). So for delegations #307 has only an upside, and the Non-goals' "a delegation's parent run winds down" was wrong. The behaviour change is the handoff source's park alone. Two facts the CHANGELOG now carries:
+  - the dispatcher waits nothing between attempts by default (`retry_backoff_ms` 0);
+  - `task-agent-read-failed` also covers an agent record this build's schema policy refuses.
+- **Correction from the final review: the generation rule's proof.** The design said any hop replacing this one is made from a later generation. A refused hop restores its source at the *same* generation (`resolve_handoff_refusal`), and the source's next handoff then replaces the cell from that generation. So in the equal-generation case the send was never recorded, *or recorded and refused*. My ruling: keep `<=` and state what is provable, that the ended task holds no pending or accepted transfer under the send. That meets the anti-goal's purpose: never resume the source beside a live or finished transfer. The anti-goal now reads "a handoff whose transfer may be pending or accepted", not "may have been recorded". Pinned by `an_ended_task_refuses_a_handoff_it_recorded_and_refused`, built over real paths, which fails under `<`. The alternative, `<` plus "no cell", would keep #299's retry-then-park for an ended task whose cell is another hop from the same generation.
+- **The Review Focus 3 test was rebuilt.** The first version passed without meeting an agent-read error: the child was assigned when it was created, and the read it met was the terminated-agent check, which swallows a failed read. The child is now created while its assignee is not instantiated, so the re-send's pass reads the assignee and fails. The test fails when the delegation branch skips the read of the child for a transient error.

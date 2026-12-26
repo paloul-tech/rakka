@@ -1738,7 +1738,6 @@ impl Fixture {
             "the task ended, got {:?}",
             task.status
         );
-        assert!(task.handoff.is_none(), "the task names no transfer");
         assert!(
             !record.state.pending_history().is_empty(),
             "the ended task owes a row"
@@ -1805,6 +1804,17 @@ async fn a_handoff_to_an_ended_task_is_refused_while_its_history_sink_is_down() 
     fixture.instantiate(&target()).await;
     fixture.create_task().await;
     fixture.end_task_owing_a_row().await;
+    assert!(
+        fixture
+            .task_record()
+            .await
+            .state
+            .task()
+            .expect("the task is created")
+            .handoff
+            .is_none(),
+        "the task names no transfer"
+    );
     let scope = fixture.run_scope(&source(), 1);
     let record = handoff_record(&scope, 7, 1);
     let intent = handoff_intent(&scope, &record);
@@ -1886,11 +1896,14 @@ async fn a_handoff_to_an_open_task_records_while_its_history_sink_is_down() {
 }
 
 /// The generation rule behind the terminal answer. The task keeps only its
-/// latest transfer, so a later hop can hide an earlier, recorded one: an
-/// ended task whose cell names another handoff made from a *later*
-/// generation than the send's cannot prove the send was never recorded, and
-/// the attempt stays retryable. One made from the *same* generation can: had
-/// the send been recorded, the cell would name it or a later hop.
+/// latest transfer, so a later hop can hide an earlier one: an ended task
+/// whose cell names another handoff made from a *later* generation than the
+/// send's may be hiding a transfer the send recorded and the target
+/// accepted, so it is not refused (while the pass fails, the attempt stays
+/// retryable). One made from the *same* generation cannot: a hop that
+/// replaces the send's from its own generation comes only after the send's
+/// was refused and its source restored, so the ended task holds no pending
+/// or accepted transfer under the send.
 #[tokio::test]
 async fn an_ended_task_refuses_only_a_handoff_it_cannot_have_recorded() {
     let fixture = Fixture::new(DeterministicModelAdapter::new());
@@ -2020,4 +2033,78 @@ async fn an_ended_task_holding_an_unresolved_transfer_refuses_or_conflicts_by_ge
             );
         }
     }
+}
+
+/// The review of issues #307/#299: a hop from the send's own generation can
+/// replace a transfer the send *did* record, once the target refused it and
+/// the task restored its source. Built over real paths: the first handoff is
+/// recorded and refused (the target is not instantiated), the source makes a
+/// second from the same generation, and the task then ends owing a row. A
+/// re-send of the first handoff is refused `task-terminal`: the ended task
+/// holds no pending or accepted transfer under it, which is what the
+/// terminal answer promises.
+#[tokio::test]
+async fn an_ended_task_refuses_a_handoff_it_recorded_and_refused() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.create_task().await;
+    fixture.settle_task(4).await;
+    let scope = fixture.run_scope(&source(), 1);
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    let first = handoff_record(&scope, 7, 1);
+    let answer = executor
+        .execute(&scope, &handoff_intent(&scope, &first), &first, None)
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Recorded { .. })),
+        "the first transfer records, got {answer:?}"
+    );
+    fixture.settle_task(4).await;
+    let refused = fixture
+        .task_record()
+        .await
+        .state
+        .task()
+        .expect("the task is created")
+        .handoff
+        .as_deref()
+        .map(|held| (held.handoff.as_str().to_string(), held.status.clone()));
+    assert!(
+        matches!(&refused, Some((id, AgentTaskHandoffStatus::Refused { .. })) if id == first.handoff.as_str()),
+        "the target refuses the first transfer, got {refused:?}"
+    );
+
+    let second = handoff_record(&scope, 8, 1);
+    let answer = executor
+        .execute(&scope, &handoff_intent(&scope, &second), &second, None)
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Recorded { .. })),
+        "the second transfer, from the same generation, records, got {answer:?}"
+    );
+    fixture.settle_task(4).await;
+    fixture.end_task_owing_a_row().await;
+    assert_eq!(
+        fixture
+            .task_record()
+            .await
+            .state
+            .task()
+            .expect("the task is created")
+            .handoff
+            .as_deref()
+            .map(|held| held.handoff.as_str().to_string())
+            .as_deref(),
+        Some(second.handoff.as_str()),
+        "the second transfer replaced the first in the cell"
+    );
+
+    let answer = executor
+        .execute(&scope, &handoff_intent(&scope, &first), &first, None)
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Refused { code, .. }) if code == "task-terminal"),
+        "a recorded-and-refused transfer on an ended task is refused, got {answer:?}"
+    );
 }

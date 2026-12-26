@@ -486,10 +486,11 @@ where
                     // pass meets, which a retried send now returns in place
                     // of `Duplicate` (a history-sequence conflict, an agent
                     // read that fails). Settling it from the error alone
-                    // would either wind the parent down beside a child it
-                    // durably created, after a bounded number of retries
-                    // that fail the same way while the fault lasts, or
-                    // refuse the delegation outright beside it. So the
+                    // would record the delegation as failed beside a child
+                    // it durably created, outright or after a bounded number
+                    // of retries that fail the same way while the fault
+                    // lasts: the parent's fan-in would count a child that
+                    // exists as one that failed to. So the
                     // executor reads the child at the address the send
                     // derived first, as the handoff executor does. Only a
                     // recorded child is proof. With none, the error's own

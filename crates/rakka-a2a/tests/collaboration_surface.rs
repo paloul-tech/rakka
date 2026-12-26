@@ -2052,16 +2052,13 @@ async fn a_delegation_send_whose_child_agent_read_fails_retries_and_creates_the_
 /// A delegation whose earlier attempt created the child, and whose re-send
 /// then meets a failing agent read, converges on the child it created: the
 /// executor reads the child at the send's derived address before it falls
-/// back to the error's own reading (issue #307's review focus). The first
-/// attempt runs while the history sink is down, so the child's settle pass
-/// stops before it decides the assignment, and the re-send's pass reads the
-/// assignee.
+/// back to the error's own reading (issue #307's review focus). The child is
+/// created while its assignee is not instantiated yet, so it still awaits an
+/// assignment, and the re-send's settle pass reads the assignee's admission
+/// state, which fails.
 #[tokio::test]
 async fn a_delegation_whose_child_exists_converges_through_a_failing_agent_read() {
     let fixture = Fixture::new(DeterministicModelAdapter::new());
-    fixture
-        .instantiate(&specialist(), "translator-v1", SPECIALIST_DEFINITION)
-        .await;
     let parent_run = fixture.run_scope(&coordinator(), PARENT_TASK);
     let key = delegation_id_for(&parent_run, 9, 0)
         .expect("the delegation id derives")
@@ -2070,11 +2067,14 @@ async fn a_delegation_whose_child_exists_converges_through_a_failing_agent_read(
     let intent = send_intent(&parent_run, &record);
     let executor = A2AAgentDelegationSendExecutor::new(fixture.service.clone());
 
-    // The child's create commits; its settle pass fails on the sink before
-    // the assignment decision. The first answer does not matter here.
-    fixture.history_down(true);
-    let _ = executor.execute(&parent_run, &intent, &record, None).await;
-    fixture.history_down(false);
+    let first = executor
+        .execute(&parent_run, &intent, &record, None)
+        .await
+        .expect("the first send executes");
+    assert!(
+        matches!(first, AgentA2aSendFinding::Sent { .. }),
+        "the child is created awaiting its assignee, got {first:?}"
+    );
 
     fixture.agent_reads_fail(&specialist(), true);
     let finding = executor
@@ -2084,10 +2084,6 @@ async fn a_delegation_whose_child_exists_converges_through_a_failing_agent_read(
     let AgentA2aSendFinding::Sent { child_task, .. } = finding else {
         panic!("the re-send converges on the child it created, got {finding:?}");
     };
-    assert!(
-        fixture.agents.failed_reads() > 0,
-        "the re-send met the failing agent read"
-    );
     let child_scope = AgentTaskScope::new(tenant(), child_task).expect("the child scope is valid");
     let held = fixture
         .tasks

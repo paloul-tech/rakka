@@ -19,13 +19,16 @@
 //! provenance names this handoff proves the transfer was durably recorded —
 //! the finding is `Recorded`, converged exactly as an in-window replay would
 //! have been — while an *unresolved* transfer under a different identity is
-//! the explicit conflict. The probe never answers definitively in the
-//! negative: an absent record at read time cannot prove the ambiguously
-//! failed write will never land, so that case — like a probe that cannot
-//! answer at all — leaves the attempt as a retryable error, and the
-//! deduplicated re-send converges on the recorded transfer or records it
+//! the explicit conflict. On an open task the probe never answers
+//! definitively in the negative: an absent record at read time cannot prove
+//! the ambiguously failed write will never land, so that case — like a probe
+//! that cannot answer at all — leaves the attempt as a retryable error, and
+//! the deduplicated re-send converges on the recorded transfer or records it
 //! fresh. When the attempt budget spends out, the source run parks
-//! indeterminate rather than resuming beside a possibly-live transfer.
+//! indeterminate rather than resuming beside a possibly-live transfer. On a
+//! task that has ended, nothing lands any more, and the probe refuses
+//! `task-terminal` when the task holds no pending or accepted transfer under
+//! this handoff (issue #299).
 
 use std::sync::Arc;
 
@@ -224,17 +227,21 @@ where
     /// caller keeps the attempt retryable rather than resuming the source;
     /// `Err` means the probe itself could not answer.
     ///
-    /// One absence is definitive: a task that has **ended** and cannot have
-    /// recorded this handoff answers `Refused { code: "task-terminal" }`
-    /// (issue #299). Nothing records a transfer on an ended task, so no late
-    /// write can land. "Cannot have recorded" is read from durable facts
-    /// only: the task holds no transfer cell, or its cell names another
-    /// handoff made from a generation no later than this record's
-    /// `source_generation`. Recording this handoff writes a cell from this
-    /// record's generation, and any hop that later replaces it is made from
-    /// a later generation (the target's, or a reassignment's), so only a
-    /// cell from a later generation could be hiding it; that one keeps the
-    /// answer below it.
+    /// One absence is definitive: a task that has **ended** and holds no
+    /// pending or accepted transfer under this handoff answers
+    /// `Refused { code: "task-terminal" }` (issue #299). Nothing records a
+    /// transfer on an ended task, so no late write can land. That is read
+    /// from durable facts only: the task holds no transfer cell, or its cell
+    /// names another handoff made from a generation no later than this
+    /// record's `source_generation`. Recording this handoff writes a cell
+    /// from this record's generation. A hop that later replaces it from the
+    /// *same* generation comes only after this one was refused and the task
+    /// restored its source (the restore keeps the generation), so this hop
+    /// was then never recorded, or recorded and refused; either way no
+    /// transfer under it is pending or accepted. A hop made from a *later*
+    /// generation (the target's, or a reassignment's) may be hiding a
+    /// transfer this handoff recorded and the target accepted, so that cell
+    /// keeps the answer below it.
     async fn probe(
         &self,
         record: &AgentHandoffRecord,
@@ -281,7 +288,10 @@ where
                 ),
             })),
             // No transfer, or a previous hop that already settled: history,
-            // not a conflict — this handoff was provably never recorded.
+            // not a conflict. On an open task the failed write may still
+            // land, so the absence is not definitive; on an ended task this
+            // is a cell from a later generation that may be hiding a
+            // transfer this handoff recorded.
             _ => Ok(None),
         }
     }
@@ -633,14 +643,18 @@ pub(super) fn task_error_is_ambiguous(error: &AgentTaskError) -> bool {
 /// attempt and may pass: the assignee agent's durable state could not be
 /// read, or the task owes its history sink more rows than it may hold.
 ///
-/// It is not [`task_error_is_ambiguous`]: no write may have landed, so
-/// there is nothing to probe for. It is not a refusal either: the command
-/// was never judged, and the task entity itself counts both as faults
-/// rather than refusals. The derived deduplication key makes a re-send safe,
-/// so the attempt stays retryable under the effect's bound (issue #307). A
-/// full outbox normally surfaces as the failed flush's own store error,
-/// which is ambiguous; this arm covers the backlog answer itself. Shared
-/// with the delegation executor.
+/// It is not [`task_error_is_ambiguous`]: the fault itself writes nothing.
+/// But the command it interrupted may have committed on an earlier attempt,
+/// and a retried send returns the error its settle pass meets in place of
+/// `Duplicate` (issue #277), so both callers read durable state first (the
+/// child at the derived address, or the task's transfer cell) and let this
+/// reading stand only when that read proves nothing. It is not a refusal
+/// either: the command was never judged, and the task entity itself counts
+/// both as faults rather than refusals. The derived deduplication key makes
+/// a re-send safe, so the attempt stays retryable under the effect's bound
+/// (issue #307). A full outbox normally surfaces as the failed flush's own
+/// store error, which is ambiguous; this arm covers the backlog answer
+/// itself. Shared with the delegation executor.
 pub(super) fn task_error_is_transient(error: &AgentTaskError) -> bool {
     matches!(
         error,
