@@ -10992,6 +10992,46 @@ impl WorkQuestion {
     }
 }
 
+/// The room a command whose assignment decision a work-gate fault skipped
+/// keeps, beyond that decision made with no gate, for the deployment's
+/// ceilings (issue #313).
+///
+/// A gate that later says start widens the assignment: a cap in every
+/// dimension it bounds, each recorded as the deployment's, and narrowed
+/// limits. The widest it gets is an agent with no figures of its own under a
+/// deployment that sets every ceiling at the widest figure each holds;
+/// `the_widest_handoff_a_gate_fault_lets_commit_still_assigns_its_target` in
+/// `tests/task_bounded_state.rs` measures that and holds this figure to it.
+/// Measured on 2026-12-25 it adds 481 bytes, so this keeps about twice that.
+const WORK_GATE_CEILINGS_HEADROOM_BYTES: usize = 1024;
+
+/// Refuses a command whose assignment decision a work-gate fault skipped
+/// when that decision could not fit (issue #313).
+///
+/// The decision runs on a throwaway copy of `state` with no gate answer, as
+/// it ran before issue #305. Its error refuses the command, as the inline
+/// decision's did. When it would assign, the copy must also keep
+/// [`WORK_GATE_CEILINGS_HEADROOM_BYTES`] below the bound. Otherwise a handoff
+/// near the bound would commit its transfer, and every later settle pass
+/// would fail the target's assignment: the task would neither flush its
+/// history nor drive what it owes until something ended it.
+fn require_room_for_skipped_decision(
+    state: &AgentTaskState,
+    readiness: &AgentAssignmentReadiness,
+    now: AgentTimestampMillis,
+) -> AgentTaskResult<()> {
+    let Some(generation) = state.task().map(|task| task.assignment_generation) else {
+        return Ok(());
+    };
+    let mut decided = state.clone();
+    decide_assignment(&mut decided, readiness, &AgentWorkAnswer::NotAsked, now)?;
+    let task = decided.task_mut()?;
+    if task.assignment_generation != generation {
+        task.check_bounds(WORK_GATE_CEILINGS_HEADROOM_BYTES)?;
+    }
+    Ok(())
+}
+
 /// What a [`AgentTaskEntityCommand::CreateUnlessHeld`] creation answers when
 /// the deployment's work gate did not tell it to start (issue #305):
 /// [`AgentTaskError::WorkHeld`] with the gate's code under a hold, and
@@ -16655,16 +16695,19 @@ where
                         // A work-gate fault decides nothing and fails nothing
                         // (issue #305): the command's own transition commits as
                         // if no answer had been read, and its settle pass asks
-                        // again.
-                        if let Some(inputs) =
-                            inputs.as_ref().filter(|inputs| !inputs.work.is_fault())
-                        {
-                            owed.extend(decide_assignment(
-                                state,
-                                &inputs.readiness,
-                                &inputs.work,
-                                now,
-                            )?);
+                        // again. It still commits only what that later decision
+                        // has room for (issue #313).
+                        if let Some(inputs) = inputs.as_ref() {
+                            if inputs.work.is_fault() {
+                                require_room_for_skipped_decision(state, &inputs.readiness, now)?;
+                            } else {
+                                owed.extend(decide_assignment(
+                                    state,
+                                    &inputs.readiness,
+                                    &inputs.work,
+                                    now,
+                                )?);
+                            }
                         }
                         let mut result = state.outcome();
                         result.wake = extras.wake;
