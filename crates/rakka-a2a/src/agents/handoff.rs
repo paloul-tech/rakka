@@ -223,6 +223,18 @@ where
     /// that failed ambiguously may still land after this read, so the
     /// caller keeps the attempt retryable rather than resuming the source;
     /// `Err` means the probe itself could not answer.
+    ///
+    /// One absence is definitive: a task that has **ended** and cannot have
+    /// recorded this handoff answers `Refused { code: "task-terminal" }`
+    /// (issue #299). Nothing records a transfer on an ended task, so no late
+    /// write can land. "Cannot have recorded" is read from durable facts
+    /// only: the task holds no transfer cell, or its cell names another
+    /// handoff made from a generation no later than this record's
+    /// `source_generation`. Recording this handoff writes a cell from this
+    /// record's generation, and any hop that later replaces it is made from
+    /// a later generation (the target's, or a reassignment's), so only a
+    /// cell from a later generation could be hiding it; that one keeps the
+    /// answer below it.
     async fn probe(
         &self,
         record: &AgentHandoffRecord,
@@ -239,11 +251,25 @@ where
             task: snapshot.status,
             run,
         }));
+        let cannot_hold_this_handoff = snapshot.handoff.as_deref().is_none_or(|held| {
+            held.handoff != record.handoff
+                && held.source_assignment.generation <= record.source_generation
+        });
         match snapshot.handoff.as_deref() {
             Some(held) if held.handoff == record.handoff => {
                 Ok(Some(AgentA2aHandoffFinding::Recorded {
                     target_generation: held.target_generation,
                     peer_status: peer_status.to_string(),
+                }))
+            }
+            _ if snapshot.status.is_terminal() && cannot_hold_this_handoff => {
+                Ok(Some(AgentA2aHandoffFinding::Refused {
+                    code: "task-terminal".to_string(),
+                    message: AgentTaskError::Terminal {
+                        status: snapshot.status,
+                    }
+                    .to_string(),
+                    reason: None,
                 }))
             }
             Some(held) if !held.is_settled() => Ok(Some(AgentA2aHandoffFinding::Conflict {
@@ -499,8 +525,10 @@ where
                     // The ambiguous case: the send may or may not have
                     // committed. The probe answers definitively only in the
                     // affirmative — a recorded transfer, or a foreign
-                    // unresolved one. An *absent* record is not proof of
-                    // absence: the very write that failed ambiguously may
+                    // unresolved one — or for an ended task that cannot have
+                    // recorded it, which refuses `task-terminal` since
+                    // nothing lands on it any more (issue #299). On an open
+                    // task an *absent* record is not proof of absence: the very write that failed ambiguously may
                     // still land after the probe reads, so declaring the
                     // transfer definitively unrecorded would resume the
                     // source beside a live transfer. The attempt stays
@@ -534,15 +562,21 @@ where
                     // refusal would resume the source beside the transfer it
                     // recorded. So the task's durable state is read first,
                     // and a transfer recorded under this handoff answers
-                    // `Recorded`. Anything else leaves the refusal standing,
-                    // and a read that fails stays retryable, since a refusal
-                    // settled then could resume the source beside a transfer
-                    // the read could not see.
+                    // `Recorded`. An ended task that cannot have recorded it
+                    // answers the probe's `task-terminal` refusal, whatever
+                    // the pass met, so the source hears the task's own reason
+                    // (issue #299). Anything else leaves the error's own
+                    // reading standing: a refusal, or a retryable attempt for
+                    // a fault that committed nothing (issue #307). A read
+                    // that fails stays retryable, since a refusal settled
+                    // then could resume the source beside a transfer the
+                    // read could not see.
                     let refusal = finding_for_error(RakkaAgentA2AError::Task(error));
                     return match self.probe(handoff).await {
                         Ok(Some(recorded @ AgentA2aHandoffFinding::Recorded { .. })) => {
                             Ok(recorded)
                         }
+                        Ok(Some(refused @ AgentA2aHandoffFinding::Refused { .. })) => Ok(refused),
                         Ok(_) => refusal,
                         Err(probe_error) => Err(AgentDispatchError::Invocation {
                             code: probe_error.code(),
