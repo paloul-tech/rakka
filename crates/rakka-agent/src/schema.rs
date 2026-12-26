@@ -66,8 +66,9 @@ pub const CURRENT_AGENT_SETUP_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVe
 /// The schema version of an [`crate::task::AgentTaskState`] that holds none of
 /// what versions 2 and 3 added. A new task is stored at it, unless its
 /// definition, or its continuous goal's epoch definition, allows retries: that
-/// one is stamped version 2 in its first write. A task a work gate holds is
-/// stamped version 3.
+/// one is stamped version 2 in its first write. A task whose `last_refusal`
+/// is a `work-held` refusal is stamped version 3, and keeps it after the hold
+/// clears.
 pub const INITIAL_AGENT_TASK_STATE_SCHEMA_VERSION: StateSchemaVersion = StateSchemaVersion::new(1);
 
 /// Current schema version of the durable [`crate::task::AgentTaskState`].
@@ -701,9 +702,10 @@ impl AgentSchemaPolicy {
     /// backfill checks this same policy, and must keep reading the records it
     /// exists to repair. The escrow ledger is the same: its version 3 would
     /// stop reading version 1, which most tasks still hold, and its versions 2
-    /// and 3 change nothing about how a version-1 ledger decodes. The task state is the same: its version 3 (issue
-    /// #305) must not stop reading the version-1 and version-2 records most
-    /// tasks hold. Every other kind keeps N/N+1.
+    /// and 3 change nothing about how a version-1 ledger decodes. The task
+    /// state is the same: its version 3 (issue #305) must not stop reading the
+    /// version-1 and version-2 records most tasks hold. Every other kind keeps
+    /// N/N+1.
     #[must_use]
     pub const fn n_plus_one() -> Self {
         let mut windows = [AgentSchemaCompatibility::n_plus_one(StateSchemaVersion::new(1));

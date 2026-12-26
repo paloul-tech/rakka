@@ -1135,6 +1135,16 @@ async fn the_last_verdict_of_an_epoch_decides() {
     assert_eq!(root_goal(&fx).await.0, AgentGoalStatus::Satisfied);
 }
 
+/// The room the crowding test leaves an epoch that holds its verdict. It is
+/// less than the reserve, so the epoch sits past the reserve line, where only
+/// a full-bound write such as its result's still applies; and less than the
+/// ~7.8 KiB result its run proposes, so that result cannot fit. It used to be
+/// written as the old 6 KiB reserve; it is named for what it does, and is
+/// not derived from the reserve, which at 9 KiB would leave the result room
+/// (issue #314).
+const ROOM_LEFT_FOR_THE_RESULT: usize = 6 * 1024 + 64;
+const _: () = assert!(ROOM_LEFT_FOR_THE_RESULT < AGENT_TASK_STATE_GROWTH_RESERVE_BYTES);
+
 /// The kept verdict leaves the epoch no room for its result. The epoch
 /// fails, and its verdict still decides the goal.
 #[tokio::test]
@@ -1154,12 +1164,12 @@ async fn a_verdict_that_crowds_out_the_result_still_decides() {
     let (epoch, run) = hold_epoch(&fx, 5).await;
     let (_, refusal, _) = evaluate(&fx, &run, "1").await;
     assert_eq!(refusal, None, "the epoch kept the verdict");
-    // Past the reserve line, as far as the growth an admitted task may still
-    // make can take it: the verdict fits, a result of ~7.8 KiB does not.
+    // Past the reserve line: the verdict is held, a result of ~7.8 KiB does
+    // not fit.
     pad_to(
         &fx,
         &epoch,
-        AGENT_TASK_MATERIALIZED_MAX_BYTES - 6 * 1024 - 64,
+        AGENT_TASK_MATERIALIZED_MAX_BYTES - ROOM_LEFT_FOR_THE_RESULT,
     )
     .await;
 

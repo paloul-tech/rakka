@@ -2412,6 +2412,124 @@ async fn a_handoffs_target_takes_the_deployments_cap() {
         .any(|request| request.origin == AgentWorkOrigin::HandoffTarget));
 }
 
+/// A board claim's run takes the deployment's cap where it is below the
+/// claiming agent's, and the gate is asked about it as a team claim (issue
+/// #314).
+#[tokio::test]
+async fn a_team_claims_run_takes_the_deployments_cap() {
+    let gate = ScriptedWorkGate::starting();
+    gate.answer_for(
+        AgentWorkOrigin::TeamClaim,
+        ScriptedWorkAnswer::Start(tool_calls(1)),
+    );
+    let fx = Fixture::new(ScriptedDispatcher::new()).with_work_gate(gate.clone());
+    Box::pin(claimable_world(
+        &fx,
+        tool_calls(3),
+        definition(tool_calls(30)),
+    ))
+    .await;
+
+    fx.apply_team_command_at(
+        &team_scope(),
+        AgentTeamEntityCommand::Claim {
+            operation_id: team_operation("claim"),
+            task: task_scope().task().clone(),
+            member: member(),
+            expected_epoch: 0,
+        },
+    )
+    .await
+    .expect("the claim applies");
+    fx.settle_team_at(&team_scope())
+        .await
+        .expect("the team settles");
+    for _ in 0..2 {
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+    }
+
+    let claimed = AgentRunScope::new(
+        tenant(),
+        member(),
+        run_id_for_assignment(task_scope().task(), generation(1)).expect("the run id derives"),
+    )
+    .expect("the run scope is valid");
+    assert_eq!(
+        tool_calls_of(&fx, &claimed).await,
+        Some(1),
+        "the claimed run holds the deployment's figure"
+    );
+    assert!(gate.requests().iter().any(|request| {
+        request.origin == AgentWorkOrigin::TeamClaim && request.agent == member()
+    }));
+}
+
+/// An epoch's run takes the deployment's cap where it is below its agent's,
+/// and the gate is asked about it as an epoch (issue #314). The occurrence is
+/// admitted by the wake scanner, whose delivery is wired with the gate as
+/// every other driver is. The delivery itself is never asked here: the root
+/// it delivers to decides no assignment, and the epoch's is decided where its
+/// creation is delivered, through the exchange transport.
+#[tokio::test]
+async fn an_epoch_run_takes_the_deployments_cap() {
+    let gate = ScriptedWorkGate::starting();
+    gate.answer_for(
+        AgentWorkOrigin::Epoch,
+        ScriptedWorkAnswer::Start(tool_calls(2)),
+    );
+    let fx = Fixture::new(ScriptedDispatcher::new()).with_work_gate(gate.clone());
+    agent(&fx, tool_calls(5)).await;
+    let mut budget = AgentBudgetAllocation::unbounded();
+    budget.set(AgentBudgetDimension::ModelCalls, Some(8));
+    budget.set(AgentBudgetDimension::ToolCalls, Some(50));
+    let policy = AgentWakePolicy::new([AgentWakeTriggerKind::DurableTimer], budget, Some(60_000))
+        .expect("the wake policy is valid");
+    fx.apply_task_command(continuous_goal_control_creation_command(
+        continuous_goal_mode(policy),
+        goal_spec_draft(goal_spec(), true),
+    ))
+    .await
+    .expect("the goal's control task is created");
+
+    let due_at = 10_000;
+    let binding = fx.schedule_wake(due_at, ScheduleRevision::INITIAL).await;
+    fx.clock.store(due_at + 1_000, Ordering::SeqCst);
+    let scan = fx
+        .wake_scanner()
+        .scan_due()
+        .await
+        .expect("the scan pass runs");
+    assert!(
+        matches!(
+            &scan.outcomes[..],
+            [AgentWakeScanOutcome::Dispositioned { disposition, .. }] if disposition.is_admission()
+        ),
+        "the occurrence is admitted: {:?}",
+        scan.outcomes
+    );
+    let (epoch, run) = epoch_scopes_for(binding.wake_id());
+    for _round in 0..16 {
+        if exists(&fx, &run).await {
+            break;
+        }
+        for scope in [task_scope(), epoch.clone()] {
+            fx.settle_task_at(&scope).await.expect("the task settles");
+        }
+    }
+
+    assert_eq!(
+        tool_calls_of(&fx, &run).await,
+        Some(2),
+        "the epoch's run holds the deployment's figure"
+    );
+    assert!(gate
+        .requests()
+        .iter()
+        .any(|request| request.origin == AgentWorkOrigin::Epoch && request.task == epoch));
+}
+
 /// A task that retries after its run failed asks the gate again, as root
 /// work, and the new run takes the cap in force then, not the first run's
 /// (review focus 4).

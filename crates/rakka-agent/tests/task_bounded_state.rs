@@ -1087,6 +1087,10 @@ struct WorstCase {
     fx: Fixture,
     ids: WorstCaseIds,
     gate: Arc<rakka_agent::testkit::ScriptedWorkGate>,
+    /// Both agents' own figures.
+    agent_budgets: rakka_agent::AgentBudgetCeilings,
+    /// How many dependencies [`Self::admit_and_assign`] declares.
+    dependencies: usize,
     /// Delivers what the runs send their task, through a gated entity.
     task_transport:
         InProcessTaskEntityTransport<TaskStore, AgentStore, InMemoryAgentTaskHistoryStore>,
@@ -1096,10 +1100,19 @@ struct WorstCase {
 
 impl WorstCase {
     async fn new() -> Self {
+        Self::with_budgets(widest_agent_ceilings(), deployment_ceilings()).await
+    }
+
+    /// The world with both agents holding `agent_budgets`, and a gate that
+    /// starts every piece of work under `deployment`.
+    async fn with_budgets(
+        agent_budgets: rakka_agent::AgentBudgetCeilings,
+        deployment: rakka_agent::AgentBudgetCeilings,
+    ) -> Self {
         let fx = Fixture::new();
         let ids = WorstCaseIds::new();
         let gate = rakka_agent::testkit::ScriptedWorkGate::new(
-            rakka_agent::testkit::ScriptedWorkAnswer::Start(deployment_ceilings()),
+            rakka_agent::testkit::ScriptedWorkAnswer::Start(deployment),
         );
         let task_transport = InProcessTaskEntityTransport::new(
             fx.tasks.clone(),
@@ -1113,6 +1126,8 @@ impl WorstCase {
             fx,
             ids,
             gate,
+            agent_budgets,
+            dependencies: AGENT_TASK_MAX_DEPENDENCIES,
             task_transport,
             largest: (0, "nothing yet"),
         };
@@ -1129,7 +1144,7 @@ impl WorstCase {
             AgentTaskDefinitionId::new(TASK_DEFINITION)
                 .expect("task definition id should be valid"),
         );
-        envelope.budgets = widest_agent_ceilings();
+        envelope.budgets = self.agent_budgets;
         let definition = AgentDefinition::new(
             AgentDefinitionId::new("support-v1").expect("definition id should be valid"),
             "Resolves customer support tickets end to end.",
@@ -1190,16 +1205,153 @@ impl WorstCase {
     /// creation commits nothing, so a narrower one may retry under the same
     /// operation id, whose width every dependency's record repeats.
     async fn create(&self, scope: &AgentTaskScope, padding: usize) -> Result<(), String> {
+        self.create_with(scope, padding, AGENT_TASK_MAX_DEPENDENCIES)
+            .await
+    }
+
+    /// [`Self::create`] with only the first `dependencies` of them.
+    async fn create_with(
+        &self,
+        scope: &AgentTaskScope,
+        padding: usize,
+        dependencies: usize,
+    ) -> Result<(), String> {
         let operation_id = AgentOperationId::new(
             AgentOperationKind::TaskCreation,
             [self.ids.tenant.as_str(), scope.task().as_str(), "1"],
         )
         .expect("operation id should be derivable");
+        let mut creation = worst_case_creation(&self.ids, padding);
+        creation.dependencies.truncate(dependencies);
         self.apply(
             scope,
             AgentTaskEntityCommand::Create {
                 operation_id,
-                creation: Box::new(worst_case_creation(&self.ids, padding)),
+                creation: Box::new(creation),
+            },
+        )
+        .await
+    }
+
+    /// Creates the task at `scope` with `padding` bytes of input, settles
+    /// every dependency's registration as its upstream's receipt would, and
+    /// resolves them all, so the last resolution assigns the source. `Err` is
+    /// the creation's refusal; a task that admits is always assigned.
+    async fn admit_and_assign(&self, scope: &AgentTaskScope, padding: usize) -> Result<(), String> {
+        self.create_with(scope, padding, self.dependencies).await?;
+        let id = scope.persistence_id();
+        let record = self
+            .fx
+            .tasks
+            .load(&id)
+            .await
+            .expect("the store loads")
+            .expect("the record exists");
+        let mut encoded = serde_json::to_value(&record.state).expect("the state encodes");
+        for edge in encoded["task"]["dependencies"]
+            .as_object_mut()
+            .expect("the dependencies are a map")
+            .values_mut()
+        {
+            edge["registration_settled"] = serde_json::Value::Bool(true);
+        }
+        let state = serde_json::from_value(encoded).expect("the rewritten state decodes");
+        self.fx
+            .tasks
+            .compare_and_set(&id, record.revision, state)
+            .await
+            .expect("the registered state is written");
+        for index in 0..self.dependencies {
+            let upstream = format!("upstream-{index:02}");
+            self.apply(
+                scope,
+                AgentTaskEntityCommand::RecordDependencyOutcome {
+                    operation_id: AgentOperationId::new(
+                        AgentOperationKind::Command,
+                        [self.ids.tenant.as_str(), scope.task().as_str(), &upstream],
+                    )
+                    .expect("operation id should be derivable"),
+                    dependency: AgentTaskId::new(&upstream).expect("the task id is valid"),
+                    outcome: AgentTaskDependencyOutcome::Completed,
+                },
+            )
+            .await
+            .expect("the dependency resolves");
+        }
+        let task = self.stored(scope).await;
+        assert_eq!(
+            task.assignment.as_ref().map(|assignment| &assignment.agent),
+            Some(&self.ids.source),
+            "the source is assigned"
+        );
+        Ok(())
+    }
+
+    /// The widest input padding the task at `scope` admits with, and the
+    /// record that leaves. A refused creation commits nothing.
+    async fn admit_widest(&self, scope: &AgentTaskScope) -> usize {
+        let line = AGENT_TASK_MATERIALIZED_MAX_BYTES - AGENT_TASK_STATE_GROWTH_RESERVE_BYTES;
+        let probe = self.ids.task('q');
+        self.create_with(&probe, 0, self.dependencies)
+            .await
+            .expect("the probe admits");
+        let mut padding = line - self.stored(&probe).await.materialized_size_bytes();
+        loop {
+            match self.create_with(scope, padding, self.dependencies).await {
+                Ok(()) => return padding,
+                Err(code) => {
+                    assert_eq!(code, "task-state-too-large");
+                    padding -= 1;
+                }
+            }
+        }
+    }
+
+    /// Records the source's handoff of the task at `scope` to the target,
+    /// with a transfer as wide as a handoff record may be: knowledge spaces
+    /// fill it to within one space of the record's ceiling.
+    async fn hand_off_widely(&self, scope: &AgentTaskScope) -> Result<(), String> {
+        let source_run = self.ids.run(scope, &self.ids.source, 1);
+        let mut request = rakka_agent::AgentTaskHandoffRequest {
+            handoff: rakka_agent::AgentHandoffId::new("handoff-1")
+                .expect("the handoff id is valid"),
+            source_agent: self.ids.source.clone(),
+            source_run: source_run.run().clone(),
+            source_generation: AgentAssignmentGeneration::new(1),
+            target: self.ids.target.clone(),
+            target_task_definition: worst_case_definition().definition_id,
+            result_schema: None,
+            reason: "needs billing authority".to_string(),
+            policy_revision: AgentRevisionNumber::INITIAL,
+            context: Vec::new(),
+            knowledge_spaces: BTreeSet::new(),
+            read_capabilities: BTreeSet::new(),
+        };
+        for index in 0.. {
+            let space = rakka_agent::KnowledgeSpaceId::new(format!(
+                "{index:04}{}",
+                "s".repeat(rakka_agent::AGENT_IDENTITY_MAX_LENGTH - 4)
+            ))
+            .expect("the knowledge space id is valid");
+            let mut wider = request.clone();
+            wider.knowledge_spaces.insert(space);
+            let bytes = serde_json::to_vec(&wider)
+                .expect("the request encodes")
+                .len();
+            if bytes > rakka_agent::AGENT_HANDOFF_RECORD_MAX_BYTES {
+                break;
+            }
+            request = wider;
+        }
+        self.apply(
+            scope,
+            AgentTaskEntityCommand::RecordHandoff {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::Command,
+                    [self.ids.tenant.as_str(), scope.task().as_str(), "handoff"],
+                )
+                .expect("operation id should be derivable"),
+                request: Box::new(request),
             },
         )
         .await
@@ -2125,4 +2277,214 @@ async fn a_cross_tenant_parent_run_refuses_the_creation() {
         .await
         .expect_err("the cross-tenant parent run refuses the creation");
     assert_eq!(error.code(), "task-delegation-provenance-invalid");
+}
+
+// --- a gate fault on a handoff near the bound (issue #313) -------------------
+
+/// The ids of tasks one test creates side by side: each is as wide as the
+/// worst case's, so every record measures alike, byte for byte.
+const SIDE_BY_SIDE: &str = "abcdefghijlmnoprstuvwxyz0123456789";
+
+fn side_by_side(ids: &WorstCaseIds, index: usize) -> AgentTaskScope {
+    ids.task(
+        SIDE_BY_SIDE
+            .chars()
+            .nth(index)
+            .expect("the test creates fewer tasks than it has ids"),
+    )
+}
+
+/// The dependencies a handoff test's task declares: few enough that a task
+/// with no input padding takes the widest transfer, and enough that padding
+/// within the 8 KiB input can take one past the bound. Measured 2026-12-25:
+/// with 24, the widest transfer adds about 7.5 KB to a 20.6 KB assigned
+/// record.
+const HANDOFF_TEST_DEPENDENCIES: usize = 24;
+
+fn failing_target() -> rakka_agent::testkit::ScriptedWorkAnswer {
+    rakka_agent::testkit::ScriptedWorkAnswer::Fail("unreachable".to_string())
+}
+
+#[tokio::test]
+async fn a_gate_fault_refuses_a_handoff_whose_target_could_not_be_assigned() {
+    // Issue #313. A gate fault skips the decision that offers a handoff's
+    // target its assignment, and the transfer used to commit undecided. On a
+    // task near the bound the transfer fit and the target's assignment did
+    // not, so every later settle pass failed on it, and the task neither
+    // flushed its history nor drove what it owed. Under a fault the handoff
+    // is refused `task-state-too-large`, as the inline decision refused it
+    // before #305, and the source keeps the task.
+    let mut world = WorstCase::new().await;
+    world.dependencies = HANDOFF_TEST_DEPENDENCIES;
+    world.gate.answer_for(
+        rakka_agent::AgentWorkOrigin::HandoffTarget,
+        failing_target(),
+    );
+
+    // Two probes measure the record: one hands off under the fault, which
+    // commits the transfer alone, and one with the target started, which
+    // commits the transfer and the target's assignment. Each byte of input
+    // padding is one byte of record.
+    let alone = side_by_side(&world.ids, 0);
+    world
+        .admit_and_assign(&alone, 0)
+        .await
+        .expect("the probe admits");
+    world
+        .hand_off_widely(&alone)
+        .await
+        .expect("the probe's transfer commits under the fault");
+    let transfer = world.stored(&alone).await.materialized_size_bytes();
+    let assigned = side_by_side(&world.ids, 1);
+    world
+        .admit_and_assign(&assigned, 0)
+        .await
+        .expect("the probe admits");
+    world.gate.answer_for(
+        rakka_agent::AgentWorkOrigin::HandoffTarget,
+        rakka_agent::testkit::ScriptedWorkAnswer::Start(deployment_ceilings()),
+    );
+    world
+        .hand_off_widely(&assigned)
+        .await
+        .expect("the probe's transfer and target commit");
+    let with_target = world.stored(&assigned).await.materialized_size_bytes();
+    world.gate.answer_for(
+        rakka_agent::AgentWorkOrigin::HandoffTarget,
+        failing_target(),
+    );
+    let target = with_target - transfer;
+
+    // The task: padded so the transfer fits with half the target's
+    // assignment to spare, and the assignment does not.
+    let padding = AGENT_TASK_MATERIALIZED_MAX_BYTES - transfer - target / 2;
+    let scope = side_by_side(&world.ids, 2);
+    world
+        .admit_and_assign(&scope, padding)
+        .await
+        .expect("the task admits");
+    let before = world.stored(&scope).await;
+
+    let answer = world.hand_off_widely(&scope).await;
+    assert_eq!(
+        answer,
+        Err("task-state-too-large".to_string()),
+        "the handoff is refused, as the inline decision would have refused it"
+    );
+    assert_eq!(
+        world.stored(&scope).await,
+        before,
+        "nothing committed: the source keeps the task"
+    );
+    world
+        .entity(&scope)
+        .await
+        .settle_side_effects(&world.fx.task_router, world.fx.now())
+        .await
+        .expect("the task's settle pass carries on");
+}
+
+/// Every ceiling a deployment can set, at the widest figure each holds.
+fn every_ceiling_at_its_widest() -> rakka_agent::AgentBudgetCeilings {
+    rakka_agent::AgentBudgetCeilings {
+        max_loop_iterations: Some(u32::MAX),
+        max_model_calls: Some(u32::MAX),
+        max_tool_calls: Some(u32::MAX),
+        max_effects: Some(u32::MAX),
+        max_effect_attempts: Some(u32::MAX),
+        max_tokens: Some(u64::MAX),
+        max_cost_micros: Some(u64::MAX),
+        max_wall_clock_millis: Some(u64::MAX),
+        max_active_millis: Some(u64::MAX),
+        max_concurrent_effects: Some(u32::MAX),
+    }
+}
+
+#[tokio::test]
+async fn the_widest_handoff_a_gate_fault_lets_commit_still_assigns_its_target() {
+    // Issue #313's room for the deployment's ceilings. Under a fault the
+    // handoff is checked against the target's assignment as it would be with
+    // no gate; a gate that later says start can widen that assignment. The
+    // widest it gets: agents with no figures of their own, so the deployment
+    // sets every cap and limit, each attributed to it, at the widest figure
+    // each holds. The widest handoff a fault lets commit must still assign
+    // its target once the gate starts it so.
+    let mut world = WorstCase::with_budgets(
+        rakka_agent::AgentBudgetCeilings::unbounded(),
+        every_ceiling_at_its_widest(),
+    )
+    .await;
+    world.dependencies = HANDOFF_TEST_DEPENDENCIES;
+    world.gate.answer_for(
+        rakka_agent::AgentWorkOrigin::HandoffTarget,
+        failing_target(),
+    );
+    let widest_admitted = world.admit_widest(&side_by_side(&world.ids, 0)).await;
+
+    // Search the padding: the widest task whose handoff the fault lets
+    // commit. Each attempt is a fresh task of the same width.
+    let mut next = 1;
+    let mut attempt = |padding: usize| {
+        let scope = side_by_side(&world.ids, next);
+        next += 1;
+        let world = &world;
+        async move {
+            world
+                .admit_and_assign(&scope, padding)
+                .await
+                .expect("the task admits");
+            (world.hand_off_widely(&scope).await, scope)
+        }
+    };
+    let (refused, _) = attempt(widest_admitted).await;
+    assert_eq!(
+        refused,
+        Err("task-state-too-large".to_string()),
+        "the widest admitted task cannot take the transfer and its target"
+    );
+    let (mut commits, mut refuses) = (0, widest_admitted);
+    let mut committed = None;
+    while refuses - commits > 1 {
+        let middle = commits + (refuses - commits) / 2;
+        match attempt(middle).await {
+            (Ok(()), scope) => {
+                commits = middle;
+                committed = Some(scope);
+            }
+            (Err(code), _) => {
+                assert_eq!(code, "task-state-too-large");
+                refuses = middle;
+            }
+        }
+    }
+    let scope = committed.expect("some handoff commits under the fault");
+    eprintln!(
+        "the widest handoff a fault lets commit leaves a {}-byte record",
+        world.stored(&scope).await.materialized_size_bytes()
+    );
+
+    // The gate recovers and starts the target under the widest ceilings.
+    world.gate.answer_for(
+        rakka_agent::AgentWorkOrigin::HandoffTarget,
+        rakka_agent::testkit::ScriptedWorkAnswer::Start(every_ceiling_at_its_widest()),
+    );
+    world
+        .entity(&scope)
+        .await
+        .settle_side_effects(&world.fx.task_router, world.fx.now())
+        .await
+        .expect("the target's assignment fits");
+    let task = world.stored(&scope).await;
+    assert_eq!(
+        task.handoff
+            .as_deref()
+            .and_then(|handoff| handoff.target_generation)
+            .map(|generation| generation.get()),
+        Some(2),
+        "the target was offered the task"
+    );
+    eprintln!(
+        "with the target assigned under the widest ceilings: {} bytes",
+        task.materialized_size_bytes()
+    );
 }

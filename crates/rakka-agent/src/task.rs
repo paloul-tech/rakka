@@ -164,8 +164,8 @@ use crate::wake::{
 };
 use crate::wake_timers::{AgentWakeRewakeParker, AgentWakeTimerError};
 use crate::work_gate::{
-    validate_work_hold_code, AgentWorkAdmission, AgentWorkAnswer, AgentWorkGate, AgentWorkOrigin,
-    AgentWorkRequest, AGENT_WORK_HELD_CODE,
+    validate_work_hold_code, AgentWorkAdmission, AgentWorkAnswer, AgentWorkGate,
+    AgentWorkGateFaultLog, AgentWorkOrigin, AgentWorkRequest, AGENT_WORK_HELD_CODE,
 };
 
 mod ended_run;
@@ -2805,7 +2805,7 @@ impl AgentAssignmentRefusalReason {
             Self::NotAdmitted => "agent-not-admitted",
             Self::BudgetUnavailable => "task-budget-unavailable",
             Self::RunRefusedAssignment => "run-refused-assignment",
-            Self::WorkHeld => "work-held",
+            Self::WorkHeld => AGENT_WORK_HELD_CODE,
         }
     }
 }
@@ -10945,6 +10945,10 @@ struct WorkQuestion {
     assignments_left: bool,
     /// Whether a board claim is pending on the task.
     team_claim_pending: bool,
+    /// Whether the decision waits on dependencies the task has not resolved,
+    /// so it decides nothing whatever the gate says. Only a creation knows
+    /// this before its transition runs (issue #315).
+    waits_on_dependencies: bool,
 }
 
 impl WorkQuestion {
@@ -10965,17 +10969,20 @@ impl WorkQuestion {
             origin,
             assignments_left: task.assignments < task.definition.limits.max_assignments,
             team_claim_pending: task_team_claim_pending(task),
+            waits_on_dependencies: false,
         }
     }
 
     /// The question about a creation. A task that does not exist yet has
     /// spent no assignment, and a definition permits at least one; nothing
-    /// claims it yet.
+    /// claims it yet. A creation that declares a dependency creates its task
+    /// blocked, waiting on it.
     fn about_creation(creation: &AgentTaskCreation) -> Self {
         Self {
             origin: creation_work_origin(creation),
             assignments_left: true,
             team_claim_pending: false,
+            waits_on_dependencies: !creation.dependencies.is_empty(),
         }
     }
 
@@ -10984,12 +10991,54 @@ impl WorkQuestion {
     /// the decision whatever the gate says: the agent's own refusal, the
     /// board claim's team-coordination door, and an exhausted assignment
     /// limit (which ends the task, or resolves a pending handoff or claim).
-    /// The gate is asked about nothing else.
+    /// Nor can it when the task will wait on its dependencies, deciding
+    /// nothing (issue #315). The gate is asked about nothing else.
     fn could_matter(&self, readiness: &AgentAssignmentReadiness) -> bool {
         readiness.refusal().is_none()
             && !(self.team_claim_pending && !readiness.permits_team_coordination)
             && self.assignments_left
+            && !self.waits_on_dependencies
     }
+}
+
+/// The room a command whose assignment decision a work-gate fault skipped
+/// keeps, beyond that decision made with no gate, for the deployment's
+/// ceilings (issue #313).
+///
+/// A gate that later says start widens the assignment: a cap in every
+/// dimension it bounds, each recorded as the deployment's, and narrowed
+/// limits. The widest it gets is an agent with no figures of its own under a
+/// deployment that sets every ceiling at the widest figure each holds;
+/// `the_widest_handoff_a_gate_fault_lets_commit_still_assigns_its_target` in
+/// `tests/task_bounded_state.rs` measures that and holds this figure to it.
+/// Measured on 2026-12-25 it adds 481 bytes, so this keeps about twice that.
+const WORK_GATE_CEILINGS_HEADROOM_BYTES: usize = 1024;
+
+/// Refuses a command whose assignment decision a work-gate fault skipped
+/// when that decision could not fit (issue #313).
+///
+/// The decision runs on a throwaway copy of `state` with no gate answer, as
+/// it ran before issue #305. Its error refuses the command, as the inline
+/// decision's did. When it would assign, the copy must also keep
+/// [`WORK_GATE_CEILINGS_HEADROOM_BYTES`] below the bound. Otherwise a handoff
+/// near the bound would commit its transfer, and every later settle pass
+/// would fail the target's assignment: the task would neither flush its
+/// history nor drive what it owes until something ended it.
+fn require_room_for_skipped_decision(
+    state: &AgentTaskState,
+    readiness: &AgentAssignmentReadiness,
+    now: AgentTimestampMillis,
+) -> AgentTaskResult<()> {
+    let Some(generation) = state.task().map(|task| task.assignment_generation) else {
+        return Ok(());
+    };
+    let mut decided = state.clone();
+    decide_assignment(&mut decided, readiness, &AgentWorkAnswer::NotAsked, now)?;
+    let task = decided.task_mut()?;
+    if task.assignment_generation != generation {
+        task.check_bounds(WORK_GATE_CEILINGS_HEADROOM_BYTES)?;
+    }
+    Ok(())
 }
 
 /// What a [`AgentTaskEntityCommand::CreateUnlessHeld`] creation answers when
@@ -11247,10 +11296,13 @@ fn refuse_assignment(
 /// `work` is what the deployment's work gate answered (issue #305), and the
 /// decision reads it in this order: the agent's own refusals, the board
 /// claim's coordination door, the exhausted assignment limit, then the
-/// gate's hold, then the budget, then the assignment. Neither caller asks
-/// the gate about a decision the first three settle
-/// (`WorkQuestion::could_matter`), so the order matters only for a write
-/// that lands between the ask and this decision. A hold on a pending
+/// gate's hold, then the budget, then the assignment. A caller asks the gate
+/// only when its answer could change the decision
+/// (`WorkQuestion::could_matter`), with one exception: a
+/// [`AgentTaskEntityCommand::CreateUnlessHeld`] is asked about its creation
+/// even when its agent is suspended, and step 1 then settles the decision
+/// unless the gate held the creation. Otherwise the order matters only for a
+/// write that lands between the ask and this decision. A hold on a pending
 /// handoff or board claim resolves that transfer or claim refused
 /// `work-held`; a hold on the task's own assignment is recorded as a refusal
 /// with the gate's code, spends no generation, opens no escrow, and never
@@ -13991,7 +14043,7 @@ where
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
     segments: Option<Arc<dyn AgentSegmentSink>>,
-    work_gate: Option<Arc<dyn AgentWorkGate>>,
+    work_gate: Option<(Arc<dyn AgentWorkGate>, Arc<AgentWorkGateFaultLog>)>,
     recovered: bool,
 }
 
@@ -14112,9 +14164,17 @@ where
     /// caller that commits a task transition — must carry the same wiring: a
     /// driver without it decides as if no gate existed. An unwired store asks
     /// nothing.
+    ///
+    /// Every store wired with the same gate value shares one record of which
+    /// tasks were warned about, however the stores are built: a task's first
+    /// fault logs a warning and its later faults log at debug, until the gate
+    /// gives a usable answer about that task, or for 15 minutes, after which
+    /// its next fault warns again (issue #315). Every fault counts once on
+    /// [`METRIC_AGENT_WORK_GATE_FAULTS`].
     #[must_use]
     pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
-        self.work_gate = Some(gate);
+        let faults = AgentWorkGateFaultLog::for_gate(&gate);
+        self.work_gate = Some((gate, faults));
         self
     }
 
@@ -15092,7 +15152,8 @@ where
             matches!(command, AgentTaskEntityCommand::CreateUnlessHeld { .. })
                 && !readiness.agent_terminated();
         let work = if asked_about_the_creation || question.could_matter(&readiness) {
-            self.ask_work_gate(&readiness.agent, question.origin).await
+            self.ask_work_gate(&readiness.agent, question.origin, now)
+                .await
         } else {
             AgentWorkAnswer::NotAsked
         };
@@ -15108,15 +15169,23 @@ where
     /// [`validate_work_hold_code`] refuses is the gate's fault, not a hold:
     /// the task never stores an unbounded string it was handed.
     ///
-    /// A fault is reported here, once per ask: a tracing warning naming the
-    /// task, the agent and the origin (never the gate's message, which is
-    /// the deployment's text), and one count on
-    /// [`METRIC_AGENT_WORK_GATE_FAULTS`]. The caller decides nothing on it:
-    /// a decision is skipped and asked again on the next settle pass, and a
+    /// A fault is reported here: one count on
+    /// [`METRIC_AGENT_WORK_GATE_FAULTS`] for every fault, and a tracing event
+    /// naming the tenant, the task, the agent and the origin (never the
+    /// gate's message, which is the deployment's text). The event is a
+    /// warning for the task's first fault and debug after it, until the gate
+    /// answers about this task or the warning's 15-minute window passes
+    /// (issue #315, [`AgentWorkGateFaultLog`]). The caller decides nothing on a fault: a
+    /// decision is skipped and asked again on the next settle pass, and a
     /// [`AgentTaskEntityCommand::CreateUnlessHeld`] creation fails and
     /// commits nothing.
-    async fn ask_work_gate(&self, agent: &AgentId, origin: AgentWorkOrigin) -> AgentWorkAnswer {
-        let Some(gate) = self.work_gate.as_ref() else {
+    async fn ask_work_gate(
+        &self,
+        agent: &AgentId,
+        origin: AgentWorkOrigin,
+        now: AgentTimestampMillis,
+    ) -> AgentWorkAnswer {
+        let Some((gate, faults)) = self.work_gate.as_ref() else {
             return AgentWorkAnswer::NotAsked;
         };
         let request = AgentWorkRequest::new(self.scope.clone(), agent.clone(), origin);
@@ -15129,13 +15198,26 @@ where
             Err(error) => AgentWorkAnswer::Fault(error.message().to_string()),
         };
         if answer.is_fault() {
-            tracing::warn!(
-                task = self.scope.task().as_str(),
-                agent = agent.as_str(),
-                origin = origin.as_label(),
-                "the deployment's work gate gave no usable answer, so nothing was decided \
-                 on it"
-            );
+            if faults.first_fault(&self.scope, now) {
+                tracing::warn!(
+                    tenant = self.scope.tenant().as_str(),
+                    task = self.scope.task().as_str(),
+                    agent = agent.as_str(),
+                    origin = origin.as_label(),
+                    "the deployment's work gate gave no usable answer, so nothing was decided \
+                     on it; later faults on this task log at debug until the gate answers \
+                     about it, for up to 15 minutes"
+                );
+            } else {
+                tracing::debug!(
+                    tenant = self.scope.tenant().as_str(),
+                    task = self.scope.task().as_str(),
+                    agent = agent.as_str(),
+                    origin = origin.as_label(),
+                    "the deployment's work gate gave no usable answer, so nothing was decided \
+                     on it"
+                );
+            }
             record_agent_domain_counter(
                 self.metrics.as_ref(),
                 METRIC_AGENT_WORK_GATE_FAULTS,
@@ -15143,6 +15225,8 @@ where
                 &[],
             )
             .ok();
+        } else {
+            faults.answered(&self.scope);
         }
         answer
     }
@@ -16500,7 +16584,8 @@ where
         };
         let readiness = self.read_readiness(&assignee, &definition, now).await?;
         let work = if question.could_matter(&readiness) {
-            self.ask_work_gate(&readiness.agent, question.origin).await
+            self.ask_work_gate(&readiness.agent, question.origin, now)
+                .await
         } else {
             AgentWorkAnswer::NotAsked
         };
@@ -16655,16 +16740,19 @@ where
                         // A work-gate fault decides nothing and fails nothing
                         // (issue #305): the command's own transition commits as
                         // if no answer had been read, and its settle pass asks
-                        // again.
-                        if let Some(inputs) =
-                            inputs.as_ref().filter(|inputs| !inputs.work.is_fault())
-                        {
-                            owed.extend(decide_assignment(
-                                state,
-                                &inputs.readiness,
-                                &inputs.work,
-                                now,
-                            )?);
+                        // again. It still commits only what that later decision
+                        // has room for (issue #313).
+                        if let Some(inputs) = inputs.as_ref() {
+                            if inputs.work.is_fault() {
+                                require_room_for_skipped_decision(state, &inputs.readiness, now)?;
+                            } else {
+                                owed.extend(decide_assignment(
+                                    state,
+                                    &inputs.readiness,
+                                    &inputs.work,
+                                    now,
+                                )?);
+                            }
                         }
                         let mut result = state.outcome();
                         result.wake = extras.wake;
