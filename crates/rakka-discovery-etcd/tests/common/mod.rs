@@ -7,6 +7,8 @@
 //! default.
 #![allow(dead_code)]
 
+pub mod relay;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -359,6 +361,11 @@ impl EtcdContainer {
         ]);
         args.extend(self.extra_args.iter().map(String::as_str));
         args.into_iter().map(str::to_string).collect()
+    }
+
+    /// The client address on the host, for a relay in front of it.
+    pub fn address(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], self.port))
     }
 
     /// The client endpoint.
