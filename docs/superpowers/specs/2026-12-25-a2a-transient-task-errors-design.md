@@ -1,0 +1,170 @@
+# A2A sends: transient task errors retry, an ended task refuses (issues #307, #299)
+
+Short design, approved by the owner 2026-12-25. Small change: two executors in
+`crates/rakka-a2a/src/agents/` (`delegation.rs`, `handoff.rs`), their tests,
+and docs.
+
+## Intent
+
+The in-process A2A senders (`A2AAgentDelegationSendExecutor`,
+`A2AAgentHandoffSendExecutor`) turn a task entity's answer into a finding for
+the source run. Two answers are sorted wrong:
+
+- **#307.** A failed read of the assignee agent's durable state
+  (`task-agent-read-failed`) commits nothing and may pass a moment later, yet
+  both senders settle it as a definitive `Refused`. A delegation or handoff
+  ends for good over a blip. A task-store failure on the same send is already
+  retried, so the two stores disagree.
+- **#299.** A handoff sent to a task that has already ended is answered
+  "retry" (`handoff-unrecorded`) while the task's history sink is down,
+  because the ended task's settle pass fails with a store error and the probe
+  never treats "absent" as final. The budget spends and the source run parks
+  `Indeterminate` for a person, over a transfer the task's own record shows
+  could never happen. When the pass meets a history conflict instead, the
+  refusal is right but carries `task-history-conflict`, not `task-terminal`.
+
+## Goals
+
+1. `task-agent-read-failed` is retryable in both senders (#307).
+2. `task-history-backlog` is retryable in both senders too: a full history
+   outbox while the sink is down, which the task entity itself calls a fault,
+   not a refusal (owner: "include it").
+3. A handoff to an ended task that provably never recorded this handoff gets
+   the definitive `Refused { code: "task-terminal" }`, whatever the task's
+   settle pass met: a store error or a history conflict (#299).
+4. The rustdoc of both `finding_for_error` functions ("store and read failures
+   become retryable") becomes true.
+
+## Non-goals
+
+- No change to the run side: a spent retryable send ends as one does today. A
+  delegation's parent run winds down; a handoff's source run parks behind its
+  reconciliation checkpoint when more than one attempt was spent (#107's
+  rule). That is how a task-store outage already ends, and the issue asks for
+  exactly this (#307 proof 3).
+- No change to the task entity (`rakka-agent`), the wire surface, the work
+  gate (`WorkGate` never reaches these senders: only `CreateUnlessHeld` returns
+  it, and `rakka-a2a` never sends one), or `finding_for_committed_send`.
+- No other task error changes class. `task-history-conflict` on an open task
+  stays a refusal after the probe, as today.
+
+## Anti-goals
+
+- A sender must never answer `Refused` for a handoff that may have been
+  recorded. Resuming the source beside a live or finished transfer is the
+  ambiguity the specification forbids.
+- No new public API.
+
+## Approaches
+
+- **Picked: one shared check in `rakka-a2a`, plus a terminal answer in the
+  handoff probe.** Retries use the send's existing attempt budget (default 3).
+- Rejected: retry a few times inside one attempt, then refuse as today.
+  Anything longer than a few seconds still ends in a permanent refusal, the
+  sender holds the dispatcher meanwhile, and the issue chose the budget.
+- Rejected: a public "safe to retry" method on `AgentTaskError`. It would add a
+  compatibility commitment for one caller crate, which already owns this
+  sorting (`task_error_is_ambiguous`).
+- Rejected: #299's wording as written ("an ended task whose record names no
+  transfer under this handoff"). The task materializes only its latest
+  transfer, so a later hop can hide an earlier, recorded one from this
+  handoff; in that narrow race the sender would refuse a transfer that
+  happened.
+
+## Design
+
+**The shared check (#307, backlog).** Beside `task_error_is_ambiguous` in
+`handoff.rs`, a second `pub(super)` predicate, `task_error_is_transient`:
+`AgentTaskError::AgentRead { .. }` and `AgentTaskError::HistoryBacklog { .. }`.
+Its doc says why it is separate: nothing committed on this attempt, so it is
+not "ambiguous" (a write that may have landed), but the fault may pass, and
+the derived deduplication key makes a re-send safe. Both `finding_for_error`
+functions return `Err(AgentDispatchError::Invocation { code: error.code(), .. })`
+for an error either predicate accepts. `error_is_retryable` (the ambiguous
+branch's gate) is unchanged, so a transient error still takes each executor's
+task-error branch: the delegation sender reads the child at its derived
+address first (a child it owns converges), and the handoff sender probes
+first (a recorded transfer answers `Recorded`). Only then does the error's own
+reading stand, now retryable.
+
+**The terminal answer (#299).** In `A2AAgentHandoffSendExecutor::probe`, after
+the arm for a cell naming this handoff (`Recorded`) and before the foreign
+unresolved-transfer arm (`Conflict`): when `snapshot.status.is_terminal()` and
+this handoff can't have been recorded, answer
+`Ok(Some(AgentA2aHandoffFinding::Refused { code: "task-terminal", message, reason: None }))`.
+
+"Can't have been recorded" is read from durable facts only:
+
+- the task holds no handoff cell; or
+- the cell names another handoff, and that hop's
+  `source_assignment.generation` is not later than this record's
+  `source_generation`.
+
+Why that holds: recording this handoff writes a cell whose source generation
+is this record's. Any later hop that replaces it is made from a later
+generation (the target's, or a reassignment's, minted after this one). So a
+cell from an earlier or equal generation that isn't this handoff means this
+handoff was never recorded; and an ended task records nothing new. A cell from
+a later generation keeps today's answer (`Ok(None)`, or `Conflict` when
+unresolved): the sender can't prove this hop never landed.
+
+The message is the task's own terminal wording,
+`AgentTaskError::Terminal { status }.to_string()` ("the task is {status} and
+accepts no further transition"), so the source sees the same text as when the
+sink is up.
+
+Both callers already use the probe's answer:
+
+- the ambiguous branch returns any `Ok(Some(finding))` as is;
+- the task-error branch must accept a probe `Refused` as well as `Recorded`:
+  `Recorded` → `Recorded`; the terminal `Refused` → it; anything else → the
+  error's own reading. That is what turns the history-conflict case's
+  `task-history-conflict` into `task-terminal`.
+
+## Tests (through the real executors, in `crates/rakka-a2a/tests/`)
+
+- #307: a delegated child whose assignee agent read fails once: the first
+  send is retryable with `task-agent-read-failed`, and the re-send creates
+  the child. The same for a handoff's target: the re-send records the
+  transfer. A read that keeps failing answers retryable on every attempt,
+  never `Refused`.
+- Backlog: a handoff to an open task whose history outbox is full while its
+  sink is down answers retryable `task-history-backlog`; once the sink is
+  back, the re-send records the transfer.
+- #299: a handoff to an ended task that owes rows, with the sink down, answers
+  `Refused { task-terminal }` on the first attempt; the owed rows are
+  published once the sink is back. The history-conflict case answers
+  `task-terminal`. An open task under the same outage still answers
+  `Recorded`.
+- The generation rule: an ended task whose cell names a later hop than this
+  handoff's does not refuse (it stays retryable through the ambiguous branch).
+- Falsify each guard: drop each predicate arm, drop the terminal arm, drop
+  the generation condition, and drop the task-error branch's `Refused`
+  acceptance. Each must fail a named test.
+
+## Docs
+
+- `CHANGELOG.md`, Unreleased, Fixed: #307 (with the backlog) and #299, marked
+  as a behaviour change. A lasting agent-store outage, or a full history
+  outbox that outlasts the budget, now ends as a spent send (parent winds
+  down; handoff source parks) where it used to end as a refusal the run
+  carried on from.
+- `docs/rakka-compatibility.md`: the "Rakka's in-process sends do both" list
+  under #277's entry gains the two transient codes and the ended-task
+  refusal.
+- The executors' rustdoc and inline comments that name "an agent read that
+  fails" as a refusal.
+
+## Left to the builder
+
+- How to make the agent read fail once in a test: a wrapper around the
+  fixture's `DurableStateStore<AgentEntityState>` that fails reads of one
+  agent id while a switch is on is the likely shape. Other agent reads in the
+  fixture must keep working.
+- How to fill the history outbox (64 rows; refused below 19 rows of headroom):
+  drive transitions while the sink is down, or seed durable state if that is
+  impractical.
+- How to build a task whose latest hop is later than the sent handoff's
+  generation.
+- Test names and file placement (beside the #277 tests in
+  `collaboration_surface.rs` and `handoff_surface.rs` is the obvious home).
