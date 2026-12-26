@@ -29,6 +29,7 @@ use rakka_a2a::auth::{
 };
 use rakka_a2a::mapping::{A2AHeaderTenantResolver, META_DEDUPLICATION_KEY};
 use rakka_a2a::projection::InMemoryA2ATaskProjectionStore;
+use rakka_agent::task::AgentTaskAssignment;
 use rakka_agent::testkit::{
     run_entity, CrashPoint, CrashingStateStore, DeferredExchangeRouter, DeterministicModelAdapter,
     InProcessRunEntityTransport, InProcessTaskEntityTransport, ScriptedDispatcher,
@@ -39,12 +40,12 @@ use rakka_agent::{
     AgentAssignmentGeneration, AgentAssignmentStatus, AgentAuthorityEnvelope, AgentCapabilityId,
     AgentCoordinationCapabilityKind, AgentDefinition, AgentDefinitionId, AgentDelegationTarget,
     AgentDispatchError, AgentEffectPolicies, AgentEntityClass, AgentEntityCommand,
-    AgentEntityState, AgentEntityStore, AgentExchangeRouter, AgentHandoffPolicy,
-    AgentHandoffRecord, AgentId, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect,
-    AgentRunEffectRequest, AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId,
-    AgentSchemaRef, AgentScope, AgentSettings, AgentTaskContent, AgentTaskDefinition,
-    AgentTaskDefinitionId, AgentTaskEntityStore, AgentTaskError, AgentTaskHandoffStatus,
+    AgentEntityStore, AgentExchangeRouter, AgentHandoffPolicy, AgentHandoffRecord, AgentId,
+    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
+    AgentRevisionProvenance, AgentRunDelegationConfig, AgentRunEffect, AgentRunEffectRequest,
+    AgentRunScope, AgentRunState, AgentRunStatus, AgentSchemaId, AgentSchemaRef, AgentScope,
+    AgentSettings, AgentTaskContent, AgentTaskDefinition, AgentTaskDefinitionId,
+    AgentTaskEntityStore, AgentTaskError, AgentTaskHandoff, AgentTaskHandoffStatus,
     AgentTaskHistoryCursor, AgentTaskHistoryEntry, AgentTaskHistoryFuture, AgentTaskHistoryPage,
     AgentTaskHistoryStore, AgentTaskId, AgentTaskLimits, AgentTaskResultCheck, AgentTaskResultRule,
     AgentTaskRuleId, AgentTaskScope, AgentTaskState, AgentToolCallId, AgentToolCallRequest,
@@ -52,17 +53,17 @@ use rakka_agent::{
     StaticAgentDelegationCatalog, TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEffectId, AgentTimestampMillis};
-use rakka_persistence::InMemoryDurableStateStore;
+use rakka_persistence::{DurableError, InMemoryDurableStateStore};
 
 mod support;
 
 type TaskStore = CrashingStateStore<AgentTaskState>;
-type AgentStore = InMemoryDurableStateStore<AgentEntityState>;
+type AgentStore = support::stores::ReadFailingAgents;
 type RunStore = CrashingStateStore<AgentRunState>;
 type Service = RakkaAgentA2AService<
     TaskStore,
     AgentStore,
-    ConflictingHistory,
+    SwitchableHistory,
     RunStore,
     TeamStore,
     InMemoryAgentTeamHistoryStore,
@@ -72,18 +73,20 @@ type Service = RakkaAgentA2AService<
 type TeamStore = InMemoryDurableStateStore<rakka_agent::AgentTeamState>;
 type ConversationStore = InMemoryDurableStateStore<rakka_agent::AgentConversationState>;
 
-/// A task history sink that can be made to refuse every append as a sequence
-/// that already holds a different entry (issue #277's review). Reads pass
-/// through.
+/// A task history sink that can be taken down or made to refuse every
+/// append as a sequence that already holds a different entry (issue #277's
+/// review). While it is down every append fails with a store error, the way
+/// a history-sink outage does (issue #299). Reads pass through.
 #[derive(Clone, Default)]
-struct ConflictingHistory {
+struct SwitchableHistory {
     inner: InMemoryAgentTaskHistoryStore,
+    down: Arc<AtomicBool>,
     conflicting: Arc<AtomicBool>,
 }
 
-impl AgentTaskHistoryStore for ConflictingHistory {
+impl AgentTaskHistoryStore for SwitchableHistory {
     fn backend_name(&self) -> &'static str {
-        "conflicting-history"
+        "switchable-history"
     }
 
     fn append<'a>(
@@ -94,6 +97,14 @@ impl AgentTaskHistoryStore for ConflictingHistory {
         if self.conflicting.load(Ordering::SeqCst) {
             let sequence = entry.sequence;
             return Box::pin(async move { Err(AgentTaskError::HistoryConflict { sequence }) });
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(AgentTaskError::Persistence(DurableError::store(
+                    "switchable-history",
+                    "the history sink is down",
+                )))
+            });
         }
         self.inner.append(scope, entry)
     }
@@ -192,7 +203,7 @@ struct Fixture {
     tasks: TaskStore,
     agents: AgentStore,
     runs: RunStore,
-    history: ConflictingHistory,
+    history: SwitchableHistory,
     effects: InMemoryAgentRunEffectSink,
     router: AgentExchangeRouter,
     dispatcher: ScriptedDispatcher,
@@ -232,7 +243,7 @@ impl Fixture {
         let tasks = TaskStore::new();
         let agents = AgentStore::new();
         let runs = RunStore::new();
-        let history = ConflictingHistory::default();
+        let history = SwitchableHistory::default();
         let effects = InMemoryAgentRunEffectSink::new();
         let clock = Arc::new(AtomicU64::new(1));
 
@@ -332,6 +343,12 @@ impl Fixture {
 
     fn now(&self) -> AgentTimestampMillis {
         AgentTimestampMillis::new(self.clock.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Makes every read of `agent`'s durable state fail, or pass again
+    /// (issue #307).
+    fn agent_reads_fail(&self, agent: &AgentId, on: bool) {
+        self.agents.fail_reads_of(&tenant(), agent, on);
     }
 
     async fn instantiate(&self, agent: &AgentId) {
@@ -1517,5 +1534,577 @@ async fn a_handoff_whose_settle_pass_meets_a_history_conflict_answers_recorded()
         snapshot.handoff.as_deref().map(|held| held.handoff.clone()),
         Some(handoff),
         "the transfer is recorded"
+    );
+}
+
+/// A handoff record from `scope`, which serves `source_generation`, for this
+/// fixture's task toward the target, at `turn`, slot 0.
+fn handoff_record(scope: &AgentRunScope, turn: u64, source_generation: u64) -> AgentHandoffRecord {
+    let handoff = handoff_id_for(scope, turn, 0).expect("the handoff id derives");
+    AgentHandoffRecord {
+        handoff: handoff.clone(),
+        goal: None,
+        task: AgentTaskId::new(TASK).expect("the task id is valid"),
+        source_run: scope.clone(),
+        source_generation: AgentAssignmentGeneration::new(source_generation),
+        requested_skill: AgentCapabilityId::new(HANDOFF_SKILL).expect("the skill id is valid"),
+        resolved: AgentDelegationTarget::new(
+            target(),
+            AgentTaskDefinitionId::new(TASK_DEFINITION).expect("the definition id is valid"),
+        ),
+        reason: "needs billing authority".to_string(),
+        policy_revision: AgentRevisionNumber::INITIAL,
+        definition_revision: AgentRevisionNumber::INITIAL,
+        settings_revision: AgentRevisionNumber::INITIAL,
+        context: Vec::new(),
+        a2a_message_id: handoff.as_str().to_string(),
+        deduplication_key: handoff.as_str().to_string(),
+        turn,
+        slot: 0,
+        effect: AgentEffectId::new(format!("effect-{turn}")),
+        call_id: AgentToolCallId::new(format!("call-{turn}")).expect("the call id is valid"),
+        telemetry: Default::default(),
+        created_at: AgentTimestampMillis::new(1),
+    }
+}
+
+/// The send effect carrying `record`, for direct executor calls: the executor
+/// reads only the record, and the request round-trips through serde, the path
+/// a durable replay takes.
+fn handoff_intent(scope: &AgentRunScope, record: &AgentHandoffRecord) -> AgentRunEffect {
+    let request: AgentRunEffectRequest =
+        serde_json::from_value(json!({ "a2a-handoff": { "handoff": record } }))
+            .expect("the request round-trips");
+    let spec = AgentEffectPolicies::default().spec_for(&request).clone();
+    AgentRunEffect::new(
+        scope,
+        record.turn,
+        0,
+        request,
+        &spec,
+        AgentRevisionNumber::INITIAL,
+        AgentTimestampMillis::new(1),
+    )
+    .expect("the intent builds")
+}
+
+impl Fixture {
+    /// Recovers the task and runs its settle pass `rounds` times, as the
+    /// tests above drive the source's acceptance.
+    async fn settle_task(&self, rounds: usize) {
+        for _ in 0..rounds {
+            let now = self.now();
+            let mut task = AgentTaskEntityStore::new(
+                self.task_scope(),
+                self.tasks.clone(),
+                self.agents.clone(),
+                self.history.clone(),
+            );
+            task.recover(now).await.expect("the task recovers");
+            let _ = task.settle_side_effects(&self.router, self.now()).await;
+        }
+    }
+
+    /// The handoff the task's durable cell names, when it names one.
+    async fn held_handoff(&self) -> Option<String> {
+        let mut task = AgentTaskEntityStore::new(
+            self.task_scope(),
+            self.tasks.clone(),
+            self.agents.clone(),
+            self.history.clone(),
+        );
+        task.recover(self.now()).await.expect("the task recovers");
+        task.snapshot()
+            .expect("the snapshot reads")
+            .expect("the task exists")
+            .handoff
+            .as_deref()
+            .map(|held| held.handoff.as_str().to_string())
+    }
+}
+
+/// Issue #307: a handoff whose target's agent read fails commits nothing,
+/// and the task error that says so is retried, not settled as a refusal.
+/// Every attempt while the read fails is retryable and writes nothing to the
+/// task; once the read passes, the re-send records the transfer.
+#[tokio::test]
+async fn a_handoff_whose_target_agent_read_fails_retries_and_records() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    fixture.settle_task(4).await;
+    let scope = fixture.run_scope(&source(), 1);
+    let record = handoff_record(&scope, 7, 1);
+    let intent = handoff_intent(&scope, &record);
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    fixture.agent_reads_fail(&target(), true);
+    fixture.tasks.reset_writes();
+    for attempt in 1..=3 {
+        let answer = executor.execute(&scope, &intent, &record, None).await;
+        assert!(
+            matches!(
+                &answer,
+                Err(AgentDispatchError::Invocation { code, .. }) if *code == "task-agent-read-failed"
+            ),
+            "attempt {attempt} stays retryable, got {answer:?}"
+        );
+    }
+    assert_eq!(
+        fixture.tasks.writes(),
+        0,
+        "a failed agent read records nothing"
+    );
+    assert_eq!(
+        fixture.held_handoff().await,
+        None,
+        "no transfer is recorded"
+    );
+
+    fixture.agent_reads_fail(&target(), false);
+    let finding = executor
+        .execute(&scope, &intent, &record, None)
+        .await
+        .expect("the re-send executes");
+    assert!(
+        matches!(finding, AgentA2aHandoffFinding::Recorded { .. }),
+        "the re-send records the transfer, got {finding:?}"
+    );
+    assert_eq!(
+        fixture.held_handoff().await.as_deref(),
+        Some(record.handoff.as_str())
+    );
+}
+
+impl Fixture {
+    /// Takes the task history sink down, or brings it back (issue #299).
+    fn history_down(&self, down: bool) {
+        self.history.down.store(down, Ordering::SeqCst);
+    }
+
+    /// The task's durable record.
+    async fn task_record(&self) -> rakka_persistence::StateRecord<AgentTaskState> {
+        rakka_persistence::DurableStateStore::load(&self.tasks, &self.task_scope().persistence_id())
+            .await
+            .expect("the task state loads")
+            .expect("the task exists")
+    }
+
+    /// Ends the created task, as an operator's cancel does, while its
+    /// history sink is down: the cancel commits with the sink up, and the
+    /// source run's end is applied with it down, so the ended task still owes
+    /// a row. Answers the assignment the task held before it ended. Leaves
+    /// the sink down.
+    async fn end_task_owing_a_row(&self) -> AgentTaskAssignment {
+        let assignment = self
+            .task_record()
+            .await
+            .state
+            .task()
+            .expect("the task is created")
+            .assignment
+            .clone()
+            .expect("the task is assigned");
+        let mut task = AgentTaskEntityStore::new(
+            self.task_scope(),
+            self.tasks.clone(),
+            self.agents.clone(),
+            self.history.clone(),
+        );
+        task.recover(self.now()).await.expect("the task recovers");
+        task.apply(
+            rakka_agent::AgentTaskEntityCommand::Cancel {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::Cancellation,
+                    [TENANT, TASK, "operator"],
+                )
+                .expect("the operation id derives"),
+                reason: "operator".to_string(),
+            },
+            &self.router,
+            self.now(),
+        )
+        .await
+        .expect("the cancel applies");
+        drop(task);
+        self.settle_task(2).await;
+        self.history_down(true);
+        self.pump(&source(), 1).await;
+        let record = self.task_record().await;
+        let task = record.state.task().expect("the task is created");
+        assert!(
+            task.status.is_terminal(),
+            "the task ended, got {:?}",
+            task.status
+        );
+        assert!(
+            !record.state.pending_history().is_empty(),
+            "the ended task owes a row"
+        );
+        assignment
+    }
+
+    /// Writes `cell` into the task's durable record as its handoff cell, the
+    /// way an earlier transfer would have left it.
+    async fn seed_handoff_cell(&self, cell: AgentTaskHandoff) {
+        let record = self.task_record().await;
+        let mut value = serde_json::to_value(&record.state).expect("the state encodes");
+        value["task"]["handoff"] = serde_json::to_value(&cell).expect("the cell encodes");
+        let state: AgentTaskState = serde_json::from_value(value).expect("the state decodes");
+        rakka_persistence::DurableStateStore::compare_and_set(
+            &self.tasks,
+            &self.task_scope().persistence_id(),
+            record.revision,
+            state,
+        )
+        .await
+        .expect("the seeded state writes");
+    }
+}
+
+/// A transfer cell under `handoff`, made from `assignment` re-stamped at
+/// `source_generation`, standing at `status`.
+fn handoff_cell(
+    handoff: &str,
+    assignment: &AgentTaskAssignment,
+    source_generation: u64,
+    status: AgentTaskHandoffStatus,
+) -> AgentTaskHandoff {
+    let mut source_assignment = assignment.clone();
+    source_assignment.generation = AgentAssignmentGeneration::new(source_generation);
+    let settled = !matches!(status, AgentTaskHandoffStatus::Initiated);
+    AgentTaskHandoff {
+        handoff: serde_json::from_value(json!(handoff)).expect("the handoff id decodes"),
+        source_assignment: Box::new(source_assignment),
+        target: target(),
+        target_generation: settled.then(|| AgentAssignmentGeneration::new(source_generation + 1)),
+        reason: "an earlier transfer".to_string(),
+        policy_revision: AgentRevisionNumber::INITIAL,
+        context: Vec::new(),
+        knowledge_spaces: Default::default(),
+        read_capabilities: Default::default(),
+        status,
+        result_settled: settled,
+        recorded_at: AgentTimestampMillis::new(1),
+        settled_at: settled.then(|| AgentTimestampMillis::new(2)),
+    }
+}
+
+/// Issue #299: a handoff sent to a task that has ended, and that owes its
+/// history sink a row while the sink is down, is refused `task-terminal` on
+/// the first attempt. Nothing can record a transfer on an ended task, so the
+/// refusal is certain; it used to be retried (`handoff-unrecorded`) until
+/// the budget was spent and the source parked. The owed row is still
+/// published once the sink is back.
+#[tokio::test]
+async fn a_handoff_to_an_ended_task_is_refused_while_its_history_sink_is_down() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    fixture.end_task_owing_a_row().await;
+    assert!(
+        fixture
+            .task_record()
+            .await
+            .state
+            .task()
+            .expect("the task is created")
+            .handoff
+            .is_none(),
+        "the task names no transfer"
+    );
+    let scope = fixture.run_scope(&source(), 1);
+    let record = handoff_record(&scope, 7, 1);
+    let intent = handoff_intent(&scope, &record);
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    let answer = executor.execute(&scope, &intent, &record, None).await;
+    let Ok(AgentA2aHandoffFinding::Refused { code, message, .. }) = &answer else {
+        panic!("the ended task refuses at once, got {answer:?}");
+    };
+    assert_eq!(code, "task-terminal");
+    assert!(
+        message.contains("accepts no further transition"),
+        "the refusal carries the task's own wording: {message}"
+    );
+
+    fixture.history_down(false);
+    fixture.settle_task(2).await;
+    assert!(
+        fixture
+            .task_record()
+            .await
+            .state
+            .pending_history()
+            .is_empty(),
+        "the owed row is published once the sink is back"
+    );
+}
+
+/// Issue #299's second defect: an ended task whose settle pass meets a
+/// history-sequence conflict refuses the send with its own reason,
+/// `task-terminal`, not the pass's `task-history-conflict`.
+#[tokio::test]
+async fn a_handoff_to_an_ended_task_whose_pass_meets_a_history_conflict_is_refused_task_terminal() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    fixture.end_task_owing_a_row().await;
+    fixture.history_down(false);
+    fixture.history.conflicting.store(true, Ordering::SeqCst);
+    let scope = fixture.run_scope(&source(), 1);
+    let record = handoff_record(&scope, 7, 1);
+    let intent = handoff_intent(&scope, &record);
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    let answer = executor.execute(&scope, &intent, &record, None).await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Refused { code, .. }) if code == "task-terminal"),
+        "the ended task refuses with its own reason, got {answer:?}"
+    );
+}
+
+/// The contrast: an open task under the same outage still records the
+/// transfer. The terminal answer never fires on a task that can still take
+/// one.
+#[tokio::test]
+async fn a_handoff_to_an_open_task_records_while_its_history_sink_is_down() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    fixture.settle_task(4).await;
+    let scope = fixture.run_scope(&source(), 1);
+    let record = handoff_record(&scope, 7, 1);
+    let intent = handoff_intent(&scope, &record);
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    fixture.history_down(true);
+    let answer = executor.execute(&scope, &intent, &record, None).await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Recorded { .. })),
+        "the open task records the transfer, got {answer:?}"
+    );
+    fixture.history_down(false);
+    assert_eq!(
+        fixture.held_handoff().await.as_deref(),
+        Some(record.handoff.as_str())
+    );
+}
+
+/// The generation rule behind the terminal answer. The task keeps only its
+/// latest transfer, so a later hop can hide an earlier one: an ended task
+/// whose cell names another handoff made from a *later* generation than the
+/// send's may be hiding a transfer the send recorded and the target
+/// accepted, so it is not refused (while the pass fails, the attempt stays
+/// retryable). One made from the *same* generation cannot: a hop that
+/// replaces the send's from its own generation comes only after the send's
+/// was refused and its source restored, so the ended task holds no pending
+/// or accepted transfer under the send.
+#[tokio::test]
+async fn an_ended_task_refuses_only_a_handoff_it_cannot_have_recorded() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    let assignment = fixture.end_task_owing_a_row().await;
+    let later = handoff_id_for(&fixture.run_scope(&target(), 2), 3, 0)
+        .expect("the handoff id derives")
+        .into_string();
+    fixture
+        .seed_handoff_cell(handoff_cell(
+            &later,
+            &assignment,
+            2,
+            AgentTaskHandoffStatus::Accepted,
+        ))
+        .await;
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    // An earlier hop, from generation 1: it may be the one the later hop
+    // replaced.
+    let earlier_scope = fixture.run_scope(&source(), 1);
+    let earlier = handoff_record(&earlier_scope, 7, 1);
+    let answer = executor
+        .execute(
+            &earlier_scope,
+            &handoff_intent(&earlier_scope, &earlier),
+            &earlier,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            &answer,
+            Err(AgentDispatchError::Invocation { code, .. }) if *code == "handoff-unrecorded"
+        ),
+        "a hop the later one may have replaced is not refused, got {answer:?}"
+    );
+
+    // A hop from generation 2, the later hop's own: never recorded.
+    let same_scope = fixture.run_scope(&target(), 2);
+    let same = handoff_record(&same_scope, 9, 2);
+    let answer = executor
+        .execute(
+            &same_scope,
+            &handoff_intent(&same_scope, &same),
+            &same,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Refused { code, .. }) if code == "task-terminal"),
+        "a hop from the later hop's own generation is refused, got {answer:?}"
+    );
+}
+
+/// An ended task whose cell names this very handoff answers `Recorded`, never
+/// `task-terminal`: the transfer happened (review focus 1).
+#[tokio::test]
+async fn an_ended_task_whose_cell_names_this_handoff_answers_recorded() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.instantiate(&target()).await;
+    fixture.create_task().await;
+    let assignment = fixture.end_task_owing_a_row().await;
+    let scope = fixture.run_scope(&source(), 1);
+    let record = handoff_record(&scope, 7, 1);
+    fixture
+        .seed_handoff_cell(handoff_cell(
+            record.handoff.as_str(),
+            &assignment,
+            1,
+            AgentTaskHandoffStatus::Accepted,
+        ))
+        .await;
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    let answer = executor
+        .execute(&scope, &handoff_intent(&scope, &record), &record, None)
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Recorded { .. })),
+        "the recorded transfer answers recorded, got {answer:?}"
+    );
+}
+
+/// An ended task holding an unresolved transfer under another handoff
+/// refuses the send `task-terminal` when that transfer was made from the
+/// send's own generation or an earlier one, and answers the conflict, as
+/// before, when it was made from a later one (review focus 4).
+#[tokio::test]
+async fn an_ended_task_holding_an_unresolved_transfer_refuses_or_conflicts_by_generation() {
+    for (held_generation, refused) in [(1, true), (2, false)] {
+        let fixture = Fixture::new(DeterministicModelAdapter::new());
+        fixture.instantiate(&source()).await;
+        fixture.instantiate(&target()).await;
+        fixture.create_task().await;
+        let assignment = fixture.end_task_owing_a_row().await;
+        let other = handoff_id_for(&fixture.run_scope(&source(), 1), 5, 0)
+            .expect("the handoff id derives")
+            .into_string();
+        fixture
+            .seed_handoff_cell(handoff_cell(
+                &other,
+                &assignment,
+                held_generation,
+                AgentTaskHandoffStatus::Initiated,
+            ))
+            .await;
+        let scope = fixture.run_scope(&source(), 1);
+        let record = handoff_record(&scope, 7, 1);
+        let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+        let answer = executor
+            .execute(&scope, &handoff_intent(&scope, &record), &record, None)
+            .await;
+        if refused {
+            assert!(
+                matches!(&answer, Ok(AgentA2aHandoffFinding::Refused { code, .. }) if code == "task-terminal"),
+                "a transfer from generation {held_generation} cannot hide this send, got {answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(&answer, Ok(AgentA2aHandoffFinding::Conflict { code, .. }) if code == "handoff-conflict"),
+                "a transfer from a later generation stays a conflict, got {answer:?}"
+            );
+        }
+    }
+}
+
+/// The review of issues #307/#299: a hop from the send's own generation can
+/// replace a transfer the send *did* record, once the target refused it and
+/// the task restored its source. Built over real paths: the first handoff is
+/// recorded and refused (the target is not instantiated), the source makes a
+/// second from the same generation, and the task then ends owing a row. A
+/// re-send of the first handoff is refused `task-terminal`: the ended task
+/// holds no pending or accepted transfer under it, which is what the
+/// terminal answer promises.
+#[tokio::test]
+async fn an_ended_task_refuses_a_handoff_it_recorded_and_refused() {
+    let fixture = Fixture::new(DeterministicModelAdapter::new());
+    fixture.instantiate(&source()).await;
+    fixture.create_task().await;
+    fixture.settle_task(4).await;
+    let scope = fixture.run_scope(&source(), 1);
+    let executor = A2AAgentHandoffSendExecutor::new(fixture.service.clone());
+
+    let first = handoff_record(&scope, 7, 1);
+    let answer = executor
+        .execute(&scope, &handoff_intent(&scope, &first), &first, None)
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Recorded { .. })),
+        "the first transfer records, got {answer:?}"
+    );
+    fixture.settle_task(4).await;
+    let refused = fixture
+        .task_record()
+        .await
+        .state
+        .task()
+        .expect("the task is created")
+        .handoff
+        .as_deref()
+        .map(|held| (held.handoff.as_str().to_string(), held.status.clone()));
+    assert!(
+        matches!(&refused, Some((id, AgentTaskHandoffStatus::Refused { .. })) if id == first.handoff.as_str()),
+        "the target refuses the first transfer, got {refused:?}"
+    );
+
+    let second = handoff_record(&scope, 8, 1);
+    let answer = executor
+        .execute(&scope, &handoff_intent(&scope, &second), &second, None)
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Recorded { .. })),
+        "the second transfer, from the same generation, records, got {answer:?}"
+    );
+    fixture.settle_task(4).await;
+    fixture.end_task_owing_a_row().await;
+    assert_eq!(
+        fixture
+            .task_record()
+            .await
+            .state
+            .task()
+            .expect("the task is created")
+            .handoff
+            .as_deref()
+            .map(|held| held.handoff.as_str().to_string())
+            .as_deref(),
+        Some(second.handoff.as_str()),
+        "the second transfer replaced the first in the cell"
+    );
+
+    let answer = executor
+        .execute(&scope, &handoff_intent(&scope, &first), &first, None)
+        .await;
+    assert!(
+        matches!(&answer, Ok(AgentA2aHandoffFinding::Refused { code, .. }) if code == "task-terminal"),
+        "a recorded-and-refused transfer on an ended task is refused, got {answer:?}"
     );
 }
