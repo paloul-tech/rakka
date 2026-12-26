@@ -55,12 +55,12 @@ use rakka_agent::{
     AgentGoalLifecycleStatus, AgentGoalStatus, AgentGoalTerminalReason, AgentModelTurn,
     AgentOperationId, AgentOperationKind, AgentRunStatus, AgentSchemaPolicy, AgentTask,
     AgentTaskContent, AgentTaskCreation, AgentTaskDefinition, AgentTaskDependencyDeclaration,
-    AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError,
-    AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskId, AgentTaskLimits, AgentTaskOwnership,
-    AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope, AgentTaskStatus,
-    AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentWorkOrigin,
-    ScheduleRevision, VersionedAgentRecord, AGENT_TASK_DETAIL_MAX_LENGTH, AGENT_WORK_HELD_CODE,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentTaskDependencyOutcome, AgentTaskEntityCommand, AgentTaskEntityReply, AgentTaskEntityStore,
+    AgentTaskError, AgentTaskHandoffStatus, AgentTaskHistoryKind, AgentTaskId, AgentTaskLimits,
+    AgentTaskOwnership, AgentTaskResultCheck, AgentTaskResultRule, AgentTaskRuleId, AgentTaskScope,
+    AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest,
+    AgentWorkOrigin, ScheduleRevision, VersionedAgentRecord, AGENT_TASK_DETAIL_MAX_LENGTH,
+    AGENT_WORK_HELD_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_core::InMemoryMetricsRecorder;
 use serde_json::json;
@@ -1277,6 +1277,57 @@ async fn a_creation_that_waits_on_a_dependency_is_not_asked() {
     assert_eq!(stored_task(&fx).await.status, AgentTaskStatus::Blocked);
     assert_eq!(gate.calls(), 0, "the gate is not asked");
     assert_eq!(metrics.snapshot().counter_total(FAULTS), 0.0);
+}
+
+#[tokio::test]
+async fn a_last_dependency_resolved_during_a_fault_commits_undecided() {
+    // Issue #313's room check covers every command that can leave its task
+    // ready to assign, not only a handoff. A task whose last dependency is
+    // resolved while the gate cannot answer, on a record with room, commits
+    // undecided, as a creation does; the settle pass assigns it once the
+    // gate starts.
+    let gate = failing();
+    let fx = fixture().with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    let AgentTaskEntityCommand::Create {
+        operation_id,
+        mut creation,
+    } = creation_command()
+    else {
+        unreachable!("the command is a creation");
+    };
+    let upstream = AgentTaskId::new("upstream").expect("the task id is valid");
+    creation.dependencies = vec![AgentTaskDependencyDeclaration::new(upstream.clone())];
+    fx.apply_task_command(AgentTaskEntityCommand::Create {
+        operation_id,
+        creation,
+    })
+    .await
+    .expect("the creation commits");
+    assert_eq!(stored_task(&fx).await.status, AgentTaskStatus::Blocked);
+
+    let asked_before = gate.calls();
+    fx.apply_task_command(AgentTaskEntityCommand::RecordDependencyOutcome {
+        operation_id: AgentOperationId::new(
+            AgentOperationKind::Command,
+            [TENANT, TASK, "resolve-upstream"],
+        )
+        .expect("the operation id derives"),
+        dependency: upstream,
+        outcome: AgentTaskDependencyOutcome::Completed,
+    })
+    .await
+    .expect("a fault refuses nothing that fits");
+    assert!(gate.calls() > asked_before, "the resolution asked the gate");
+    assert_undecided(&stored_task(&fx).await);
+
+    gate.answer(starting());
+    settle(&fx).await;
+    assert_eq!(
+        stored_task(&fx).await.assignment_generation.get(),
+        1,
+        "the gate's start assigns the task"
+    );
 }
 
 #[tokio::test]

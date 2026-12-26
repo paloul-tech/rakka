@@ -11,16 +11,17 @@
 //! task content: the request names the task scope, the agent, and why the work
 //! arose, and nothing else.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::definition::AgentBudgetCeilings;
 use crate::identity::{AgentId, AgentTaskScope};
 use crate::task::AGENT_TASK_DETAIL_MAX_LENGTH;
+use rakka_agent_workflow::AgentTimestampMillis;
 
 /// The most bytes a hold code may carry.
 pub const AGENT_WORK_HOLD_CODE_MAX_BYTES: usize = 64;
@@ -220,17 +221,24 @@ impl AgentWorkAnswer {
     }
 }
 
-/// The most tasks one gate outage warns about by name (issue #315). A task's
-/// first fault past this logs at debug, like every later fault of a task
-/// already warned about.
+/// The most tasks one gate's fault log names at once (issue #315). Past it, a
+/// task's first fault logs at debug, until a named task's warning expires or
+/// the gate answers about it.
 pub(crate) const WORK_GATE_FAULT_WARNED_TASKS_MAX: usize = 1024;
 
-/// What one wired gate has warned about during its current outage (issue
-/// #315).
+/// How long a task's fault warning stands while the task keeps faulting with
+/// no usable answer about it: 15 minutes (issue #315). Its next fault after
+/// that warns again, and a task that ended mid-outage stops holding a place.
+pub(crate) const WORK_GATE_FAULT_WARNING_WINDOW_MILLIS: u64 = 15 * 60 * 1000;
+
+/// Which tasks one wired gate has warned about, and when (issue #315).
 ///
-/// The first fault a task meets during an outage is a warning; later ones are
-/// debug. The first usable answer the gate gives, start or hold and for any
-/// task, ends the outage. The fault counter counts every fault whatever this
+/// A task's first fault is a warning; its later faults are debug, until the
+/// gate gives a usable answer, start or hold, about that task, or until
+/// [`WORK_GATE_FAULT_WARNING_WINDOW_MILLIS`] after the warning, when its next
+/// fault warns again. An answer about one task ends no other task's outage,
+/// so a gate that fails for some tasks and answers for others still warns
+/// once per failing task. The fault counter counts every fault whatever this
 /// says.
 ///
 /// It is shared by every task entity wired with the same gate
@@ -239,10 +247,11 @@ pub(crate) const WORK_GATE_FAULT_WARNED_TASKS_MAX: usize = 1024;
 /// with the entity.
 #[derive(Debug, Default)]
 pub(crate) struct AgentWorkGateFaultLog {
-    /// Whether a fault has been seen since the gate last answered.
-    in_outage: AtomicBool,
-    /// The persistence ids of the tasks warned about in this outage.
-    warned: Mutex<BTreeSet<String>>,
+    /// How many tasks `warned` names, so a usable answer takes the lock only
+    /// while some task is named. Written only under that lock.
+    named: AtomicUsize,
+    /// Each warned task's persistence id, with the time it was warned about.
+    warned: Mutex<BTreeMap<String, u64>>,
 }
 
 impl AgentWorkGateFaultLog {
@@ -270,24 +279,42 @@ impl AgentWorkGateFaultLog {
         log
     }
 
-    /// Records a fault on `task` and answers whether to warn about it: the
-    /// task's first fault in this outage, while fewer than
-    /// [`WORK_GATE_FAULT_WARNED_TASKS_MAX`] tasks have been warned about.
-    pub(crate) fn first_fault(&self, task: &AgentTaskScope) -> bool {
-        self.in_outage.store(true, Ordering::Relaxed);
+    /// Records a fault on `task` at `now` and answers whether to warn about
+    /// it: when the task is not named, or its warning is older than the
+    /// window, and the log has room for it. Expired names are dropped to make
+    /// room.
+    pub(crate) fn first_fault(&self, task: &AgentTaskScope, now: AgentTimestampMillis) -> bool {
+        let now = now.as_millis();
+        let standing =
+            |warned_at: u64| now.saturating_sub(warned_at) < WORK_GATE_FAULT_WARNING_WINDOW_MILLIS;
+        let key = task.persistence_id().to_string();
         let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-        warned.len() < WORK_GATE_FAULT_WARNED_TASKS_MAX
-            && warned.insert(task.persistence_id().to_string())
+        if warned
+            .get(&key)
+            .is_some_and(|warned_at| standing(*warned_at))
+        {
+            return false;
+        }
+        if !warned.contains_key(&key) && warned.len() >= WORK_GATE_FAULT_WARNED_TASKS_MAX {
+            warned.retain(|_, warned_at| standing(*warned_at));
+            if warned.len() >= WORK_GATE_FAULT_WARNED_TASKS_MAX {
+                return false;
+            }
+        }
+        warned.insert(key, now);
+        self.named.store(warned.len(), Ordering::Relaxed);
+        true
     }
 
-    /// Records a usable answer: the outage, if there was one, is over.
-    pub(crate) fn answered(&self) {
-        if self.in_outage.swap(false, Ordering::Relaxed) {
-            self.warned
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+    /// Records a usable answer about `task`: its outage, if it had one, is
+    /// over, and its next fault warns.
+    pub(crate) fn answered(&self, task: &AgentTaskScope) {
+        if self.named.load(Ordering::Relaxed) == 0 {
+            return;
         }
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        warned.remove(task.persistence_id().as_str());
+        self.named.store(warned.len(), Ordering::Relaxed);
     }
 }
 
@@ -328,21 +355,74 @@ mod tests {
         .expect("the scope is valid")
     }
 
+    fn at(millis: u64) -> AgentTimestampMillis {
+        AgentTimestampMillis::new(millis)
+    }
+
+    const WINDOW: u64 = WORK_GATE_FAULT_WARNING_WINDOW_MILLIS;
+
     #[test]
-    fn an_outage_warns_once_per_task_up_to_its_bound() {
+    fn a_task_warns_once_until_an_answer_about_it() {
         let gate: Arc<dyn AgentWorkGate> = Arc::new(Silent);
         let log = AgentWorkGateFaultLog::for_gate(&gate);
-        assert!(log.first_fault(&task(0)), "a task's first fault warns");
-        assert!(!log.first_fault(&task(0)), "its second does not");
-        for index in 1..WORK_GATE_FAULT_WARNED_TASKS_MAX {
-            assert!(log.first_fault(&task(index)));
-        }
         assert!(
-            !log.first_fault(&task(WORK_GATE_FAULT_WARNED_TASKS_MAX)),
+            log.first_fault(&task(0), at(1)),
+            "a task's first fault warns"
+        );
+        assert!(!log.first_fault(&task(0), at(2)), "its second does not");
+        assert!(
+            log.first_fault(&task(1), at(3)),
+            "another task's first does"
+        );
+        log.answered(&task(1));
+        assert!(
+            !log.first_fault(&task(0), at(4)),
+            "an answer about another task ends no outage of this one"
+        );
+        log.answered(&task(0));
+        assert!(
+            log.first_fault(&task(0), at(5)),
+            "an answer about the task ends its outage"
+        );
+    }
+
+    #[test]
+    fn a_warning_stands_for_its_window() {
+        let gate: Arc<dyn AgentWorkGate> = Arc::new(Silent);
+        let log = AgentWorkGateFaultLog::for_gate(&gate);
+        assert!(log.first_fault(&task(0), at(1_000)));
+        assert!(!log.first_fault(&task(0), at(1_000 + WINDOW - 1)));
+        assert!(
+            log.first_fault(&task(0), at(1_000 + WINDOW)),
+            "past its window, the next fault warns again"
+        );
+        assert!(
+            !log.first_fault(&task(0), at(1_000 + WINDOW + 1)),
+            "and starts a new window"
+        );
+    }
+
+    #[test]
+    fn the_log_names_a_bounded_number_of_tasks_and_drops_expired_names() {
+        let gate: Arc<dyn AgentWorkGate> = Arc::new(Silent);
+        let log = AgentWorkGateFaultLog::for_gate(&gate);
+        assert!(log.first_fault(&task(0), at(0)));
+        for index in 1..WORK_GATE_FAULT_WARNED_TASKS_MAX {
+            assert!(log.first_fault(&task(index), at(WINDOW / 2)));
+        }
+        let extra = task(WORK_GATE_FAULT_WARNED_TASKS_MAX);
+        assert!(
+            !log.first_fault(&extra, at(WINDOW / 2)),
             "past the bound, a first fault does not warn"
         );
-        log.answered();
-        assert!(log.first_fault(&task(0)), "an answer ends the outage");
+        assert!(
+            log.first_fault(&extra, at(WINDOW)),
+            "an expired name makes room"
+        );
+        assert!(
+            !log.first_fault(&task(WORK_GATE_FAULT_WARNED_TASKS_MAX + 1), at(WINDOW)),
+            "the names still standing keep the bound"
+        );
     }
 
     #[test]

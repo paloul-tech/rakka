@@ -14165,11 +14165,12 @@ where
     /// driver without it decides as if no gate existed. An unwired store asks
     /// nothing.
     ///
-    /// Every store wired with the same gate value shares one record of the
-    /// gate's outage, however the stores are built: a task's first fault in
-    /// an outage logs a warning and its later faults log at debug, until the
-    /// gate's first usable answer ends the outage (issue #315). Every fault
-    /// counts once on [`METRIC_AGENT_WORK_GATE_FAULTS`].
+    /// Every store wired with the same gate value shares one record of which
+    /// tasks were warned about, however the stores are built: a task's first
+    /// fault logs a warning and its later faults log at debug, until the gate
+    /// gives a usable answer about that task, or for 15 minutes, after which
+    /// its next fault warns again (issue #315). Every fault counts once on
+    /// [`METRIC_AGENT_WORK_GATE_FAULTS`].
     #[must_use]
     pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
         let faults = AgentWorkGateFaultLog::for_gate(&gate);
@@ -15151,7 +15152,8 @@ where
             matches!(command, AgentTaskEntityCommand::CreateUnlessHeld { .. })
                 && !readiness.agent_terminated();
         let work = if asked_about_the_creation || question.could_matter(&readiness) {
-            self.ask_work_gate(&readiness.agent, question.origin).await
+            self.ask_work_gate(&readiness.agent, question.origin, now)
+                .await
         } else {
             AgentWorkAnswer::NotAsked
         };
@@ -15171,13 +15173,18 @@ where
     /// [`METRIC_AGENT_WORK_GATE_FAULTS`] for every fault, and a tracing event
     /// naming the tenant, the task, the agent and the origin (never the
     /// gate's message, which is the deployment's text). The event is a
-    /// warning for the task's first fault in the gate's outage and debug
-    /// after it (issue #315); the gate's first usable answer ends the outage
-    /// ([`AgentWorkGateFaultLog`]). The caller decides nothing on a fault: a
+    /// warning for the task's first fault and debug after it, until the gate
+    /// answers about this task or the warning's 15-minute window passes
+    /// (issue #315, [`AgentWorkGateFaultLog`]). The caller decides nothing on a fault: a
     /// decision is skipped and asked again on the next settle pass, and a
     /// [`AgentTaskEntityCommand::CreateUnlessHeld`] creation fails and
     /// commits nothing.
-    async fn ask_work_gate(&self, agent: &AgentId, origin: AgentWorkOrigin) -> AgentWorkAnswer {
+    async fn ask_work_gate(
+        &self,
+        agent: &AgentId,
+        origin: AgentWorkOrigin,
+        now: AgentTimestampMillis,
+    ) -> AgentWorkAnswer {
         let Some((gate, faults)) = self.work_gate.as_ref() else {
             return AgentWorkAnswer::NotAsked;
         };
@@ -15191,14 +15198,15 @@ where
             Err(error) => AgentWorkAnswer::Fault(error.message().to_string()),
         };
         if answer.is_fault() {
-            if faults.first_fault(&self.scope) {
+            if faults.first_fault(&self.scope, now) {
                 tracing::warn!(
                     tenant = self.scope.tenant().as_str(),
                     task = self.scope.task().as_str(),
                     agent = agent.as_str(),
                     origin = origin.as_label(),
                     "the deployment's work gate gave no usable answer, so nothing was decided \
-                     on it; later faults on this task log at debug until the gate answers"
+                     on it; later faults on this task log at debug until the gate answers \
+                     about it, for up to 15 minutes"
                 );
             } else {
                 tracing::debug!(
@@ -15218,7 +15226,7 @@ where
             )
             .ok();
         } else {
-            faults.answered();
+            faults.answered(&self.scope);
         }
         answer
     }
@@ -16576,7 +16584,8 @@ where
         };
         let readiness = self.read_readiness(&assignee, &definition, now).await?;
         let work = if question.could_matter(&readiness) {
-            self.ask_work_gate(&readiness.agent, question.origin).await
+            self.ask_work_gate(&readiness.agent, question.origin, now)
+                .await
         } else {
             AgentWorkAnswer::NotAsked
         };

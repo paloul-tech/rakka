@@ -44,9 +44,9 @@ source's assignment beside the transfer cell can itself pass the bound,
 because nothing checks it there.
 
 **My calls.**
-- The rule is the wrapper's, for every command with readiness inputs
-  (creation and handoff today), not a handoff special case. A creation
-  already keeps 9 KiB of room, so it never meets it in practice.
+- The rule is the wrapper's, for every command with readiness inputs, not a
+  handoff special case. (As built: that is seven commands, not the two this
+  note first said; see As built.)
 - The headroom is a private constant, held by a test that measures the widest
   deployment start against an agent with no figures of its own. The test does
   not name the constant: it finds the widest handoff a fault lets commit and
@@ -102,8 +102,26 @@ As the issue lists them, plus the CHANGELOG and compatibility entries for
   At the widest commit a fault allows, the record is 30,145 bytes, and the
   target's assignment under the widest start takes it to 32,225. With no
   headroom the widest test fails at 33,247 bytes.
-- **#315.** As designed. A test of each part fails without it: always warning,
-  no tenant, a log per entity, and no end to the outage.
+- **#313's reach.** The final review found the rule covers seven commands:
+  `Create`, `CreateUnlessHeld` (which fails during a fault before the check),
+  `DeclareDependency`, `RecordDependencyOutcome`, `RecordHandoff`,
+  `ActivateGoal` and `ResumeGoal`. A first assignment always fits, since
+  admission keeps the reserve for it, so the check meets a handoff or a later
+  assignment on a grown record. A test drives a last dependency resolved
+  during a fault. Two narrow paths to the same wedge remain (a request the
+  agent cannot afford that a zero-capped `Start` later makes affordable, and
+  growth after the command commits); they are stated in the compatibility
+  notes.
+- **#315, changed after the final review.** As first built, any usable
+  answer, about any task, ended the outage, so a gate failing for one tenant
+  while answering others warned on nearly every fault. The outage is now per
+  task: a usable answer ends only its own task's, and a warning stands for 15
+  minutes (`WORK_GATE_FAULT_WARNING_WINDOW_MILLIS`), after which a task still
+  faulting warns again. The window also drops the names of tasks that ended
+  mid-outage, which would otherwise fill the 1,024 bound for good. A test of
+  each part fails without it: always warning, no tenant, a log per entity, no
+  end to a task's outage, an answer about another task ending it, and no
+  window.
 - **#314.**
   - The fixture's gate is a shared slot (`WorkGateSlot`), read when each
     driver is built.

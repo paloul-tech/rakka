@@ -1695,16 +1695,23 @@ commits nothing.
   (481 bytes at their widest). If not, the command is refused
   `task-state-too-large` and commits nothing, as it would be with no gate;
   committed, it would leave the settle pass a decision that can never fit, and
-  that pass would fail on every attempt. In practice only a handoff comes this
-  close: an admitted task keeps the growth reserve for its first assignment.
-- **A task's fault is logged once per outage** (issue #315). Its first fault
-  logs a tracing warning naming the tenant, the task, the agent and the origin,
-  never the gate's message; its later faults log the same at debug. The gate's
-  first usable answer, about any task, ends the outage. The outage belongs to
-  the gate value: every task entity wired with the same `Arc` shares it, however
-  many facades a deployment builds, and it names at most 1,024 tasks, past which
-  a task's first fault logs at debug too. Every fault counts once on
-  `rakka.agent.work_gate.faults`.
+  that pass would fail on every attempt. Every command that reads the gate
+  checks this: a creation, a dependency declared or resolved, a handoff, and a
+  goal's activation or resume. A task's first assignment always has room, since
+  admission keeps the growth reserve for it, so the check meets a handoff, or a
+  later assignment on a record that has grown.
+- **A task's fault is logged once until the gate answers about it** (issue
+  #315). Its first fault logs a tracing warning naming the tenant, the task, the
+  agent and the origin, never the gate's message; its later faults log the same
+  at debug, until the gate gives a usable answer about that task. An answer
+  about another task ends nothing, so a gate that fails for one tenant and
+  answers for the rest still warns once per failing task. A warning stands for
+  15 minutes: a task still faulting after that warns again, so a long outage is
+  reported again, and a task that ended mid-outage stops holding a place. The
+  record is the gate value's: every task entity wired with the same `Arc` shares
+  it, however many facades a deployment builds, and it names at most 1,024 tasks
+  at once, past which a task's first fault logs at debug too. Every fault counts
+  once on `rakka.agent.work_gate.faults`.
 
 **A delegated child** is asked as `delegated-child`. A held child leaves the
 parent's delegation `ChildCreated` and the parent run waiting, not failed.
