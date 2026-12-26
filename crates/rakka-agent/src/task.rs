@@ -164,8 +164,8 @@ use crate::wake::{
 };
 use crate::wake_timers::{AgentWakeRewakeParker, AgentWakeTimerError};
 use crate::work_gate::{
-    validate_work_hold_code, AgentWorkAdmission, AgentWorkAnswer, AgentWorkGate, AgentWorkOrigin,
-    AgentWorkRequest, AGENT_WORK_HELD_CODE,
+    validate_work_hold_code, AgentWorkAdmission, AgentWorkAnswer, AgentWorkGate,
+    AgentWorkGateFaultLog, AgentWorkOrigin, AgentWorkRequest, AGENT_WORK_HELD_CODE,
 };
 
 mod ended_run;
@@ -10945,6 +10945,10 @@ struct WorkQuestion {
     assignments_left: bool,
     /// Whether a board claim is pending on the task.
     team_claim_pending: bool,
+    /// Whether the decision waits on dependencies the task has not resolved,
+    /// so it decides nothing whatever the gate says. Only a creation knows
+    /// this before its transition runs (issue #315).
+    waits_on_dependencies: bool,
 }
 
 impl WorkQuestion {
@@ -10965,17 +10969,20 @@ impl WorkQuestion {
             origin,
             assignments_left: task.assignments < task.definition.limits.max_assignments,
             team_claim_pending: task_team_claim_pending(task),
+            waits_on_dependencies: false,
         }
     }
 
     /// The question about a creation. A task that does not exist yet has
     /// spent no assignment, and a definition permits at least one; nothing
-    /// claims it yet.
+    /// claims it yet. A creation that declares a dependency creates its task
+    /// blocked, waiting on it.
     fn about_creation(creation: &AgentTaskCreation) -> Self {
         Self {
             origin: creation_work_origin(creation),
             assignments_left: true,
             team_claim_pending: false,
+            waits_on_dependencies: !creation.dependencies.is_empty(),
         }
     }
 
@@ -10984,11 +10991,13 @@ impl WorkQuestion {
     /// the decision whatever the gate says: the agent's own refusal, the
     /// board claim's team-coordination door, and an exhausted assignment
     /// limit (which ends the task, or resolves a pending handoff or claim).
-    /// The gate is asked about nothing else.
+    /// Nor can it when the task will wait on its dependencies, deciding
+    /// nothing (issue #315). The gate is asked about nothing else.
     fn could_matter(&self, readiness: &AgentAssignmentReadiness) -> bool {
         readiness.refusal().is_none()
             && !(self.team_claim_pending && !readiness.permits_team_coordination)
             && self.assignments_left
+            && !self.waits_on_dependencies
     }
 }
 
@@ -14031,7 +14040,7 @@ where
     rewake_parker: Option<Arc<dyn AgentWakeRewakeParker>>,
     metrics: Arc<dyn MetricsRecorder>,
     segments: Option<Arc<dyn AgentSegmentSink>>,
-    work_gate: Option<Arc<dyn AgentWorkGate>>,
+    work_gate: Option<(Arc<dyn AgentWorkGate>, Arc<AgentWorkGateFaultLog>)>,
     recovered: bool,
 }
 
@@ -14152,9 +14161,14 @@ where
     /// caller that commits a task transition — must carry the same wiring: a
     /// driver without it decides as if no gate existed. An unwired store asks
     /// nothing.
+    ///
+    /// Every store wired with the same gate value shares one record of the
+    /// gate's outage, so a fault warns once per task per outage however the
+    /// stores are built ([`Self::ask_work_gate`]).
     #[must_use]
     pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
-        self.work_gate = Some(gate);
+        let faults = AgentWorkGateFaultLog::for_gate(&gate);
+        self.work_gate = Some((gate, faults));
         self
     }
 
@@ -15148,15 +15162,18 @@ where
     /// [`validate_work_hold_code`] refuses is the gate's fault, not a hold:
     /// the task never stores an unbounded string it was handed.
     ///
-    /// A fault is reported here, once per ask: a tracing warning naming the
-    /// task, the agent and the origin (never the gate's message, which is
-    /// the deployment's text), and one count on
-    /// [`METRIC_AGENT_WORK_GATE_FAULTS`]. The caller decides nothing on it:
-    /// a decision is skipped and asked again on the next settle pass, and a
+    /// A fault is reported here: one count on
+    /// [`METRIC_AGENT_WORK_GATE_FAULTS`] for every fault, and a tracing event
+    /// naming the tenant, the task, the agent and the origin (never the
+    /// gate's message, which is the deployment's text). The event is a
+    /// warning for the task's first fault in the gate's outage and debug
+    /// after it (issue #315); the gate's first usable answer ends the outage
+    /// ([`AgentWorkGateFaultLog`]). The caller decides nothing on a fault: a
+    /// decision is skipped and asked again on the next settle pass, and a
     /// [`AgentTaskEntityCommand::CreateUnlessHeld`] creation fails and
     /// commits nothing.
     async fn ask_work_gate(&self, agent: &AgentId, origin: AgentWorkOrigin) -> AgentWorkAnswer {
-        let Some(gate) = self.work_gate.as_ref() else {
+        let Some((gate, faults)) = self.work_gate.as_ref() else {
             return AgentWorkAnswer::NotAsked;
         };
         let request = AgentWorkRequest::new(self.scope.clone(), agent.clone(), origin);
@@ -15169,13 +15186,25 @@ where
             Err(error) => AgentWorkAnswer::Fault(error.message().to_string()),
         };
         if answer.is_fault() {
-            tracing::warn!(
-                task = self.scope.task().as_str(),
-                agent = agent.as_str(),
-                origin = origin.as_label(),
-                "the deployment's work gate gave no usable answer, so nothing was decided \
-                 on it"
-            );
+            if faults.first_fault(&self.scope) {
+                tracing::warn!(
+                    tenant = self.scope.tenant().as_str(),
+                    task = self.scope.task().as_str(),
+                    agent = agent.as_str(),
+                    origin = origin.as_label(),
+                    "the deployment's work gate gave no usable answer, so nothing was decided \
+                     on it; later faults on this task log at debug until the gate answers"
+                );
+            } else {
+                tracing::debug!(
+                    tenant = self.scope.tenant().as_str(),
+                    task = self.scope.task().as_str(),
+                    agent = agent.as_str(),
+                    origin = origin.as_label(),
+                    "the deployment's work gate gave no usable answer, so nothing was decided \
+                     on it"
+                );
+            }
             record_agent_domain_counter(
                 self.metrics.as_ref(),
                 METRIC_AGENT_WORK_GATE_FAULTS,
@@ -15183,6 +15212,8 @@ where
                 &[],
             )
             .ok();
+        } else {
+            faults.answered();
         }
         answer
     }

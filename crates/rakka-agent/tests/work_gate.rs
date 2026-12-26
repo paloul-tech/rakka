@@ -4,7 +4,8 @@
 //! A deployment wires an [`rakka_agent::AgentWorkGate`] into every driver of
 //! its tasks. The task asks it once its agent's own facts admit the work and
 //! an assignment is still possible, naming only the task, the agent and why
-//! the work arose. A hold records the refusal `work-held` with the gate's
+//! the work arose. A plain creation that declares a dependency waits on it,
+//! deciding nothing, so it is not asked (issue #315). A hold records the refusal `work-held` with the gate's
 //! code, spends no assignment and opens no escrow, and the next settle pass
 //! asks again. A pending handoff the gate holds resolves refused instead,
 //! and goes back to its source; a held board claim resolves the same way
@@ -1100,6 +1101,41 @@ async fn a_create_unless_held_that_would_wait_on_a_dependency_is_still_asked_and
         assert_eq!(request.agent, agent_id());
         assert_eq!(request.origin, AgentWorkOrigin::Root);
     }
+}
+
+#[tokio::test]
+async fn a_creation_that_waits_on_a_dependency_is_not_asked() {
+    // Issue #315. A plain creation that declares a dependency creates its
+    // task blocked, and a blocked task decides nothing, so the gate's answer
+    // would go unused. It is not asked, so a gate that cannot answer counts
+    // no fault and logs nothing.
+    let gate = failing();
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let fx = fixture()
+        .with_metrics(metrics.clone())
+        .with_work_gate(gate.clone());
+    fx.instantiate_agent().await;
+    let AgentTaskEntityCommand::Create {
+        operation_id,
+        mut creation,
+    } = creation_command()
+    else {
+        unreachable!("the command is a creation");
+    };
+    creation.dependencies = vec![AgentTaskDependencyDeclaration::new(
+        AgentTaskId::new("upstream").expect("the task id is valid"),
+    )];
+
+    fx.apply_task_command(AgentTaskEntityCommand::Create {
+        operation_id,
+        creation,
+    })
+    .await
+    .expect("the creation commits");
+
+    assert_eq!(stored_task(&fx).await.status, AgentTaskStatus::Blocked);
+    assert_eq!(gate.calls(), 0, "the gate is not asked");
+    assert_eq!(metrics.snapshot().counter_total(FAULTS), 0.0);
 }
 
 #[tokio::test]

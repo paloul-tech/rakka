@@ -11,9 +11,12 @@
 //! task content: the request names the task scope, the agent, and why the work
 //! arose, and nothing else.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::definition::AgentBudgetCeilings;
 use crate::identity::{AgentId, AgentTaskScope};
@@ -217,6 +220,77 @@ impl AgentWorkAnswer {
     }
 }
 
+/// The most tasks one gate outage warns about by name (issue #315). A task's
+/// first fault past this logs at debug, like every later fault of a task
+/// already warned about.
+pub(crate) const WORK_GATE_FAULT_WARNED_TASKS_MAX: usize = 1024;
+
+/// What one wired gate has warned about during its current outage (issue
+/// #315).
+///
+/// The first fault a task meets during an outage is a warning; later ones are
+/// debug. The first usable answer the gate gives, start or hold and for any
+/// task, ends the outage. The fault counter counts every fault whatever this
+/// says.
+///
+/// It is shared by every task entity wired with the same gate
+/// ([`Self::for_gate`]), because a deployment may build a task facade per
+/// command and drop it: a log held by one entity would forget its outage
+/// with the entity.
+#[derive(Debug, Default)]
+pub(crate) struct AgentWorkGateFaultLog {
+    /// Whether a fault has been seen since the gate last answered.
+    in_outage: AtomicBool,
+    /// The persistence ids of the tasks warned about in this outage.
+    warned: Mutex<BTreeSet<String>>,
+}
+
+impl AgentWorkGateFaultLog {
+    /// The log every entity wired with `gate` shares: one per gate value,
+    /// found by its address in a process-wide registry of weak references.
+    /// An entry whose gate has dropped is pruned on the next lookup; while
+    /// one is held its gate's allocation cannot be reused, so two gates never
+    /// share a log.
+    pub(crate) fn for_gate(gate: &Arc<dyn AgentWorkGate>) -> Arc<Self> {
+        type Entry = (Weak<dyn AgentWorkGate>, Arc<AgentWorkGateFaultLog>);
+        static REGISTRY: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+        let mut entries = REGISTRY
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|(held, _)| held.strong_count() > 0);
+        if let Some((_, log)) = entries
+            .iter()
+            .find(|(held, _)| std::ptr::addr_eq(held.as_ptr(), Arc::as_ptr(gate)))
+        {
+            return Arc::clone(log);
+        }
+        let log = Arc::new(Self::default());
+        entries.push((Arc::downgrade(gate), Arc::clone(&log)));
+        log
+    }
+
+    /// Records a fault on `task` and answers whether to warn about it: the
+    /// task's first fault in this outage, while fewer than
+    /// [`WORK_GATE_FAULT_WARNED_TASKS_MAX`] tasks have been warned about.
+    pub(crate) fn first_fault(&self, task: &AgentTaskScope) -> bool {
+        self.in_outage.store(true, Ordering::Relaxed);
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        warned.len() < WORK_GATE_FAULT_WARNED_TASKS_MAX
+            && warned.insert(task.persistence_id().to_string())
+    }
+
+    /// Records a usable answer: the outage, if there was one, is over.
+    pub(crate) fn answered(&self) {
+        if self.in_outage.swap(false, Ordering::Relaxed) {
+            self.warned
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +310,52 @@ mod tests {
     fn a_gate_error_message_is_bounded() {
         let error = AgentWorkGateError::new("x".repeat(AGENT_TASK_DETAIL_MAX_LENGTH * 2));
         assert!(error.message().len() <= AGENT_TASK_DETAIL_MAX_LENGTH);
+    }
+
+    struct Silent;
+
+    impl AgentWorkGate for Silent {
+        fn admit<'a>(&'a self, _request: &'a AgentWorkRequest) -> AgentWorkGateFuture<'a> {
+            Box::pin(async { Err(AgentWorkGateError::new("silent")) })
+        }
+    }
+
+    fn task(index: usize) -> AgentTaskScope {
+        AgentTaskScope::new(
+            crate::identity::TenantId::new("acme"),
+            crate::identity::AgentTaskId::new(format!("task-{index}")).expect("the id is valid"),
+        )
+        .expect("the scope is valid")
+    }
+
+    #[test]
+    fn an_outage_warns_once_per_task_up_to_its_bound() {
+        let gate: Arc<dyn AgentWorkGate> = Arc::new(Silent);
+        let log = AgentWorkGateFaultLog::for_gate(&gate);
+        assert!(log.first_fault(&task(0)), "a task's first fault warns");
+        assert!(!log.first_fault(&task(0)), "its second does not");
+        for index in 1..WORK_GATE_FAULT_WARNED_TASKS_MAX {
+            assert!(log.first_fault(&task(index)));
+        }
+        assert!(
+            !log.first_fault(&task(WORK_GATE_FAULT_WARNED_TASKS_MAX)),
+            "past the bound, a first fault does not warn"
+        );
+        log.answered();
+        assert!(log.first_fault(&task(0)), "an answer ends the outage");
+    }
+
+    #[test]
+    fn entities_wired_with_one_gate_share_its_log() {
+        let gate: Arc<dyn AgentWorkGate> = Arc::new(Silent);
+        let other: Arc<dyn AgentWorkGate> = Arc::new(Silent);
+        let log = AgentWorkGateFaultLog::for_gate(&gate);
+        assert!(Arc::ptr_eq(&log, &AgentWorkGateFaultLog::for_gate(&gate)));
+        assert!(!Arc::ptr_eq(&log, &AgentWorkGateFaultLog::for_gate(&other)));
+        drop(log);
+        let weak = Arc::downgrade(&AgentWorkGateFaultLog::for_gate(&gate));
+        drop(gate);
+        let _ = AgentWorkGateFaultLog::for_gate(&other);
+        assert!(weak.upgrade().is_none(), "a dropped gate's log is pruned");
     }
 }
