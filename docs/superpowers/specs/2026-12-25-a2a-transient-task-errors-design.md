@@ -168,3 +168,10 @@ Both callers already use the probe's answer:
   generation.
 - Test names and file placement (beside the #277 tests in
   `collaboration_surface.rs` and `handoff_surface.rs` is the obvious home).
+
+## As built (2026-12-25)
+
+- **Correction: `task-history-backlog` cannot happen on a task.** Its only producer, `require_history_headroom` in `crates/rakka-agent/src/task.rs`, refuses only after a flush that succeeded. A successful flush clears every pending row. A sink that fails makes the flush return its own error first: `Persistence`, already retried, or `HistoryConflict`. So "a handoff to an open task with a full outbox while the sink is down" was already retried (as `handoff-unrecorded`), not refused, and the owner's "include it" rested on my wrong claim. The arm stays, since it commits nothing, the entity calls it a fault, and it guards a future producer. A unit test of each `finding_for_error` holds it, in place of the planned test through the executor.
+- **Tests that need a particular transfer cell write it into a really ended task's durable record.** That covers the generation boundary, a cell naming this handoff, and an unresolved transfer. The ended task itself comes from a real path: a cancel with the sink up, then the source run's end applied with the sink down. That leaves it `Cancelled` with one row owed and no cell, the world #299 measured.
+- **The arm order before `Recorded` is not load-bearing.** The terminal condition excludes a cell naming this handoff by itself. Falsified: with that self-exclusion removed and the arm moved first, the "cell names this handoff" test fails.
+- Review Focus 2 (an ended task with a full outbox) takes the outage test's path, since the failed flush answers `Persistence`, so it has no separate test.
