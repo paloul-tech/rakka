@@ -594,22 +594,21 @@ leaves behind is the same either way.
      own definition, so an epoch task can record a cap even where every task
      definition is narrowed to its agent.
    - **A cap stop is a per-run limit, the agent's or a deployment's work
-     gate's.** A run whose top-up the cap
-     alone cut to zero in the dimension it ran out of ends `BudgetExhausted`
-     as it does on an empty escrow, and the task records the generation
-     (`AgentTask::agent_cap_stop`). It never asks the goal's exhaustion
-     policy, because the goal's own scope is not exhausted and a person's
-     top-up of the goal could not lift the agent's cap. A run that ends on
-     its budget always reports its work as not repeatable, so the task acts
-     on it by issue #254's rule as for a time limit: it ends `run-failed`,
-     and its goal is decided as for any run that failed. No retry is
-     started, even where the definition allows them. The task does not
+     gate's.** A run whose top-up the cap alone cut to zero in the dimension it
+     ran out of ends `BudgetExhausted` as it does on an empty escrow, and the
+     task records the generation (`AgentTask::agent_cap_stop`). It never asks
+     the goal's exhaustion policy, because the goal's own scope is not exhausted
+     and a person's top-up of the goal could not lift the agent's cap. A run
+     that ends on its budget always reports its work as not repeatable, so the
+     task acts on it by issue #254's rule as for a time limit: it ends
+     `run-failed`, and its goal is decided as for any run that failed. No retry
+     is started, even where the definition allows them. The task does not
      release such a run to wait for a top-up, even on a goal a person has
-     resumed. A reader sees the stop as `agent_cap_stop` on the task's
-     snapshot (`AgentTaskSnapshot`) and on the task's node in the goal view
-     (`AgentGoalTaskNode`) (issue #264). The run of that generation carries
-     the dimension and the limit in its own terminal reason, unless something
-     else, such as a time limit or a cancellation, ended it first.
+     resumed. A reader sees the stop as `agent_cap_stop` on the task's snapshot
+     (`AgentTaskSnapshot`) and on the task's node in the goal view
+     (`AgentGoalTaskNode`) (issue #264). The run of that generation carries the
+     dimension and the limit in its own terminal reason, unless something else,
+     such as a time limit or a cancellation, ended it first.
    - **When the ledger is empty too,** in the dimension the run ran out of,
      the ledger wins: the goal's exhaustion policy runs as it does without a
      cap.
@@ -1599,26 +1598,27 @@ The gate is optional. With none wired, a task decides exactly as before.
 **What a gate must keep.** The gate may be asked any number of times about the
 same work: a held task on every settle pass, a creation that holds by its
 command and again by the settle pass that follows it, a refused
-`CreateUnlessHeld` twice, and a decision again after it lost a write race. An answer decides one attempt and
-promises nothing: a `Start` can still be refused by the task's budget check.
-So answer from what the deployment has recorded, and never count, reserve or
-debit anything on an answer; a gate that counts each `Start` counts the same
-work several times. The hold code is stored on the task (`last_refusal`) and
-in its history, and an error's message is returned to a `CreateUnlessHeld`
-caller, so neither may carry credentials or personal data.
+`CreateUnlessHeld` twice, and a decision again after it lost a write race. An
+answer decides one attempt and promises nothing: a `Start` can still be refused
+by the task's budget check. So answer from what the deployment has recorded, and
+never count, reserve or debit anything on an answer; a gate that counts each
+`Start` counts the same work several times. The hold code is stored on the task
+(`last_refusal`) and in its history, and an error's message is returned to a
+`CreateUnlessHeld` caller, so neither may carry credentials or personal data.
 
 **When the task asks.** On both paths that can assign work: a command, and the
 settle pass, which an exchange delivery also reaches. It asks only when the
 answer could change the decision: the agent's own facts already admit the work,
 the task has an assignment left, and a pending team claim's member holds the
 team-coordination capability. A decision that steps 1 to 3 below settle is made
-without asking, so a gate that cannot answer never delays it: an exhausted
-task still ends, and a pending handoff or claim on one still resolves. A
-command judges this from the record before its transition, so it can ask about
-work the transition leaves waiting, such as a creation that waits on its
-dependencies; that answer is not used. A human-owned task, and one with no
-assignee, is never asked. The decision runs
-in this order, and the first step that settles it wins:
+without asking, so a gate that cannot answer never delays it: an exhausted task
+still ends, and a pending handoff or claim on one still resolves. A command
+judges this from the record before its transition, so it can ask about work the
+transition leaves waiting; that answer is not used. A plain `Create` that
+declares a dependency is not asked: the task is created waiting on it, and
+nothing is decided (issue #315). A human-owned task, and one with no assignee,
+is never asked. The decision runs in this order, and the first step that settles
+it wins:
 
 1. The agent's own refusals, such as a suspended or terminated agent.
 2. The team-coordination door.
@@ -1658,12 +1658,12 @@ stopped before it goes out, and nothing is spent.
 
 **A cap stop says whose cap it was.** The stop is `agent_cap_stop`, as before
 (issue #264). Beside it, `cap_stop_bound_by` on `AgentTask`, the task snapshot
-and the goal view's node is an `AgentRunCapBinder`: `Agent` (the agent's
-ceiling cut the run), `Deployment` (the gate's did) or `Both` (they were
-equal). A build with issue #305 sets it whenever `agent_cap_stop` is set. The
-task stores it only for `Deployment` and `Both`; a snapshot from a build before
-issue #305 reads as `None`, which means the agent's. A person deciding whether to widen
-the agent or ask the deployment reads it.
+and the goal view's node is an `AgentRunCapBinder`: `Agent` (the agent's ceiling
+cut the run), `Deployment` (the gate's did) or `Both` (they were equal). A build
+with issue #305 sets it whenever `agent_cap_stop` is set. The task stores it
+only for `Deployment` and `Both`; a snapshot from a build before issue #305
+reads as `None`, which means the agent's. A person deciding whether to widen the
+agent or ask the deployment reads it.
 
 **`CreateUnlessHeld` refuses work at creation.** The command
 `AgentTaskEntityCommand::CreateUnlessHeld { operation_id, creation }` is
@@ -1684,18 +1684,34 @@ that returns an error (`AgentWorkGateError`, its message bounded to
 `AGENT_TASK_DETAIL_MAX_LENGTH`) or a hold code out of bound is a fault. A
 command commits undecided, a settle pass returns its progress and runs every
 later step, and an exchange delivery replies. A recorded hold stays on record.
-The next settle after the gate recovers decides. Each fault logs a tracing
-warning that names the task, the agent and the origin, not the gate's message,
-and counts once on `rakka.agent.work_gate.faults`. Only `CreateUnlessHeld`
-fails, with `AgentTaskError::WorkGate` and the code `task-work-gate-failed`,
-and commits nothing.
+The next settle after the gate recovers decides. Only `CreateUnlessHeld` fails,
+with `AgentTaskError::WorkGate` and the code `task-work-gate-failed`, and
+commits nothing.
+
+- **A command commits undecided only if the decision it skips would fit** (issue
+  #313). Before it commits, the command makes that decision on a copy, as if no
+  gate were wired, and when it would assign a run, checks that the record would
+  still leave 1 KiB under the 32 KiB bound for the ceilings a later `Start` adds
+  (481 bytes at their widest). If not, the command is refused
+  `task-state-too-large` and commits nothing, as it would be with no gate;
+  committed, it would leave the settle pass a decision that can never fit, and
+  that pass would fail on every attempt. In practice only a handoff comes this
+  close: an admitted task keeps the growth reserve for its first assignment.
+- **A task's fault is logged once per outage** (issue #315). Its first fault
+  logs a tracing warning naming the tenant, the task, the agent and the origin,
+  never the gate's message; its later faults log the same at debug. The gate's
+  first usable answer, about any task, ends the outage. The outage belongs to
+  the gate value: every task entity wired with the same `Arc` shares it, however
+  many facades a deployment builds, and it names at most 1,024 tasks, past which
+  a task's first fault logs at debug too. Every fault counts once on
+  `rakka.agent.work_gate.faults`.
 
 **A delegated child** is asked as `delegated-child`. A held child leaves the
-parent's delegation `ChildCreated` and the parent run waiting, not failed. During
-a fault the child is created undecided and starts after the gate recovers. A
-held child, like a held epoch, is asked again only when the host settles that
-task, whose id is derived, so a host must settle children and epochs as well
-as roots.
+parent's delegation `ChildCreated` and the parent run waiting, not failed.
+During a fault the child is created undecided and starts after the gate
+recovers. A held child, like a held epoch, is asked again only when the host
+settles that task, whose id is derived, so a host must settle children and
+epochs as well as roots.
 
 **Testing.** `rakka_agent::testkit::ScriptedWorkGate` records each request and
 answers from a script (a `ScriptedWorkAnswer` per origin, else a default), and

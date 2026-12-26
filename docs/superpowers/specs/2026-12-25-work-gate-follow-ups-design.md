@@ -84,10 +84,37 @@ slot; add deployment-cap tests for a team claim's run and an epoch's run;
 drive a wake delivery through the scanner with a gate wired; exercise a root
 send while a delegated child runs; split
 `a_human_owned_create_unless_held_is_not_asked` so each rule is held alone;
-derive the padding in `a_verdict_that_crowds_out_the_result_still_decides`
-from the reserve.
+name or derive the padding in
+`a_verdict_that_crowds_out_the_result_still_decides`.
 
 ## #316: docs
 
 As the issue lists them, plus the CHANGELOG and compatibility entries for
 #313 and #315.
+
+## As built
+
+- **#313.** The headroom is 1 KiB (`WORK_GATE_CEILINGS_HEADROOM_BYTES`). The
+  widest deployment start, measured on 2026-12-25 against an agent with no
+  figures of its own, adds 481 bytes to an assignment. The two tests use a
+  world with 24 dependencies rather than the maximum of 32, because 32 left no
+  room for the widest transfer (about 7.5 KB on a 20.6 KB assigned record).
+  At the widest commit a fault allows, the record is 30,145 bytes, and the
+  target's assignment under the widest start takes it to 32,225. With no
+  headroom the widest test fails at 33,247 bytes.
+- **#315.** As designed. A test of each part fails without it: always warning,
+  no tenant, a log per entity, and no end to the outage.
+- **#314.**
+  - The fixture's gate is a shared slot (`WorkGateSlot`), read when each
+    driver is built.
+  - The epoch's cap test passes its wake through the scanner, but its root is
+    human-owned and decides no assignment, so it does not hold the delivery's
+    wiring. A separate test does: an agent-owned continuous root whose own
+    assignment is held is asked about again by the scanner's delivery.
+  - The crowding test's figure is named (`ROOM_LEFT_FOR_THE_RESULT`) and not
+    derived from the reserve. Derived from today's 9 KiB reserve, it lets the
+    ~7.8 KiB result fit, and the test fails. A compile-time assertion keeps
+    it below the reserve.
+- **#316.** As listed, and the changelog and compatibility entries for #313
+  and #315. `AgentTaskEntityStore::with_work_gate`'s rustdoc linked a private
+  method; it now says what the method does instead.

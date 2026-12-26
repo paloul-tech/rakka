@@ -2805,7 +2805,7 @@ impl AgentAssignmentRefusalReason {
             Self::NotAdmitted => "agent-not-admitted",
             Self::BudgetUnavailable => "task-budget-unavailable",
             Self::RunRefusedAssignment => "run-refused-assignment",
-            Self::WorkHeld => "work-held",
+            Self::WorkHeld => AGENT_WORK_HELD_CODE,
         }
     }
 }
@@ -11296,10 +11296,13 @@ fn refuse_assignment(
 /// `work` is what the deployment's work gate answered (issue #305), and the
 /// decision reads it in this order: the agent's own refusals, the board
 /// claim's coordination door, the exhausted assignment limit, then the
-/// gate's hold, then the budget, then the assignment. Neither caller asks
-/// the gate about a decision the first three settle
-/// (`WorkQuestion::could_matter`), so the order matters only for a write
-/// that lands between the ask and this decision. A hold on a pending
+/// gate's hold, then the budget, then the assignment. A caller asks the gate
+/// only when its answer could change the decision
+/// (`WorkQuestion::could_matter`), with one exception: a
+/// [`AgentTaskEntityCommand::CreateUnlessHeld`] is asked about its creation
+/// even when its agent is suspended, and step 1 then settles the decision
+/// unless the gate held the creation. Otherwise the order matters only for a
+/// write that lands between the ask and this decision. A hold on a pending
 /// handoff or board claim resolves that transfer or claim refused
 /// `work-held`; a hold on the task's own assignment is recorded as a refusal
 /// with the gate's code, spends no generation, opens no escrow, and never
@@ -14163,8 +14166,10 @@ where
     /// nothing.
     ///
     /// Every store wired with the same gate value shares one record of the
-    /// gate's outage, so a fault warns once per task per outage however the
-    /// stores are built ([`Self::ask_work_gate`]).
+    /// gate's outage, however the stores are built: a task's first fault in
+    /// an outage logs a warning and its later faults log at debug, until the
+    /// gate's first usable answer ends the outage (issue #315). Every fault
+    /// counts once on [`METRIC_AGENT_WORK_GATE_FAULTS`].
     #[must_use]
     pub fn with_work_gate(mut self, gate: Arc<dyn AgentWorkGate>) -> Self {
         let faults = AgentWorkGateFaultLog::for_gate(&gate);
