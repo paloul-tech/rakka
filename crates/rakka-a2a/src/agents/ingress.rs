@@ -1222,6 +1222,42 @@ mod tests {
     }
 
     #[test]
+    fn a_team_commands_operation_id_always_fits_the_teams_cap() {
+        // A team refuses an operation id past its cap (issue #296). The caller
+        // chooses the tenant, the team and the deduplication key, and cannot
+        // shorten the rest, so the longest id this surface can derive has to
+        // fit. `post-task` has the longest kind and verb of the team's sends.
+        let longest = "\"".repeat(rakka_agent::AGENT_IDENTITY_MAX_LENGTH);
+        let mut message = Message::new(Role::User, vec![Part::text("post")]);
+        message.message_id = longest.clone();
+        message.extensions = Some(vec![
+            crate::agents::AGENT_COLLABORATION_EXTENSION_URI.to_string()
+        ]);
+        let metadata = HashMap::from([(
+            crate::agents::META_COLLABORATION.to_string(),
+            json!({
+                "schema": 1,
+                "team": longest,
+                "operation": "post-task",
+                "member": longest,
+                "task": longest,
+            }),
+        )]);
+        let normalized = normalize_agent_send(
+            &RESOLVER,
+            Some(&longest),
+            &ServiceParams::new(),
+            None,
+            &message,
+            &metadata,
+        )
+        .expect("the longest legal send normalizes");
+        let bytes = normalized.operation_id.as_str().len();
+        assert_eq!(bytes, 828);
+        assert!(bytes <= rakka_agent::AGENT_TEAM_OPERATION_ID_MAX_BYTES);
+    }
+
+    #[test]
     fn ingress_extracts_valid_trace_context_and_drops_malformed_whole() {
         let mut message = Message::new(Role::User, vec![Part::text("hello")]);
         message.message_id = "msg-1".to_string();
