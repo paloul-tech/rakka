@@ -99,10 +99,15 @@ the next delivery to that entity resolves it.
 An entity that stops itself by returning `ActorAction::Stop` from `handle`
 leaves its mailbox loop at once. Whatever was already queued behind the message
 it was handling is published as `MailboxClosed` dead letters, and a message that
-reaches the route afterwards is held for the next incarnation. A held message is
-not published as a dead letter, and neither is a message the route refuses with
-`MailboxFull` and hands back to its sender: the route sends with
-`ActorRef::offer`, which hands a refused message back without publishing one.
+reaches the route afterwards is held for the next incarnation. Holding a message
+publishes no dead letter, and neither does a refusal the route hands back to its
+sender (`MailboxFull`): the route sends with `ActorRef::offer`, which hands a
+refused message back without publishing one. A held message the next
+incarnation refuses as the route drains it is dropped, and the first one of
+those is published as a dead letter. A message the region buffered during a
+handoff or a facade passivation that its flush cannot deliver is dropped with a
+"buffered entity message dropped" warning naming the entity type, shard id and
+the failure's code, never the entity id.
 `rakka-process`'s `ProcessBackedEntityAction::Passivate` and the
 `rakka-persistence` actor facades stop entities this way. Passivating through
 the facade's `passivate_entity`, which queues the stop message and the stop in
@@ -118,10 +123,12 @@ stale across a handoff) is answered the same way with `entity-not-local`, naming
 the owner that node knows, rather than with the encode failure of trying to
 forward an ask whose reply handle is local to the node it reached.
 
-An ask the entity accepted is answered the same way when no reply can follow:
-with `remote-ask-reply-dropped` when the entity drops its reply handle without
-answering (it stopped with the ask still queued, failed while handling it, or
-chose not to answer), and with `remote-ask-reply-encode` when the owner cannot
+An ask the owner accepted is answered the same way when no reply can follow:
+with `remote-ask-reply-dropped` when its reply handle is dropped unanswered
+(the entity stopped with the ask still queued, failed while handling it, or
+chose not to answer, or the ask was dropped before any entity took it, as when
+a handoff's buffer could not deliver it), which does not say whether the entity
+handled the ask, and with `remote-ask-reply-encode` when the owner cannot
 encode the reply, usually because no codec for the reply type is registered on
 the owner. Before, the owner sent nothing and the asker waited out its timeout.
 Both codes are public as `REMOTE_ASK_REPLY_DROPPED_CODE` and

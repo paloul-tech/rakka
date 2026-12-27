@@ -159,9 +159,12 @@ fn entity_ask_error(error: EntityAskError) -> RakkaA2AHandlerError {
     }
 }
 
-/// Rejection codes that say the request never entered an entity mailbox at the
-/// owner, so a retry can succeed once the owner settles.
-const RETRYABLE_REMOTE_REJECTION_CODES: [&str; 7] = [
+/// Rejection codes a retry can get past once the owner settles: every one but
+/// the last says the request never entered an entity mailbox at the owner.
+/// `remote-ask-reply-dropped` says the owner accepted the ask and its reply
+/// handle was dropped unanswered, which tells no more about whether the owner
+/// acted than the timeout it replaced (issue #288), and a timeout is retryable.
+const RETRYABLE_REMOTE_REJECTION_CODES: [&str; 8] = [
     "entity-no-route",
     "entity-not-local",
     "entity-shard-handoff",
@@ -169,6 +172,7 @@ const RETRYABLE_REMOTE_REJECTION_CODES: [&str; 7] = [
     "entity-shard-buffer-full",
     "entity-mailbox-closed",
     "entity-spawn-failed",
+    "remote-ask-reply-dropped",
 ];
 
 fn remote_ask_error(error: RemoteEntityAskError) -> RakkaA2AHandlerError {
@@ -239,15 +243,31 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_remote_reply_is_unavailable_like_the_timeout_it_replaced() {
+        // Issue #288: the owner now answers at once where the asker used to time
+        // out, and a timeout was retryable. The code says no more than the timeout
+        // did about whether the owner acted: a handoff that dropped a buffered ask
+        // before any entity saw it answers it too.
+        let error = remote_ask_error(rejected("remote-ask-reply-dropped"));
+        assert!(
+            matches!(
+                &error,
+                RakkaA2AHandlerError::Unavailable { message }
+                    if message.contains("remote-ask-reply-dropped")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn rejected_remote_ask_with_decode_code_is_owner_ask() {
         for code in [
             "remote-ask-decode",
             "remote-ask-entity-type-mismatch",
             "entity-rejected",
             "entity-remote-encode",
-            // The ask entered the entity's mailbox, so these are final, like a
-            // local ask's dropped reply (issue #288).
-            "remote-ask-reply-dropped",
+            // The entity answered and the owner could not encode the reply: a retry
+            // meets the same missing codec (issue #288).
             "remote-ask-reply-encode",
         ] {
             let error = remote_ask_error(rejected(code));

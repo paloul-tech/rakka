@@ -89,9 +89,9 @@ forbid. Within envelope version 1:
   `entity-remote-send`, `entity-shard-handoff`, `entity-shard-buffer-full`,
   `entity-rejected`) plus `remote-ask-decode`,
   `remote-ask-entity-type-mismatch`, `remote-ask-unexpected-destination`,
-  `remote-ask-reply-dropped` (the entity accepted the ask and dropped its reply
-  handle without answering), and `remote-ask-reply-encode` (the owner could not
-  encode the entity's reply).
+  `remote-ask-reply-dropped` (the owner accepted the ask and its reply handle
+  was dropped unanswered, whether or not an entity handled the ask), and
+  `remote-ask-reply-encode` (the owner could not encode the entity's reply).
   (`RemoteEntityAskInboundError::code()` also names
   `remote-ask-missing-request-id`, `remote-ask-missing-source`, and
   `remote-ask-invalid-source`, but those failures happen before the owner knows
@@ -99,10 +99,12 @@ forbid. Within envelope version 1:
 - `remote-ask-reply-dropped` and `remote-ask-reply-encode` are new with issue
   #288: before it, the owner sent nothing in those cases and the asker timed
   out. A caller that sorts a remote ask's errors now sees `Rejected` with one
-  of them instead of `Timeout`. `rakka-a2a`'s router reports both as
-  `OwnerAsk`, not the retryable `Unavailable` it reported for the timeout,
-  because the ask entered the entity's mailbox; that matches how it reports a
-  local ask's dropped reply.
+  of them instead of `Timeout`. `rakka-a2a`'s router keeps
+  `remote-ask-reply-dropped` retryable (`Unavailable`), as it treated the
+  timeout: the code says no more than the timeout did about whether the owner
+  acted, and a handoff that drops a buffered ask before any entity sees it
+  answers it too. It reports `remote-ask-reply-encode` as `OwnerAsk`, since a
+  retry meets the same missing codec.
 
 The helper APIs are:
 
@@ -115,16 +117,18 @@ Rakka does not automatically diff Protobuf descriptors in v1. Schema compatibili
 
 ### Late replies
 
-A reply that reaches an asker after its request stopped being pending (the
-ask timed out, or the reply is a second one for a request already answered) is
-dropped by the asker's `RemoteRequestRegistry`, which logs it at debug level
+A reply nobody waits for (its request stopped being pending because the ask
+timed out, or it is a second reply for a request already answered, or the
+request is still pending but the asker's future was dropped before its timeout)
+is dropped by the asker's `RemoteRequestRegistry`, which logs it at debug level
 and counts the envelope as handled. Before issue #288 the registry rejected it,
 which closed the owner-to-asker TCP connection, counted an inbound failure on
 the asker, and lost the owner's next envelope to that asker, written to the
 closed connection before the owner's peer task reconnected. That next envelope
 could be the reply to another ask. `RemoteRequestRegistry::complete_reply`
-still returns `RemoteRequestError::UnknownRequestId` for such a reply; only the
-envelope handler treats it as handled. An asker on an older binary still
+still reports such a reply, as `RemoteRequestError::UnknownRequestId` or
+`RemoteRequestError::ReplyDropped`; only the envelope handler treats it as
+handled. An asker on an older binary still
 rejects a late reply, so during a mixed-version window a late reply to an older
 asker costs the reset and the lost envelope as before. Issue #288 makes late
 replies more common: an owner now answers an accepted ask whose entity dropped

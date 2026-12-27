@@ -228,9 +228,11 @@ impl<M> RemoteEntityAskInboundError<M> {
 
 impl<M> Error for RemoteEntityAskInboundError<M> where M: Debug {}
 
-/// Stable code carried back to the requester when the entity that accepted a
-/// remote ask dropped its reply handle without answering (it stopped with the
-/// ask queued, failed while handling it, or chose not to answer).
+/// Stable code carried back to the requester when the owner accepted a remote
+/// ask and its reply handle was dropped unanswered: the entity stopped with the
+/// ask queued, failed while handling it, or chose not to answer, or the ask was
+/// dropped before any entity took it (a handoff's buffer could not deliver it,
+/// for one). It does not say whether the entity handled the ask.
 pub const REMOTE_ASK_REPLY_DROPPED_CODE: &str = "remote-ask-reply-dropped";
 
 /// Stable code carried back to the requester when the entity answered a remote

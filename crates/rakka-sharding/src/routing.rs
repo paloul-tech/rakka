@@ -1122,7 +1122,17 @@ where
                     buffered.enqueued_at,
                 ))
             }
-            Err(EntityTellError::Delivery { .. }) => {}
+            Err(EntityTellError::Delivery { failure, .. }) => {
+                // The sender was told this message was accepted, and the route hands a
+                // refusal back without publishing a dead letter, so say it was dropped.
+                // The entity id is deliberately not logged.
+                tracing::warn!(
+                    entity_type = %buffered.entity_type,
+                    shard_id = shard_id.as_u32(),
+                    code = %failure.code(),
+                    "buffered entity message dropped"
+                );
+            }
         }
     }
 

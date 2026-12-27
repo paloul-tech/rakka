@@ -1282,8 +1282,9 @@ async fn networked_ask_failure_reply_after_the_asker_timed_out_is_dropped() {
         ),
         "unexpected error: {error:?}"
     );
-    // The late failure reply arrives about 200 ms after the timeout.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The late failure reply arrives about 200 ms after the timeout. The asker
+    // counts an envelope only once its handler accepted it.
+    wait_for(|| node_a.transport_snapshot().inbound_envelopes() > envelopes_before).await;
     assert_eq!(
         node_a.transport_snapshot().inbound_failures(),
         0,
@@ -1291,8 +1292,7 @@ async fn networked_ask_failure_reply_after_the_asker_timed_out_is_dropped() {
     );
     assert_eq!(
         node_a.transport_snapshot().inbound_envelopes(),
-        envelopes_before + 1,
-        "the late failure reply reached the asker"
+        envelopes_before + 1
     );
 
     let reply: CartReply = node_a

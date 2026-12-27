@@ -714,12 +714,19 @@ async fn remembered_entity_replayed_on_registration_idle_passivates() {
         ShardId::for_entity(key.entity_type(), &entity_id, key.config()),
     );
     store.remember(&shard, &entity_id).await.unwrap();
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     sharding
         .init(
-            Entity::of(key.clone(), |context| FacadeCartEntity {
-                context,
-                items: Vec::new(),
+            Entity::of(key.clone(), {
+                let started = started.clone();
+                move |context| {
+                    started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    FacadeCartEntity {
+                        context,
+                        items: Vec::new(),
+                    }
+                }
             })
             .with_idle_passivation(Duration::from_millis(50))
             .with_remembered_entities(
@@ -728,14 +735,20 @@ async fn remembered_entity_replayed_on_registration_idle_passivates() {
         )
         .unwrap();
 
-    wait_for_entity_count_from_facade(&sharding, &key, 1).await;
-    for _attempt in 0..200 {
-        if sharding
-            .registration_state(&key)
-            .is_some_and(|state| state.local_entity_count() == 0)
-        {
-            break;
-        }
+    // Counted at its start, so a stall cannot miss a replayed entity that has
+    // already passivated.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while started.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    while !sharding
+        .registration_state(&key)
+        .is_some_and(|state| state.local_entity_count() == 0)
+        && tokio::time::Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(
@@ -745,6 +758,7 @@ async fn remembered_entity_replayed_on_registration_idle_passivates() {
         Some(0),
         "a replayed entity that gets no message idle-passivates"
     );
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(
         store
             .remembered_for_shard(&shard)

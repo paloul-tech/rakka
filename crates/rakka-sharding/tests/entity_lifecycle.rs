@@ -15,7 +15,7 @@ use rakka_core::{
 use rakka_sharding::{
     ClusterSharding, Entity, EntityContext, EntityDeliveryFailure, EntityId, EntityRef,
     EntityRoute, EntityTellError, EntityType, EntityTypeKey, LocalEntityContext, LocalEntityRoute,
-    ShardCoordinator, ShardHandoffState, ShardRegion, ShardingConfig,
+    ShardBufferConfig, ShardCoordinator, ShardHandoffState, ShardRegion, ShardingConfig,
 };
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
@@ -914,10 +914,12 @@ async fn wait_for_armed_idle_timers(route: &LifecycleRoute, expected: usize) {
 
 #[tokio::test]
 async fn an_entity_started_by_replay_idle_passivates_without_a_message() {
+    // 300 ms, so a stall between the activation and the checks that follow it
+    // does not let the timer fire first.
     let fixture = fixture(
         "replay-idle",
         FixtureConfig {
-            idle: Some(Duration::from_millis(50)),
+            idle: Some(Duration::from_millis(300)),
             ..FixtureConfig::default()
         },
     );
@@ -938,7 +940,7 @@ async fn an_entity_started_by_replay_idle_passivates_without_a_message() {
         1,
         "a replayed incarnation arms its idle timer"
     );
-    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(1)).await;
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(3)).await;
     assert_eq!(fixture.incarnations(), 1);
     wait_for_armed_idle_timers(&fixture.route, 0).await;
 
@@ -955,7 +957,7 @@ async fn an_entity_started_by_replay_idle_passivates_without_a_message() {
     assert!(activated);
     fixture.record(&delivered, "m").unwrap();
     assert_eq!(fixture.route.armed_idle_timers(), 1);
-    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(1)).await;
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(3)).await;
     assert_eq!(fixture.log(), log_entries(&[(2, "m")]));
 }
 
@@ -984,7 +986,6 @@ async fn an_entity_respawned_for_a_replay_during_its_stop_idle_passivates() {
     .unwrap();
     assert!(activated);
     fixture.release.notify_one();
-    wait_for_active(&fixture.route, entity.entity_id()).await;
 
     // The respawned incarnation gets no message, and still stops when idle.
     fixture.await_entered().await;
@@ -1215,4 +1216,63 @@ async fn messages_held_across_a_self_stop_are_not_dead_lettered() {
          {dead} > accepted {accepted}"
     );
     drain.abort();
+}
+
+/// A message the region buffered during a handoff, which its flush cannot
+/// deliver because the entity's mailbox is full, is dropped. The route hands the
+/// refusal back without a dead letter, so the region warns, with the entity type,
+/// shard id and the failure's code, never the entity id.
+#[tokio::test]
+async fn a_buffered_message_the_flush_cannot_deliver_is_dropped_with_a_warning() {
+    let captured = log_capture::install();
+    let fixture = fixture(
+        "buffered-flush-drop",
+        FixtureConfig {
+            mailbox_capacity: Some(1),
+            handle_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let region = fixture
+        .region
+        .clone()
+        .with_buffering(ShardBufferConfig::new(8, Duration::from_secs(1)));
+    let entity = region.entity_ref("entity-1");
+    let shard = entity.shard_id(&fixture.sharding_config);
+
+    entity
+        .tell(&region, LifecycleCommand::Record("blocked".to_string()))
+        .unwrap();
+    let actor = fixture.route.entity_actor(entity.entity_id()).unwrap();
+    for _attempt in 0..200 {
+        if actor.mailbox_depth() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    entity
+        .tell(&region, LifecycleCommand::Record("queued".to_string()))
+        .unwrap();
+    assert_eq!(region.begin_shard_handoff(shard).unwrap(), 0);
+    entity
+        .tell(&region, LifecycleCommand::Record("buffered".to_string()))
+        .unwrap();
+    assert_eq!(region.buffered_message_count_for_shard(shard), 1);
+
+    assert_eq!(region.acquire_shard(shard).unwrap(), 0);
+    assert_eq!(region.buffered_message_count_for_shard(shard), 0);
+
+    let lines = captured.lines_containing("buffered entity message dropped");
+    let line = lines
+        .iter()
+        .find(|line| line.contains(&format!("shard_id={}", shard.as_u32())))
+        .unwrap_or_else(|| panic!("no drop warning captured; log = {}", captured.text()));
+    assert!(line.contains("entity_type=Lifecycle"), "{line}");
+    assert!(line.contains("code=entity-mailbox-full"), "{line}");
+    assert!(!line.contains("entity-1"), "raw entity id logged: {line}");
+    assert!(
+        !line.contains("entity_id="),
+        "entity id field logged: {line}"
+    );
+    fixture.handle_gate.as_ref().unwrap().add_permits(2);
 }

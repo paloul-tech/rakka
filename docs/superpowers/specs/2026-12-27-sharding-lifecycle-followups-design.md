@@ -123,3 +123,26 @@ Three defects in `rakka-sharding`, each reproduced through the public API:
 - `docs/rakka-compatibility.md`: the carried-code list gains the two codes.
 - `CHANGELOG.md`: entries for each behaviour change, and `ActorRef::offer` under
   Added.
+
+## As built (2026-12-27)
+
+Where the branch departs from the design above, and why:
+
+- **The second non-goal was reversed.** Measured on loopback, a late reply
+  closed the owner-to-asker connection, and the owner's next envelope to that
+  asker was lost every time. Failing promptly adds late replies, since a reply
+  handle dropped after the asker's timeout now sends one. A separate commit
+  makes the asker's `RemoteRequestRegistry` drop a reply nobody waits for: the
+  request timed out, was already answered, or its waiter's future was dropped.
+  `complete_reply` still reports it. The commit can be dropped on its own.
+- **`remote-ask-reply-dropped` does not mean the ask entered a mailbox.** A
+  handoff whose buffer cannot deliver an ask drops its reply handle too.
+  `rakka-a2a`'s router keeps that code retryable, as it treated the timeout the
+  code replaced. `remote-ask-reply-encode` is final.
+- **The region warns when its flush drops a buffered message.** Before, the
+  route's `tell` published a dead letter for that message. With `offer` it
+  would have vanished without a trace.
+- **The race proof asserts handled + dead-lettered ≤ accepted, not =.** Two
+  older paths drop an accepted message without a dead letter each, and both are
+  outside this design: the held drain into a next incarnation that stops itself
+  part-way, and core's stop drain, which uses `try_recv` after `close()`.
