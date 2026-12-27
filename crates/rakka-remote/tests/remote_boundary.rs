@@ -2388,6 +2388,27 @@ fn a_late_reply_is_dropped_without_rejecting_its_envelope() {
 }
 
 #[test]
+fn a_reply_for_an_ask_whose_waiter_went_away_is_dropped_without_rejecting_its_envelope() {
+    let requests = RemoteRequestRegistry::new(SerializationRegistry::new());
+    // The asker's future was dropped before its timeout (an outer deadline, a
+    // select, a client that went away): the request is still pending, but nobody
+    // waits for its reply.
+    let pending = requests.register::<Pong>("waiter-gone").unwrap();
+    drop(pending);
+
+    let handled = RemoteEnvelopeHandler::handle(
+        &requests,
+        RemoteEnvelope::failure_reply(
+            "waiter-gone",
+            RemoteFailure::new("remote-ask-reply-dropped", "gone"),
+        ),
+    );
+
+    assert_eq!(handled, Ok(()));
+    assert_eq!(requests.pending_count(), 0);
+}
+
+#[test]
 fn envelope_json_without_failure_field_still_deserializes() {
     let before = RemoteEnvelope::new(
         RemoteDestination::Reply {
