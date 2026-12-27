@@ -35,31 +35,26 @@ it goes `Unreachable`, before it is `Down`.
    to the snapshot's time, bumps the table's revision, stamps the record with it,
    and returns a new event, `MembershipEvent::MemberRejoined { node_id }`. The
    cluster facade maps it to a new `ClusterEvent::MemberRejoined { member }`.
-2. **A report taken before the down cannot undo it.** The rejoin needs the
-   snapshot's `observed_at_millis` to be at or after the record's
-   `last_seen_millis`. A down by `tick` leaves `last_seen_millis` at the last
-   observation, so any later report qualifies. An explicit `mark_down` sets it to
-   the down's time.
-3. **Promotion is unchanged.** Whatever promotes a joining member today brings a
+2. **Promotion is unchanged.** Whatever promotes a joining member today brings a
    rejoined one `Up`, with the usual `MemberUp`, and still subject to
    `has_min_contact_points`. That covers `ClusterShardingRuntime::apply_discovery`
    and `poll_discovery`, `ClusterRuntime::poll_discovery`, `ClusterManager::join`
    and `join_seed_nodes`, and the host's own loop. `ClusterManager::apply_discovery`
    never promotes, so it leaves the member `Joining`, as it does a new one. Since
    `join` runs a discovery first, an explicit join of a Down node now works.
-4. **A caller can keep `Down` final.** `MembershipConfig::with_down_is_final(bool)`
+3. **A caller can keep `Down` final.** `MembershipConfig::with_down_is_final(bool)`
    (a `const fn`, default `false`) and the getter `down_is_final()`; also
    `ClusterSettings::with_down_is_final(bool)`. With it set, `record_discovery`
    behaves as it does today: it updates the descriptor, keeps the state and
    returns no event.
-5. **The cluster-state mirror does not flap.** `ClusterNodeRuntime::apply_cluster_state`
+4. **The cluster-state mirror does not flap.** `ClusterNodeRuntime::apply_cluster_state`
    and `apply_cluster_state_async` list every non-`Removed` member in their
    discovery snapshot, then mark the `Down` ones down again. Under goal 1, every
    pass would take a Down member back, promote it, and down it again. Both now
    leave `Down` members out of the snapshot, as they do `Removed`, and still mark
    them down. When the facade takes a member back, the next pass lists it and the
    runtime takes it back too.
-6. **The host's setting keeps working.** With `down_after_unreachable` at
+5. **The host's setting keeps working.** With `down_after_unreachable` at
    `Duration::MAX`, `tick` adds the two timeouts with saturation and never downs
    a member, and a returning `Unreachable` member is taken back as today. A test
    holds this.
@@ -74,6 +69,16 @@ it goes `Unreachable`, before it is `Down`.
 - **No absence detection.** A member that someone downs on purpose while it stays
   registered is taken back at the next report (approach A). To make a down stick,
   deregister the node, or set `down_is_final`.
+- **No check that a report is newer than the down.** The design first had one:
+  a snapshot observed before an explicit down would not undo it. Dropped while
+  planning, because the times it would compare come from different clocks. The
+  facade's `ClusterManager` stamps its changes with a counter, `poll_discovery`
+  and `tick` take the caller's time, and the cluster-state mirror passes
+  revision numbers. A runtime that downed a member at time 1,000 would then
+  refuse a `ClusterManager::join` stamped 3. Under approach A the check would
+  buy little: a node still registered comes back at the next poll anyway.
+- **The local node is unchanged.** `record_discovery` only updates the local
+  node's descriptor, whatever its state.
 - No change to `tick`'s timing, to the downing strategies, or to
   `rakka-discovery-etcd`.
 
@@ -127,7 +132,8 @@ The brief asks for two:
 And around them:
 
 - An explicit `mark_down`, then a later report: taken back (approach A).
-- A snapshot observed before an explicit down: the member stays `Down`.
+- `ClusterManager::join` of a member downed by a runtime `tick` at a large time:
+  taken back (the clocks differ).
 - `with_down_is_final(true)`: stays `Down`, no event; the descriptor is updated.
 - `Duration::MAX` for `down_after_unreachable`: never `Down`; a returning member
   is taken back from `Unreachable` with `MemberReachable`.
