@@ -130,6 +130,7 @@ gossip or consensus. A discovery/membership provider used this way must satisfy:
   `Joining`, with `MemberRejoined`, and is promoted as any joining member is. So
   a node that comes back under its id, for example after its registration
   lapsed and was renewed, is counted again on every node. `Removed` stays final.
+  `MembershipConfig::with_down_is_final(true)` keeps `Down` final instead.
 
 Guarantees (under this contract):
 

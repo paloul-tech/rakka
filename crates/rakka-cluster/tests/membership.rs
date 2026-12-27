@@ -523,3 +523,33 @@ fn the_hosts_setting_never_downs_and_takes_a_member_back() {
         MembershipState::Up
     );
 }
+
+#[test]
+fn membership_config_defaults_to_taking_down_members_back() {
+    assert!(!MembershipConfig::default().down_is_final());
+    assert!(!config(1).down_is_final());
+    assert!(config(1).with_down_is_final(true).down_is_final());
+}
+
+#[test]
+fn down_is_final_keeps_a_reported_member_down() {
+    let (mut membership, remote_id) = two_up(config(1).with_down_is_final(true));
+    down_by_silence(&mut membership);
+
+    let events = membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            200,
+            [node("rakka-1", "uid-b", 2553)],
+        ))
+        .unwrap();
+
+    assert!(events.is_empty());
+    let record = membership.member(&remote_id).unwrap();
+    assert_eq!(record.state(), MembershipState::Down);
+    assert_eq!(
+        record.node().address().port(),
+        2553,
+        "the descriptor is updated"
+    );
+}

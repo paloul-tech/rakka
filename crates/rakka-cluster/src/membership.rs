@@ -49,6 +49,7 @@ pub struct MembershipConfig {
     min_contact_points: usize,
     failure_timeout: Duration,
     down_after_unreachable: Duration,
+    down_is_final: bool,
 }
 
 impl MembershipConfig {
@@ -63,7 +64,16 @@ impl MembershipConfig {
             min_contact_points,
             failure_timeout,
             down_after_unreachable,
+            down_is_final: false,
         }
+    }
+
+    /// Sets whether a member marked down stays down when discovery reports it
+    /// again. Default `false`: it is taken back as joining.
+    #[must_use]
+    pub const fn with_down_is_final(mut self, down_is_final: bool) -> Self {
+        self.down_is_final = down_is_final;
+        self
     }
 
     /// Minimum discovered nodes required before bootstrap can proceed.
@@ -82,6 +92,13 @@ impl MembershipConfig {
     #[must_use]
     pub const fn down_after_unreachable(&self) -> Duration {
         self.down_after_unreachable
+    }
+
+    /// Whether a member marked down stays down when discovery reports it again.
+    /// Default `false`: it is taken back as joining.
+    #[must_use]
+    pub const fn down_is_final(&self) -> bool {
+        self.down_is_final
     }
 }
 
@@ -430,7 +447,8 @@ impl ClusterMembership {
     ///
     /// A member marked [`MembershipState::Down`] that the snapshot reports again
     /// goes back to [`MembershipState::Joining`], with
-    /// [`MembershipEvent::MemberRejoined`]: it came back under its id. A
+    /// [`MembershipEvent::MemberRejoined`]: it came back under its id, unless
+    /// [`MembershipConfig::down_is_final`] is set. A
     /// [`MembershipState::Removed`] member stays removed.
     pub fn record_discovery(
         &mut self,
@@ -438,6 +456,7 @@ impl ClusterMembership {
     ) -> ClusterResult<Vec<MembershipEvent>> {
         let observed_at_millis = snapshot.observed_at_millis();
         let local_protocol = self.local_member()?.node.protocol();
+        let down_is_final = self.config.down_is_final();
         let mut events = Vec::new();
 
         for node in snapshot.into_nodes() {
@@ -456,7 +475,7 @@ impl ClusterMembership {
 
             if let Some(record) = self.members.get_mut(node.id()) {
                 record.node = node;
-                if record.state == MembershipState::Down {
+                if record.state == MembershipState::Down && !down_is_final {
                     // Discovery reports a member marked down: it came back
                     // under its id, so it joins again (issue #310).
                     record.state = MembershipState::Joining;
@@ -466,7 +485,10 @@ impl ClusterMembership {
                     events.push(MembershipEvent::MemberRejoined {
                         node_id: record.node.id().clone(),
                     });
-                } else if record.state != MembershipState::Removed {
+                } else if !matches!(
+                    record.state,
+                    MembershipState::Down | MembershipState::Removed
+                ) {
                     record.last_seen_millis = observed_at_millis;
                     if record.state == MembershipState::Unreachable {
                         record.state = MembershipState::Up;

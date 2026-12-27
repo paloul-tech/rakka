@@ -342,6 +342,26 @@ fn runtime_no_downing_strategy_keeps_unreachable_member() {
     );
 }
 
+#[test]
+fn settings_builders_keep_down_is_final() {
+    let local = node("rakka-0", "uid-a", 25520);
+    let settings = ClusterSettings::new(local.clone())
+        .with_down_is_final(true)
+        .with_min_contact_points(2)
+        .with_failure_timeout(Duration::from_millis(10))
+        .with_down_after_unreachable(Duration::from_millis(20));
+    let config = settings.membership_config();
+    assert!(config.down_is_final());
+    assert_eq!(config.min_contact_points(), 2);
+    assert_eq!(config.failure_timeout(), Duration::from_millis(10));
+    assert_eq!(config.down_after_unreachable(), Duration::from_millis(20));
+
+    let settings = ClusterSettings::new(local)
+        .with_failure_timeout(Duration::from_millis(10))
+        .with_down_is_final(true);
+    assert!(settings.membership_config().down_is_final());
+}
+
 fn fast_settings(local: ClusterNode, min_contact_points: usize) -> ClusterSettings {
     ClusterSettings::new(local)
         .with_min_contact_points(min_contact_points)
