@@ -82,8 +82,10 @@ count, only when the actor system is terminating, the entity's shard has left
 this node, or the next incarnation stops in `started` before taking it. Those
 warnings name the entity type and shard id, never the entity id.
 
-Idle passivation arms one timer task per active entity; each delivery moves the
-deadline instead of starting another sleeper, and
+Idle passivation arms one timer task per active entity when its incarnation
+starts, whether a message, a remembered-entity replay, or a replay that arrived
+during its stop started it. Each delivery moves the deadline instead of
+starting another sleeper, and
 `LocalEntityRoute::armed_idle_timers()` reports how many timer tasks are
 sleeping. A stop the route cannot queue because the mailbox is full leaves the
 entity active and registered: the idle timer tries again after one more

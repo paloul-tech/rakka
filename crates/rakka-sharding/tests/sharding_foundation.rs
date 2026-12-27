@@ -690,6 +690,62 @@ async fn remembered_entities_replay_on_local_registration() {
     system.shutdown();
 }
 
+#[tokio::test]
+async fn remembered_entity_replayed_on_registration_idle_passivates() {
+    let system = ActorSystem::new("remembered-replay-idle-test");
+    let sharding = ClusterSharding::get(&system);
+    let store = InMemoryRememberedEntityStore::new();
+    let key = EntityTypeKey::<CartCommand>::new("RememberedIdleCart")
+        .with_number_of_shards(4)
+        .unwrap();
+    let entity_id = EntityId::new("cart-1");
+    let shard = ShardKey::new(
+        key.entity_type().clone(),
+        ShardId::for_entity(key.entity_type(), &entity_id, key.config()),
+    );
+    store.remember(&shard, &entity_id).await.unwrap();
+
+    sharding
+        .init(
+            Entity::of(key.clone(), |context| FacadeCartEntity {
+                context,
+                items: Vec::new(),
+            })
+            .with_idle_passivation(Duration::from_millis(50))
+            .with_remembered_entities(
+                RememberedEntities::enabled().with_store_ref(Arc::new(store.clone())),
+            ),
+        )
+        .unwrap();
+
+    wait_for_entity_count_from_facade(&sharding, &key, 1).await;
+    for _attempt in 0..200 {
+        if sharding
+            .registration_state(&key)
+            .is_some_and(|state| state.local_entity_count() == 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        sharding
+            .registration_state(&key)
+            .map(|state| state.local_entity_count()),
+        Some(0),
+        "a replayed entity that gets no message idle-passivates"
+    );
+    assert!(
+        store
+            .remembered_for_shard(&shard)
+            .await
+            .unwrap()
+            .contains(&entity_id),
+        "idle passivation does not forget a remembered entity"
+    );
+    system.shutdown();
+}
+
 #[test]
 fn cluster_sharding_facade_passes_allocation_strategy_to_runtime() {
     let local = node("rakka-0", "uid-a");

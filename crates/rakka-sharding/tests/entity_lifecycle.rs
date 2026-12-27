@@ -901,3 +901,194 @@ async fn dropped_held_messages_warn_without_the_entity_id() {
         "entity id field logged: {line}"
     );
 }
+
+async fn wait_for_armed_idle_timers(route: &LifecycleRoute, expected: usize) {
+    for _attempt in 0..200 {
+        if route.armed_idle_timers() == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(route.armed_idle_timers(), expected);
+}
+
+#[tokio::test]
+async fn an_entity_started_by_replay_idle_passivates_without_a_message() {
+    let fixture = fixture(
+        "replay-idle",
+        FixtureConfig {
+            idle: Some(Duration::from_millis(50)),
+            ..FixtureConfig::default()
+        },
+    );
+    let replayed = fixture.entity("entity-1");
+    let shard = replayed.shard_id(&fixture.sharding_config);
+
+    let activated = <LifecycleRoute as EntityRoute<LifecycleCommand>>::activate_entity(
+        &fixture.route,
+        &fixture.entity_type,
+        replayed.entity_id(),
+        shard,
+    )
+    .unwrap();
+    assert!(activated);
+    assert_eq!(fixture.route.entity_count(), 1);
+    assert_eq!(
+        fixture.route.armed_idle_timers(),
+        1,
+        "a replayed incarnation arms its idle timer"
+    );
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(1)).await;
+    assert_eq!(fixture.incarnations(), 1);
+    wait_for_armed_idle_timers(&fixture.route, 0).await;
+
+    // A replay followed by a delivery still runs one timer task, not two.
+    let delivered = fixture.entity("entity-2");
+    let shard = delivered.shard_id(&fixture.sharding_config);
+    let activated = <LifecycleRoute as EntityRoute<LifecycleCommand>>::activate_entity(
+        &fixture.route,
+        &fixture.entity_type,
+        delivered.entity_id(),
+        shard,
+    )
+    .unwrap();
+    assert!(activated);
+    fixture.record(&delivered, "m").unwrap();
+    assert_eq!(fixture.route.armed_idle_timers(), 1);
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(1)).await;
+    assert_eq!(fixture.log(), log_entries(&[(2, "m")]));
+}
+
+#[tokio::test]
+async fn an_entity_respawned_for_a_replay_during_its_stop_idle_passivates() {
+    let mut fixture = fixture(
+        "replay-during-stop-idle",
+        FixtureConfig {
+            idle: Some(Duration::from_millis(50)),
+            stop_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let entity = fixture.entity("entity-1");
+    let shard = entity.shard_id(&fixture.sharding_config);
+
+    fixture.record(&entity, "a").unwrap();
+    assert!(fixture.route.passivate_entity(entity.entity_id()));
+    fixture.await_entered().await;
+    let activated = <LifecycleRoute as EntityRoute<LifecycleCommand>>::activate_entity(
+        &fixture.route,
+        &fixture.entity_type,
+        entity.entity_id(),
+        shard,
+    )
+    .unwrap();
+    assert!(activated);
+    fixture.release.notify_one();
+    wait_for_active(&fixture.route, entity.entity_id()).await;
+
+    // The respawned incarnation gets no message, and still stops when idle.
+    fixture.await_entered().await;
+    fixture.release.notify_one();
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(1)).await;
+    assert_eq!(fixture.incarnations(), 2);
+}
+
+#[derive(Debug)]
+enum SelfPassivating {
+    Now,
+    Incarnation(ReplyTo<usize>),
+}
+
+struct SelfPassivatingEntity {
+    sharding: ClusterSharding,
+    key: EntityTypeKey<SelfPassivating>,
+    entity_id: EntityId,
+    incarnation: usize,
+    outcomes: mpsc::UnboundedSender<bool>,
+}
+
+impl Actor for SelfPassivatingEntity {
+    type Msg = SelfPassivating;
+
+    fn handle<'a>(
+        &'a mut self,
+        _ctx: &'a mut ActorContext<Self::Msg>,
+        msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        actor_future(async move {
+            match msg {
+                SelfPassivating::Now => {
+                    let passivated = self
+                        .sharding
+                        .passivate_entity_id(&self.key, &self.entity_id)
+                        .expect("entity type is registered");
+                    let _ = self.outcomes.send(passivated);
+                }
+                SelfPassivating::Incarnation(reply_to) => {
+                    let _ = reply_to.reply(self.incarnation);
+                }
+            }
+            Ok(ActorAction::Continue)
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_entity_can_passivate_itself_from_inside_handle() {
+    let system = ActorSystem::new("passivate-from-handle");
+    let sharding = ClusterSharding::get(&system);
+    let key = EntityTypeKey::<SelfPassivating>::new("SelfPassivating")
+        .with_number_of_shards(4)
+        .unwrap();
+    let incarnations = Arc::new(AtomicUsize::new(0));
+    let (outcomes_tx, mut outcomes) = mpsc::unbounded_channel();
+    let registration = sharding
+        .init(Entity::of(key.clone(), {
+            let sharding = sharding.clone();
+            let key = key.clone();
+            let incarnations = incarnations.clone();
+            move |context: EntityContext<SelfPassivating>| SelfPassivatingEntity {
+                sharding: sharding.clone(),
+                key: key.clone(),
+                entity_id: context.entity_id().clone(),
+                incarnation: incarnations.fetch_add(1, Ordering::SeqCst) + 1,
+                outcomes: outcomes_tx.clone(),
+            }
+        }))
+        .unwrap();
+    let entity = registration.entity_ref_for("entity-1");
+
+    let first = entity
+        .ask(SelfPassivating::Incarnation, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(first, 1);
+    entity.tell(SelfPassivating::Now).unwrap();
+    let passivated = tokio::time::timeout(Duration::from_secs(1), outcomes.recv())
+        .await
+        .expect("passivate_entity_id returns inside handle")
+        .expect("outcome channel open");
+    assert!(passivated);
+    for _attempt in 0..200 {
+        if sharding
+            .registration_state(&key)
+            .is_some_and(|state| state.local_entity_count() == 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        sharding
+            .registration_state(&key)
+            .map(|state| state.local_entity_count()),
+        Some(0)
+    );
+
+    let second = entity
+        .ask(SelfPassivating::Incarnation, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(second, 2);
+    system.shutdown();
+}
