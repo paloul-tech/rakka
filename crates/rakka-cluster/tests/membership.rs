@@ -310,3 +310,247 @@ fn local_discovery_registry_updates_snapshots() {
     assert_eq!(snapshot.nodes().len(), 1);
     assert_eq!(snapshot.nodes()[0].id().logical_id(), "rakka-1");
 }
+
+/// Local `rakka-0` and peer `rakka-1`, both up at 1.
+fn two_up(config: MembershipConfig) -> (ClusterMembership, NodeId) {
+    let local = node("rakka-0", "uid-a", 2552);
+    let local_id = local.id().clone();
+    let remote = node("rakka-1", "uid-b", 2552);
+    let remote_id = remote.id().clone();
+    let mut membership = ClusterMembership::new(local, config);
+    membership
+        .record_discovery(DiscoverySnapshot::new("static", 1, [remote]))
+        .unwrap();
+    membership.mark_up(&local_id, 1).unwrap();
+    membership.mark_up(&remote_id, 1).unwrap();
+    (membership, remote_id)
+}
+
+/// Silent since 1: unreachable at 51, down at 151, with `config(1)`'s timeouts.
+fn down_by_silence(membership: &mut ClusterMembership) {
+    membership.tick(51);
+    membership.tick(151);
+}
+
+#[test]
+fn a_down_member_reported_again_rejoins_as_joining() {
+    let (mut membership, remote_id) = two_up(config(1));
+    down_by_silence(&mut membership);
+    assert_eq!(
+        membership.member(&remote_id).unwrap().state(),
+        MembershipState::Down
+    );
+
+    let events = membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            200,
+            [node("rakka-1", "uid-b", 2552)],
+        ))
+        .unwrap();
+
+    assert_eq!(
+        events,
+        vec![MembershipEvent::MemberRejoined {
+            node_id: remote_id.clone(),
+        }]
+    );
+    let record = membership.member(&remote_id).unwrap();
+    assert_eq!(record.state(), MembershipState::Joining);
+    assert_eq!(record.last_seen_millis(), 200);
+    assert_eq!(record.revision(), membership.revision());
+    assert_eq!(
+        membership.mark_up(&remote_id, 200).unwrap(),
+        Some(MembershipEvent::MemberUp {
+            node_id: remote_id.clone(),
+        })
+    );
+}
+
+#[test]
+fn an_explicitly_downed_member_rejoins_at_the_next_report() {
+    let (mut membership, remote_id) = two_up(config(1));
+    membership.mark_down(&remote_id, 10).unwrap();
+
+    let events = membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            11,
+            [node("rakka-1", "uid-b", 2552)],
+        ))
+        .unwrap();
+
+    assert_eq!(
+        events,
+        vec![MembershipEvent::MemberRejoined {
+            node_id: remote_id.clone(),
+        }]
+    );
+    assert_eq!(
+        membership.member(&remote_id).unwrap().state(),
+        MembershipState::Joining
+    );
+}
+
+#[test]
+fn several_down_members_rejoin_in_one_snapshot() {
+    let (mut membership, b_id) = two_up(config(1));
+    let c = node("rakka-2", "uid-c", 2552);
+    let c_id = c.id().clone();
+    membership
+        .record_discovery(DiscoverySnapshot::new("static", 1, [c]))
+        .unwrap();
+    membership.mark_up(&c_id, 1).unwrap();
+    down_by_silence(&mut membership);
+    assert_eq!(
+        membership.member(&c_id).unwrap().state(),
+        MembershipState::Down
+    );
+
+    let events = membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            200,
+            [
+                node("rakka-2", "uid-c", 2552),
+                node("rakka-1", "uid-b", 2552),
+            ],
+        ))
+        .unwrap();
+
+    assert_eq!(
+        events,
+        vec![
+            MembershipEvent::MemberRejoined { node_id: b_id },
+            MembershipEvent::MemberRejoined { node_id: c_id },
+        ]
+    );
+}
+
+#[test]
+fn a_rejoined_member_that_goes_silent_is_marked_unreachable_again() {
+    let (mut membership, remote_id) = two_up(config(1));
+    down_by_silence(&mut membership);
+    membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            200,
+            [node("rakka-1", "uid-b", 2552)],
+        ))
+        .unwrap();
+    // Not promoted: still joining, it is timed from the report that took it
+    // back, not from when it was last seen before the down.
+
+    assert!(membership.tick(249).is_empty());
+    assert_eq!(
+        membership.tick(250),
+        vec![MembershipEvent::MemberUnreachable {
+            node_id: remote_id.clone(),
+        }]
+    );
+}
+
+#[test]
+fn a_removed_member_reported_again_stays_removed() {
+    let (mut membership, remote_id) = two_up(config(1));
+    membership.mark_leaving(&remote_id, 2).unwrap();
+    membership.remove(&remote_id, 3).unwrap();
+
+    let events = membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            4,
+            [node("rakka-1", "uid-b", 2552)],
+        ))
+        .unwrap();
+
+    assert!(events.is_empty());
+    assert_eq!(
+        membership.member(&remote_id).unwrap().state(),
+        MembershipState::Removed
+    );
+}
+
+#[test]
+fn a_down_member_heartbeat_is_still_refused() {
+    let (mut membership, remote_id) = two_up(config(1));
+    down_by_silence(&mut membership);
+
+    assert!(matches!(
+        membership.heartbeat(&remote_id, 200),
+        Err(ClusterError::InvalidTransition {
+            from: MembershipState::Down,
+            to: MembershipState::Up,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn the_hosts_setting_never_downs_and_takes_a_member_back() {
+    let (mut membership, remote_id) = two_up(MembershipConfig::new(
+        1,
+        Duration::from_millis(50),
+        Duration::MAX,
+    ));
+
+    assert_eq!(
+        membership.tick(51),
+        vec![MembershipEvent::MemberUnreachable {
+            node_id: remote_id.clone(),
+        }]
+    );
+    assert!(membership.tick(10_000_000).is_empty());
+    assert_eq!(
+        membership.member(&remote_id).unwrap().state(),
+        MembershipState::Unreachable
+    );
+
+    let events = membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            10_000_001,
+            [node("rakka-1", "uid-b", 2552)],
+        ))
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![MembershipEvent::MemberReachable {
+            node_id: remote_id.clone(),
+        }]
+    );
+    assert_eq!(
+        membership.member(&remote_id).unwrap().state(),
+        MembershipState::Up
+    );
+}
+
+#[test]
+fn membership_config_defaults_to_taking_down_members_back() {
+    assert!(!MembershipConfig::default().down_is_final());
+    assert!(!config(1).down_is_final());
+    assert!(config(1).with_down_is_final(true).down_is_final());
+}
+
+#[test]
+fn down_is_final_keeps_a_reported_member_down() {
+    let (mut membership, remote_id) = two_up(config(1).with_down_is_final(true));
+    down_by_silence(&mut membership);
+
+    let events = membership
+        .record_discovery(DiscoverySnapshot::new(
+            "static",
+            200,
+            [node("rakka-1", "uid-b", 2553)],
+        ))
+        .unwrap();
+
+    assert!(events.is_empty());
+    let record = membership.member(&remote_id).unwrap();
+    assert_eq!(record.state(), MembershipState::Down);
+    assert_eq!(
+        record.node().address().port(),
+        2553,
+        "the descriptor is updated"
+    );
+}

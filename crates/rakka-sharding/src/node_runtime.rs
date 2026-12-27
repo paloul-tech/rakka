@@ -623,6 +623,13 @@ impl ClusterNodeRuntime {
     /// leaving and down states that affect shard ownership. It intentionally
     /// keeps the cluster facade as the membership decision source for callers
     /// that opt into both surfaces.
+    ///
+    /// `Down` and `Removed` members are left out of the discovery snapshot,
+    /// since discovery takes a reported `Down` member back. A `Down` member the
+    /// runtime knows is downed directly instead; one it never saw owns nothing
+    /// here and is skipped. A member the facade takes back is listed again, and
+    /// the runtime takes it back too, unless the runtime's own
+    /// [`MembershipConfig::down_is_final`] is set.
     pub fn apply_cluster_state(
         &mut self,
         state: &ClusterState,
@@ -634,7 +641,12 @@ impl ClusterNodeRuntime {
             state
                 .members()
                 .iter()
-                .filter(|member| member.state() != MembershipState::Removed)
+                .filter(|member| {
+                    !matches!(
+                        member.state(),
+                        MembershipState::Down | MembershipState::Removed
+                    )
+                })
                 .map(|member| member.node().clone()),
         );
         updates.push(self.apply_discovery(snapshot)?);
@@ -644,12 +656,14 @@ impl ClusterNodeRuntime {
                 MembershipState::Leaving => {
                     updates.push(self.mark_leaving(member.node().id(), state.revision())?);
                 }
-                MembershipState::Down => {
+                // A member the runtime never saw owns nothing here: skip it.
+                MembershipState::Down if self.knows(member.node().id()) => {
                     updates.push(self.mark_down(member.node().id(), state.revision())?);
                 }
                 MembershipState::Joining
                 | MembershipState::Up
                 | MembershipState::Unreachable
+                | MembershipState::Down
                 | MembershipState::Removed => {}
             }
         }
@@ -659,6 +673,8 @@ impl ClusterNodeRuntime {
 
     /// Mirrors a high-level cluster facade state through async durable sharding
     /// APIs when configured.
+    ///
+    /// It treats each member as [`Self::apply_cluster_state`] does.
     pub async fn apply_cluster_state_async(
         &mut self,
         state: &ClusterState,
@@ -670,7 +686,12 @@ impl ClusterNodeRuntime {
             state
                 .members()
                 .iter()
-                .filter(|member| member.state() != MembershipState::Removed)
+                .filter(|member| {
+                    !matches!(
+                        member.state(),
+                        MembershipState::Down | MembershipState::Removed
+                    )
+                })
                 .map(|member| member.node().clone()),
         );
         updates.push(self.apply_discovery_async(snapshot).await?);
@@ -683,7 +704,8 @@ impl ClusterNodeRuntime {
                             .await?,
                     );
                 }
-                MembershipState::Down => {
+                // A member the runtime never saw owns nothing here: skip it.
+                MembershipState::Down if self.knows(member.node().id()) => {
                     updates.push(
                         self.mark_down_async(member.node().id(), state.revision())
                             .await?,
@@ -692,6 +714,7 @@ impl ClusterNodeRuntime {
                 MembershipState::Joining
                 | MembershipState::Up
                 | MembershipState::Unreachable
+                | MembershipState::Down
                 | MembershipState::Removed => {}
             }
         }
@@ -811,6 +834,10 @@ impl ClusterNodeRuntime {
     pub async fn release_coordinator_leases_async(&mut self) -> ClusterNodeRuntimeResult<()> {
         self.sharding.release_coordinator_leases_async().await?;
         Ok(())
+    }
+
+    fn knows(&self, node_id: &NodeId) -> bool {
+        self.sharding.membership().member(node_id).is_some()
     }
 
     fn register_peers_from_membership(&mut self) -> ClusterNodeRuntimeResult<usize> {

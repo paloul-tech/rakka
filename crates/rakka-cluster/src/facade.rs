@@ -333,7 +333,8 @@ impl ClusterSettings {
             min_contact_points,
             self.membership_config.failure_timeout(),
             self.membership_config.down_after_unreachable(),
-        );
+        )
+        .with_down_is_final(self.membership_config.down_is_final());
         self
     }
 
@@ -344,7 +345,8 @@ impl ClusterSettings {
             self.membership_config.min_contact_points(),
             timeout,
             self.membership_config.down_after_unreachable(),
-        );
+        )
+        .with_down_is_final(self.membership_config.down_is_final());
         self
     }
 
@@ -356,7 +358,16 @@ impl ClusterSettings {
             self.membership_config.min_contact_points(),
             self.membership_config.failure_timeout(),
             timeout,
-        );
+        )
+        .with_down_is_final(self.membership_config.down_is_final());
+        self
+    }
+
+    /// Sets whether a member marked down stays down when discovery reports it
+    /// again. Default `false`: it is taken back as joining.
+    #[must_use]
+    pub const fn with_down_is_final(mut self, down_is_final: bool) -> Self {
+        self.membership_config = self.membership_config.with_down_is_final(down_is_final);
         self
     }
 
@@ -831,6 +842,12 @@ pub enum ClusterEvent {
         /// Member after the transition.
         member: MemberRecord,
     },
+    /// A node marked down was reported by discovery again and is back to
+    /// joining.
+    MemberRejoined {
+        /// Member after the transition.
+        member: MemberRecord,
+    },
 }
 
 impl ClusterEvent {
@@ -845,7 +862,8 @@ impl ClusterEvent {
             | Self::MemberLeaving { member }
             | Self::MemberUnreachable { member }
             | Self::MemberDown { member }
-            | Self::MemberRemoved { member } => Some(member),
+            | Self::MemberRemoved { member }
+            | Self::MemberRejoined { member } => Some(member),
         }
     }
 
@@ -883,6 +901,7 @@ fn cluster_event_for(
         MembershipEvent::MemberUnreachable { .. } => ClusterEvent::MemberUnreachable { member },
         MembershipEvent::MemberDown { .. } => ClusterEvent::MemberDown { member },
         MembershipEvent::MemberRemoved { .. } => ClusterEvent::MemberRemoved { member },
+        MembershipEvent::MemberRejoined { .. } => ClusterEvent::MemberRejoined { member },
     })
 }
 
