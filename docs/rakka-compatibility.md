@@ -81,8 +81,8 @@ forbid. Within envelope version 1:
   owner's next envelope to that asker is written to the closed connection and
   lost, and the owner's peer task reconnects after it. So during a mixed-version
   window each rejected ask from an older asker to a newer owner costs one
-  connection reset on the asker's side and one lost envelope from the owner. An owner on an older binary never sends
-  the field.
+  connection reset on the asker's side and one lost envelope from the owner.
+  An owner on an older binary never sends the field.
 - The carried codes are the entity delivery codes the HTTP and gRPC adapters
   emit (`entity-no-route`, `entity-mailbox-full`, `entity-mailbox-closed`,
   `entity-not-local`, `entity-spawn-failed`, `entity-remote-encode`,
@@ -91,17 +91,18 @@ forbid. Within envelope version 1:
   `remote-ask-entity-type-mismatch`, `remote-ask-unexpected-destination`,
   `remote-ask-reply-dropped` (the entity accepted the ask and dropped its reply
   handle without answering), and `remote-ask-reply-encode` (the owner could not
-  encode the entity's reply). The last two are new with issue #288: before it,
-  the owner sent nothing in those cases and the asker timed out. A caller that
-  sorts a remote ask's errors now sees `Rejected` with one of them instead of
-  `Timeout`. `rakka-a2a`'s router reports both as `OwnerAsk`, not the
-  retryable `Unavailable` it reported for the timeout, because the ask entered
-  the entity's mailbox; that matches how it reports a local ask's dropped
-  reply.
+  encode the entity's reply).
   (`RemoteEntityAskInboundError::code()` also names
   `remote-ask-missing-request-id`, `remote-ask-missing-source`, and
   `remote-ask-invalid-source`, but those failures happen before the owner knows
   whom to answer, so they are never carried.)
+- `remote-ask-reply-dropped` and `remote-ask-reply-encode` are new with issue
+  #288: before it, the owner sent nothing in those cases and the asker timed
+  out. A caller that sorts a remote ask's errors now sees `Rejected` with one
+  of them instead of `Timeout`. `rakka-a2a`'s router reports both as
+  `OwnerAsk`, not the retryable `Unavailable` it reported for the timeout,
+  because the ask entered the entity's mailbox; that matches how it reports a
+  local ask's dropped reply.
 
 The helper APIs are:
 
@@ -111,6 +112,23 @@ The helper APIs are:
 - `SerializationRegistry::register_protobuf_compatible::<M>(type_id, current_version, policy)` to encode with the current version while accepting every schema version in the policy window.
 
 Rakka does not automatically diff Protobuf descriptors in v1. Schema compatibility is enforced by the explicit registry policy and by tests owned by the application.
+
+### Late replies
+
+A reply that reaches an asker after its request stopped being pending (the
+ask timed out, or the reply is a second one for a request already answered) is
+dropped by the asker's `RemoteRequestRegistry`, which logs it at debug level
+and counts the envelope as handled. Before issue #288 the registry rejected it,
+which closed the owner-to-asker TCP connection, counted an inbound failure on
+the asker, and lost the owner's next envelope to that asker, written to the
+closed connection before the owner's peer task reconnected. That next envelope
+could be the reply to another ask. `RemoteRequestRegistry::complete_reply`
+still returns `RemoteRequestError::UnknownRequestId` for such a reply; only the
+envelope handler treats it as handled. An asker on an older binary still
+rejects a late reply, so during a mixed-version window a late reply to an older
+asker costs the reset and the lost envelope as before. Issue #288 makes late
+replies more common: an owner now answers an accepted ask whose entity dropped
+its reply handle, where it used to send nothing.
 
 ## A2A Adapter Surface
 

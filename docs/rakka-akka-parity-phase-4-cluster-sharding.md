@@ -127,10 +127,8 @@ the owner. Before, the owner sent nothing and the asker waited out its timeout.
 Both codes are public as `REMOTE_ASK_REPLY_DROPPED_CODE` and
 `REMOTE_ASK_REPLY_ENCODE_CODE`. The owner logs each with the code, entity type,
 shard id and requester node, never the entity id or request id. A failure reply
-that reaches the asker after its timeout is a late reply like any other: the
-asker no longer knows the request id and rejects the envelope, which closes the
-owner-to-asker connection, and the owner's next envelope to that asker is lost
-with it before the owner's peer task reconnects.
+that reaches the asker after its timeout is a late reply like any other, and
+the asker drops it (see "Late replies" in `docs/rakka-compatibility.md`).
 
 ## Handoff And Passivation Buffering
 

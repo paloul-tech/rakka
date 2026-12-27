@@ -190,14 +190,29 @@ impl RemoteRequestRegistry {
     }
 }
 
+/// Completes pending replies from inbound reply envelopes.
+///
+/// A reply for a request that is no longer pending (it timed out, was removed,
+/// or was already answered) is late, not malformed: it is dropped and the
+/// envelope counts as handled. Rejecting it would close the connection it came
+/// on, and the sender's next envelope on that connection would be lost with it.
+/// [`RemoteRequestRegistry::complete_reply`] still reports such a reply as
+/// [`RemoteRequestError::UnknownRequestId`]. Every other failure rejects the
+/// envelope.
 impl RemoteEnvelopeHandler for RemoteRequestRegistry {
     fn handle(&self, envelope: RemoteEnvelope) -> RemoteEndpointResult<()> {
         let destination = envelope.destination.clone();
-        self.complete_reply(envelope)
-            .map_err(|error| RemoteEndpointError::HandlerRejected {
+        match self.complete_reply(envelope) {
+            Ok(()) => Ok(()),
+            Err(RemoteRequestError::UnknownRequestId { .. }) => {
+                tracing::debug!("remote reply for a request no longer pending dropped");
+                Ok(())
+            }
+            Err(error) => Err(RemoteEndpointError::HandlerRejected {
                 destination,
                 message: error.to_string(),
-            })
+            }),
+        }
     }
 }
 

@@ -14,12 +14,13 @@ use rakka_remote::{
     register_remote_service_proxy_remove_node_task, register_tcp_remote_drain_task, EncodedPayload,
     InMemoryRemoteTransport, ProtobufEnvelopeCodec, RemoteActorRef, RemoteActorRefInbound,
     RemoteClusteredReceptionist, RemoteClusteredReceptionistError, RemoteDestination,
-    RemoteEndpoint, RemoteEndpointError, RemoteEnvelope, RemoteEnvelopeMetadata, RemoteError,
-    RemoteFailure, RemoteReceptionistListing, RemoteReceptionistListingCodec, RemoteRequestError,
-    RemoteRequestRegistry, RemoteServiceProxyError, RemoteServiceProxyRegistry,
-    RemoteServiceRoutee, RemoteServiceRouteeKey, RemoteTransport, RemoteTransportError,
-    SchemaCompatibilityPolicy, SerializationRegistry, TcpRemoteTransport, TcpRemoteTransportConfig,
-    TcpRemoteTransportError, DEFAULT_REMOTE_ENVELOPE_VERSION, DEFAULT_TCP_REMOTE_BIND_ADDR,
+    RemoteEndpoint, RemoteEndpointError, RemoteEnvelope, RemoteEnvelopeHandler,
+    RemoteEnvelopeMetadata, RemoteError, RemoteFailure, RemoteReceptionistListing,
+    RemoteReceptionistListingCodec, RemoteRequestError, RemoteRequestRegistry,
+    RemoteServiceProxyError, RemoteServiceProxyRegistry, RemoteServiceRoutee,
+    RemoteServiceRouteeKey, RemoteTransport, RemoteTransportError, SchemaCompatibilityPolicy,
+    SerializationRegistry, TcpRemoteTransport, TcpRemoteTransportConfig, TcpRemoteTransportError,
+    DEFAULT_REMOTE_ENVELOPE_VERSION, DEFAULT_TCP_REMOTE_BIND_ADDR,
     DEFAULT_TCP_REMOTE_CONNECT_TIMEOUT, DEFAULT_TCP_REMOTE_IDLE_TIMEOUT,
     DEFAULT_TCP_REMOTE_MAX_FRAME_BYTES, DEFAULT_TCP_REMOTE_OUTBOUND_QUEUE_CAPACITY,
     DEFAULT_TCP_REMOTE_RECONNECT_BACKOFF, REMOTE_FAILURE_MESSAGE_MAX_BYTES,
@@ -1701,7 +1702,7 @@ async fn request_registry_routes_reply_to_pending_waiter() {
 }
 
 #[tokio::test]
-async fn request_registry_timeout_removes_pending_request_and_rejects_late_reply() {
+async fn request_registry_timeout_removes_pending_request_and_drops_late_reply() {
     let mut registry = SerializationRegistry::new();
     registry
         .register_protobuf::<Pong>("rakka.test.Pong", 1)
@@ -1729,17 +1730,14 @@ async fn request_registry_timeout_removes_pending_request_and_rejects_late_reply
             .unwrap(),
     )
     .with_request_id("request-timeout");
-    let error = endpoint.receive_envelope(late_reply).unwrap_err();
 
-    assert!(matches!(
-        error,
-        RemoteEndpointError::HandlerRejected { message, .. }
-            if message.contains("request-timeout") && message.contains("not pending")
-    ));
+    // Late, not malformed: dropped, so the connection it came on stays open.
+    endpoint.receive_envelope(late_reply).unwrap();
+    assert_eq!(requests.pending_count(), 0);
 }
 
 #[tokio::test]
-async fn request_registry_rejects_duplicate_reply_after_completion() {
+async fn request_registry_drops_duplicate_reply_after_completion() {
     let mut registry = SerializationRegistry::new();
     registry
         .register_protobuf::<Pong>("rakka.test.Pong", 1)
@@ -1770,12 +1768,9 @@ async fn request_registry_rejects_duplicate_reply_after_completion() {
         "first"
     );
 
-    let error = endpoint.receive_envelope(reply).unwrap_err();
-    assert!(matches!(
-        error,
-        RemoteEndpointError::HandlerRejected { message, .. }
-            if message.contains("request-duplicate") && message.contains("not pending")
-    ));
+    // A second reply for a request already answered is dropped like a late one.
+    endpoint.receive_envelope(reply).unwrap();
+    assert_eq!(requests.pending_count(), 0);
 }
 
 #[test]
@@ -2373,6 +2368,22 @@ fn late_failure_reply_for_unknown_request_is_reported_not_panicked() {
             request_id: "never-registered".to_string(),
         }
     );
+    assert_eq!(requests.pending_count(), 0);
+}
+
+#[test]
+fn a_late_reply_is_dropped_without_rejecting_its_envelope() {
+    let requests = RemoteRequestRegistry::new(SerializationRegistry::new());
+
+    let handled = RemoteEnvelopeHandler::handle(
+        &requests,
+        RemoteEnvelope::failure_reply(
+            "no-longer-pending",
+            RemoteFailure::new("remote-ask-reply-dropped", "gone"),
+        ),
+    );
+
+    assert_eq!(handled, Ok(()));
     assert_eq!(requests.pending_count(), 0);
 }
 

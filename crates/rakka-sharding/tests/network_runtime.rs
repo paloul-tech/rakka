@@ -1220,6 +1220,99 @@ async fn networked_ask_whose_reply_is_dropped_fails_promptly() {
     system_b.shutdown();
 }
 
+/// A failure reply that reaches an asker after its timeout is late, like a reply
+/// from an entity that answered too slowly: the asker drops it. Rejecting it
+/// would close the owner-to-asker connection and lose the owner's next envelope
+/// to the asker with it.
+#[tokio::test]
+async fn networked_ask_failure_reply_after_the_asker_timed_out_is_dropped() {
+    let registry = cart_registry();
+    let Some((mut node_a, mut node_b)) = build_runtime_pair(registry).await else {
+        return;
+    };
+    let entity_type = EntityType::new("CartAskLateDropped");
+    let config = ShardingConfig::new(8).expect("valid sharding config");
+    let region_a = ShardRegion::new(
+        entity_type.clone(),
+        config.clone(),
+        |_message: RoutedEntityMessage<CartAskCommand>| Ok(()),
+    );
+    let system_b = ActorSystem::new("networked-ask-late-dropped-node-b");
+    let route_b = LocalEntityRoute::new(
+        node_b.local_node().id().clone(),
+        system_b.clone(),
+        |context: LocalEntityContext| DroppingCartEntity { context },
+    );
+    let region_b = ShardRegion::new(entity_type.clone(), config, route_b);
+    node_a
+        .register_region(region_a.clone())
+        .expect("node a owner cache region should register");
+    node_b
+        .register_entity_ask_region::<CartGet, CartAskCommand, CartReply, _>(
+            region_b,
+            |request, reply_to| CartAskCommand::Get {
+                prefix: request.prefix,
+                reply_to,
+            },
+        )
+        .expect("node b ask region should register");
+    apply_pair_discovery(&mut node_a, &mut node_b);
+    let entity_id = entity_owned_by(&node_a, &entity_type, node_b.local_node().id().logical_id());
+    let entity = EntityRef::<CartAskCommand>::new(entity_type, entity_id.clone());
+    let envelopes_before = node_a.transport_snapshot().inbound_envelopes();
+
+    let error = node_a
+        .ask_client()
+        .ask::<CartGet, CartAskCommand, CartReply>(
+            &region_a,
+            &entity,
+            CartGet {
+                prefix: "late-drop".to_string(),
+            },
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RemoteEntityAskError::Reply {
+                error: RemoteRequestError::Timeout,
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    // The late failure reply arrives about 200 ms after the timeout.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        node_a.transport_snapshot().inbound_failures(),
+        0,
+        "the asker rejected the late failure reply and closed the connection"
+    );
+    assert_eq!(
+        node_a.transport_snapshot().inbound_envelopes(),
+        envelopes_before + 1,
+        "the late failure reply reached the asker"
+    );
+
+    let reply: CartReply = node_a
+        .ask_client()
+        .ask(
+            &region_a,
+            &entity,
+            CartGet {
+                prefix: "total".to_string(),
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("the owner's next reply is not lost");
+    assert_eq!(reply.summary, format!("{}:total", entity_id.as_str()));
+    assert_eq!(node_a.requests().pending_count(), 0);
+
+    system_b.shutdown();
+}
+
 #[tokio::test]
 async fn networked_ask_whose_reply_cannot_be_encoded_fails_promptly() {
     let Some(mut node_a) = build_runtime("rakka-0", "uid-a", cart_registry()).await else {
