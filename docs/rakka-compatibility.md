@@ -45,6 +45,12 @@ The helper APIs are:
 - `ClusterProtocol::n_to_n_plus_one(version, base_minor)` for nodes participating in that window.
 - `CompatibilityRange::exact(version)` and `ClusterProtocol::exact(version)` for incompatible migrations.
 
+### Membership after Down
+
+- Since issue #310, a member marked `Down` that discovery reports again goes back to `Joining`, with `MembershipEvent::MemberRejoined` (`ClusterEvent::MemberRejoined` on the facade), and is promoted to `Up` as any joining member is. Before, `Down` was final for that `NodeId`. Any later report counts, so a node downed on purpose while it stays registered comes back at the next discovery poll. `Removed` stays final.
+- The two new variants break a `match` on `MembershipEvent` or `ClusterEvent` without a wildcard arm.
+- Nodes of different builds can disagree during a rolling update: a node from before this change keeps a returning member `Down` while an updated node takes it back. Once every node runs this build, they agree.
+
 ## Remote Protobuf Schemas
 
 Remote envelopes carry `codec_id`, `message_type_id`, and `schema_version`. Protobuf is the default codec, but schema compatibility is still explicit.

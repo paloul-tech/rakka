@@ -126,6 +126,10 @@ gossip or consensus. A discovery/membership provider used this way must satisfy:
 - A node that cannot reach the arbiter loses its registration and is removed
   (fail-stop). If the arbiter is globally unavailable, no new ownership decisions
   are made and existing durable state is untouched.
+- A member marked `Down` that the arbiter reports again is taken back: it goes to
+  `Joining`, with `MemberRejoined`, and is promoted as any joining member is. So
+  a node that comes back under its id, for example after its registration
+  lapsed and was renewed, is counted again on every node. `Removed` stays final.
 
 Guarantees (under this contract):
 

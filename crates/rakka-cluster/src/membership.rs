@@ -178,6 +178,12 @@ pub enum MembershipEvent {
         /// Node id.
         node_id: NodeId,
     },
+    /// A node marked down was reported by discovery again and is back to
+    /// joining.
+    MemberRejoined {
+        /// Node id.
+        node_id: NodeId,
+    },
 }
 
 impl MembershipEvent {
@@ -191,7 +197,8 @@ impl MembershipEvent {
             | Self::MemberLeaving { node_id }
             | Self::MemberUnreachable { node_id }
             | Self::MemberDown { node_id }
-            | Self::MemberRemoved { node_id } => node_id,
+            | Self::MemberRemoved { node_id }
+            | Self::MemberRejoined { node_id } => node_id,
         }
     }
 }
@@ -420,6 +427,11 @@ impl ClusterMembership {
     }
 
     /// Records a discovery snapshot and adds newly observed compatible nodes.
+    ///
+    /// A member marked [`MembershipState::Down`] that the snapshot reports again
+    /// goes back to [`MembershipState::Joining`], with
+    /// [`MembershipEvent::MemberRejoined`]: it came back under its id. A
+    /// [`MembershipState::Removed`] member stays removed.
     pub fn record_discovery(
         &mut self,
         snapshot: DiscoverySnapshot,
@@ -444,10 +456,17 @@ impl ClusterMembership {
 
             if let Some(record) = self.members.get_mut(node.id()) {
                 record.node = node;
-                if !matches!(
-                    record.state,
-                    MembershipState::Down | MembershipState::Removed
-                ) {
+                if record.state == MembershipState::Down {
+                    // Discovery reports a member marked down: it came back
+                    // under its id, so it joins again (issue #310).
+                    record.state = MembershipState::Joining;
+                    record.last_seen_millis = observed_at_millis;
+                    self.revision += 1;
+                    record.revision = self.revision;
+                    events.push(MembershipEvent::MemberRejoined {
+                        node_id: record.node.id().clone(),
+                    });
+                } else if record.state != MembershipState::Removed {
                     record.last_seen_millis = observed_at_millis;
                     if record.state == MembershipState::Unreachable {
                         record.state = MembershipState::Up;

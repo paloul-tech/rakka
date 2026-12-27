@@ -342,6 +342,140 @@ fn runtime_no_downing_strategy_keeps_unreachable_member() {
     );
 }
 
+fn fast_settings(local: ClusterNode, min_contact_points: usize) -> ClusterSettings {
+    ClusterSettings::new(local)
+        .with_min_contact_points(min_contact_points)
+        .with_failure_timeout(Duration::from_millis(10))
+        .with_down_after_unreachable(Duration::from_millis(10))
+}
+
+#[test]
+fn runtime_takes_back_a_member_downed_for_silence() {
+    let node_a = node("rakka-0", "uid-a", 25520);
+    let node_b = node("rakka-1", "uid-b", 25521);
+    let runtime = ClusterRuntime::from_settings(fast_settings(node_a.clone(), 2));
+    let discovery = StaticDiscovery::new([node_a, node_b.clone()]);
+    runtime
+        .poll_discovery(&discovery, 1)
+        .expect("cluster forms");
+    runtime.tick(11).expect("unreachable");
+    let down = runtime.tick(21).expect("down");
+    assert_eq!(
+        down.state().member(node_b.id()).expect("node b").state(),
+        MembershipState::Down
+    );
+
+    let update = runtime
+        .poll_discovery(&discovery, 22)
+        .expect("the returning member is applied");
+
+    match update.events() {
+        [ClusterEvent::MemberRejoined { member: rejoined }, ClusterEvent::MemberUp { member: up }] =>
+        {
+            assert_eq!(rejoined.node().id(), node_b.id());
+            assert_eq!(up.node().id(), node_b.id());
+        }
+        other => panic!("expected a rejoin then an up, got {other:?}"),
+    }
+    assert_eq!(
+        update.state().member(node_b.id()).expect("node b").state(),
+        MembershipState::Up
+    );
+}
+
+#[test]
+fn runtime_rejoin_waits_for_enough_contact_points() {
+    let node_a = node("rakka-0", "uid-a", 25520);
+    let node_b = node("rakka-1", "uid-b", 25521);
+    let node_c = node("rakka-2", "uid-c", 25522);
+    let runtime = ClusterRuntime::from_settings(fast_settings(node_a.clone(), 3));
+    runtime
+        .poll_discovery(
+            &StaticDiscovery::new([node_a.clone(), node_b.clone(), node_c.clone()]),
+            1,
+        )
+        .expect("cluster forms");
+    runtime.tick(11).expect("unreachable");
+    runtime.tick(21).expect("down");
+
+    let first = runtime
+        .poll_discovery(&StaticDiscovery::new([node_a.clone(), node_b.clone()]), 22)
+        .expect("one member returns");
+    match first.events() {
+        [ClusterEvent::MemberRejoined { member }] => {
+            assert_eq!(member.node().id(), node_b.id());
+        }
+        other => panic!("expected only node b's rejoin, got {other:?}"),
+    }
+    assert_eq!(
+        first.state().member(node_b.id()).expect("node b").state(),
+        MembershipState::Joining,
+        "two contact points of three: node b waits"
+    );
+
+    let second = runtime
+        .poll_discovery(
+            &StaticDiscovery::new([node_a, node_b.clone(), node_c.clone()]),
+            23,
+        )
+        .expect("the other member returns");
+    let kinds = second
+        .events()
+        .iter()
+        .map(|event| match event {
+            ClusterEvent::MemberRejoined { member } => ("rejoined", member.node().id().clone()),
+            ClusterEvent::MemberUp { member } => ("up", member.node().id().clone()),
+            other => panic!("unexpected event {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        vec![
+            ("rejoined", node_c.id().clone()),
+            ("up", node_b.id().clone()),
+            ("up", node_c.id().clone()),
+        ]
+    );
+    for id in [node_b.id(), node_c.id()] {
+        assert_eq!(
+            second.state().member(id).expect("member").state(),
+            MembershipState::Up
+        );
+    }
+}
+
+#[test]
+fn manager_join_takes_back_a_member_downed_by_the_runtime() {
+    let node_a = node("rakka-0", "uid-a", 25520);
+    let node_b = node("rakka-1", "uid-b", 25521);
+    let runtime = ClusterRuntime::from_settings(fast_settings(node_a.clone(), 2));
+    let discovery = StaticDiscovery::new([node_a, node_b.clone()]);
+    runtime
+        .poll_discovery(&discovery, 1_000)
+        .expect("cluster forms");
+    runtime.tick(1_010).expect("unreachable");
+    runtime.tick(1_020).expect("down");
+
+    // The manager stamps its changes with its own counter, far below 1,020.
+    let join = runtime
+        .cluster()
+        .manager()
+        .join(node_b.clone())
+        .expect("a join takes a down member back");
+
+    assert!(matches!(
+        join.events(),
+        [
+            ClusterEvent::MemberRejoined { .. },
+            ClusterEvent::MemberUp { .. }
+        ]
+    ));
+    assert_eq!(
+        join.state().member(node_b.id()).expect("node b").state(),
+        MembershipState::Up
+    );
+}
+
 fn node(logical_id: &str, incarnation: &str, port: u16) -> ClusterNode {
     ClusterNode::new(
         NodeId::new(logical_id, incarnation),

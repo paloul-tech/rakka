@@ -831,6 +831,12 @@ pub enum ClusterEvent {
         /// Member after the transition.
         member: MemberRecord,
     },
+    /// A node marked down was reported by discovery again and is back to
+    /// joining.
+    MemberRejoined {
+        /// Member after the transition.
+        member: MemberRecord,
+    },
 }
 
 impl ClusterEvent {
@@ -845,7 +851,8 @@ impl ClusterEvent {
             | Self::MemberLeaving { member }
             | Self::MemberUnreachable { member }
             | Self::MemberDown { member }
-            | Self::MemberRemoved { member } => Some(member),
+            | Self::MemberRemoved { member }
+            | Self::MemberRejoined { member } => Some(member),
         }
     }
 
@@ -883,6 +890,7 @@ fn cluster_event_for(
         MembershipEvent::MemberUnreachable { .. } => ClusterEvent::MemberUnreachable { member },
         MembershipEvent::MemberDown { .. } => ClusterEvent::MemberDown { member },
         MembershipEvent::MemberRemoved { .. } => ClusterEvent::MemberRemoved { member },
+        MembershipEvent::MemberRejoined { .. } => ClusterEvent::MemberRejoined { member },
     })
 }
 
