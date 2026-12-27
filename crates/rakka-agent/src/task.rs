@@ -18697,6 +18697,85 @@ mod refused_epoch_creation_tests {
     }
 }
 
+/// What a board task answers its team, for the team's own size tests: the real
+/// answer, so the team counts what a task sends and not a copy of its format.
+#[cfg(test)]
+pub(crate) mod team_claim_answers {
+    use super::*;
+
+    /// Answers `envelope`, a claim or a release, as a task that already
+    /// accepted the claim under `member` and whose run now waits for input,
+    /// the longest of the statuses an answer names.
+    pub(crate) fn after_acceptance(
+        envelope: &AgentExchangeEnvelope,
+        member: &AgentId,
+    ) -> AgentExchangeResult {
+        let command: crate::coordination::AgentTeamClaimCommand = envelope
+            .payload()
+            .decode(crate::coordination::AGENT_TEAM_CLAIM_PAYLOAD_TYPE)
+            .expect("the claim decodes");
+        let now = AgentTimestampMillis::new(1);
+        // Not the task the envelope names: a board takes ids longer than a
+        // task may have, and no answer to a claim carries the task's id.
+        let scope = AgentTaskScope::new(
+            command.team.tenant().clone(),
+            AgentTaskId::new("board-task").expect("the task id is valid"),
+        )
+        .expect("the scope is valid");
+        let schema = |id: &str| {
+            AgentSchemaRef::new(
+                AgentSchemaId::new(id).expect("the schema id is valid"),
+                AgentRevisionNumber::INITIAL,
+            )
+        };
+        let mut state = AgentTaskState::uncreated(scope, now);
+        create_task(
+            &mut state,
+            &AgentOperationId::new(AgentOperationKind::TaskCreation, ["create"])
+                .expect("the operation id derives"),
+            AgentTaskCreation {
+                definition: AgentTaskDefinition::new(
+                    AgentTaskDefinitionId::new("triage").expect("the definition id is valid"),
+                    "Triage one ticket.",
+                    schema("in"),
+                    schema("out"),
+                )
+                .expect("the definition is valid"),
+                input: AgentTaskContent::inline(serde_json::json!({ "ticket": 1 }))
+                    .expect("the input is inline-bounded"),
+                assignee: None,
+                team: Some(command.team.team().clone()),
+                goal: None,
+                goal_mode: Default::default(),
+                goal_spec: None,
+                parent: None,
+                dependencies: Vec::new(),
+                escrow: None,
+                wake: None,
+                delegation: None,
+                telemetry: Default::default(),
+            },
+            now,
+        )
+        .expect("the board task creates");
+        let task = state.task.as_mut().expect("the task exists");
+        task.status = AgentTaskStatus::WaitingForInput;
+        task.team_claim_fence = command.epoch;
+        task.team_claim = Some(Box::new(AgentTaskTeamClaim {
+            claim: command.claim.clone(),
+            team: command.team.clone(),
+            member: member.clone(),
+            epoch: command.epoch,
+            target_generation: None,
+            status: AgentTaskTeamClaimStatus::Accepted,
+            result_settled: true,
+            recorded_at: now,
+            settled_at: Some(now),
+        }));
+        apply_team_claim(&mut state, envelope, now)
+    }
+}
+
 #[cfg(test)]
 mod team_claim_bounds_tests {
     use super::*;

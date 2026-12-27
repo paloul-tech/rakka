@@ -1112,10 +1112,14 @@ impl AgentTeamState {
     /// is what a durable store's per-value limit applies to: the team, the
     /// operation log, the pending history outbox and the exchange journal.
     ///
-    /// Every part of the record has a cap, and the widest record those caps
-    /// admit fits (see [`AGENT_TEAM_MATERIALIZED_MAX_BYTES`]). So this is a
-    /// guard against a part someone adds without one, not a refusal a caller
-    /// should expect.
+    /// The widest record a team can reach fits (see
+    /// [`AGENT_TEAM_MATERIALIZED_MAX_BYTES`]), so this is a guard, not a
+    /// refusal a caller should expect. Everything a command, a notice or a
+    /// claim result writes has a cap here. Two things in the exchange journal
+    /// do not, because it stores them as they arrive: the text of a task's
+    /// refusal, and the code of a failed delivery. The tests count the longest
+    /// refusal this build's tasks send; a longer one, or a transport of the
+    /// application's own with very long codes, is what this guard is left for.
     ///
     /// Only commands ask. What another entity reports has already happened,
     /// and is recorded whatever the size.
@@ -4988,8 +4992,8 @@ mod bounds_tests {
         }
     }
 
-    /// The `n`th of the widest exchanges a board decision owes its task.
-    fn widest_owed(state: &AgentTeamState, n: usize) -> AgentExchangeEnvelope {
+    /// The `n`th claim a board decision owes its task, and its release.
+    fn owed_shapes(state: &AgentTeamState, n: usize) -> [AgentExchangeEnvelope; 2] {
         let epoch = u64::MAX - n as u64;
         let task = board_task(n % 32);
         let claim =
@@ -5004,7 +5008,7 @@ mod bounds_tests {
             lease_expires_at: FAR,
         };
         let tenant = scope().tenant().clone();
-        widest_of([
+        [
             owed_claim_exchange(
                 state,
                 team_claim_operation_id(&tenant, &claim).expect("the id derives"),
@@ -5019,47 +5023,16 @@ mod bounds_tests {
                 FAR,
             )
             .expect("the release builds"),
-        ])
-    }
-
-    /// The widest answer a task gives a claim action. The two shapes are
-    /// `record_team_claim`'s receipt and `release_team_claim`'s longest
-    /// refusal, with the payloads the task sends.
-    fn widest_claim_answer(claim: &AgentTeamClaimId) -> AgentExchangeResult {
-        let status = AgentTaskStatus::WaitingForInput;
-        let code = "team-claim-already-owned";
-        widest_of([
-            AgentExchangeResult::accepted(
-                AgentExchangePayload::encode(
-                    crate::task::AGENT_TEAM_CLAIM_OUTCOME_PAYLOAD_TYPE,
-                    &crate::task::AgentTeamClaimApplyOutcome {
-                        status,
-                        claim: claim.clone(),
-                        epoch: u64::MAX,
-                    },
-                )
-                .expect("the receipt encodes"),
-            ),
-            AgentExchangeResult::rejected(
-                code,
-                format!("claim {claim} is accepted by {}", member(0)),
-                AgentExchangePayload::encode(
-                    crate::task::AGENT_TASK_DECISION_PAYLOAD_TYPE,
-                    &crate::task::AgentTaskDecision::Refused {
-                        code: code.to_string(),
-                        status,
-                    },
-                )
-                .expect("the refusal encodes"),
-            ),
-        ])
+        ]
     }
 
     /// A team record with every collection at its cap and every entry at its
     /// widest: what [`AGENT_TEAM_MATERIALIZED_MAX_BYTES`] has to hold.
     ///
-    /// It is built from the types the record stores, so a field added to one
-    /// of them does not compile here until this test counts it.
+    /// Members, board entries, messages and the team are written out field by
+    /// field, so a field added to one does not compile here until it is
+    /// counted. The rest is built by the constructors the entity uses, and a
+    /// new optional field there has to be set here by hand.
     fn widest_record() -> AgentTeamState {
         let capability_scopes = scopes(AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES);
         let members: BTreeMap<_, _> = (0..crate::coordination::AGENT_TEAM_MAX_MEMBERS as usize)
@@ -5090,6 +5063,11 @@ mod bounds_tests {
             .with_claim_lease_ms(u64::MAX)
             .with_tool(crate::AgentToolId::new(widest(0)).expect("the tool id is valid"));
         policy.revision = AgentRevisionNumber::new(u64::MAX);
+        // The ceilings are stored as given and clamped where they are read.
+        policy.max_members = u32::MAX;
+        policy.max_board_entries = u32::MAX;
+        policy.max_messages = u32::MAX;
+        policy.max_message_bytes = usize::MAX;
         let mut state = AgentTeamState::uncreated(scope(), FAR);
         state.next_history_sequence = AgentTeamHistorySequence(u64::MAX - 64);
         state.team = Some(AgentTeam {
@@ -5134,19 +5112,18 @@ mod bounds_tests {
 
         let mut journal = AgentExchangeJournal::new();
         for n in 0..crate::choreography::AGENT_EXCHANGE_LOG_CAPACITY {
-            let owed = widest_owed(&state, n);
-            let command: AgentTeamClaimCommand = owed
-                .payload()
-                .decode(AGENT_TEAM_CLAIM_PAYLOAD_TYPE)
-                .expect("the claim decodes");
+            let (owed, answer) = owed_shapes(&state, n)
+                .into_iter()
+                .map(|owed| {
+                    let answer =
+                        crate::task::team_claim_answers::after_acceptance(&owed, &member(0));
+                    (owed, answer)
+                })
+                .max_by_key(|(owed, answer)| stored(owed.operation_id()) + stored(answer))
+                .expect("there are two");
             journal.initiate(owed.clone(), FAR).expect("there is room");
             journal
-                .settle(
-                    owed.operation_id(),
-                    owed.kind(),
-                    widest_claim_answer(&command.claim),
-                    FAR,
-                )
+                .settle(owed.operation_id(), owed.kind(), answer, FAR)
                 .expect("the claim settles");
 
             // A notice the board refuses for good answers with a message; one
@@ -5162,7 +5139,10 @@ mod bounds_tests {
         }
         for n in 0..crate::choreography::AGENT_EXCHANGE_PENDING_CAPACITY {
             // Past the settled ones, whose ids the journal still answers for.
-            let owed = widest_owed(&state, crate::choreography::AGENT_EXCHANGE_LOG_CAPACITY + n);
+            let owed = widest_of(owed_shapes(
+                &state,
+                crate::choreography::AGENT_EXCHANGE_LOG_CAPACITY + n,
+            ));
             let operation = owed.operation_id().clone();
             journal.initiate(owed, FAR).expect("there is room");
             journal.record_unsettleable_refusal(&operation, &"c".repeat(64), FAR);
