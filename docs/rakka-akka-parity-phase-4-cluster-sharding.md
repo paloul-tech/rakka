@@ -118,6 +118,20 @@ stale across a handoff) is answered the same way with `entity-not-local`, naming
 the owner that node knows, rather than with the encode failure of trying to
 forward an ask whose reply handle is local to the node it reached.
 
+An ask the entity accepted is answered the same way when no reply can follow:
+with `remote-ask-reply-dropped` when the entity drops its reply handle without
+answering (it stopped with the ask still queued, failed while handling it, or
+chose not to answer), and with `remote-ask-reply-encode` when the owner cannot
+encode the reply, usually because no codec for the reply type is registered on
+the owner. Before, the owner sent nothing and the asker waited out its timeout.
+Both codes are public as `REMOTE_ASK_REPLY_DROPPED_CODE` and
+`REMOTE_ASK_REPLY_ENCODE_CODE`. The owner logs each with the code, entity type,
+shard id and requester node, never the entity id or request id. A failure reply
+that reaches the asker after its timeout is a late reply like any other: the
+asker no longer knows the request id and rejects the envelope, which closes the
+owner-to-asker connection, and the owner's next envelope to that asker is lost
+with it before the owner's peer task reconnects.
+
 ## Handoff And Passivation Buffering
 
 Facade-created entity types enable bounded shard buffering by default. Messages

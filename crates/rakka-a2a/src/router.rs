@@ -245,6 +245,10 @@ mod tests {
             "remote-ask-entity-type-mismatch",
             "entity-rejected",
             "entity-remote-encode",
+            // The ask entered the entity's mailbox, so these are final, like a
+            // local ask's dropped reply (issue #288).
+            "remote-ask-reply-dropped",
+            "remote-ask-reply-encode",
         ] {
             let error = remote_ask_error(rejected(code));
             assert!(

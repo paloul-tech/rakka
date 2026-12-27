@@ -77,17 +77,27 @@ forbid. Within envelope version 1:
 - An asker on an older binary ignores the field and reports
   `RemoteRequestError::Decode` for that reply instead of a timeout. Its reply
   handler also returns that decode failure to the endpoint, which closes the
-  owner-to-asker TCP connection and counts an inbound failure on the asker; the
-  owner's peer task reconnects on its next send. So during a mixed-version
+  owner-to-asker TCP connection and counts an inbound failure on the asker. The
+  owner's next envelope to that asker is written to the closed connection and
+  lost, and the owner's peer task reconnects after it. So during a mixed-version
   window each rejected ask from an older asker to a newer owner costs one
-  connection reset on the asker's side. An owner on an older binary never sends
+  connection reset on the asker's side and one lost envelope from the owner. An owner on an older binary never sends
   the field.
 - The carried codes are the entity delivery codes the HTTP and gRPC adapters
   emit (`entity-no-route`, `entity-mailbox-full`, `entity-mailbox-closed`,
   `entity-not-local`, `entity-spawn-failed`, `entity-remote-encode`,
   `entity-remote-send`, `entity-shard-handoff`, `entity-shard-buffer-full`,
   `entity-rejected`) plus `remote-ask-decode`,
-  `remote-ask-entity-type-mismatch`, and `remote-ask-unexpected-destination`.
+  `remote-ask-entity-type-mismatch`, `remote-ask-unexpected-destination`,
+  `remote-ask-reply-dropped` (the entity accepted the ask and dropped its reply
+  handle without answering), and `remote-ask-reply-encode` (the owner could not
+  encode the entity's reply). The last two are new with issue #288: before it,
+  the owner sent nothing in those cases and the asker timed out. A caller that
+  sorts a remote ask's errors now sees `Rejected` with one of them instead of
+  `Timeout`. `rakka-a2a`'s router reports both as `OwnerAsk`, not the
+  retryable `Unavailable` it reported for the timeout, because the ask entered
+  the entity's mailbox; that matches how it reports a local ask's dropped
+  reply.
   (`RemoteEntityAskInboundError::code()` also names
   `remote-ask-missing-request-id`, `remote-ask-missing-source`, and
   `remote-ask-invalid-source`, but those failures happen before the owner knows

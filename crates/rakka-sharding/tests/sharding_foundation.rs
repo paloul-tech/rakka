@@ -74,7 +74,12 @@ struct RemoteAskCartEntity {
     context: LocalEntityContext,
 }
 
-struct SilentRemoteAskCartEntity;
+/// Never answers: keeps every reply handle, so the asker times out. (Dropping
+/// the handle would answer the asker at once with `remote-ask-reply-dropped`.)
+#[derive(Default)]
+struct SilentRemoteAskCartEntity {
+    unanswered: Vec<ReplyTo<RemoteCartReply>>,
+}
 
 struct NotifyingRemoteCartEntity {
     context: LocalEntityContext,
@@ -173,9 +178,14 @@ impl Actor for SilentRemoteAskCartEntity {
     fn handle<'a>(
         &'a mut self,
         _ctx: &'a mut ActorContext<Self::Msg>,
-        _msg: Self::Msg,
+        msg: Self::Msg,
     ) -> ActorFuture<'a> {
-        actor_future(async { Ok(ActorAction::Continue) })
+        actor_future(async move {
+            match msg {
+                RemoteAskCartCommand::Get { reply_to, .. } => self.unanswered.push(reply_to),
+            }
+            Ok(ActorAction::Continue)
+        })
     }
 }
 
@@ -3257,7 +3267,7 @@ async fn remote_entity_ask_timeout_removes_pending_request() {
     let local_route_a = LocalEntityRoute::new(
         node_a.clone(),
         ActorSystem::new("remote-ask-timeout-node-a-test"),
-        |_context: LocalEntityContext| SilentRemoteAskCartEntity,
+        |_context: LocalEntityContext| SilentRemoteAskCartEntity::default(),
     );
     let region_a = ShardRegion::from_snapshot(
         entity_type.clone(),
@@ -3276,7 +3286,7 @@ async fn remote_entity_ask_timeout_removes_pending_request() {
     let local_route_b = LocalEntityRoute::new(
         node_b.clone(),
         ActorSystem::new("remote-ask-timeout-node-b-test"),
-        |_context: LocalEntityContext| SilentRemoteAskCartEntity,
+        |_context: LocalEntityContext| SilentRemoteAskCartEntity::default(),
     );
     let region_b =
         ShardRegion::from_snapshot(entity_type.clone(), config, &snapshot, local_route_b).unwrap();
