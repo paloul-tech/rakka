@@ -438,7 +438,8 @@ fn a_rejoined_member_that_goes_silent_is_marked_unreachable_again() {
             [node("rakka-1", "uid-b", 2552)],
         ))
         .unwrap();
-    membership.mark_up(&remote_id, 200).unwrap();
+    // Not promoted: still joining, it is timed from the report that took it
+    // back, not from when it was last seen before the down.
 
     assert!(membership.tick(249).is_empty());
     assert_eq!(

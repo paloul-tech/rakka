@@ -1020,6 +1020,79 @@ async fn the_mirror_takes_back_a_member_the_facade_takes_back() {
     assert_eq!(member_state(&runtime, remote.id()), MembershipState::Up);
 }
 
+/// A node runtime that has mirrored nothing yet, and a facade where one peer is
+/// already `Down` and a peer that sorts after it is `Leaving`.
+async fn facade_with_an_unseen_down_member(
+) -> Option<(ClusterNodeRuntime, ClusterRuntime, ClusterNode, ClusterNode)> {
+    let runtime = build_runtime("rakka-0", "uid-a", cart_registry()).await?;
+    let downed = node("rakka-1", "uid-b", unused_port()?);
+    let leaving = node("rakka-2", "uid-c", unused_port()?);
+    let cluster_runtime = ClusterRuntime::from_settings(
+        ClusterSettings::new(runtime.local_node().clone()).with_min_contact_points(2),
+    );
+    cluster_runtime
+        .poll_discovery(
+            &StaticDiscovery::new([
+                runtime.local_node().clone(),
+                downed.clone(),
+                leaving.clone(),
+            ]),
+            1,
+        )
+        .expect("facade discovery should form cluster");
+    let manager = cluster_runtime.cluster().manager();
+    manager.down(downed.id()).expect("a facade down");
+    manager.leave(leaving.id()).expect("a facade leave");
+    Some((runtime, cluster_runtime, downed, leaving))
+}
+
+#[tokio::test]
+async fn mirroring_a_down_member_the_runtime_never_saw() {
+    let Some((mut runtime, cluster_runtime, downed, leaving)) =
+        facade_with_an_unseen_down_member().await
+    else {
+        return;
+    };
+
+    runtime
+        .apply_cluster_state(&cluster_runtime.cluster().state())
+        .expect("a down member the runtime never saw is skipped");
+
+    assert!(runtime
+        .sharding()
+        .membership()
+        .member(downed.id())
+        .is_none());
+    assert_eq!(
+        member_state(&runtime, leaving.id()),
+        MembershipState::Leaving
+    );
+}
+
+#[tokio::test]
+async fn mirroring_a_down_member_the_runtime_never_saw_async() {
+    let Some((mut runtime, cluster_runtime, downed, leaving)) =
+        facade_with_an_unseen_down_member().await
+    else {
+        return;
+    };
+
+    runtime
+        .apply_cluster_state_async(&cluster_runtime.cluster().state())
+        .await
+        .expect("a down member the runtime never saw is skipped");
+
+    assert!(runtime
+        .sharding()
+        .membership()
+        .member(downed.id())
+        .is_none());
+    assert_eq!(
+        member_state(&runtime, leaving.id()),
+        MembershipState::Leaving
+    );
+}
+
 async fn build_runtime_pair(
     registry: SerializationRegistry,
 ) -> Option<(ClusterNodeRuntime, ClusterNodeRuntime)> {
