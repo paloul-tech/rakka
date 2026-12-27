@@ -56,7 +56,7 @@ pub use remote::{
     RemoteEntityAskClient, RemoteEntityAskError, RemoteEntityAskInbound,
     RemoteEntityAskInboundError, RemoteEntityInbound, RemoteEntityInboundError,
     RemoteEntityOutbound, RemoteEntityRoute, RemoteEntitySendFailure,
-    RemoteTransportEntityOutbound,
+    RemoteTransportEntityOutbound, REMOTE_ASK_REPLY_DROPPED_CODE, REMOTE_ASK_REPLY_ENCODE_CODE,
 };
 pub use routing::{
     EntityAskError, EntityDeliveryFailure, EntityRoute, EntityTellError, RoutedEntityMessage,

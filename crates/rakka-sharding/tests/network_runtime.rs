@@ -18,7 +18,8 @@ use rakka_sharding::{
     ClusterNodeRuntime, ClusterNodeRuntimeBuilder, ClusterNodeRuntimeError, ClusterSharding,
     Entity, EntityContext, EntityDeliveryFailure, EntityId, EntityRef, EntityTellError, EntityType,
     EntityTypeKey, LocalEntityContext, LocalEntityRoute, RemoteEntityAskError, RoutedEntityMessage,
-    ShardHandoffState, ShardMoveReason, ShardRegion, ShardingConfig,
+    ShardHandoffState, ShardMoveReason, ShardRegion, ShardingConfig, REMOTE_ASK_REPLY_DROPPED_CODE,
+    REMOTE_ASK_REPLY_ENCODE_CODE,
 };
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -114,6 +115,44 @@ impl Actor for AskCartEntity {
                         summary: format!("{entity_id}:{prefix}"),
                     });
                 }
+            }
+            Ok(ActorAction::Continue)
+        })
+    }
+}
+
+/// Answers every ask except one whose prefix is `drop`, whose reply handle is
+/// dropped unanswered, or `late-drop`, whose reply handle is dropped unanswered
+/// 300 ms later.
+struct DroppingCartEntity {
+    context: LocalEntityContext,
+}
+
+impl Actor for DroppingCartEntity {
+    type Msg = CartAskCommand;
+
+    fn handle<'a>(
+        &'a mut self,
+        _ctx: &'a mut ActorContext<Self::Msg>,
+        msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        let entity_id = self.context.entity_id().as_str().to_string();
+        actor_future(async move {
+            match msg {
+                CartAskCommand::Get { prefix, reply_to } => match prefix.as_str() {
+                    "drop" => drop(reply_to),
+                    "late-drop" => {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            drop(reply_to);
+                        });
+                    }
+                    _ => {
+                        let _ = reply_to.reply(CartReply {
+                            summary: format!("{entity_id}:{prefix}"),
+                        });
+                    }
+                },
             }
             Ok(ActorAction::Continue)
         })
@@ -1091,6 +1130,262 @@ async fn mirroring_a_down_member_the_runtime_never_saw_async() {
         member_state(&runtime, leaving.id()),
         MembershipState::Leaving
     );
+}
+
+#[tokio::test]
+async fn networked_ask_whose_reply_is_dropped_fails_promptly() {
+    let registry = cart_registry();
+    let Some((mut node_a, mut node_b)) = build_runtime_pair(registry).await else {
+        return;
+    };
+    let entity_type = EntityType::new("CartAskDropped");
+    let config = ShardingConfig::new(8).expect("valid sharding config");
+    let region_a = ShardRegion::new(
+        entity_type.clone(),
+        config.clone(),
+        |_message: RoutedEntityMessage<CartAskCommand>| Ok(()),
+    );
+    let system_b = ActorSystem::new("networked-ask-dropped-node-b");
+    let route_b = LocalEntityRoute::new(
+        node_b.local_node().id().clone(),
+        system_b.clone(),
+        |context: LocalEntityContext| DroppingCartEntity { context },
+    );
+    let region_b = ShardRegion::new(entity_type.clone(), config, route_b);
+    node_a
+        .register_region(region_a.clone())
+        .expect("node a owner cache region should register");
+    node_b
+        .register_entity_ask_region::<CartGet, CartAskCommand, CartReply, _>(
+            region_b,
+            |request, reply_to| CartAskCommand::Get {
+                prefix: request.prefix,
+                reply_to,
+            },
+        )
+        .expect("node b ask region should register");
+    apply_pair_discovery(&mut node_a, &mut node_b);
+    let entity_id = entity_owned_by(&node_a, &entity_type, node_b.local_node().id().logical_id());
+    let entity = EntityRef::<CartAskCommand>::new(entity_type, entity_id.clone());
+
+    let outcome: Result<Result<CartReply, RemoteEntityAskError>, _> = tokio::time::timeout(
+        Duration::from_secs(1),
+        node_a.ask_client().ask(
+            &region_a,
+            &entity,
+            CartGet {
+                prefix: "drop".to_string(),
+            },
+            Duration::from_secs(5),
+        ),
+    )
+    .await;
+    let error = outcome
+        .expect("owner should answer the dropped reply well within the ask's timeout")
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RemoteEntityAskError::Reply {
+                error: RemoteRequestError::Rejected { code, .. },
+            } if code == REMOTE_ASK_REPLY_DROPPED_CODE
+        ),
+        "unexpected error: {error:?}"
+    );
+    wait_for(|| node_b.transport_snapshot().inbound_envelopes() >= 1).await;
+    let connections_after_failure = node_b.transport_snapshot().inbound_connections();
+
+    let reply: CartReply = node_a
+        .ask_client()
+        .ask(
+            &region_a,
+            &entity,
+            CartGet {
+                prefix: "total".to_string(),
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("the next ask is answered");
+    assert_eq!(reply.summary, format!("{}:total", entity_id.as_str()));
+    assert_eq!(
+        node_b.transport_snapshot().inbound_connections(),
+        connections_after_failure,
+        "the requester had to reconnect after the failure reply"
+    );
+    assert_eq!(node_a.transport_snapshot().inbound_failures(), 0);
+    assert_eq!(node_b.transport_snapshot().inbound_failures(), 0);
+    assert_eq!(node_a.requests().pending_count(), 0);
+
+    system_b.shutdown();
+}
+
+/// A failure reply that reaches an asker after its timeout is late, like a reply
+/// from an entity that answered too slowly: the asker drops it. Rejecting it
+/// would close the owner-to-asker connection and lose the owner's next envelope
+/// to the asker with it.
+#[tokio::test]
+async fn networked_ask_failure_reply_after_the_asker_timed_out_is_dropped() {
+    let registry = cart_registry();
+    let Some((mut node_a, mut node_b)) = build_runtime_pair(registry).await else {
+        return;
+    };
+    let entity_type = EntityType::new("CartAskLateDropped");
+    let config = ShardingConfig::new(8).expect("valid sharding config");
+    let region_a = ShardRegion::new(
+        entity_type.clone(),
+        config.clone(),
+        |_message: RoutedEntityMessage<CartAskCommand>| Ok(()),
+    );
+    let system_b = ActorSystem::new("networked-ask-late-dropped-node-b");
+    let route_b = LocalEntityRoute::new(
+        node_b.local_node().id().clone(),
+        system_b.clone(),
+        |context: LocalEntityContext| DroppingCartEntity { context },
+    );
+    let region_b = ShardRegion::new(entity_type.clone(), config, route_b);
+    node_a
+        .register_region(region_a.clone())
+        .expect("node a owner cache region should register");
+    node_b
+        .register_entity_ask_region::<CartGet, CartAskCommand, CartReply, _>(
+            region_b,
+            |request, reply_to| CartAskCommand::Get {
+                prefix: request.prefix,
+                reply_to,
+            },
+        )
+        .expect("node b ask region should register");
+    apply_pair_discovery(&mut node_a, &mut node_b);
+    let entity_id = entity_owned_by(&node_a, &entity_type, node_b.local_node().id().logical_id());
+    let entity = EntityRef::<CartAskCommand>::new(entity_type, entity_id.clone());
+    let envelopes_before = node_a.transport_snapshot().inbound_envelopes();
+
+    let error = node_a
+        .ask_client()
+        .ask::<CartGet, CartAskCommand, CartReply>(
+            &region_a,
+            &entity,
+            CartGet {
+                prefix: "late-drop".to_string(),
+            },
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RemoteEntityAskError::Reply {
+                error: RemoteRequestError::Timeout,
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    // The late failure reply arrives about 200 ms after the timeout. The asker
+    // counts an envelope only once its handler accepted it.
+    wait_for(|| node_a.transport_snapshot().inbound_envelopes() > envelopes_before).await;
+    assert_eq!(
+        node_a.transport_snapshot().inbound_failures(),
+        0,
+        "the asker rejected the late failure reply and closed the connection"
+    );
+    assert_eq!(
+        node_a.transport_snapshot().inbound_envelopes(),
+        envelopes_before + 1
+    );
+
+    let reply: CartReply = node_a
+        .ask_client()
+        .ask(
+            &region_a,
+            &entity,
+            CartGet {
+                prefix: "total".to_string(),
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("the owner's next reply is not lost");
+    assert_eq!(reply.summary, format!("{}:total", entity_id.as_str()));
+    assert_eq!(node_a.requests().pending_count(), 0);
+
+    system_b.shutdown();
+}
+
+#[tokio::test]
+async fn networked_ask_whose_reply_cannot_be_encoded_fails_promptly() {
+    let Some(mut node_a) = build_runtime("rakka-0", "uid-a", cart_registry()).await else {
+        return;
+    };
+    let mut owner_registry = SerializationRegistry::new();
+    owner_registry
+        .register_protobuf::<CartCommand>("rakka.test.CartCommand", 1)
+        .expect("cart command codec should register");
+    owner_registry
+        .register_protobuf::<CartGet>("rakka.test.CartGet", 1)
+        .expect("cart get codec should register");
+    let Some(mut node_b) = build_runtime("rakka-1", "uid-b", owner_registry).await else {
+        return;
+    };
+    let entity_type = EntityType::new("CartAskUnencodable");
+    let config = ShardingConfig::new(8).expect("valid sharding config");
+    let region_a = ShardRegion::new(
+        entity_type.clone(),
+        config.clone(),
+        |_message: RoutedEntityMessage<CartAskCommand>| Ok(()),
+    );
+    let system_b = ActorSystem::new("networked-ask-unencodable-node-b");
+    let route_b = LocalEntityRoute::new(
+        node_b.local_node().id().clone(),
+        system_b.clone(),
+        |context: LocalEntityContext| AskCartEntity { context },
+    );
+    let region_b = ShardRegion::new(entity_type.clone(), config, route_b);
+    node_a
+        .register_region(region_a.clone())
+        .expect("node a owner cache region should register");
+    node_b
+        .register_entity_ask_region::<CartGet, CartAskCommand, CartReply, _>(
+            region_b,
+            |request, reply_to| CartAskCommand::Get {
+                prefix: request.prefix,
+                reply_to,
+            },
+        )
+        .expect("node b ask region should register");
+    apply_pair_discovery(&mut node_a, &mut node_b);
+    let entity_id = entity_owned_by(&node_a, &entity_type, node_b.local_node().id().logical_id());
+    let entity = EntityRef::<CartAskCommand>::new(entity_type, entity_id);
+
+    let outcome: Result<Result<CartReply, RemoteEntityAskError>, _> = tokio::time::timeout(
+        Duration::from_secs(1),
+        node_a.ask_client().ask(
+            &region_a,
+            &entity,
+            CartGet {
+                prefix: "total".to_string(),
+            },
+            Duration::from_secs(5),
+        ),
+    )
+    .await;
+    let error = outcome
+        .expect("owner should answer the unencodable reply well within the ask's timeout")
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RemoteEntityAskError::Reply {
+                error: RemoteRequestError::Rejected { code, .. },
+            } if code == REMOTE_ASK_REPLY_ENCODE_CODE
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(node_a.transport_snapshot().inbound_failures(), 0);
+    assert_eq!(node_a.requests().pending_count(), 0);
+
+    system_b.shutdown();
 }
 
 async fn build_runtime_pair(

@@ -82,8 +82,10 @@ count, only when the actor system is terminating, the entity's shard has left
 this node, or the next incarnation stops in `started` before taking it. Those
 warnings name the entity type and shard id, never the entity id.
 
-Idle passivation arms one timer task per active entity; each delivery moves the
-deadline instead of starting another sleeper, and
+Idle passivation arms one timer task per active entity when its incarnation
+starts, whether a message, a remembered-entity replay, or a replay that arrived
+during its stop started it. Each delivery moves the deadline instead of
+starting another sleeper, and
 `LocalEntityRoute::armed_idle_timers()` reports how many timer tasks are
 sleeping. A stop the route cannot queue because the mailbox is full leaves the
 entity active and registered: the idle timer tries again after one more
@@ -97,7 +99,15 @@ the next delivery to that entity resolves it.
 An entity that stops itself by returning `ActorAction::Stop` from `handle`
 leaves its mailbox loop at once. Whatever was already queued behind the message
 it was handling is published as `MailboxClosed` dead letters, and a message that
-reaches the route afterwards is held for the next incarnation.
+reaches the route afterwards is held for the next incarnation. Holding a message
+publishes no dead letter, and neither does a refusal the route hands back to its
+sender (`MailboxFull`): the route sends with `ActorRef::offer`, which hands a
+refused message back without publishing one. A held message the next
+incarnation refuses as the route drains it is dropped, and the first one of
+those is published as a dead letter. A message the region buffered during a
+handoff or a facade passivation that its flush cannot deliver is dropped with a
+"buffered entity message dropped" warning naming the entity type, shard id and
+the failure's code, never the entity id.
 `rakka-process`'s `ProcessBackedEntityAction::Passivate` and the
 `rakka-persistence` actor facades stop entities this way. Passivating through
 the facade's `passivate_entity`, which queues the stop message and the stop in
@@ -112,6 +122,20 @@ node whose region no longer owns the entity's shard (the asker's owner cache was
 stale across a handoff) is answered the same way with `entity-not-local`, naming
 the owner that node knows, rather than with the encode failure of trying to
 forward an ask whose reply handle is local to the node it reached.
+
+An ask the owner accepted is answered the same way when no reply can follow:
+with `remote-ask-reply-dropped` when its reply handle is dropped unanswered
+(the entity stopped with the ask still queued, failed while handling it, or
+chose not to answer, or the ask was dropped before any entity took it, as when
+a handoff's buffer could not deliver it), which does not say whether the entity
+handled the ask, and with `remote-ask-reply-encode` when the owner cannot
+encode the reply, usually because no codec for the reply type is registered on
+the owner. Before, the owner sent nothing and the asker waited out its timeout.
+Both codes are public as `REMOTE_ASK_REPLY_DROPPED_CODE` and
+`REMOTE_ASK_REPLY_ENCODE_CODE`. The owner logs each with the code, entity type,
+shard id and requester node, never the entity id or request id. A failure reply
+that reaches the asker after its timeout is a late reply like any other, and
+the asker drops it (see "Late replies" in `docs/rakka-compatibility.md`).
 
 ## Handoff And Passivation Buffering
 

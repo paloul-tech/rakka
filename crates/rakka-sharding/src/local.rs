@@ -438,7 +438,9 @@ where
                     self.hold_behind_self_stop(actors, &entity_id, message.into_message());
                     return Ok(None);
                 }
-                match actor_ref.tell(message.into_message()) {
+                // `offer`, not `tell`: a refused message is handed back to the sender
+                // or held for the next incarnation, so it is not a dead letter.
+                match actor_ref.offer(message.into_message()) {
                     Ok(()) => {
                         self.note_delivery(actors, &entity_id);
                         Ok(Some(context))
@@ -527,7 +529,8 @@ where
                 return Err(EntityTellError::Delivery { message, failure });
             }
         };
-        match actor_ref.tell(message) {
+        // The message is handed back to the sender if refused: `offer`, not `tell`.
+        match actor_ref.offer(message) {
             Ok(()) => {
                 self.note_delivery(actors, context.entity_id());
                 Ok(Some(context))
@@ -546,6 +549,9 @@ where
     /// Spawns the next incarnation for `context`, drains `held` into it in order, and
     /// registers the slot as active. On a spawn failure the held messages are dropped
     /// with a warning and no slot is registered.
+    ///
+    /// Every incarnation it registers starts its idle timer, held messages or not,
+    /// so one started by a remembered-entity replay passivates when it stays idle.
     fn activate_slot(
         &self,
         actors: &mut SlotRegistry<M>,
@@ -587,9 +593,7 @@ where
                 timer_armed: false,
             },
         );
-        if total > 0 {
-            self.note_delivery(actors, &entity_id);
-        }
+        self.note_delivery(actors, &entity_id);
         Ok(actor_ref)
     }
 
@@ -779,8 +783,8 @@ where
         }
     }
 
-    /// Records a delivery to an active slot: moves its idle deadline and, when no
-    /// timer task is running for this incarnation, starts one.
+    /// Records a delivery to an active slot, or its start: moves its idle deadline
+    /// and, when no timer task is running for this incarnation, starts one.
     fn note_delivery(&self, actors: &mut SlotRegistry<M>, entity_id: &EntityId) {
         let Some(timeout) = self.idle_passivation_timeout else {
             return;

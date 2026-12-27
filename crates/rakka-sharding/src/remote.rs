@@ -228,6 +228,18 @@ impl<M> RemoteEntityAskInboundError<M> {
 
 impl<M> Error for RemoteEntityAskInboundError<M> where M: Debug {}
 
+/// Stable code carried back to the requester when the owner accepted a remote
+/// ask and its reply handle was dropped unanswered: the entity stopped with the
+/// ask queued, failed while handling it, or chose not to answer, or the ask was
+/// dropped before any entity took it (a handoff's buffer could not deliver it,
+/// for one). It does not say whether the entity handled the ask.
+pub const REMOTE_ASK_REPLY_DROPPED_CODE: &str = "remote-ask-reply-dropped";
+
+/// Stable code carried back to the requester when the entity answered a remote
+/// ask but the owner could not encode the reply, usually because no codec is
+/// registered for the reply type on the owner.
+pub const REMOTE_ASK_REPLY_ENCODE_CODE: &str = "remote-ask-reply-encode";
+
 /// Outbound transport for already encoded remote entity envelopes.
 pub trait RemoteEntityOutbound: Send + Sync + 'static {
     /// Sends one remote entity envelope to the node that owns the shard.
@@ -597,6 +609,11 @@ where
     /// its answer at once instead of waiting out its timeout. The failure is
     /// returned only when the request id or requester is missing, or when the
     /// failure reply itself could not be sent.
+    ///
+    /// An ask the entity accepted is answered later, from a spawned task. If the
+    /// entity drops its reply handle without answering, the requester gets a
+    /// failure reply with [`REMOTE_ASK_REPLY_DROPPED_CODE`]; if the reply cannot
+    /// be encoded, one with [`REMOTE_ASK_REPLY_ENCODE_CODE`].
     pub fn handle(&self, envelope: RemoteEnvelope) -> Result<(), RemoteEntityAskInboundError<M>> {
         let request_id = envelope
             .request_id
@@ -713,20 +730,47 @@ where
         let transport = self.transport.clone();
         let request_id = request_id.to_string();
         let requester = requester.clone();
+        let entity_type = entity.entity_type().to_string();
+        let shard_id = entity.shard_id(self.region.config()).as_u32();
         tokio::spawn(async move {
-            if let Ok(reply) = receiver.await {
-                if let Ok(encoded_payload) = registry.encode(&reply) {
-                    let envelope = RemoteEnvelope::new(
-                        RemoteDestination::Reply {
-                            request_id: request_id.clone(),
-                        },
-                        encoded_payload,
-                    )
-                    .with_source(local_node_id.to_string())
-                    .with_request_id(request_id);
-                    let _ = transport.send(&requester, envelope);
-                }
-            }
+            // An accepted ask whose reply cannot be sent is answered with a failure,
+            // so the requester learns at once instead of waiting out its timeout.
+            let (code, message) = match receiver.await {
+                Ok(reply) => match registry.encode(&reply) {
+                    Ok(encoded_payload) => {
+                        let envelope = RemoteEnvelope::new(
+                            RemoteDestination::Reply {
+                                request_id: request_id.clone(),
+                            },
+                            encoded_payload,
+                        )
+                        .with_source(local_node_id.to_string())
+                        .with_request_id(request_id);
+                        let _ = transport.send(&requester, envelope);
+                        return;
+                    }
+                    Err(error) => (
+                        REMOTE_ASK_REPLY_ENCODE_CODE,
+                        format!("remote ask reply could not be encoded: {error}"),
+                    ),
+                },
+                Err(_dropped) => (
+                    REMOTE_ASK_REPLY_DROPPED_CODE,
+                    "remote ask reply handle was dropped without an answer".to_string(),
+                ),
+            };
+            let failure_reply =
+                RemoteEnvelope::failure_reply(request_id, RemoteFailure::new(code, message))
+                    .with_source(local_node_id.to_string());
+            let _ = transport.send(&requester, failure_reply);
+            // As for a rejection: the entity id and the request id are not logged.
+            tracing::warn!(
+                code = %code,
+                entity_type = %entity_type,
+                shard_id,
+                %requester,
+                "remote ask failed after it was accepted"
+            );
         });
         Ok(())
     }

@@ -15,7 +15,7 @@ use rakka_core::{
 use rakka_sharding::{
     ClusterSharding, Entity, EntityContext, EntityDeliveryFailure, EntityId, EntityRef,
     EntityRoute, EntityTellError, EntityType, EntityTypeKey, LocalEntityContext, LocalEntityRoute,
-    ShardCoordinator, ShardHandoffState, ShardRegion, ShardingConfig,
+    ShardBufferConfig, ShardCoordinator, ShardHandoffState, ShardRegion, ShardingConfig,
 };
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
@@ -900,4 +900,379 @@ async fn dropped_held_messages_warn_without_the_entity_id() {
         !line.contains("entity_id="),
         "entity id field logged: {line}"
     );
+}
+
+async fn wait_for_armed_idle_timers(route: &LifecycleRoute, expected: usize) {
+    for _attempt in 0..200 {
+        if route.armed_idle_timers() == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(route.armed_idle_timers(), expected);
+}
+
+#[tokio::test]
+async fn an_entity_started_by_replay_idle_passivates_without_a_message() {
+    // 300 ms, so a stall between the activation and the checks that follow it
+    // does not let the timer fire first.
+    let fixture = fixture(
+        "replay-idle",
+        FixtureConfig {
+            idle: Some(Duration::from_millis(300)),
+            ..FixtureConfig::default()
+        },
+    );
+    let replayed = fixture.entity("entity-1");
+    let shard = replayed.shard_id(&fixture.sharding_config);
+
+    let activated = <LifecycleRoute as EntityRoute<LifecycleCommand>>::activate_entity(
+        &fixture.route,
+        &fixture.entity_type,
+        replayed.entity_id(),
+        shard,
+    )
+    .unwrap();
+    assert!(activated);
+    assert_eq!(fixture.route.entity_count(), 1);
+    assert_eq!(
+        fixture.route.armed_idle_timers(),
+        1,
+        "a replayed incarnation arms its idle timer"
+    );
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(3)).await;
+    assert_eq!(fixture.incarnations(), 1);
+    wait_for_armed_idle_timers(&fixture.route, 0).await;
+
+    // A replay followed by a delivery still runs one timer task, not two.
+    let delivered = fixture.entity("entity-2");
+    let shard = delivered.shard_id(&fixture.sharding_config);
+    let activated = <LifecycleRoute as EntityRoute<LifecycleCommand>>::activate_entity(
+        &fixture.route,
+        &fixture.entity_type,
+        delivered.entity_id(),
+        shard,
+    )
+    .unwrap();
+    assert!(activated);
+    fixture.record(&delivered, "m").unwrap();
+    assert_eq!(fixture.route.armed_idle_timers(), 1);
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(3)).await;
+    assert_eq!(fixture.log(), log_entries(&[(2, "m")]));
+}
+
+#[tokio::test]
+async fn an_entity_respawned_for_a_replay_during_its_stop_idle_passivates() {
+    let mut fixture = fixture(
+        "replay-during-stop-idle",
+        FixtureConfig {
+            idle: Some(Duration::from_millis(50)),
+            stop_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let entity = fixture.entity("entity-1");
+    let shard = entity.shard_id(&fixture.sharding_config);
+
+    fixture.record(&entity, "a").unwrap();
+    assert!(fixture.route.passivate_entity(entity.entity_id()));
+    fixture.await_entered().await;
+    let activated = <LifecycleRoute as EntityRoute<LifecycleCommand>>::activate_entity(
+        &fixture.route,
+        &fixture.entity_type,
+        entity.entity_id(),
+        shard,
+    )
+    .unwrap();
+    assert!(activated);
+    fixture.release.notify_one();
+
+    // The respawned incarnation gets no message, and still stops when idle.
+    fixture.await_entered().await;
+    fixture.release.notify_one();
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(1)).await;
+    assert_eq!(fixture.incarnations(), 2);
+}
+
+#[derive(Debug)]
+enum SelfPassivating {
+    Now,
+    Incarnation(ReplyTo<usize>),
+}
+
+struct SelfPassivatingEntity {
+    sharding: ClusterSharding,
+    key: EntityTypeKey<SelfPassivating>,
+    entity_id: EntityId,
+    incarnation: usize,
+    outcomes: mpsc::UnboundedSender<bool>,
+}
+
+impl Actor for SelfPassivatingEntity {
+    type Msg = SelfPassivating;
+
+    fn handle<'a>(
+        &'a mut self,
+        _ctx: &'a mut ActorContext<Self::Msg>,
+        msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        actor_future(async move {
+            match msg {
+                SelfPassivating::Now => {
+                    let passivated = self
+                        .sharding
+                        .passivate_entity_id(&self.key, &self.entity_id)
+                        .expect("entity type is registered");
+                    let _ = self.outcomes.send(passivated);
+                }
+                SelfPassivating::Incarnation(reply_to) => {
+                    let _ = reply_to.reply(self.incarnation);
+                }
+            }
+            Ok(ActorAction::Continue)
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_entity_can_passivate_itself_from_inside_handle() {
+    let system = ActorSystem::new("passivate-from-handle");
+    let sharding = ClusterSharding::get(&system);
+    let key = EntityTypeKey::<SelfPassivating>::new("SelfPassivating")
+        .with_number_of_shards(4)
+        .unwrap();
+    let incarnations = Arc::new(AtomicUsize::new(0));
+    let (outcomes_tx, mut outcomes) = mpsc::unbounded_channel();
+    let registration = sharding
+        .init(Entity::of(key.clone(), {
+            let sharding = sharding.clone();
+            let key = key.clone();
+            let incarnations = incarnations.clone();
+            move |context: EntityContext<SelfPassivating>| SelfPassivatingEntity {
+                sharding: sharding.clone(),
+                key: key.clone(),
+                entity_id: context.entity_id().clone(),
+                incarnation: incarnations.fetch_add(1, Ordering::SeqCst) + 1,
+                outcomes: outcomes_tx.clone(),
+            }
+        }))
+        .unwrap();
+    let entity = registration.entity_ref_for("entity-1");
+
+    let first = entity
+        .ask(SelfPassivating::Incarnation, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(first, 1);
+    entity.tell(SelfPassivating::Now).unwrap();
+    let passivated = tokio::time::timeout(Duration::from_secs(1), outcomes.recv())
+        .await
+        .expect("passivate_entity_id returns inside handle")
+        .expect("outcome channel open");
+    assert!(passivated);
+    for _attempt in 0..200 {
+        if sharding
+            .registration_state(&key)
+            .is_some_and(|state| state.local_entity_count() == 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        sharding
+            .registration_state(&key)
+            .map(|state| state.local_entity_count()),
+        Some(0)
+    );
+
+    let second = entity
+        .ask(SelfPassivating::Incarnation, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(second, 2);
+    system.shutdown();
+}
+
+#[tokio::test]
+async fn a_message_refused_for_a_full_mailbox_is_handed_back_without_a_dead_letter() {
+    let fixture = fixture(
+        "full-mailbox-no-dead-letter",
+        FixtureConfig {
+            mailbox_capacity: Some(1),
+            handle_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let mut dead_letters = fixture.system.subscribe_dead_letters();
+    let entity = fixture.entity("entity-1");
+
+    fixture.record(&entity, "first").unwrap();
+    let actor = fixture.route.entity_actor(entity.entity_id()).unwrap();
+    for _attempt in 0..200 {
+        if actor.mailbox_depth() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fixture.record(&entity, "second").unwrap();
+
+    let refused = fixture.record(&entity, "third").unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            EntityTellError::Delivery {
+                message: LifecycleCommand::Record(value),
+                failure: EntityDeliveryFailure::MailboxFull,
+            } if value == "third"
+        ),
+        "unexpected refusal: {refused:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), dead_letters.recv())
+            .await
+            .is_err(),
+        "a message handed back to its sender was published as a dead letter"
+    );
+    fixture.handle_gate.as_ref().unwrap().add_permits(2);
+}
+
+/// Rounds of one self-stop and 100 messages. A message the route accepted is
+/// handled (by this incarnation or, held, by the next) or published as a dead
+/// letter, never both, so the two together never exceed what was accepted.
+///
+/// They can fall short. Two older paths drop an accepted message without a dead
+/// letter for each: the drain of held messages into a next incarnation that stops
+/// itself on one of them part-way (one dead letter and a warning for the rest),
+/// and a send racing an actor's own stop, which the stopping mailbox can miss.
+/// This test is about the false dead letters, not those losses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_held_across_a_self_stop_are_not_dead_lettered() {
+    const ROUNDS: usize = 2_000;
+    const MESSAGES_PER_ROUND: usize = 100;
+
+    let fixture = fixture("self-stop-race", FixtureConfig::default());
+    let dead_letters = Arc::new(AtomicUsize::new(0));
+    let drain = tokio::spawn({
+        let mut receiver = fixture.system.subscribe_dead_letters();
+        let dead_letters = dead_letters.clone();
+        async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(_dead_letter) => {
+                        dead_letters.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        dead_letters.fetch_add(
+                            usize::try_from(missed).expect("lag fits usize"),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+    let entity = fixture.entity("entity-1");
+
+    let mut accepted = 0_usize;
+    for round in 0..ROUNDS {
+        if entity
+            .tell(&fixture.region, LifecycleCommand::Passivate)
+            .is_ok()
+        {
+            accepted += 1;
+        }
+        for index in 0..MESSAGES_PER_ROUND {
+            if fixture
+                .record(&entity, &format!("r{round}-m{index}"))
+                .is_ok()
+            {
+                accepted += 1;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let accounted = || fixture.log.lock().unwrap().len() + dead_letters.load(Ordering::SeqCst);
+    let mut last = accounted();
+    let mut quiet_polls = 0;
+    let started = tokio::time::Instant::now();
+    while quiet_polls < 10 && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = accounted();
+        if now == last {
+            quiet_polls += 1;
+        } else {
+            quiet_polls = 0;
+            last = now;
+        }
+    }
+    let handled = fixture.log.lock().unwrap().len();
+    let dead = dead_letters.load(Ordering::SeqCst);
+    assert!(
+        handled + dead <= accepted,
+        "a message was both handled and dead-lettered: handled {handled} + dead letters \
+         {dead} > accepted {accepted}"
+    );
+    drain.abort();
+}
+
+/// A message the region buffered during a handoff, which its flush cannot
+/// deliver because the entity's mailbox is full, is dropped. The route hands the
+/// refusal back without a dead letter, so the region warns, with the entity type,
+/// shard id and the failure's code, never the entity id.
+#[tokio::test]
+async fn a_buffered_message_the_flush_cannot_deliver_is_dropped_with_a_warning() {
+    let captured = log_capture::install();
+    let fixture = fixture(
+        "buffered-flush-drop",
+        FixtureConfig {
+            mailbox_capacity: Some(1),
+            handle_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let region = fixture
+        .region
+        .clone()
+        .with_buffering(ShardBufferConfig::new(8, Duration::from_secs(1)));
+    let entity = region.entity_ref("entity-1");
+    let shard = entity.shard_id(&fixture.sharding_config);
+
+    entity
+        .tell(&region, LifecycleCommand::Record("blocked".to_string()))
+        .unwrap();
+    let actor = fixture.route.entity_actor(entity.entity_id()).unwrap();
+    for _attempt in 0..200 {
+        if actor.mailbox_depth() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    entity
+        .tell(&region, LifecycleCommand::Record("queued".to_string()))
+        .unwrap();
+    assert_eq!(region.begin_shard_handoff(shard).unwrap(), 0);
+    entity
+        .tell(&region, LifecycleCommand::Record("buffered".to_string()))
+        .unwrap();
+    assert_eq!(region.buffered_message_count_for_shard(shard), 1);
+
+    assert_eq!(region.acquire_shard(shard).unwrap(), 0);
+    assert_eq!(region.buffered_message_count_for_shard(shard), 0);
+
+    let lines = captured.lines_containing("buffered entity message dropped");
+    let line = lines
+        .iter()
+        .find(|line| line.contains(&format!("shard_id={}", shard.as_u32())))
+        .unwrap_or_else(|| panic!("no drop warning captured; log = {}", captured.text()));
+    assert!(line.contains("entity_type=Lifecycle"), "{line}");
+    assert!(line.contains("code=entity-mailbox-full"), "{line}");
+    assert!(!line.contains("entity-1"), "raw entity id logged: {line}");
+    assert!(
+        !line.contains("entity_id="),
+        "entity id field logged: {line}"
+    );
+    fixture.handle_gate.as_ref().unwrap().add_permits(2);
 }

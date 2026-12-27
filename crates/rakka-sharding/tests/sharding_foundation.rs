@@ -74,7 +74,12 @@ struct RemoteAskCartEntity {
     context: LocalEntityContext,
 }
 
-struct SilentRemoteAskCartEntity;
+/// Never answers: keeps every reply handle, so the asker times out. (Dropping
+/// the handle would answer the asker at once with `remote-ask-reply-dropped`.)
+#[derive(Default)]
+struct SilentRemoteAskCartEntity {
+    unanswered: Vec<ReplyTo<RemoteCartReply>>,
+}
 
 struct NotifyingRemoteCartEntity {
     context: LocalEntityContext,
@@ -173,9 +178,14 @@ impl Actor for SilentRemoteAskCartEntity {
     fn handle<'a>(
         &'a mut self,
         _ctx: &'a mut ActorContext<Self::Msg>,
-        _msg: Self::Msg,
+        msg: Self::Msg,
     ) -> ActorFuture<'a> {
-        actor_future(async { Ok(ActorAction::Continue) })
+        actor_future(async move {
+            match msg {
+                RemoteAskCartCommand::Get { reply_to, .. } => self.unanswered.push(reply_to),
+            }
+            Ok(ActorAction::Continue)
+        })
     }
 }
 
@@ -687,6 +697,76 @@ async fn remembered_entities_replay_on_local_registration() {
         .unwrap();
 
     wait_for_entity_count_from_facade(&sharding, &key, 1).await;
+    system.shutdown();
+}
+
+#[tokio::test]
+async fn remembered_entity_replayed_on_registration_idle_passivates() {
+    let system = ActorSystem::new("remembered-replay-idle-test");
+    let sharding = ClusterSharding::get(&system);
+    let store = InMemoryRememberedEntityStore::new();
+    let key = EntityTypeKey::<CartCommand>::new("RememberedIdleCart")
+        .with_number_of_shards(4)
+        .unwrap();
+    let entity_id = EntityId::new("cart-1");
+    let shard = ShardKey::new(
+        key.entity_type().clone(),
+        ShardId::for_entity(key.entity_type(), &entity_id, key.config()),
+    );
+    store.remember(&shard, &entity_id).await.unwrap();
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    sharding
+        .init(
+            Entity::of(key.clone(), {
+                let started = started.clone();
+                move |context| {
+                    started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    FacadeCartEntity {
+                        context,
+                        items: Vec::new(),
+                    }
+                }
+            })
+            .with_idle_passivation(Duration::from_millis(50))
+            .with_remembered_entities(
+                RememberedEntities::enabled().with_store_ref(Arc::new(store.clone())),
+            ),
+        )
+        .unwrap();
+
+    // Counted at its start, so a stall cannot miss a replayed entity that has
+    // already passivated.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while started.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    while !sharding
+        .registration_state(&key)
+        .is_some_and(|state| state.local_entity_count() == 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        sharding
+            .registration_state(&key)
+            .map(|state| state.local_entity_count()),
+        Some(0),
+        "a replayed entity that gets no message idle-passivates"
+    );
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        store
+            .remembered_for_shard(&shard)
+            .await
+            .unwrap()
+            .contains(&entity_id),
+        "idle passivation does not forget a remembered entity"
+    );
     system.shutdown();
 }
 
@@ -3201,7 +3281,7 @@ async fn remote_entity_ask_timeout_removes_pending_request() {
     let local_route_a = LocalEntityRoute::new(
         node_a.clone(),
         ActorSystem::new("remote-ask-timeout-node-a-test"),
-        |_context: LocalEntityContext| SilentRemoteAskCartEntity,
+        |_context: LocalEntityContext| SilentRemoteAskCartEntity::default(),
     );
     let region_a = ShardRegion::from_snapshot(
         entity_type.clone(),
@@ -3220,7 +3300,7 @@ async fn remote_entity_ask_timeout_removes_pending_request() {
     let local_route_b = LocalEntityRoute::new(
         node_b.clone(),
         ActorSystem::new("remote-ask-timeout-node-b-test"),
-        |_context: LocalEntityContext| SilentRemoteAskCartEntity,
+        |_context: LocalEntityContext| SilentRemoteAskCartEntity::default(),
     );
     let region_b =
         ShardRegion::from_snapshot(entity_type.clone(), config, &snapshot, local_route_b).unwrap();

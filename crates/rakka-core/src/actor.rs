@@ -505,9 +505,24 @@ where
     M: Message,
 {
     /// Sends a message without waiting for a reply.
+    ///
+    /// A message the mailbox refuses is published as a dead letter
+    /// (`MailboxFull` or `MailboxClosed`) and handed back in the error.
     pub fn tell(&self, msg: M) -> Result<(), TellError<M>> {
+        self.offer(msg).inspect_err(|error| {
+            let reason = match error {
+                TellError::Full(_) => DeadLetterReason::MailboxFull,
+                TellError::Closed(_) => DeadLetterReason::MailboxClosed,
+            };
+            self.publish_dead_letter::<M>(reason);
+        })
+    }
+
+    /// Sends a message without waiting for a reply, like [`Self::tell`], but a
+    /// refused message is handed back without being published as a dead letter:
+    /// the caller still owns it and decides whether it was lost.
+    pub fn offer(&self, msg: M) -> Result<(), TellError<M>> {
         if self.is_terminated() || self.is_stopping() {
-            self.publish_dead_letter::<M>(DeadLetterReason::MailboxClosed);
             return Err(TellError::Closed(msg));
         }
 
@@ -516,19 +531,17 @@ where
             Ok(()) => Ok(()),
             Err(TrySendError::Full(Envelope::User(msg))) => {
                 self.cell.mark_dequeued();
-                self.publish_dead_letter::<M>(DeadLetterReason::MailboxFull);
                 Err(TellError::Full(msg))
             }
             Err(TrySendError::Closed(Envelope::User(msg))) => {
                 self.cell.mark_dequeued();
-                self.publish_dead_letter::<M>(DeadLetterReason::MailboxClosed);
                 Err(TellError::Closed(msg))
             }
             Err(TrySendError::Full(Envelope::Stop)) => {
-                unreachable!("stop envelope not sent by tell")
+                unreachable!("stop envelope not sent by offer")
             }
             Err(TrySendError::Closed(Envelope::Stop)) => {
-                unreachable!("stop envelope not sent by tell")
+                unreachable!("stop envelope not sent by offer")
             }
         }
     }
