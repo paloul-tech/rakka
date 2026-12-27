@@ -97,31 +97,32 @@ pub fn system_team_clock() -> AgentTeamClock {
 /// The default sharded entity type of team entities.
 pub const DEFAULT_AGENT_TEAM_ENTITY_TYPE: &str = "RakkaAgentTeam";
 
-/// Maximum serialized bytes of one team's *persisted state* — the whole
+/// Maximum serialized bytes of one team's *persisted state*: the whole
 /// [`AgentTeamState`], not just the materialized team inside it.
 ///
-/// The bound covers what the compare-and-set actually writes: the team, the
-/// bounded operation log, the pending history outbox, and the exchange
-/// journal. An earlier 32 KiB figure measured only the team — leaving every
-/// sibling collection growing under no bound at all — and could never have
-/// held a full board of claimed, code-carrying entries beside a full
-/// operation log, whose outcomes echo whole board entries.
+/// The bound covers what the compare-and-set writes: the team, the operation
+/// log, the pending history outbox and the exchange journal. A store that
+/// limits the size of one value must accept this many bytes.
 ///
-/// Sized so the worst case the hard caps admit provably fits under the
-/// *effective* bound (this figure minus the growth reserve): the overflow
-/// wedge — a record too large for the very transitions that could shrink it,
-/// since `post_task`, the one path that evicts finished entries, refuses at
-/// the same rail — is then impossible by construction rather than merely
-/// refused, and every in-flight check stays a defensive guard. The
-/// arithmetic is pinned by a test beside the transitions it protects.
-pub const AGENT_TEAM_MATERIALIZED_MAX_BYTES: usize = 256 * 1024;
+/// The widest record a team can reach is about 1.9 MB, and it fits with
+/// [`AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES`] to spare. That record has every
+/// collection at its cap, every identifier at 256 characters that JSON escapes
+/// to two bytes, operation ids at [`AGENT_TEAM_OPERATION_ID_MAX_BYTES`], every
+/// member's scopes at [`AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES`], and message
+/// bodies of control characters. The exchange journal is about half of it. A
+/// test beside the transitions builds that record and measures it, so no
+/// command should meet this bound. It is a limit and not a size: a record
+/// takes what its team holds.
+pub const AGENT_TEAM_MATERIALIZED_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Bytes held back from the materialized bound so a transition that must
-/// always fit never finds the record too large to write: commands check the
-/// bound *minus* this reserve, while the eager terminal close — owed exactly
-/// once, its bounds refusal non-settling — checks the full bound and spends
-/// the reserve when it must.
-pub const AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES: usize = 4 * 1024;
+/// Bytes held back from the materialized bound for what a command writes after
+/// it checks the record: its history entries, its operation-log entry, and the
+/// exchange it owes a task. Commands check the bound *minus* this reserve, and
+/// a test holds it to the widest of those writes.
+///
+/// A terminal close spends nothing here, because it checks no bound: it
+/// records that a task ended, whatever the record's size.
+pub const AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES: usize = 32 * 1024;
 
 /// Bounded window of resolved operations a team remembers for deduplication.
 pub const AGENT_TEAM_OPERATION_LOG_CAPACITY: usize = 64;
@@ -132,8 +133,25 @@ pub const AGENT_TEAM_PENDING_HISTORY_CAPACITY: usize = 32;
 /// The most history entries one team transition records.
 pub const AGENT_TEAM_MAX_HISTORY_PER_TRANSITION: usize = 4;
 
-/// Maximum bytes of one bounded history or refusal detail.
+/// Maximum stored bytes of one bounded history or refusal detail: the size of
+/// its JSON encoding, without the quotes around it. A longer one is cut.
 pub const AGENT_TEAM_DETAIL_MAX_LENGTH: usize = 512;
+
+/// Maximum bytes of one operation id a team command accepts.
+///
+/// An operation id flattens caller-chosen segments, and nothing bounds how
+/// many there are. A team stores it verbatim in its operation log and its
+/// history outbox, so [`AGENT_TEAM_MATERIALIZED_MAX_BYTES`] holds only if the
+/// door refuses a longer one. The longest id the A2A surface derives for a
+/// team command is 828 bytes.
+pub const AGENT_TEAM_OPERATION_ID_MAX_BYTES: usize = 1024;
+
+/// Maximum stored bytes of one member's capability scopes.
+///
+/// Scopes are the one part of a member with no count of their own, and a join
+/// carries them from the wire. The size is that of their JSON encoding, as the
+/// record stores them.
+pub const AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES: usize = 16 * 1024;
 
 /// Default page size of a team history read.
 pub const AGENT_TEAM_HISTORY_DEFAULT_PAGE_SIZE: usize = 16;
@@ -149,17 +167,12 @@ pub const AGENT_TEAM_TERMINAL_RECEIPT_PAYLOAD_TYPE: &str = "rakka.agent.TeamTerm
 
 const DEFAULT_AGENT_TEAM_PASSIVATION_BUFFER_DURATION: Duration = Duration::from_millis(25);
 
+/// Cuts a detail to [`AGENT_TEAM_DETAIL_MAX_LENGTH`] bytes as the record
+/// stores it. A detail is free text (a principal, a disband reason, a task's
+/// terminal reason), and one full of quotes or control characters would
+/// otherwise take up to six times the bytes the record's bound counts for it.
 fn bounded_detail(detail: impl Into<String>) -> String {
-    let mut detail = detail.into();
-    if detail.len() > AGENT_TEAM_DETAIL_MAX_LENGTH {
-        detail.truncate(
-            (0..=AGENT_TEAM_DETAIL_MAX_LENGTH)
-                .rev()
-                .find(|index| detail.is_char_boundary(*index))
-                .unwrap_or(0),
-        );
-    }
-    detail
+    crate::run::bounded_escaped(detail, AGENT_TEAM_DETAIL_MAX_LENGTH)
 }
 
 /// Lifecycle of one team.
@@ -1092,36 +1105,23 @@ impl AgentTeamState {
         AGENT_TEAM_PENDING_HISTORY_CAPACITY.saturating_sub(self.pending_history.len())
     }
 
-    /// Refuses a state that would exceed its persisted bound.
+    /// Refuses a state that would exceed its persisted bound, less the reserve
+    /// for what the command still writes.
     ///
-    /// Measured over the whole record the compare-and-set writes — the team
-    /// *and* the operation log, the pending history outbox, and the exchange
-    /// journal beside it. Measuring only the team would leave the three
-    /// bounded collections growing under no bound at all, and it is the
-    /// whole record a durable store's per-value limit applies to.
+    /// Measured over the whole record the compare-and-set writes, because that
+    /// is what a durable store's per-value limit applies to: the team, the
+    /// operation log, the pending history outbox and the exchange journal.
     ///
-    /// This stays a defensive guard: the hard caps' worst case provably fits
-    /// under this effective bound (the arithmetic is pinned by a test), so a
-    /// record that trips it holds bytes no admitted policy could have put
-    /// there.
+    /// Every part of the record has a cap, and the widest record those caps
+    /// admit fits (see [`AGENT_TEAM_MATERIALIZED_MAX_BYTES`]). So this is a
+    /// guard against a part someone adds without one, not a refusal a caller
+    /// should expect.
+    ///
+    /// Only commands ask. What another entity reports has already happened,
+    /// and is recorded whatever the size.
     fn check_bounds(&self) -> AgentTeamResult<()> {
-        self.check_bytes(
-            AGENT_TEAM_MATERIALIZED_MAX_BYTES.saturating_sub(AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES),
-        )
-    }
-
-    /// [`Self::check_bounds`] against the absolute bound, for the one
-    /// transition that must always fit: the eager terminal close is owed
-    /// exactly once and its bounds refusal is non-settling, so refusing it
-    /// at the commands' effective rail would re-drive it forever against a
-    /// record nothing can shrink — `post_task`, the one path that evicts
-    /// finished entries, refuses at that same rail. The growth reserve is
-    /// exactly the headroom this check spends.
-    fn check_bounds_within_reserve(&self) -> AgentTeamResult<()> {
-        self.check_bytes(AGENT_TEAM_MATERIALIZED_MAX_BYTES)
-    }
-
-    fn check_bytes(&self, maximum: usize) -> AgentTeamResult<()> {
+        let maximum =
+            AGENT_TEAM_MATERIALIZED_MAX_BYTES.saturating_sub(AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES);
         let bytes = serde_json::to_vec(self)
             .map(|bytes| bytes.len())
             .unwrap_or(usize::MAX);
@@ -1659,34 +1659,15 @@ fn apply_team_terminal(
     }
     let detail = bounded_detail(notice.terminal_reason);
     let member = entry.claim.as_ref().map(|claim| claim.member.clone());
-    let previous = entry.clone();
+    // No bound is checked here. The task has ended whatever this record's
+    // size, and it sends this notice until it is answered: a refusal would
+    // leave the entry open and the notice re-sent, and would not make the
+    // record any smaller. The growth has a limit of its own, because an entry
+    // closes once and gains at most one bounded detail.
     entry.status = AgentTeamBoardEntryStatus::Done;
     entry.claim_epoch = entry.claim_epoch.saturating_add(1);
     entry.claim = None;
     entry.last_code = Some(detail.clone());
-    // The close usually *shrinks* the entry — a dropped claim costs more
-    // bytes than the code echo adds — but not when it closes an entry no
-    // claim ever named, and `terminal_reason` arrives as a free-form wire
-    // string bounded only by `AGENT_TEAM_DETAIL_MAX_LENGTH`: a growth point,
-    // so it is bounded like every other. Against the *absolute* bound,
-    // though, never the commands' effective rail: the close is owed exactly
-    // once, its bounds refusal is non-settling, and `post_task` — the one
-    // path that evicts finished entries — refuses at the effective rail, so
-    // a close refused there would re-drive forever against a record nothing
-    // can shrink. The growth reserve is exactly the headroom held back for
-    // it, and the per-entry worst case (a full code echo on every entry) is
-    // already charged by the bound's pinned arithmetic — this check is the
-    // defense against a record no admitted policy could have produced.
-    //
-    // Validate-then-mutate is literal here for the same reason it is at
-    // `record_team_claim`: the accept path persists state even under a
-    // refusal, so a refusal must leave the board exactly as it found it.
-    if let Err(error) = state.check_bounds_within_reserve() {
-        if let Some(team) = state.team.as_mut() {
-            team.board.insert(task_id, previous);
-        }
-        return refuse_terminal(error.code(), error.to_string());
-    }
     state.record_history(|sequence| {
         let mut history = AgentTeamHistoryEntry::new(
             sequence,
@@ -2322,6 +2303,10 @@ where
                 // decision.
                 return Ok(AgentTeamEntityReply::Duplicate { outcome });
             }
+            // After the lookup, never before it: an earlier build admitted an
+            // id of any length, and a replay of one it recorded must still
+            // converge on what the board decided.
+            require_bounded_operation_id(operation_id)?;
         }
 
         if matches!(command, AgentTeamEntityCommand::Describe) {
@@ -2755,6 +2740,37 @@ where
     }
 }
 
+/// Refuses an operation id longer than [`AGENT_TEAM_OPERATION_ID_MAX_BYTES`].
+fn require_bounded_operation_id(operation_id: &AgentOperationId) -> AgentTeamResult<()> {
+    let bytes = operation_id.as_str().len();
+    if bytes > AGENT_TEAM_OPERATION_ID_MAX_BYTES {
+        return Err(AgentTeamError::OperationIdTooLarge {
+            bytes,
+            maximum: AGENT_TEAM_OPERATION_ID_MAX_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Refuses a member whose capability scopes would take more than
+/// [`AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES`] of the record.
+fn require_bounded_scopes(
+    member: &AgentId,
+    capability_scopes: &BTreeSet<AgentCapabilityId>,
+) -> AgentTeamResult<()> {
+    let bytes = serde_json::to_vec(capability_scopes)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX);
+    if bytes > AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES {
+        return Err(AgentTeamError::MemberScopesTooLarge {
+            member: member.clone(),
+            bytes,
+            maximum: AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES,
+        });
+    }
+    Ok(())
+}
+
 fn create_team(
     state: &mut AgentTeamState,
     operation_id: &AgentOperationId,
@@ -2790,6 +2806,9 @@ fn create_team(
     let maximum = creation.policy.effective_max_members() as usize;
     if members.len() > maximum {
         return Err(AgentTeamError::MembersExhausted { maximum });
+    }
+    for (agent, member) in &members {
+        require_bounded_scopes(agent, &member.capability_scopes)?;
     }
     let expires_at = creation
         .policy
@@ -2847,6 +2866,7 @@ fn add_member(
     if team.members.len() >= maximum {
         return Err(AgentTeamError::MembersExhausted { maximum });
     }
+    require_bounded_scopes(&member, &capability_scopes)?;
     team.lifecycle_revision = team.lifecycle_revision.next();
     let revision = team.lifecycle_revision;
     team.members.insert(
@@ -3175,9 +3195,8 @@ fn release_entry(
     let epoch = entry.claim_epoch + 1;
     entry.claim_epoch = epoch;
     entry.status = AgentTeamBoardEntryStatus::Releasing;
-    // Commands ride the effective rail, however small this one's growth:
-    // the settle that answers it writes a code echo the reserve must still
-    // be able to pay for.
+    // Checked like every other command, however little this one grows the
+    // entry: what it writes after this is what the reserve holds.
     state.check_bounds()?;
 
     let command = AgentTeamClaimCommand {
@@ -3863,6 +3882,23 @@ pub enum AgentTeamError {
         /// The effective ceiling.
         maximum: usize,
     },
+    /// The command's operation id is longer than a team stores.
+    OperationIdTooLarge {
+        /// The id's size.
+        bytes: usize,
+        /// The ceiling, [`AGENT_TEAM_OPERATION_ID_MAX_BYTES`].
+        maximum: usize,
+    },
+    /// A member's capability scopes take more of the record than one member
+    /// may.
+    MemberScopesTooLarge {
+        /// The member.
+        member: AgentId,
+        /// The scopes' stored size.
+        bytes: usize,
+        /// The ceiling, [`AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES`].
+        maximum: usize,
+    },
     /// A claim arbitration is in flight; disband would strand it.
     DisbandClaimPending {
         /// The entry whose claim is unresolved.
@@ -3889,12 +3925,13 @@ pub enum AgentTeamError {
         /// The outbox capacity.
         maximum: usize,
     },
-    /// The materialized state would exceed its bound.
+    /// The persisted state would exceed its bound. Only a command is refused
+    /// for this, never a task's close.
     StateBounds {
         /// The serialized size.
         bytes: usize,
-        /// The bound in force for the refusing transition: the effective
-        /// rail for commands, the absolute one for the terminal close.
+        /// The bound a command checks: [`AGENT_TEAM_MATERIALIZED_MAX_BYTES`]
+        /// less [`AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES`].
         maximum: usize,
     },
 }
@@ -3928,6 +3965,8 @@ impl AgentTeamError {
             Self::ClaimNotStealable => "team-claim-not-stealable",
             Self::NotClaimHolder { .. } => "team-release-not-holder",
             Self::MessageTooLarge { .. } => "team-message-too-large",
+            Self::OperationIdTooLarge { .. } => "team-operation-id-too-large",
+            Self::MemberScopesTooLarge { .. } => "team-member-scopes-too-large",
             Self::DisbandClaimPending { .. } => "team-disband-claim-pending",
             Self::HistoryConflict { .. } => "team-history-conflict",
             Self::HistoryWindowExpired { .. } => "team-history-window-expired",
@@ -4030,6 +4069,18 @@ impl Display for AgentTeamError {
             Self::DisbandClaimPending { task } => write!(
                 f,
                 "task {task} has an unresolved claim; disband would strand it"
+            ),
+            Self::OperationIdTooLarge { bytes, maximum } => write!(
+                f,
+                "the operation id is {bytes} bytes; a team stores at most {maximum}"
+            ),
+            Self::MemberScopesTooLarge {
+                member,
+                bytes,
+                maximum,
+            } => write!(
+                f,
+                "the capability scopes of {member} take {bytes} stored bytes; a member may hold {maximum}"
             ),
             Self::HistoryConflict { sequence } => write!(
                 f,
@@ -4315,13 +4366,13 @@ mod board_guard_tests {
     }
 
     #[test]
-    fn a_close_that_would_overflow_the_record_refuses_and_writes_nothing() {
-        // The close usually shrinks an entry, but not one no claim ever
-        // named, and `terminal_reason` is a free-form wire string bounded
-        // only by `AGENT_TEAM_DETAIL_MAX_LENGTH`. The close checks the
-        // *absolute* bound — the growth reserve is exactly its headroom —
-        // so only a record that could not be written at all is refused,
-        // and the refusal stays non-settling for the re-drive.
+    fn a_close_lands_whatever_the_records_size() {
+        // The task has ended, and the task sends this notice until it is
+        // answered. Refusing it for the record's size would leave the entry
+        // open and the notice re-sent for as long as the record stayed large,
+        // and nothing about the refusal makes the record smaller. So a close
+        // is recorded even past the absolute bound, the way a run records
+        // what a call already did.
         let mut state = releasing_board();
         let closing = AgentTaskId::new("ticket-2").expect("the task id is valid");
         post_task(
@@ -4332,65 +4383,15 @@ mod board_guard_tests {
             ts(5),
         )
         .expect("the second task posts");
-
-        // Fill the record to one byte under the absolute bound, so the code
-        // echo alone must push it over. The entry being closed holds no
-        // claim, so nothing is freed to pay for it.
-        inflate_state_to(&mut state, &task(), AGENT_TEAM_MATERIALIZED_MAX_BYTES - 1);
-
-        let full = state.clone();
-        let refusal = apply_team_terminal(
-            &mut state,
-            &terminal_notice_for(&closing, &"r".repeat(AGENT_TEAM_DETAIL_MAX_LENGTH)),
-            ts(6),
-        );
-        assert_eq!(
-            refusal.status().rejection_code(),
-            Some("team-state-too-large"),
-            "the close refuses rather than committing an unwritable record"
-        );
-        assert_eq!(
-            state, full,
-            "validate-then-mutate is literal: the accept path persists even \
-             under a refusal, so the board is exactly as it was"
-        );
-        assert!(
-            !crate::coordination::team_terminal_notice_refusal_settles("team-state-too-large"),
-            "and it stays outstanding rather than settling a lost close"
-        );
-    }
-
-    #[test]
-    fn a_close_inside_the_growth_reserve_still_commits() {
-        // The eager close is owed exactly once and its bounds refusal is
-        // non-settling, so a close refused at the *effective* bound — the
-        // rail the commands check — would re-drive forever against a record
-        // nothing can shrink: `post_task`, the one path that evicts finished
-        // entries, refuses at that same rail. The reserve is held back so a
-        // must-converge transition never finds the record too large to
-        // write; a close that lands inside it therefore commits.
-        let mut state = releasing_board();
-        let closing = AgentTaskId::new("ticket-2").expect("the task id is valid");
-        post_task(
-            &mut state,
-            &op("post-2"),
-            closing.clone(),
-            member(LEADER),
-            ts(5),
-        )
-        .expect("the second task posts");
-        let effective = AGENT_TEAM_MATERIALIZED_MAX_BYTES - AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES;
-        inflate_state_to(&mut state, &task(), effective - 1);
+        // The closed entry holds no claim, so the code it gains is all growth.
+        inflate_state_to(&mut state, &task(), AGENT_TEAM_MATERIALIZED_MAX_BYTES);
 
         let accepted = apply_team_terminal(
             &mut state,
             &terminal_notice_for(&closing, &"r".repeat(AGENT_TEAM_DETAIL_MAX_LENGTH)),
             ts(6),
         );
-        assert!(
-            accepted.is_accepted(),
-            "the reserve pays for the close, got {accepted:?}"
-        );
+        assert!(accepted.is_accepted(), "the close lands, got {accepted:?}");
         let entry = state
             .team
             .as_ref()
@@ -4399,6 +4400,11 @@ mod board_guard_tests {
             .get(&closing)
             .expect("the closed entry stands");
         assert_eq!(entry.status, AgentTeamBoardEntryStatus::Done);
+        assert_eq!(
+            state.pending_history.last().map(|entry| entry.kind),
+            Some(AgentTeamHistoryKind::TaskClosed),
+            "and it is on the team's history like any other close"
+        );
     }
 
     #[test]
@@ -4428,52 +4434,6 @@ mod board_guard_tests {
             refused.code(),
             "team-state-too-large",
             "the claim is bounds-checked like every other command"
-        );
-    }
-
-    #[test]
-    fn the_hard_cap_worst_case_fits_under_the_effective_bound() {
-        // The overflow wedge — a record too large for the very transitions
-        // that could shrink it — must be impossible by construction, not
-        // merely refused: every bounded collection in the persisted record
-        // is charged its worst case here, and the sum must fit under the
-        // effective bound so every in-flight check stays a defensive guard.
-        // The reserves are deliberately generous per entry.
-        //
-        // A board entry: two identity strings, the minted claim (derived id,
-        // member, timestamps, both echoes), a full 512-byte `last_code`, and
-        // the JSON envelope around them.
-        const BOARD_ENTRY_RESERVE: usize = 1536;
-        // A member: the identity key, capability scopes from trusted setup,
-        // the join timestamp and revision.
-        const MEMBER_RESERVE: usize = 512;
-        // A ring message beside its bounded body: sequence, sender,
-        // recipient, timestamp, envelope.
-        const MESSAGE_RECORD_RESERVE: usize = 128;
-        // An operation-log entry: the operation id and the full outcome it
-        // echoes — which embeds a whole board entry for board operations.
-        const OPERATION_LOG_ENTRY_RESERVE: usize = 2048;
-        // A pending history entry: ids, member, claim, and a full 512-byte
-        // detail.
-        const HISTORY_ENTRY_RESERVE: usize = 1024;
-        // Everything outside the bounded collections: the scope, the
-        // policy, the status and counters, and the exchange journal's
-        // bounded windows of small claim commands and receipts.
-        const FIXED_OVERHEAD: usize = 8 * 1024;
-
-        let worst = crate::coordination::AGENT_TEAM_MAX_BOARD_ENTRIES as usize
-            * BOARD_ENTRY_RESERVE
-            + crate::coordination::AGENT_TEAM_MAX_MEMBERS as usize * MEMBER_RESERVE
-            + crate::coordination::AGENT_TEAM_MAX_MESSAGES as usize
-                * (crate::coordination::AGENT_TEAM_MESSAGE_MAX_BYTES + MESSAGE_RECORD_RESERVE)
-            + AGENT_TEAM_OPERATION_LOG_CAPACITY * OPERATION_LOG_ENTRY_RESERVE
-            + AGENT_TEAM_PENDING_HISTORY_CAPACITY * HISTORY_ENTRY_RESERVE
-            + FIXED_OVERHEAD;
-        let effective = AGENT_TEAM_MATERIALIZED_MAX_BYTES - AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES;
-        assert!(
-            worst <= effective,
-            "the hard-cap worst case ({worst} bytes) must fit under the \
-             effective bound ({effective} bytes)"
         );
     }
 
@@ -4656,5 +4616,837 @@ mod board_guard_tests {
             state, before,
             "the settle speaks for the claim it named, and that claim is gone"
         );
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use crate::identity::{AgentOperationKind, AgentTeamId, TenantId, AGENT_IDENTITY_MAX_LENGTH};
+    use crate::task::AgentTaskStatus;
+    use rakka_persistence::InMemoryDurableStateStore;
+
+    type Team = AgentTeamEntityStore<
+        InMemoryDurableStateStore<AgentTeamState>,
+        InMemoryAgentTeamHistoryStore,
+    >;
+
+    fn ts(at: u64) -> AgentTimestampMillis {
+        AgentTimestampMillis::new(at)
+    }
+
+    /// One serialized value's size, as the record stores it.
+    fn stored<T: Serialize>(value: &T) -> usize {
+        serde_json::to_vec(value).expect("the value encodes").len()
+    }
+
+    /// The widest legal identifier: 256 characters JSON escapes to two bytes
+    /// each. `n` picks which of the two such characters the last eight are,
+    /// so identifiers for different `n` differ and are equally wide.
+    fn widest(n: usize) -> String {
+        const DISTINCT: usize = 8;
+        assert!(n < 1 << DISTINCT, "the identifier cannot tell {n} apart");
+        let mut value = "\"".repeat(AGENT_IDENTITY_MAX_LENGTH - DISTINCT);
+        value.extend((0..DISTINCT).map(|bit| if n >> bit & 1 == 0 { '"' } else { '\\' }));
+        value
+    }
+
+    fn scope() -> AgentTeamScope {
+        AgentTeamScope::new(
+            TenantId::new(widest(0)),
+            AgentTeamId::new(widest(0)).expect("the team id is valid"),
+        )
+        .expect("the team scope is valid")
+    }
+
+    fn member(n: usize) -> AgentId {
+        AgentId::new(widest(n)).expect("the member id is valid")
+    }
+
+    /// An operation id of exactly `bytes`, each segment as wide as the rest
+    /// allows, told apart by `n`.
+    fn operation(n: usize, bytes: usize) -> AgentOperationId {
+        let mut segments = vec![widest(n)];
+        let mut length =
+            AgentOperationKind::TeamOperation.as_label().len() + 1 + AGENT_IDENTITY_MAX_LENGTH;
+        while length < bytes {
+            let segment = (bytes - length - 1).min(AGENT_IDENTITY_MAX_LENGTH);
+            segments.push("\"".repeat(segment));
+            length += 1 + segment;
+        }
+        let id = AgentOperationId::new(AgentOperationKind::TeamOperation, segments)
+            .expect("each segment is legal");
+        assert_eq!(
+            id.as_str().len(),
+            bytes,
+            "the id is the size the test asked for"
+        );
+        id
+    }
+
+    /// The widest operation id a team admits.
+    fn capped(n: usize) -> AgentOperationId {
+        operation(n, AGENT_TEAM_OPERATION_ID_MAX_BYTES)
+    }
+
+    fn provenance() -> Box<AgentRevisionProvenance> {
+        Box::new(AgentRevisionProvenance {
+            principal: rakka_agent_workflow::PrincipalRef {
+                principal_type: "user".to_string(),
+                principal_id: "\u{1}".repeat(2 * AGENT_TEAM_DETAIL_MAX_LENGTH),
+                display_name: None,
+            },
+            accepted_at: ts(1),
+            causation_id: rakka_agent_workflow::AgentCausationId::new("cause"),
+            audit_ref: rakka_agent_workflow::AgentAuditEventId::new("audit"),
+        })
+    }
+
+    fn policy() -> AgentTeamPolicy {
+        AgentTeamPolicy::new(AgentRevisionNumber::INITIAL)
+            .with_max_members(crate::coordination::AGENT_TEAM_MAX_MEMBERS)
+            .with_max_board_entries(crate::coordination::AGENT_TEAM_MAX_BOARD_ENTRIES)
+            .with_max_messages(crate::coordination::AGENT_TEAM_MAX_MESSAGES)
+            .with_max_message_bytes(crate::coordination::AGENT_TEAM_MESSAGE_MAX_BYTES)
+    }
+
+    fn creation(members: BTreeMap<AgentId, BTreeSet<AgentCapabilityId>>) -> AgentTeamCreation {
+        AgentTeamCreation {
+            leader: member(0),
+            root_goal: AgentGoalId::new(widest(0)).expect("the goal id is valid"),
+            policy: policy(),
+            members,
+        }
+    }
+
+    async fn uncreated() -> Team {
+        let mut team = AgentTeamEntityStore::new(
+            scope(),
+            InMemoryDurableStateStore::new(),
+            InMemoryAgentTeamHistoryStore::new(),
+        );
+        team.recover(ts(0)).await.expect("the team recovers");
+        team
+    }
+
+    async fn apply(
+        team: &mut Team,
+        command: AgentTeamEntityCommand,
+    ) -> AgentTeamResult<AgentTeamEntityReply> {
+        let now = ts(team.state()?.updated_at().as_millis() + 1);
+        team.apply(command, &AgentExchangeRouter::new(), now).await
+    }
+
+    async fn created() -> Team {
+        let mut team = uncreated().await;
+        apply(
+            &mut team,
+            AgentTeamEntityCommand::Create {
+                operation_id: capped(0),
+                creation: Box::new(creation(BTreeMap::new())),
+            },
+        )
+        .await
+        .expect("the team creates");
+        team
+    }
+
+    fn broadcast(operation_id: AgentOperationId) -> AgentTeamEntityCommand {
+        AgentTeamEntityCommand::AppendMessage {
+            operation_id,
+            from: member(0),
+            to: None,
+            body: "hello".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operation_id_past_the_cap_is_refused_and_leaves_no_trace() {
+        let mut team = created().await;
+        let before = team.state().expect("the team is recovered").clone();
+
+        let refused = apply(
+            &mut team,
+            broadcast(operation(1, AGENT_TEAM_OPERATION_ID_MAX_BYTES + 1)),
+        )
+        .await
+        .expect_err("one byte past the cap refuses");
+        assert_eq!(refused.code(), "team-operation-id-too-large");
+        assert!(
+            refused.is_domain_refusal(),
+            "the caller must send another id"
+        );
+        assert_eq!(team.state().expect("the team is recovered"), &before);
+
+        apply(&mut team, broadcast(capped(1)))
+            .await
+            .expect("an id at the cap is admitted");
+    }
+
+    #[tokio::test]
+    async fn a_command_recorded_before_the_cap_still_answers_duplicate() {
+        // An earlier build admitted an operation id of any length. A replay
+        // of one it recorded must still converge on the recorded outcome:
+        // refusing it would tell a caller that a decision the board made was
+        // never made.
+        let mut team = created().await;
+        let recorded = operation(1, AGENT_TEAM_OPERATION_ID_MAX_BYTES + 1);
+        team.host
+            .initiate(ts(5), |state| {
+                let outcome = state.outcome();
+                state.applied_operations.record(recorded.clone(), outcome);
+                Ok(Vec::new())
+            })
+            .await
+            .expect("the earlier build's entry is planted");
+
+        let replay = apply(&mut team, broadcast(recorded))
+            .await
+            .expect("the replay is answered");
+        assert!(matches!(replay, AgentTeamEntityReply::Duplicate { .. }));
+    }
+
+    /// Capability scopes whose stored size is exactly `bytes`.
+    fn scopes(bytes: usize) -> BTreeSet<AgentCapabilityId> {
+        let scope = |value: String| AgentCapabilityId::new(value).expect("the scope is valid");
+        let mut scopes = BTreeSet::new();
+        for n in 0.. {
+            let next = scope(widest(n));
+            scopes.insert(next.clone());
+            if stored(&scopes) > bytes {
+                scopes.remove(&next);
+                break;
+            }
+        }
+        // One plain scope takes up what is left: a comma, two quotes and its
+        // own characters. A wide scope goes when that would be too few.
+        while bytes - stored(&scopes) < 4 {
+            scopes.pop_first();
+        }
+        let mut rest = bytes - stored(&scopes);
+        while rest > 0 {
+            let plain = (rest - 3).min(AGENT_IDENTITY_MAX_LENGTH);
+            let letter = char::from(b'a' + u8::try_from(scopes.len() % 26).expect("a letter"));
+            scopes.insert(scope(letter.to_string().repeat(plain)));
+            rest = bytes - stored(&scopes);
+        }
+        assert_eq!(
+            stored(&scopes),
+            bytes,
+            "the scopes are the size the test asked for"
+        );
+        scopes
+    }
+
+    #[tokio::test]
+    async fn a_member_with_more_scopes_than_its_share_is_refused_at_both_doors() {
+        let most = AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES;
+
+        let mut team = uncreated().await;
+        let refused = apply(
+            &mut team,
+            AgentTeamEntityCommand::Create {
+                operation_id: capped(0),
+                creation: Box::new(creation(BTreeMap::from([(member(1), scopes(most + 1))]))),
+            },
+        )
+        .await
+        .expect_err("a creation listing a member past its share refuses");
+        assert_eq!(refused.code(), "team-member-scopes-too-large");
+        assert!(refused.is_domain_refusal());
+        assert!(!team.state().expect("the team is recovered").is_created());
+        apply(
+            &mut team,
+            AgentTeamEntityCommand::Create {
+                operation_id: capped(0),
+                creation: Box::new(creation(BTreeMap::from([(member(1), scopes(most))]))),
+            },
+        )
+        .await
+        .expect("a member at its share is admitted");
+
+        let join = |n: usize, scopes| AgentTeamEntityCommand::AddMember {
+            operation_id: capped(n),
+            member: member(n),
+            capability_scopes: scopes,
+            expected_lifecycle_revision: AgentRevisionNumber::INITIAL,
+            provenance: provenance(),
+        };
+        let refused = apply(&mut team, join(2, scopes(most + 1)))
+            .await
+            .expect_err("a join past its share refuses");
+        assert_eq!(refused.code(), "team-member-scopes-too-large");
+        apply(&mut team, join(2, scopes(most)))
+            .await
+            .expect("a join at its share is admitted");
+    }
+
+    #[test]
+    fn a_detail_is_held_to_its_stored_size() {
+        let held = |detail: &str| stored(&bounded_detail(detail.repeat(600))) - 2;
+        assert_eq!(held("a"), AGENT_TEAM_DETAIL_MAX_LENGTH);
+        assert_eq!(held("\""), AGENT_TEAM_DETAIL_MAX_LENGTH);
+        // A control character takes six bytes, and none is cut in half.
+        assert_eq!(held("\u{1}"), AGENT_TEAM_DETAIL_MAX_LENGTH / 6 * 6);
+        assert_eq!(
+            bounded_detail("cancellation-requested"),
+            "cancellation-requested"
+        );
+    }
+
+    /// The latest time a timestamp can hold: twenty digits.
+    const FAR: AgentTimestampMillis = AgentTimestampMillis::new(u64::MAX);
+
+    fn board_task(n: usize) -> AgentTaskId {
+        AgentTaskId::new(widest(n)).expect("the task id is valid")
+    }
+
+    fn task_scope(task: &AgentTaskId) -> AgentTaskScope {
+        AgentTaskScope::new(scope().tenant().clone(), task.clone()).expect("the scope is valid")
+    }
+
+    /// Free text at a detail's cap, whatever it started as.
+    fn full_detail() -> String {
+        bounded_detail("\"".repeat(AGENT_TEAM_DETAIL_MAX_LENGTH))
+    }
+
+    /// A message body at its cap, of characters JSON escapes to six bytes.
+    fn full_body() -> String {
+        "\u{1}".repeat(crate::coordination::AGENT_TEAM_MESSAGE_MAX_BYTES)
+    }
+
+    fn run() -> crate::identity::AgentRunId {
+        crate::identity::AgentRunId::new(widest(0)).expect("the run id is valid")
+    }
+
+    /// The terminal notice `task` sends its board.
+    fn notice(
+        task: &AgentTaskId,
+        status: AgentTaskStatus,
+        reason: String,
+    ) -> AgentExchangeEnvelope {
+        let operation = crate::coordination::team_terminal_notice_operation_id(
+            scope().tenant(),
+            scope().team(),
+            task,
+        )
+        .expect("the notice's id derives");
+        AgentExchangeEnvelope::new(
+            operation.clone(),
+            AgentExchangeKind::TeamTerminalNotice,
+            AgentEntityAddress::Task(task_scope(task)),
+            AgentEntityAddress::Team(scope()),
+            AgentExchangePayload::encode(
+                crate::coordination::AGENT_TEAM_TERMINAL_NOTICE_PAYLOAD_TYPE,
+                &crate::coordination::AgentTeamTerminalNotice {
+                    task: task_scope(task),
+                    status,
+                    terminal_reason: reason,
+                },
+            )
+            .expect("the notice encodes"),
+            AgentCorrelationId::new(operation.as_str()),
+            ts(5),
+        )
+        .expect("the envelope builds")
+    }
+
+    /// Of `candidates`, the one that takes the most bytes to store.
+    fn widest_of<T: Serialize>(candidates: impl IntoIterator<Item = T>) -> T {
+        candidates
+            .into_iter()
+            .max_by_key(stored)
+            .expect("there is a candidate")
+    }
+
+    /// The `n`th of the widest board entries: every field present at once,
+    /// each at its longest. No entry the board writes has all of them.
+    fn widest_board_entry(n: usize) -> AgentTeamBoardEntry {
+        let task = board_task(n);
+        AgentTeamBoardEntry {
+            posted_by: member(n % 16),
+            posted_at: FAR,
+            claim_epoch: u64::MAX,
+            status: widest_of([
+                AgentTeamBoardEntryStatus::Open,
+                AgentTeamBoardEntryStatus::Pending,
+                AgentTeamBoardEntryStatus::Releasing,
+                AgentTeamBoardEntryStatus::Active,
+                AgentTeamBoardEntryStatus::Done,
+            ]),
+            claim: Some(AgentTeamBoardClaim {
+                claim: team_claim_id_for(&scope(), &task, &member(0), u64::MAX)
+                    .expect("the claim id derives"),
+                member: member(0),
+                lease_expires_at: FAR,
+                claimed_at: FAR,
+                generation_echo: Some(crate::task::AgentAssignmentGeneration::new(u64::MAX)),
+                run_echo: Some(run()),
+            }),
+            last_code: Some(full_detail()),
+            task,
+        }
+    }
+
+    /// The `n`th of the widest exchanges a board decision owes its task.
+    fn widest_owed(state: &AgentTeamState, n: usize) -> AgentExchangeEnvelope {
+        let epoch = u64::MAX - n as u64;
+        let task = board_task(n % 32);
+        let claim =
+            team_claim_id_for(&scope(), &task, &member(0), epoch).expect("the claim id derives");
+        let command = |action| AgentTeamClaimCommand {
+            team: scope(),
+            claim: claim.clone(),
+            task: task.clone(),
+            epoch,
+            action,
+            policy_revision: AgentRevisionNumber::new(u64::MAX),
+            lease_expires_at: FAR,
+        };
+        let tenant = scope().tenant().clone();
+        widest_of([
+            owed_claim_exchange(
+                state,
+                team_claim_operation_id(&tenant, &claim).expect("the id derives"),
+                &command(AgentTeamClaimAction::Claim { member: member(0) }),
+                FAR,
+            )
+            .expect("the claim builds"),
+            owed_claim_exchange(
+                state,
+                team_claim_release_operation_id(&tenant, &claim, epoch).expect("the id derives"),
+                &command(AgentTeamClaimAction::Release),
+                FAR,
+            )
+            .expect("the release builds"),
+        ])
+    }
+
+    /// The widest answer a task gives a claim action. The two shapes are
+    /// `record_team_claim`'s receipt and `release_team_claim`'s longest
+    /// refusal, with the payloads the task sends.
+    fn widest_claim_answer(claim: &AgentTeamClaimId) -> AgentExchangeResult {
+        let status = AgentTaskStatus::WaitingForInput;
+        let code = "team-claim-already-owned";
+        widest_of([
+            AgentExchangeResult::accepted(
+                AgentExchangePayload::encode(
+                    crate::task::AGENT_TEAM_CLAIM_OUTCOME_PAYLOAD_TYPE,
+                    &crate::task::AgentTeamClaimApplyOutcome {
+                        status,
+                        claim: claim.clone(),
+                        epoch: u64::MAX,
+                    },
+                )
+                .expect("the receipt encodes"),
+            ),
+            AgentExchangeResult::rejected(
+                code,
+                format!("claim {claim} is accepted by {}", member(0)),
+                AgentExchangePayload::encode(
+                    crate::task::AGENT_TASK_DECISION_PAYLOAD_TYPE,
+                    &crate::task::AgentTaskDecision::Refused {
+                        code: code.to_string(),
+                        status,
+                    },
+                )
+                .expect("the refusal encodes"),
+            ),
+        ])
+    }
+
+    /// A team record with every collection at its cap and every entry at its
+    /// widest: what [`AGENT_TEAM_MATERIALIZED_MAX_BYTES`] has to hold.
+    ///
+    /// It is built from the types the record stores, so a field added to one
+    /// of them does not compile here until this test counts it.
+    fn widest_record() -> AgentTeamState {
+        let capability_scopes = scopes(AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES);
+        let members: BTreeMap<_, _> = (0..crate::coordination::AGENT_TEAM_MAX_MEMBERS as usize)
+            .map(|n| {
+                let member_record = AgentTeamMember {
+                    capability_scopes: capability_scopes.clone(),
+                    joined_at: FAR,
+                    revision: AgentRevisionNumber::new(u64::MAX),
+                };
+                (member(n), member_record)
+            })
+            .collect();
+        let board: BTreeMap<_, _> = (0..crate::coordination::AGENT_TEAM_MAX_BOARD_ENTRIES as usize)
+            .map(|n| (board_task(n), widest_board_entry(n)))
+            .collect();
+        let messages: VecDeque<_> = (0..crate::coordination::AGENT_TEAM_MAX_MESSAGES as usize)
+            .map(|_| AgentTeamMessage {
+                sequence: u64::MAX,
+                from: member(0),
+                to: Some(member(1)),
+                body: full_body(),
+                at: FAR,
+            })
+            .collect();
+
+        let mut policy = policy()
+            .with_expiry_after_ms(u64::MAX)
+            .with_claim_lease_ms(u64::MAX)
+            .with_tool(crate::AgentToolId::new(widest(0)).expect("the tool id is valid"));
+        policy.revision = AgentRevisionNumber::new(u64::MAX);
+        let mut state = AgentTeamState::uncreated(scope(), FAR);
+        state.next_history_sequence = AgentTeamHistorySequence(u64::MAX - 64);
+        state.team = Some(AgentTeam {
+            status: widest_of([
+                AgentTeamStatus::Active,
+                AgentTeamStatus::Disbanded,
+                AgentTeamStatus::Expired,
+            ]),
+            leader: member(0),
+            root_goal: AgentGoalId::new(widest(0)).expect("the goal id is valid"),
+            policy,
+            lifecycle_revision: AgentRevisionNumber::new(u64::MAX),
+            members,
+            board,
+            evicted_claim_epoch_floor: u64::MAX,
+            messages,
+            messages_dropped: u64::MAX,
+            next_message_sequence: u64::MAX,
+            created_at: FAR,
+            expires_at: Some(FAR),
+        });
+
+        for n in 0..AGENT_TEAM_OPERATION_LOG_CAPACITY {
+            let outcome = state.outcome_for(Some(&board_task(n % 32)));
+            state.applied_operations.record(capped(n), outcome);
+        }
+        for n in 0..AGENT_TEAM_PENDING_HISTORY_CAPACITY {
+            let entry = widest_board_entry(n);
+            state.record_history(|sequence| {
+                AgentTeamHistoryEntry::new(
+                    sequence,
+                    AgentTeamHistoryKind::ClaimReleaseRequested,
+                    capped(n),
+                    FAR,
+                )
+                .with_member(member(0))
+                .with_task(entry.task)
+                .with_claim(entry.claim.expect("the widest entry is claimed").claim)
+                .with_detail(full_detail())
+            });
+        }
+
+        let mut journal = AgentExchangeJournal::new();
+        for n in 0..crate::choreography::AGENT_EXCHANGE_LOG_CAPACITY {
+            let owed = widest_owed(&state, n);
+            let command: AgentTeamClaimCommand = owed
+                .payload()
+                .decode(AGENT_TEAM_CLAIM_PAYLOAD_TYPE)
+                .expect("the claim decodes");
+            journal.initiate(owed.clone(), FAR).expect("there is room");
+            journal
+                .settle(
+                    owed.operation_id(),
+                    owed.kind(),
+                    widest_claim_answer(&command.claim),
+                    FAR,
+                )
+                .expect("the claim settles");
+
+            // A notice the board refuses for good answers with a message; one
+            // it accepts answers with an empty receipt.
+            let refused = notice(
+                &board_task(n),
+                AgentTaskStatus::WaitingForInput,
+                full_detail(),
+            );
+            let answer = apply_team_terminal(&mut state, &refused, FAR);
+            assert!(!answer.is_accepted(), "a live task's notice is refused");
+            journal.record_applied(refused.operation_id().clone(), refused.kind(), answer, FAR);
+        }
+        for n in 0..crate::choreography::AGENT_EXCHANGE_PENDING_CAPACITY {
+            // Past the settled ones, whose ids the journal still answers for.
+            let owed = widest_owed(&state, crate::choreography::AGENT_EXCHANGE_LOG_CAPACITY + n);
+            let operation = owed.operation_id().clone();
+            journal.initiate(owed, FAR).expect("there is room");
+            journal.record_unsettleable_refusal(&operation, &"c".repeat(64), FAR);
+        }
+        state.journal = journal;
+        state
+    }
+
+    /// The widest stored entry of each of the record's collections, by name.
+    fn widest_entries(state: &AgentTeamState) -> BTreeMap<&'static str, usize> {
+        let record = serde_json::to_value(state).expect("the record encodes");
+        let bytes = |value: &serde_json::Value| value.to_string().len();
+        let of = |path: &str| {
+            let entries = record.pointer(path).unwrap_or_else(|| panic!("no {path}"));
+            match entries {
+                serde_json::Value::Array(entries) => entries.iter().map(bytes).max(),
+                serde_json::Value::Object(entries) => entries
+                    .iter()
+                    .map(|(key, value)| stored(key) + 1 + bytes(value))
+                    .max(),
+                other => panic!("{path} is not a collection: {other}"),
+            }
+            .unwrap_or(0)
+        };
+        BTreeMap::from([
+            ("board entry", of("/team/board")),
+            ("member", of("/team/members")),
+            ("message", of("/team/messages")),
+            ("operation-log entry", of("/applied_operations/entries")),
+            ("history entry", of("/pending_history")),
+            ("owed exchange", of("/journal/pending")),
+            ("settled exchange", of("/journal/settled")),
+            ("applied exchange", of("/journal/applied")),
+        ])
+    }
+
+    #[test]
+    fn the_widest_record_the_caps_admit_fits_under_the_commands_bound() {
+        let state = widest_record();
+        let team = state.team.as_ref().expect("the team exists");
+        assert_eq!(team.members.len(), 16);
+        assert_eq!(team.board.len(), 32);
+        assert_eq!(team.messages.len(), 16);
+        assert_eq!(state.applied_operations.len(), 64);
+        assert_eq!(state.history_headroom(), 0);
+        assert_eq!(state.journal.outstanding_count(), 64);
+        assert_eq!(state.journal.settled_count(), 64);
+        assert_eq!(state.journal.applied_count(), 64);
+
+        let bytes = stored(&state);
+        let entries = widest_entries(&state);
+        println!("the widest record is {bytes} bytes; its widest entries: {entries:?}");
+        state.check_bounds().unwrap_or_else(|error| {
+            panic!("the widest record the caps admit is refused: {error}; {entries:?}")
+        });
+    }
+
+    #[test]
+    fn the_growth_reserve_holds_what_a_command_writes_after_its_check() {
+        // A command checks the record, and then its history entries, its
+        // operation-log entry and the exchange it owes are written.
+        let entries = widest_entries(&widest_record());
+        let commas = 2 + AGENT_TEAM_MAX_HISTORY_PER_TRANSITION;
+        let written = entries["operation-log entry"]
+            + AGENT_TEAM_MAX_HISTORY_PER_TRANSITION * entries["history entry"]
+            + entries["owed exchange"]
+            + commas;
+        assert!(
+            written <= AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES,
+            "a command may write {written} bytes after its check; the reserve is \
+             {AGENT_TEAM_STATE_GROWTH_RESERVE_BYTES}"
+        );
+    }
+
+    /// Refuses an entry wider than the one [`widest_record`] counts for its
+    /// collection, and a record its commands would refuse.
+    fn assert_counted(state: &AgentTeamState, counted: &BTreeMap<&'static str, usize>, at: &str) {
+        state
+            .check_bounds()
+            .unwrap_or_else(|error| panic!("{at}: {error}"));
+        for (collection, bytes) in widest_entries(state) {
+            assert!(
+                bytes <= counted[collection],
+                "{at}: a {collection} takes {bytes} bytes; the bound counts {}",
+                counted[collection]
+            );
+        }
+    }
+
+    /// The task's word that its run accepted the claim its entry records.
+    fn activated(state: &AgentTeamState, task: &AgentTaskId) -> AgentExchangeEnvelope {
+        let team = state.team.as_ref().expect("the team exists");
+        let entry = &team.board[task];
+        let claim = entry.claim.as_ref().expect("the entry is claimed");
+        let operation =
+            crate::coordination::team_claim_result_operation_id(scope().tenant(), &claim.claim)
+                .expect("the result's id derives");
+        AgentExchangeEnvelope::new(
+            operation.clone(),
+            AgentExchangeKind::TeamClaimResult,
+            AgentEntityAddress::Task(task_scope(task)),
+            AgentEntityAddress::Team(scope()),
+            AgentExchangePayload::encode(
+                AGENT_TEAM_CLAIM_RESULT_PAYLOAD_TYPE,
+                &AgentTeamClaimResultNotice {
+                    task: task_scope(task),
+                    claim: claim.claim.clone(),
+                    epoch: entry.claim_epoch,
+                    outcome: AgentTeamClaimOutcome::Activated {
+                        generation: crate::task::AgentAssignmentGeneration::new(1),
+                        run: run(),
+                        member: claim.member.clone(),
+                    },
+                },
+            )
+            .expect("the result encodes"),
+            AgentCorrelationId::new(operation.as_str()),
+            ts(5),
+        )
+        .expect("the envelope builds")
+    }
+
+    /// Issue #296's run, at the widest ids and the full caps. No task is
+    /// reachable until the end, so every claim the board makes stays owed.
+    #[tokio::test]
+    async fn a_full_board_at_the_widest_ids_refuses_nothing_and_closes_every_task() {
+        let counted = widest_entries(&widest_record());
+        let mut team = uncreated().await;
+        let members = policy().effective_max_members() as usize;
+        let board = policy().effective_max_board_entries() as usize;
+        let mut next = 0;
+        let mut operation = || {
+            next += 1;
+            capped(next)
+        };
+
+        apply(
+            &mut team,
+            AgentTeamEntityCommand::Create {
+                operation_id: operation(),
+                creation: Box::new(creation(BTreeMap::from([(
+                    member(0),
+                    scopes(AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES),
+                )]))),
+            },
+        )
+        .await
+        .expect("the team creates");
+        for n in 1..members {
+            let revision = AgentRevisionNumber::new(n as u64);
+            apply(
+                &mut team,
+                AgentTeamEntityCommand::AddMember {
+                    operation_id: operation(),
+                    member: member(n),
+                    capability_scopes: scopes(AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES),
+                    expected_lifecycle_revision: revision,
+                    provenance: provenance(),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("join {n}: {error}"));
+        }
+        for n in 0..policy().effective_max_messages() as usize {
+            apply(
+                &mut team,
+                AgentTeamEntityCommand::AppendMessage {
+                    operation_id: operation(),
+                    from: member(0),
+                    to: Some(member(1)),
+                    body: full_body(),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("message {n}: {error}"));
+        }
+        for n in 0..board {
+            apply(
+                &mut team,
+                AgentTeamEntityCommand::PostTask {
+                    operation_id: operation(),
+                    task: board_task(n),
+                    posted_by: member(1),
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("post {n}: {error}"));
+        }
+        for n in 0..board {
+            apply(
+                &mut team,
+                AgentTeamEntityCommand::Claim {
+                    operation_id: operation(),
+                    task: board_task(n),
+                    member: member(1),
+                    expected_epoch: 0,
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("claim {n}: {error}"));
+        }
+        for n in 0..board {
+            apply(
+                &mut team,
+                AgentTeamEntityCommand::Transfer {
+                    operation_id: operation(),
+                    task: board_task(n),
+                    member: member(1),
+                    target: member(2),
+                    expected_epoch: 1,
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("transfer {n}: {error}"));
+        }
+        let state = team.state().expect("the team is recovered");
+        assert_eq!(state.journal.outstanding_count(), 2 * board);
+        assert_eq!(
+            state.applied_operations.len(),
+            AGENT_TEAM_OPERATION_LOG_CAPACITY
+        );
+        assert_counted(state, &counted, "a claimed board");
+
+        let router = AgentExchangeRouter::new();
+        for n in 0..board {
+            let state = team.state().expect("the team is recovered");
+            let result = activated(state, &board_task(n));
+            let reply = team
+                .accept(&result, &router, ts(500 + n as u64))
+                .await
+                .expect("the claim result is answered");
+            assert!(
+                reply.result().is_accepted(),
+                "result {n}: {:?}",
+                reply.result()
+            );
+        }
+        let state = team.state().expect("the team is recovered");
+        assert_counted(state, &counted, "an activated board");
+
+        // Tasks end that this board never posted, then the ones it did. Every
+        // notice is remembered, so the last closes land on a full window.
+        for n in (board..board + 64).chain(0..board) {
+            let ended = notice(
+                &board_task(n),
+                AgentTaskStatus::Cancelled,
+                "\u{1}".repeat(2 * AGENT_TEAM_DETAIL_MAX_LENGTH),
+            );
+            let reply = team
+                .accept(&ended, &router, ts(1_000 + n as u64))
+                .await
+                .expect("the notice is answered");
+            assert!(
+                reply.result().is_accepted(),
+                "close {n}: {:?}",
+                reply.result()
+            );
+        }
+        let state = team.state().expect("the team is recovered");
+        assert_counted(state, &counted, "a closed board");
+        let closed = state.team.as_ref().expect("the team exists");
+        assert_eq!(closed.board.len(), board);
+        assert!(closed
+            .board
+            .values()
+            .all(|entry| entry.status == AgentTeamBoardEntryStatus::Done));
+
+        // The tasks become reachable, and real task entities answer what the
+        // board still owes them.
+        let tasks = crate::testkit::InProcessTaskEntityTransport::new(
+            InMemoryDurableStateStore::<crate::AgentTaskState>::new(),
+            InMemoryDurableStateStore::<crate::AgentEntityState>::new(),
+            crate::InMemoryAgentTaskHistoryStore::new(),
+            AgentExchangeRouter::new(),
+            Arc::new(std::sync::atomic::AtomicU64::new(2_000)),
+        );
+        let router = AgentExchangeRouter::new()
+            .with_route(crate::choreography::AgentEntityClass::Task, Arc::new(tasks));
+        team.settle_side_effects(&router, ts(2_000))
+            .await
+            .expect("the pass settles");
+        let state = team.state().expect("the team is recovered");
+        assert_eq!(state.journal.outstanding_count(), 0);
+        assert_eq!(state.journal.settled_count(), 2 * board);
+        assert_counted(state, &counted, "a settled board");
     }
 }

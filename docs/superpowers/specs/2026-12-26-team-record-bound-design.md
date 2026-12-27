@@ -59,7 +59,7 @@ no entry they write is wider than the one the first test used.
   conversation has. A longer one is refused `team-operation-id-too-large`. The
   check runs after the operation log is read, so a command an older build
   recorded under a longer id still answers `Duplicate`. An id the A2A surface
-  derives is at most 862 bytes.
+  derives is at most 828 bytes.
 - **Capability scopes:** `AGENT_TEAM_MEMBER_SCOPES_MAX_BYTES`, 16 KiB a member,
   measured as stored. More is refused `team-member-scopes-too-large` at creation
   and at a join. An A2A join can carry any number today.
@@ -93,7 +93,6 @@ and the test charges it at six stored bytes each.
 
 ## Not covered
 
-- The payload encoding. Storing bytes as an array of numbers makes every
-  journal wider than it needs to be, but changing it is a durable and wire
-  format change for every entity.
-- The conversation's sizing test, which has the same gaps.
+The payload encoding. Storing bytes as an array of numbers makes every
+journal wider than it needs to be, but changing it is a durable and wire
+format change for every entity.
