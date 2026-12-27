@@ -623,6 +623,11 @@ impl ClusterNodeRuntime {
     /// leaving and down states that affect shard ownership. It intentionally
     /// keeps the cluster facade as the membership decision source for callers
     /// that opt into both surfaces.
+    ///
+    /// `Down` and `Removed` members are left out of the discovery snapshot,
+    /// since discovery takes a reported `Down` member back; `Down` members are
+    /// downed directly instead. A member the facade takes back is listed
+    /// again, and the runtime takes it back too.
     pub fn apply_cluster_state(
         &mut self,
         state: &ClusterState,
@@ -634,7 +639,12 @@ impl ClusterNodeRuntime {
             state
                 .members()
                 .iter()
-                .filter(|member| member.state() != MembershipState::Removed)
+                .filter(|member| {
+                    !matches!(
+                        member.state(),
+                        MembershipState::Down | MembershipState::Removed
+                    )
+                })
                 .map(|member| member.node().clone()),
         );
         updates.push(self.apply_discovery(snapshot)?);
@@ -670,7 +680,12 @@ impl ClusterNodeRuntime {
             state
                 .members()
                 .iter()
-                .filter(|member| member.state() != MembershipState::Removed)
+                .filter(|member| {
+                    !matches!(
+                        member.state(),
+                        MembershipState::Down | MembershipState::Removed
+                    )
+                })
                 .map(|member| member.node().clone()),
         );
         updates.push(self.apply_discovery_async(snapshot).await?);

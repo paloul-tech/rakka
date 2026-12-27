@@ -913,6 +913,113 @@ async fn networked_runtime_can_mirror_cluster_facade_state() {
     );
 }
 
+/// A node runtime mirroring a facade whose remote member was downed, with the
+/// down already mirrored once.
+async fn mirrored_down_member() -> Option<(
+    ClusterNodeRuntime,
+    ClusterRuntime,
+    StaticDiscovery,
+    ClusterNode,
+)> {
+    let mut runtime = build_runtime("rakka-0", "uid-a", cart_registry()).await?;
+    let remote = node("rakka-1", "uid-b", unused_port()?);
+    let cluster_runtime = ClusterRuntime::from_settings(
+        ClusterSettings::new(runtime.local_node().clone()).with_min_contact_points(2),
+    );
+    let discovery = StaticDiscovery::new([runtime.local_node().clone(), remote.clone()]);
+    cluster_runtime
+        .poll_discovery(&discovery, 1)
+        .expect("facade discovery should form cluster");
+    runtime
+        .apply_cluster_state(&cluster_runtime.cluster().state())
+        .expect("node runtime should mirror facade state");
+    cluster_runtime
+        .cluster()
+        .manager()
+        .down(remote.id())
+        .expect("remote should down through facade");
+    runtime
+        .apply_cluster_state(&cluster_runtime.cluster().state())
+        .expect("down state should mirror");
+    assert_eq!(member_state(&runtime, remote.id()), MembershipState::Down);
+    Some((runtime, cluster_runtime, discovery, remote))
+}
+
+fn member_state(runtime: &ClusterNodeRuntime, node_id: &NodeId) -> MembershipState {
+    runtime
+        .sharding()
+        .membership()
+        .member(node_id)
+        .expect("a known member")
+        .state()
+}
+
+#[tokio::test]
+async fn mirroring_a_down_member_twice_changes_nothing() {
+    let Some((mut runtime, cluster_runtime, _discovery, remote)) = mirrored_down_member().await
+    else {
+        return;
+    };
+
+    let updates = runtime
+        .apply_cluster_state(&cluster_runtime.cluster().state())
+        .expect("a second pass should mirror");
+
+    let events = updates
+        .iter()
+        .flat_map(|update| update.sharding().membership_events().to_vec())
+        .collect::<Vec<_>>();
+    assert!(
+        events.is_empty(),
+        "a second pass changes nothing: {events:?}"
+    );
+    assert_eq!(member_state(&runtime, remote.id()), MembershipState::Down);
+}
+
+#[tokio::test]
+async fn mirroring_a_down_member_twice_changes_nothing_async() {
+    let Some((mut runtime, cluster_runtime, _discovery, remote)) = mirrored_down_member().await
+    else {
+        return;
+    };
+
+    let updates = runtime
+        .apply_cluster_state_async(&cluster_runtime.cluster().state())
+        .await
+        .expect("a second async pass should mirror");
+
+    let events = updates
+        .iter()
+        .flat_map(|update| update.sharding().membership_events().to_vec())
+        .collect::<Vec<_>>();
+    assert!(
+        events.is_empty(),
+        "a second pass changes nothing: {events:?}"
+    );
+    assert_eq!(member_state(&runtime, remote.id()), MembershipState::Down);
+}
+
+#[tokio::test]
+async fn the_mirror_takes_back_a_member_the_facade_takes_back() {
+    let Some((mut runtime, cluster_runtime, discovery, remote)) = mirrored_down_member().await
+    else {
+        return;
+    };
+    let update = cluster_runtime
+        .poll_discovery(&discovery, 2)
+        .expect("the facade takes the member back");
+    assert_eq!(
+        update.state().member(remote.id()).expect("remote").state(),
+        MembershipState::Up
+    );
+
+    runtime
+        .apply_cluster_state(&cluster_runtime.cluster().state())
+        .expect("the rejoin should mirror");
+
+    assert_eq!(member_state(&runtime, remote.id()), MembershipState::Up);
+}
+
 async fn build_runtime_pair(
     registry: SerializationRegistry,
 ) -> Option<(ClusterNodeRuntime, ClusterNodeRuntime)> {
