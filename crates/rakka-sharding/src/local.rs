@@ -438,7 +438,9 @@ where
                     self.hold_behind_self_stop(actors, &entity_id, message.into_message());
                     return Ok(None);
                 }
-                match actor_ref.tell(message.into_message()) {
+                // `offer`, not `tell`: a refused message is handed back to the sender
+                // or held for the next incarnation, so it is not a dead letter.
+                match actor_ref.offer(message.into_message()) {
                     Ok(()) => {
                         self.note_delivery(actors, &entity_id);
                         Ok(Some(context))
@@ -527,7 +529,8 @@ where
                 return Err(EntityTellError::Delivery { message, failure });
             }
         };
-        match actor_ref.tell(message) {
+        // The message is handed back to the sender if refused: `offer`, not `tell`.
+        match actor_ref.offer(message) {
             Ok(()) => {
                 self.note_delivery(actors, context.entity_id());
                 Ok(Some(context))

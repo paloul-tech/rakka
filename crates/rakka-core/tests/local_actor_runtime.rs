@@ -119,6 +119,89 @@ async fn bounded_mailbox_reports_full() {
     system.shutdown();
 }
 
+#[tokio::test]
+async fn offer_hands_a_refused_message_back_without_a_dead_letter() {
+    let system = ActorSystem::new("mailbox-offer");
+    let mut dead_letters = system.subscribe_dead_letters();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_wait = entered.notified();
+    let actor = system
+        .spawn_actor_with_options(
+            "blocking",
+            {
+                let entered = entered.clone();
+                let release = release.clone();
+                move || BlockingActor {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }
+            },
+            ActorOptions::default().with_mailbox_capacity(1),
+        )
+        .unwrap();
+    actor.tell(BlockingMessage::Block).unwrap();
+    entered_wait.await;
+    actor.tell(BlockingMessage::Queued).unwrap();
+    let depth = actor.mailbox_depth();
+
+    assert!(matches!(
+        actor.offer(BlockingMessage::Extra),
+        Err(TellError::Full(BlockingMessage::Extra))
+    ));
+    assert_eq!(
+        actor.mailbox_depth(),
+        depth,
+        "a refused offer leaves the depth"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), dead_letters.recv())
+            .await
+            .is_err(),
+        "offer published a dead letter for a full mailbox"
+    );
+    assert!(matches!(
+        actor.tell(BlockingMessage::Extra),
+        Err(TellError::Full(BlockingMessage::Extra))
+    ));
+    let letter = tokio::time::timeout(Duration::from_secs(1), dead_letters.recv())
+        .await
+        .expect("tell publishes a dead letter for a full mailbox")
+        .unwrap();
+    assert_eq!(letter.reason, DeadLetterReason::MailboxFull);
+
+    release.notify_waiters();
+    for _attempt in 0..200 {
+        if actor.mailbox_depth() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    actor.stop().unwrap();
+    let _terminated = actor.when_terminated().await;
+
+    assert!(matches!(
+        actor.offer(BlockingMessage::Extra),
+        Err(TellError::Closed(BlockingMessage::Extra))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), dead_letters.recv())
+            .await
+            .is_err(),
+        "offer published a dead letter for a closed mailbox"
+    );
+    assert!(matches!(
+        actor.tell(BlockingMessage::Extra),
+        Err(TellError::Closed(BlockingMessage::Extra))
+    ));
+    let letter = tokio::time::timeout(Duration::from_secs(1), dead_letters.recv())
+        .await
+        .expect("tell publishes a dead letter for a closed mailbox")
+        .unwrap();
+    assert_eq!(letter.reason, DeadLetterReason::MailboxClosed);
+    system.shutdown();
+}
+
 #[derive(Debug)]
 enum TimerMessage {
     Start,

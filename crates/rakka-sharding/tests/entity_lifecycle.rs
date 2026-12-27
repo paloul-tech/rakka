@@ -1092,3 +1092,127 @@ async fn an_entity_can_passivate_itself_from_inside_handle() {
     assert_eq!(second, 2);
     system.shutdown();
 }
+
+#[tokio::test]
+async fn a_message_refused_for_a_full_mailbox_is_handed_back_without_a_dead_letter() {
+    let fixture = fixture(
+        "full-mailbox-no-dead-letter",
+        FixtureConfig {
+            mailbox_capacity: Some(1),
+            handle_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let mut dead_letters = fixture.system.subscribe_dead_letters();
+    let entity = fixture.entity("entity-1");
+
+    fixture.record(&entity, "first").unwrap();
+    let actor = fixture.route.entity_actor(entity.entity_id()).unwrap();
+    for _attempt in 0..200 {
+        if actor.mailbox_depth() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fixture.record(&entity, "second").unwrap();
+
+    let refused = fixture.record(&entity, "third").unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            EntityTellError::Delivery {
+                message: LifecycleCommand::Record(value),
+                failure: EntityDeliveryFailure::MailboxFull,
+            } if value == "third"
+        ),
+        "unexpected refusal: {refused:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), dead_letters.recv())
+            .await
+            .is_err(),
+        "a message handed back to its sender was published as a dead letter"
+    );
+    fixture.handle_gate.as_ref().unwrap().add_permits(2);
+}
+
+/// Rounds of one self-stop and 100 messages. A message the route accepted is
+/// handled (by this incarnation or, held, by the next) or published as a dead
+/// letter, never both, so the two together never exceed what was accepted.
+///
+/// They can fall short. Two older paths drop an accepted message without a dead
+/// letter for each: the drain of held messages into a next incarnation that stops
+/// itself on one of them part-way (one dead letter and a warning for the rest),
+/// and a send racing an actor's own stop, which the stopping mailbox can miss.
+/// This test is about the false dead letters, not those losses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_held_across_a_self_stop_are_not_dead_lettered() {
+    const ROUNDS: usize = 2_000;
+    const MESSAGES_PER_ROUND: usize = 100;
+
+    let fixture = fixture("self-stop-race", FixtureConfig::default());
+    let dead_letters = Arc::new(AtomicUsize::new(0));
+    let drain = tokio::spawn({
+        let mut receiver = fixture.system.subscribe_dead_letters();
+        let dead_letters = dead_letters.clone();
+        async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(_dead_letter) => {
+                        dead_letters.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        dead_letters.fetch_add(
+                            usize::try_from(missed).expect("lag fits usize"),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+    let entity = fixture.entity("entity-1");
+
+    let mut accepted = 0_usize;
+    for round in 0..ROUNDS {
+        if entity
+            .tell(&fixture.region, LifecycleCommand::Passivate)
+            .is_ok()
+        {
+            accepted += 1;
+        }
+        for index in 0..MESSAGES_PER_ROUND {
+            if fixture
+                .record(&entity, &format!("r{round}-m{index}"))
+                .is_ok()
+            {
+                accepted += 1;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let accounted = || fixture.log.lock().unwrap().len() + dead_letters.load(Ordering::SeqCst);
+    let mut last = accounted();
+    let mut quiet_polls = 0;
+    let started = tokio::time::Instant::now();
+    while quiet_polls < 10 && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = accounted();
+        if now == last {
+            quiet_polls += 1;
+        } else {
+            quiet_polls = 0;
+            last = now;
+        }
+    }
+    let handled = fixture.log.lock().unwrap().len();
+    let dead = dead_letters.load(Ordering::SeqCst);
+    assert!(
+        handled + dead <= accepted,
+        "a message was both handled and dead-lettered: handled {handled} + dead letters \
+         {dead} > accepted {accepted}"
+    );
+    drain.abort();
+}

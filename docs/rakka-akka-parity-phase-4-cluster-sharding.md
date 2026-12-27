@@ -99,7 +99,10 @@ the next delivery to that entity resolves it.
 An entity that stops itself by returning `ActorAction::Stop` from `handle`
 leaves its mailbox loop at once. Whatever was already queued behind the message
 it was handling is published as `MailboxClosed` dead letters, and a message that
-reaches the route afterwards is held for the next incarnation.
+reaches the route afterwards is held for the next incarnation. A held message is
+not published as a dead letter, and neither is a message the route refuses with
+`MailboxFull` and hands back to its sender: the route sends with
+`ActorRef::offer`, which hands a refused message back without publishing one.
 `rakka-process`'s `ProcessBackedEntityAction::Passivate` and the
 `rakka-persistence` actor facades stop entities this way. Passivating through
 the facade's `passivate_entity`, which queues the stop message and the stop in
