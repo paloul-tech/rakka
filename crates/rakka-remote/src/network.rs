@@ -432,13 +432,20 @@ impl TcpRemoteTransportSnapshot {
         self.inbound_connections
     }
 
-    /// Inbound envelopes dispatched to the local endpoint.
+    /// Inbound envelopes the local endpoint accepted.
+    ///
+    /// One it refused counts in [`Self::inbound_failures`] instead.
     #[must_use]
     pub const fn inbound_envelopes(&self) -> u64 {
         self.inbound_envelopes
     }
 
-    /// Inbound connection or dispatch failures.
+    /// Inbound connection failures and refused envelopes.
+    ///
+    /// A connection that failed its handshake or broke the framing is closed. An
+    /// envelope the endpoint refused (it did not decode, no handler takes its
+    /// destination, or its handler rejected it) is dropped alone, and the
+    /// connection it came on stays open.
     #[must_use]
     pub const fn inbound_failures(&self) -> u64 {
         self.inbound_failures
@@ -936,20 +943,28 @@ impl TcpRemoteTransportInner {
     }
 
     fn record_inbound_failure(&self, error: &TcpRemoteTransportError) {
-        let mut inbound = self
-            .inbound
-            .lock()
-            .expect("tcp remote inbound state mutex poisoned");
-        inbound.failures = inbound.failures.saturating_add(1);
+        // A connection that ended before its first frame is a reachability
+        // probe's shape, not a fault. At a probe's cadence it would also
+        // replace the last real fault in the snapshot on every dial.
+        let probe = matches!(error, TcpRemoteTransportError::ClosedBeforeHandshake);
+        {
+            // Every inbound envelope takes this lock, and a peer can send refused
+            // envelopes at any rate: it is not held while recording or logging.
+            let mut inbound = self
+                .inbound
+                .lock()
+                .expect("tcp remote inbound state mutex poisoned");
+            inbound.failures = inbound.failures.saturating_add(1);
+            if !probe {
+                inbound.last_error = Some(error.to_string());
+            }
+        }
         self.recorder.increment_counter(
             METRIC_REMOTE_FAILURES,
             1,
             &[("operation", "tcp-inbound"), ("error", error_code(error))],
         );
-        // A connection that ended before its first frame is a reachability
-        // probe's shape, not a fault. At a probe's cadence it would also
-        // replace the last real fault in the snapshot on every dial.
-        if matches!(error, TcpRemoteTransportError::ClosedBeforeHandshake) {
+        if probe {
             debug!(
                 target: "rakka.remote.tcp",
                 local_node = %self.local_node_id,
@@ -958,7 +973,6 @@ impl TcpRemoteTransportInner {
             );
             return;
         }
-        inbound.last_error = Some(error.to_string());
         warn!(
             target: "rakka.remote.tcp",
             local_node = %self.local_node_id,
@@ -1343,13 +1357,16 @@ async fn handle_inbound_connection(
         };
 
         match frame.kind {
-            FrameKind::Envelope => {
-                inner
-                    .endpoint
-                    .receive_wire(&frame.payload)
-                    .map_err(|error| TcpRemoteTransportError::Endpoint { error })?;
-                inner.record_inbound_envelope();
-            }
+            // The frame was read whole, so the stream stands at the next one
+            // whatever the endpoint answers: a refused envelope is its own
+            // failure, not the connection's. Closing would also lose the peer's
+            // next envelope, which it writes before it sees the close.
+            FrameKind::Envelope => match inner.endpoint.receive_wire(&frame.payload) {
+                Ok(()) => inner.record_inbound_envelope(),
+                Err(error) => {
+                    inner.record_inbound_failure(&TcpRemoteTransportError::Endpoint { error });
+                }
+            },
             FrameKind::Close => return Ok(()),
             FrameKind::Handshake => {
                 return Err(TcpRemoteTransportError::InvalidFrame {
@@ -1499,12 +1516,14 @@ mod tests {
 
     use rakka_cluster::{ClusterNode, ClusterProtocol, NodeAddress, NodeId, ProtocolVersion};
     use rakka_core::{InMemoryMetricsRecorder, METRIC_REMOTE_FAILURES};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
     use tokio::sync::mpsc;
 
     use crate::{
-        EncodedPayload, RemoteDestination, RemoteEndpoint, RemoteEnvelope, RemoteEnvelopeMetadata,
-        RemoteTransport, RemoteTransportError,
+        EncodedPayload, ProtobufEnvelopeCodec, RemoteDestination, RemoteEndpoint,
+        RemoteEndpointError, RemoteEnvelope, RemoteEnvelopeMetadata, RemoteTransport,
+        RemoteTransportError,
     };
 
     use super::{
@@ -1645,46 +1664,183 @@ mod tests {
             .contains("incompatible protocol"));
     }
 
+    /// One envelope the endpoint refuses is that envelope's failure only: the
+    /// connection stays open, so the sender's next envelope is not written to a
+    /// closed socket and lost (issue #329).
     #[tokio::test]
-    async fn malformed_inbound_envelope_records_decode_failure() {
+    async fn a_rejected_envelope_does_not_cost_the_senders_next_envelope() {
         let node_a_id = NodeId::new("rakka-0", "uid-a");
-        let node_b_id = NodeId::new("rakka-1", "uid-b");
-        let Some(transport_b) =
-            bind_transport(node_b_id.clone(), RemoteEndpoint::new(node_b_id.clone())).await
+        let node_b_id = NodeId::new("rakka-1", "uid-refuses-envelopes");
+        let capture = LogCapture::install_global();
+        let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+        let endpoint_b = RemoteEndpoint::new(node_b_id.clone());
+        endpoint_b
+            .register_entity_handler("cart", move |envelope: RemoteEnvelope| {
+                if envelope.payload == b"refused" {
+                    return Err(RemoteEndpointError::HandlerRejected {
+                        destination: envelope.destination,
+                        message: "the entity refused it".to_string(),
+                    });
+                }
+                let _sent = received_tx.send(envelope);
+                Ok(())
+            })
+            .expect("entity handler should register");
+        let recorder = std::sync::Arc::new(InMemoryMetricsRecorder::new());
+        let Some(transport_b) = try_bind_transport_with_metrics(
+            node_b_id.clone(),
+            ClusterProtocol::default(),
+            endpoint_b,
+            test_config(),
+            recorder.clone(),
+        )
+        .await
         else {
             return;
         };
-        let node_a = node(&node_a_id, 2552);
+        let Some(transport_a) =
+            bind_transport(node_a_id.clone(), RemoteEndpoint::new(node_a_id.clone())).await
+        else {
+            return;
+        };
+        transport_a
+            .register_peer(node(&node_b_id, transport_b.local_addr().port()))
+            .expect("node b peer should register");
         transport_b
-            .register_peer(node_a)
+            .register_peer(node(&node_a_id, transport_a.local_addr().port()))
             .expect("node a peer should register");
 
-        let mut stream = TcpStream::connect(("127.0.0.1", transport_b.local_addr().port()))
-            .await
-            .expect("tcp connect should succeed");
-        let handshake = TcpRemoteHandshake::new(
-            node_a_id,
-            ClusterProtocol::default(),
-            DEFAULT_REMOTE_ENVELOPE_VERSION,
-            ["test".to_string()],
+        // Two ways an envelope is refused: by its handler, and because no
+        // handler takes its entity type.
+        for (failures, refused) in [
+            (1, test_envelope("cart", "cart-1", b"refused")),
+            (2, test_envelope("unregistered", "cart-1", b"apple")),
+        ] {
+            transport_a
+                .send(&node_b_id, refused)
+                .expect("the refused envelope should enqueue");
+            wait_for(|| transport_b.snapshot().inbound_failures() >= failures).await;
+
+            transport_a
+                .send(&node_b_id, test_envelope("cart", "cart-2", b"innocent"))
+                .expect("the next envelope should enqueue");
+            let next = tokio::time::timeout(Duration::from_secs(1), received_rx.recv())
+                .await
+                .expect("the envelope after a refused one should arrive")
+                .expect("inbound channel should remain open");
+            assert_eq!(next.payload, b"innocent");
+        }
+
+        let snapshot = transport_b.snapshot();
+        assert_eq!(snapshot.inbound_connections(), 1, "the sender reconnected");
+        assert_eq!(snapshot.inbound_failures(), 2);
+        assert_eq!(
+            snapshot.inbound_envelopes(),
+            2,
+            "a refused envelope is not counted as dispatched"
         );
-        write_frame(&mut stream, FrameKind::Handshake, &handshake.encode())
-            .await
-            .expect("handshake should write");
-        let _server_handshake = read_frame(&mut stream, 1024 * 1024)
-            .await
-            .expect("handshake response should read")
-            .expect("handshake response should exist");
+        assert!(snapshot
+            .last_inbound_error()
+            .expect("the refusal should be the last inbound error")
+            .contains("no entity handler for unregistered"));
+        assert_eq!(
+            transport_a
+                .peer_snapshot(&node_b_id)
+                .expect("peer snapshot")
+                .reconnects(),
+            0
+        );
+        let labels: Vec<String> = recorder
+            .snapshot()
+            .observations_named(METRIC_REMOTE_FAILURES)
+            .iter()
+            .flat_map(|observation| observation.attributes())
+            .filter(|attribute| attribute.key() == "error")
+            .map(|attribute| attribute.value().to_string())
+            .collect();
+        assert_eq!(labels, ["endpoint-error", "endpoint-error"]);
+        let warnings = capture
+            .events_from(&node_b_id)
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .count();
+        assert_eq!(warnings, 2, "each refused envelope is logged once");
+    }
+
+    /// A frame carries its own length, so an envelope that does not decode
+    /// leaves the stream at the next frame: only that envelope is lost.
+    #[tokio::test]
+    async fn an_envelope_that_does_not_decode_keeps_the_connection() {
+        let node_a_id = NodeId::new("rakka-0", "uid-a");
+        let Some((transport_b, mut received_rx, mut stream)) = raw_peer(&node_a_id).await else {
+            return;
+        };
+
         write_frame(&mut stream, FrameKind::Envelope, &[255, 0, 255])
             .await
             .expect("bad envelope frame should write");
+        wait_for(|| transport_b.snapshot().inbound_failures() == 1).await;
+        let good = ProtobufEnvelopeCodec::encode(&test_envelope("cart", "cart-1", b"apple"))
+            .expect("the envelope should encode");
+        write_frame(&mut stream, FrameKind::Envelope, &good)
+            .await
+            .expect("good envelope frame should write");
 
-        wait_for(|| transport_b.snapshot().inbound_failures() > 0).await;
-        assert!(transport_b
-            .snapshot()
+        let received = tokio::time::timeout(Duration::from_secs(1), received_rx.recv())
+            .await
+            .expect("the envelope after an undecodable one should arrive")
+            .expect("inbound channel should remain open");
+        assert_eq!(received.payload, b"apple");
+        let snapshot = transport_b.snapshot();
+        assert_eq!(snapshot.inbound_connections(), 1);
+        assert_eq!(snapshot.inbound_failures(), 1);
+        assert!(snapshot
             .last_inbound_error()
-            .expect("inbound error")
+            .expect("the undecodable envelope should be the last inbound error")
             .contains("decode"));
+    }
+
+    /// A frame that breaks the framing or the protocol leaves a stream nothing
+    /// more can be read from safely, so it still ends the connection.
+    #[tokio::test]
+    async fn a_framing_or_protocol_fault_still_closes_the_connection() {
+        let good = ProtobufEnvelopeCodec::encode(&test_envelope("cart", "cart-1", b"apple"))
+            .expect("the envelope should encode");
+        let faults: [(&str, Vec<u8>); 3] = [
+            // Length 0 is outside the allowed range.
+            ("a frame of length zero", vec![0, 0, 0, 0]),
+            ("an unknown frame kind", vec![0, 0, 0, 1, 99]),
+            ("a second handshake", vec![0, 0, 0, 1, 1]),
+        ];
+        for (fault, bytes) in faults {
+            let node_a_id = NodeId::new("rakka-0", "uid-a");
+            let Some((transport_b, mut received_rx, mut stream)) = raw_peer(&node_a_id).await
+            else {
+                return;
+            };
+
+            stream
+                .write_all(&bytes)
+                .await
+                .expect("the faulty frame should write");
+            wait_for(|| transport_b.snapshot().inbound_failures() == 1).await;
+
+            // The write may be refused; what matters is that nothing reads it.
+            let _written = write_frame(&mut stream, FrameKind::Envelope, &good).await;
+            assert!(
+                matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        read_frame(&mut stream, 1024 * 1024)
+                    )
+                    .await,
+                    Ok(Ok(None) | Err(_))
+                ),
+                "{fault} should close the connection"
+            );
+            assert!(received_rx.try_recv().is_err(), "{fault}");
+            assert_eq!(transport_b.snapshot().inbound_failures(), 1, "{fault}");
+        }
     }
 
     #[tokio::test]
@@ -1868,14 +2024,13 @@ mod tests {
     /// its own code, still counts, and never becomes the last inbound error.
     #[tokio::test]
     async fn inbound_close_before_the_first_frame_logs_at_debug_and_keeps_the_last_error() {
-        let capture = LogCapture::default();
-        let _scoped = tracing::subscriber::set_default(capture.clone());
+        let capture = LogCapture::install_global();
         let recorder = std::sync::Arc::new(InMemoryMetricsRecorder::new());
-        let node_b_id = NodeId::new("rakka-1", "uid-b");
+        let node_b_id = NodeId::new("rakka-1", "uid-probed-before-first-frame");
         let Some(transport_b) = try_bind_transport_with_metrics(
             node_b_id.clone(),
             ClusterProtocol::default(),
-            RemoteEndpoint::new(node_b_id),
+            RemoteEndpoint::new(node_b_id.clone()),
             test_config(),
             recorder.clone(),
         )
@@ -1900,7 +2055,7 @@ mod tests {
             .map(|attribute| attribute.value().to_string())
             .collect();
         assert_eq!(labels, ["closed-before-handshake"]);
-        let events = capture.events_for("rakka.remote.tcp");
+        let events = capture.events_from(&node_b_id);
         assert!(
             events
                 .iter()
@@ -1920,11 +2075,10 @@ mod tests {
     /// sends something other than a handshake is a real fault and still warns.
     #[tokio::test]
     async fn inbound_frame_that_is_not_a_handshake_still_warns() {
-        let capture = LogCapture::default();
-        let _scoped = tracing::subscriber::set_default(capture.clone());
-        let node_b_id = NodeId::new("rakka-1", "uid-b");
+        let capture = LogCapture::install_global();
+        let node_b_id = NodeId::new("rakka-1", "uid-sent-no-handshake");
         let Some(transport_b) =
-            bind_transport(node_b_id.clone(), RemoteEndpoint::new(node_b_id)).await
+            bind_transport(node_b_id.clone(), RemoteEndpoint::new(node_b_id.clone())).await
         else {
             return;
         };
@@ -1942,7 +2096,7 @@ mod tests {
             .last_inbound_error()
             .expect("the fault should be the last inbound error")
             .contains("expected handshake"));
-        let events = capture.events_for("rakka.remote.tcp");
+        let events = capture.events_from(&node_b_id);
         assert!(
             events
                 .iter()
@@ -2019,6 +2173,49 @@ mod tests {
         }
     }
 
+    /// A transport with a `cart` handler that forwards what it receives, and a
+    /// raw stream to it that has finished the handshake as `peer`, for writing
+    /// frames no transport would send.
+    async fn raw_peer(
+        peer: &NodeId,
+    ) -> Option<(
+        TcpRemoteTransport,
+        mpsc::UnboundedReceiver<RemoteEnvelope>,
+        TcpStream,
+    )> {
+        let node_b_id = NodeId::new("rakka-1", "uid-b");
+        let (received_tx, received_rx) = mpsc::unbounded_channel();
+        let endpoint_b = RemoteEndpoint::new(node_b_id.clone());
+        endpoint_b
+            .register_entity_handler("cart", move |envelope: RemoteEnvelope| {
+                let _sent = received_tx.send(envelope);
+                Ok(())
+            })
+            .expect("entity handler should register");
+        let transport_b = bind_transport(node_b_id, endpoint_b).await?;
+        transport_b
+            .register_peer(node(peer, 2552))
+            .expect("the raw peer should register");
+
+        let mut stream = TcpStream::connect(("127.0.0.1", transport_b.local_addr().port()))
+            .await
+            .expect("tcp connect should succeed");
+        let handshake = TcpRemoteHandshake::new(
+            peer.clone(),
+            ClusterProtocol::default(),
+            DEFAULT_REMOTE_ENVELOPE_VERSION,
+            ["test".to_string()],
+        );
+        write_frame(&mut stream, FrameKind::Handshake, &handshake.encode())
+            .await
+            .expect("handshake should write");
+        let _server_handshake = read_frame(&mut stream, 1024 * 1024)
+            .await
+            .expect("handshake response should read")
+            .expect("handshake response should exist");
+        Some((transport_b, received_rx, stream))
+    }
+
     fn test_config() -> TcpRemoteTransportConfig {
         TcpRemoteTransportConfig::new()
             .bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -2075,19 +2272,21 @@ mod tests {
         )
     }
 
-    /// One captured `tracing` event.
+    /// One captured `tracing` event of the TCP transport.
     #[derive(Debug, Clone)]
     struct CapturedEvent {
-        target: String,
+        local_node: String,
         level: tracing::Level,
         message: String,
     }
 
-    /// A `tracing` subscriber that keeps every event, for asserting a level.
+    /// A `tracing` subscriber that keeps the TCP transport's events, for
+    /// asserting a level.
     ///
-    /// Installed with `set_default`, so it sees only this test's thread. A
-    /// `#[tokio::test]` runtime is current-thread, so that includes every
-    /// task the transport spawns.
+    /// It is this binary's one global subscriber, and a test picks out its own
+    /// events by the node id it binds, which no other test may use. A scoped
+    /// subscriber would miss events now and then: a test with no subscriber that
+    /// reaches a log line first makes `tracing` remember that nobody wants it.
     #[derive(Clone, Default)]
     struct LogCapture {
         events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
@@ -2095,31 +2294,52 @@ mod tests {
     }
 
     impl LogCapture {
-        fn events_for(&self, target: &str) -> Vec<CapturedEvent> {
+        fn install_global() -> Self {
+            static INSTALLED: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+            INSTALLED
+                .get_or_init(|| {
+                    let capture = Self::default();
+                    tracing::subscriber::set_global_default(capture.clone())
+                        .expect("nothing else in this binary installs a subscriber");
+                    // A log line another test reached while this was being
+                    // installed may still be remembered as unwanted.
+                    tracing::callsite::rebuild_interest_cache();
+                    capture
+                })
+                .clone()
+        }
+
+        fn events_from(&self, local_node: &NodeId) -> Vec<CapturedEvent> {
+            let local_node = local_node.to_string();
             self.events
                 .lock()
                 .expect("the capture should not be poisoned")
                 .iter()
-                .filter(|event| event.target == target)
+                .filter(|event| event.local_node == local_node)
                 .cloned()
                 .collect()
         }
     }
 
     #[derive(Default)]
-    struct MessageVisitor(String);
+    struct EventVisitor {
+        local_node: String,
+        message: String,
+    }
 
-    impl tracing::field::Visit for MessageVisitor {
+    impl tracing::field::Visit for EventVisitor {
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
+            match field.name() {
+                "local_node" => self.local_node = format!("{value:?}"),
+                "message" => self.message = format!("{value:?}"),
+                _ => {}
             }
         }
     }
 
     impl tracing::Subscriber for LogCapture {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            true
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "rakka.remote.tcp"
         }
 
         fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -2134,15 +2354,15 @@ mod tests {
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
-            let mut message = MessageVisitor::default();
-            event.record(&mut message);
+            let mut visitor = EventVisitor::default();
+            event.record(&mut visitor);
             self.events
                 .lock()
                 .expect("the capture should not be poisoned")
                 .push(CapturedEvent {
-                    target: event.metadata().target().to_string(),
+                    local_node: visitor.local_node,
                     level: *event.metadata().level(),
-                    message: message.0,
+                    message: visitor.message,
                 });
         }
 

@@ -3012,6 +3012,49 @@ async fn in_memory_transport_routes_remote_entity_to_owning_node() {
     );
 }
 
+/// An ask that cannot be sent fails at once and leaves no pending request.
+#[tokio::test]
+async fn a_remote_ask_that_cannot_be_sent_leaves_no_pending_request() {
+    let node_a = NodeId::new("rakka-0", "uid-a");
+    let entity_type = EntityType::new("Cart");
+    let config = ShardingConfig::new(8).unwrap();
+    let mut coordinator = ShardCoordinator::new(entity_type.clone(), config.clone());
+    coordinator.reconcile(&membership_with_up_nodes(vec![
+        node("rakka-0", "uid-a"),
+        node("rakka-1", "uid-b"),
+    ]));
+    let remote_entity_id = entity_owned_by(&coordinator, "rakka-1");
+    let region = ShardRegion::from_snapshot(
+        entity_type.clone(),
+        config,
+        &coordinator.snapshot(),
+        |_message: RoutedEntityMessage<RemoteAskCartCommand>| Ok(()),
+    )
+    .unwrap();
+    let requests = RemoteRequestRegistry::new(remote_registry());
+    // No endpoint is registered for the owner, so the transport refuses the send.
+    let ask_client =
+        RemoteEntityAskClient::new(node_a, requests.clone(), InMemoryRemoteTransport::new());
+
+    let error = ask_client
+        .ask::<RemoteCartGet, RemoteAskCartCommand, RemoteCartReply>(
+            &region,
+            &EntityRef::new(entity_type, remote_entity_id),
+            RemoteCartGet {
+                prefix: "items".to_string(),
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, RemoteEntityAskError::Send { .. }),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(requests.pending_count(), 0);
+}
+
 #[tokio::test]
 async fn remote_entity_ask_routes_reply_back_to_requesting_node() {
     let membership =

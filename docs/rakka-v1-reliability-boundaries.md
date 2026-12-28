@@ -78,6 +78,10 @@ Guarantees:
 
 - Remote envelopes are length-delimited Protobuf frames.
 - TCP remoting fails closed for unknown peers, unexpected node ids, incompatible protocol versions, unsupported envelope versions, malformed frames, and unregistered handlers.
+- An envelope the receiving node refuses (it does not decode, no handler is
+  registered for it, or its handler rejects it) is counted, logged, and dropped
+  alone. The connection stays open, so no other envelope is lost with it. A failed
+  handshake or a malformed frame closes the connection.
 - Remote sends use bounded queues.
 - Remote entity routing can deliver to local owners or forward to non-local owners.
 - N/N+1 compatibility checks prevent incompatible nodes from joining ownership.

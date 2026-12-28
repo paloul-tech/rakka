@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -139,6 +139,7 @@ impl RemoteRequestRegistry {
         let pending = Arc::new(TypedPendingRemoteReply::<R> {
             sender: Mutex::new(Some(sender)),
         });
+        let entry = Arc::downgrade(&pending);
         let mut pending_replies = self
             .pending
             .lock()
@@ -152,6 +153,7 @@ impl RemoteRequestRegistry {
         Ok(RemotePendingReply {
             request_id,
             registry: self.clone(),
+            entry,
             receiver,
         })
     }
@@ -193,15 +195,13 @@ impl RemoteRequestRegistry {
 /// Completes pending replies from inbound reply envelopes.
 ///
 /// A reply nobody waits for is late, not malformed: the request is no longer
-/// pending (it timed out, was removed, or was already answered), or it is
-/// pending but its waiter went away (the asker's future was dropped before its
-/// timeout). Such a reply is dropped and the envelope counts as handled.
-/// Rejecting it would close the connection it came on, and the sender's next
-/// envelope on that connection would be lost with it.
+/// pending (it timed out, was removed, was already answered, or the asker's
+/// future was dropped before its timeout). Such a reply is dropped and the
+/// envelope counts as handled, so it is not reported as an inbound failure.
 /// [`RemoteRequestRegistry::complete_reply`] still reports it, as
-/// [`RemoteRequestError::UnknownRequestId`] or
-/// [`RemoteRequestError::ReplyDropped`]. Every other failure rejects the
-/// envelope.
+/// [`RemoteRequestError::UnknownRequestId`], or as
+/// [`RemoteRequestError::ReplyDropped`] when the waiter went away while the
+/// reply was being completed. Every other failure rejects the envelope.
 impl RemoteEnvelopeHandler for RemoteRequestRegistry {
     fn handle(&self, envelope: RemoteEnvelope) -> RemoteEndpointResult<()> {
         let destination = envelope.destination.clone();
@@ -228,12 +228,19 @@ impl Debug for RemoteRequestRegistry {
 }
 
 /// Future-like handle for one pending remote reply.
+///
+/// Dropping it, or a [`Self::wait`] future part-way through, removes the request
+/// if it is still pending. A reply that arrives later is one nobody waits for.
 pub struct RemotePendingReply<R>
 where
     R: Send + Sync + 'static,
 {
     request_id: String,
     registry: RemoteRequestRegistry,
+    /// This request's own entry. Its id may name a later request by the time this
+    /// is dropped, and that one must stay. Weak, because a strong handle would
+    /// keep the reply's sender alive after the registry let go of it.
+    entry: Weak<TypedPendingRemoteReply<R>>,
     receiver: oneshot::Receiver<RemoteRequestResult<R>>,
 }
 
@@ -248,16 +255,36 @@ where
     }
 
     /// Waits for the reply and removes the request on timeout.
-    pub async fn wait(self, timeout: Duration) -> RemoteRequestResult<R> {
-        let request_id = self.request_id.clone();
-        match tokio::time::timeout(timeout, self.receiver).await {
+    pub async fn wait(mut self, timeout: Duration) -> RemoteRequestResult<R> {
+        // Every way out of here drops `self`, and with it a request still pending.
+        match tokio::time::timeout(timeout, &mut self.receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_closed)) => Err(RemoteRequestError::ReplyDropped),
-            Err(_elapsed) => {
-                let _ = self.registry.remove(&request_id);
-                Err(RemoteRequestError::Timeout)
-            }
+            Err(_elapsed) => Err(RemoteRequestError::Timeout),
         }
+    }
+}
+
+/// Removes the request if it is still pending: nobody is left to take its reply.
+impl<R> Drop for RemotePendingReply<R>
+where
+    R: Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        // No `expect`: a panic here, during another panic, would abort.
+        let mut pending = self
+            .registry
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_own = pending
+            .get(&self.request_id)
+            .is_some_and(|entry| std::ptr::addr_eq(Arc::as_ptr(entry), self.entry.as_ptr()));
+        let own = is_own.then(|| pending.remove(&self.request_id)).flatten();
+        // The entry's sender wakes the receiver's task when it goes: not under
+        // the lock.
+        drop(pending);
+        drop(own);
     }
 }
 
@@ -349,4 +376,43 @@ fn reply_request_id(envelope: &RemoteEnvelope) -> RemoteRequestResult<String> {
     }
 
     Ok(destination_request_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RemoteFailure;
+
+    /// The waiter can go away after the reply took its entry and before the reply
+    /// reaches it. The entry here has lost its receiver, as in that window.
+    #[test]
+    fn a_reply_whose_waiter_goes_away_while_it_is_completed_is_dropped_not_rejected() {
+        let requests = RemoteRequestRegistry::new(SerializationRegistry::new());
+        let leave_an_entry_with_no_receiver = || {
+            let (sender, receiver) = oneshot::channel::<RemoteRequestResult<()>>();
+            drop(receiver);
+            requests.pending.lock().unwrap().insert(
+                "racing".to_string(),
+                Arc::new(TypedPendingRemoteReply {
+                    sender: Mutex::new(Some(sender)),
+                }),
+            );
+        };
+        let reply =
+            || RemoteEnvelope::failure_reply("racing", RemoteFailure::new("entity-rejected", "no"));
+
+        leave_an_entry_with_no_receiver();
+        assert_eq!(
+            requests.complete_reply(reply()),
+            Err(RemoteRequestError::ReplyDropped)
+        );
+
+        leave_an_entry_with_no_receiver();
+        assert_eq!(
+            RemoteEnvelopeHandler::handle(&requests, reply()),
+            Ok(()),
+            "a reply nobody waits for is not an inbound failure"
+        );
+        assert_eq!(requests.pending_count(), 0);
+    }
 }

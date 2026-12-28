@@ -2391,8 +2391,7 @@ fn a_late_reply_is_dropped_without_rejecting_its_envelope() {
 fn a_reply_for_an_ask_whose_waiter_went_away_is_dropped_without_rejecting_its_envelope() {
     let requests = RemoteRequestRegistry::new(SerializationRegistry::new());
     // The asker's future was dropped before its timeout (an outer deadline, a
-    // select, a client that went away): the request is still pending, but nobody
-    // waits for its reply.
+    // select, a client that went away), so nobody waits for the reply.
     let pending = requests.register::<Pong>("waiter-gone").unwrap();
     drop(pending);
 
@@ -2405,6 +2404,87 @@ fn a_reply_for_an_ask_whose_waiter_went_away_is_dropped_without_rejecting_its_en
     );
 
     assert_eq!(handled, Ok(()));
+    assert_eq!(requests.pending_count(), 0);
+}
+
+/// No reply may ever come: the owner died, or the request or its reply was
+/// lost. So the waiter's drop has to remove the request itself (issue #330).
+#[test]
+fn a_dropped_pending_reply_leaves_no_request_behind() {
+    let requests = RemoteRequestRegistry::new(SerializationRegistry::new());
+
+    let pending = requests.register::<Pong>("never-answered").unwrap();
+    assert_eq!(requests.pending_count(), 1);
+    drop(pending);
+
+    assert_eq!(requests.pending_count(), 0);
+}
+
+/// The same when the drop comes part-way through the wait, as an outer deadline
+/// or a cancelled HTTP handler causes.
+#[tokio::test]
+async fn a_wait_cancelled_before_its_timeout_leaves_no_request_behind() {
+    let requests = RemoteRequestRegistry::new(SerializationRegistry::new());
+    let pending = requests.register::<Pong>("outer-deadline").unwrap();
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_millis(10),
+        pending.wait(std::time::Duration::from_secs(60)),
+    )
+    .await;
+
+    assert!(outcome.is_err(), "the outer deadline should end the wait");
+    assert_eq!(requests.pending_count(), 0);
+}
+
+/// A request id is free again once its request is answered or removed. The old
+/// request's waiter must not take the new one's entry with it when it drops.
+#[tokio::test]
+async fn a_dropped_pending_reply_leaves_a_later_request_under_its_id_alone() {
+    let mut registry = SerializationRegistry::new();
+    registry
+        .register_protobuf::<Pong>("rakka.test.Pong", 1)
+        .unwrap();
+    let requests = RemoteRequestRegistry::new(registry.clone());
+    let reply = |value: &str| {
+        RemoteEnvelope::new(
+            RemoteDestination::Reply {
+                request_id: "reused".to_string(),
+            },
+            registry
+                .encode(&Pong {
+                    value: value.to_string(),
+                })
+                .unwrap(),
+        )
+        .with_request_id("reused")
+    };
+
+    let answered = requests.register::<Pong>("reused").unwrap();
+    requests.complete_reply(reply("first")).unwrap();
+    let removed = requests.register::<Pong>("reused").unwrap();
+    drop(answered);
+    assert_eq!(requests.pending_count(), 1);
+
+    assert!(requests.remove("reused"));
+    let current = requests.register::<Pong>("reused").unwrap();
+    // Its request was removed, so it learns that nobody will answer it.
+    let error = removed
+        .wait(std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(error, RemoteRequestError::ReplyDropped);
+    assert_eq!(requests.pending_count(), 1);
+
+    requests.complete_reply(reply("current")).unwrap();
+    assert_eq!(
+        current
+            .wait(std::time::Duration::from_secs(1))
+            .await
+            .unwrap()
+            .value,
+        "current"
+    );
     assert_eq!(requests.pending_count(), 0);
 }
 

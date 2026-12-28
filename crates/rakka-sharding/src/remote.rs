@@ -513,10 +513,10 @@ where
             encoded_payload,
         )
         .with_source(self.local_node_id.to_string())
-        .with_request_id(request_id.clone());
+        .with_request_id(request_id);
 
         if let Err(error) = self.transport.send(&owner, envelope) {
-            let _ = self.requests.remove(&request_id);
+            // Dropping `pending` removes the request.
             return Err(RemoteEntityAskError::Send {
                 message: error.to_string(),
             });
