@@ -1362,9 +1362,8 @@ async fn networked_ask_whose_reply_is_dropped_fails_promptly() {
 }
 
 /// A failure reply that reaches an asker after its timeout is late, like a reply
-/// from an entity that answered too slowly: the asker drops it. Rejecting it
-/// would close the owner-to-asker connection and lose the owner's next envelope
-/// to the asker with it.
+/// from an entity that answered too slowly: the asker drops it, and it is not an
+/// inbound failure.
 #[tokio::test]
 async fn networked_ask_failure_reply_after_the_asker_timed_out_is_dropped() {
     let registry = cart_registry();
@@ -1429,7 +1428,7 @@ async fn networked_ask_failure_reply_after_the_asker_timed_out_is_dropped() {
     assert_eq!(
         node_a.transport_snapshot().inbound_failures(),
         0,
-        "the asker rejected the late failure reply and closed the connection"
+        "the asker rejected the late failure reply"
     );
     assert_eq!(
         node_a.transport_snapshot().inbound_envelopes(),

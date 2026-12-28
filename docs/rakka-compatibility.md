@@ -147,7 +147,9 @@ mailbox is full. The receiver drops it, counts it in `inbound_failures` and in
 `rakka.remote.failures` with `error="endpoint-error"`, logs a warning, and reads
 on. A frame carries its own length, so the stream is still at the next frame. A
 failed handshake, a malformed frame, or a second handshake still closes the
-connection.
+connection. So does an envelope larger than the receiver's `max_frame_bytes`
+(16 MiB by default): the sender does not check the size, and the receiver refuses
+the frame by its length without reading it.
 
 Before issue #329 the receiver closed the connection after a refused envelope.
 The sender only writes, so it did not see the close at once: its next envelope to

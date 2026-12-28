@@ -280,9 +280,11 @@ where
         let is_own = pending
             .get(&self.request_id)
             .is_some_and(|entry| std::ptr::addr_eq(Arc::as_ptr(entry), self.entry.as_ptr()));
-        if is_own {
-            pending.remove(&self.request_id);
-        }
+        let own = is_own.then(|| pending.remove(&self.request_id)).flatten();
+        // The entry's sender wakes the receiver's task when it goes: not under
+        // the lock.
+        drop(pending);
+        drop(own);
     }
 }
 
@@ -374,4 +376,43 @@ fn reply_request_id(envelope: &RemoteEnvelope) -> RemoteRequestResult<String> {
     }
 
     Ok(destination_request_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RemoteFailure;
+
+    /// The waiter can go away after the reply took its entry and before the reply
+    /// reaches it. The entry here has lost its receiver, as in that window.
+    #[test]
+    fn a_reply_whose_waiter_goes_away_while_it_is_completed_is_dropped_not_rejected() {
+        let requests = RemoteRequestRegistry::new(SerializationRegistry::new());
+        let leave_an_entry_with_no_receiver = || {
+            let (sender, receiver) = oneshot::channel::<RemoteRequestResult<()>>();
+            drop(receiver);
+            requests.pending.lock().unwrap().insert(
+                "racing".to_string(),
+                Arc::new(TypedPendingRemoteReply {
+                    sender: Mutex::new(Some(sender)),
+                }),
+            );
+        };
+        let reply =
+            || RemoteEnvelope::failure_reply("racing", RemoteFailure::new("entity-rejected", "no"));
+
+        leave_an_entry_with_no_receiver();
+        assert_eq!(
+            requests.complete_reply(reply()),
+            Err(RemoteRequestError::ReplyDropped)
+        );
+
+        leave_an_entry_with_no_receiver();
+        assert_eq!(
+            RemoteEnvelopeHandler::handle(&requests, reply()),
+            Ok(()),
+            "a reply nobody waits for is not an inbound failure"
+        );
+        assert_eq!(requests.pending_count(), 0);
+    }
 }
