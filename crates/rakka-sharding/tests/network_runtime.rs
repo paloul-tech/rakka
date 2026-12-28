@@ -1,6 +1,7 @@
 //! Networked cluster node runtime integration tests.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rakka_cluster::{
@@ -8,7 +9,7 @@ use rakka_cluster::{
     MembershipState, NodeAddress, NodeId, StaticDiscovery,
 };
 use rakka_core::{
-    actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorSystem, ReplyTo,
+    actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, ActorSystem, ReplyTo,
 };
 use rakka_remote::{
     RemoteRequestError, SerializationRegistry, TcpRemoteConnectionLifecycle,
@@ -21,6 +22,7 @@ use rakka_sharding::{
     ShardHandoffState, ShardMoveReason, ShardRegion, ShardingConfig, REMOTE_ASK_REPLY_DROPPED_CODE,
     REMOTE_ASK_REPLY_ENCODE_CODE,
 };
+use tokio::sync::Notify;
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct CartCommand {
@@ -52,6 +54,14 @@ struct NotifyingCartEntity {
     delivered: tokio::sync::mpsc::UnboundedSender<(String, String)>,
 }
 
+/// Reports a command, then holds it unfinished until `release` is notified when
+/// its action is `block`.
+struct BlockingCartEntity {
+    context: LocalEntityContext,
+    delivered: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+    release: Arc<Notify>,
+}
+
 struct FacadeNotifyingCartEntity {
     context: EntityContext<CartCommand>,
     delivered: tokio::sync::mpsc::UnboundedSender<(String, String)>,
@@ -77,6 +87,28 @@ impl Actor for NotifyingCartEntity {
         let delivered = self.delivered.clone();
         actor_future(async move {
             let _ = delivered.send((entity_id, msg.action));
+            Ok(ActorAction::Continue)
+        })
+    }
+}
+
+impl Actor for BlockingCartEntity {
+    type Msg = CartCommand;
+
+    fn handle<'a>(
+        &'a mut self,
+        _ctx: &'a mut ActorContext<Self::Msg>,
+        msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        let entity_id = self.context.entity_id().as_str().to_string();
+        let delivered = self.delivered.clone();
+        let release = self.release.clone();
+        actor_future(async move {
+            let blocks = msg.action == "block";
+            let _ = delivered.send((entity_id, msg.action));
+            if blocks {
+                release.notified().await;
+            }
             Ok(ActorAction::Continue)
         })
     }
@@ -246,6 +278,115 @@ async fn networked_runtime_routes_remote_tell_over_tcp() {
         (entity_id.as_str().to_string(), "add-apple".to_string())
     );
     wait_for(|| node_b.transport_snapshot().inbound_envelopes() >= 1).await;
+
+    system_a.shutdown();
+    system_b.shutdown();
+}
+
+/// A tell its owner refuses, here because the entity's mailbox is full, is lost
+/// as at-most-once delivery allows. It costs nothing else: the connection stays
+/// open, and the next tell to another entity on that node arrives (issue #329).
+#[tokio::test]
+async fn a_refused_remote_tell_does_not_cost_the_next_tell_to_another_entity() {
+    let Some((mut node_a, mut node_b)) = build_runtime_pair(cart_registry()).await else {
+        return;
+    };
+    let entity_type = EntityType::new("CartRefusedTell");
+    let config = ShardingConfig::new(8).expect("valid sharding config");
+    let system_a = ActorSystem::new("networked-refused-tell-node-a");
+    let system_b = ActorSystem::new("networked-refused-tell-node-b");
+    let (delivered_a, _received_a) = tokio::sync::mpsc::unbounded_channel();
+    let (delivered_b, mut received_b) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let local_route_a = LocalEntityRoute::new(
+        node_a.local_node().id().clone(),
+        system_a.clone(),
+        move |context: LocalEntityContext| NotifyingCartEntity {
+            context,
+            delivered: delivered_a.clone(),
+        },
+    );
+    let region_a = ShardRegion::new(
+        entity_type.clone(),
+        config.clone(),
+        node_a.remote_route(local_route_a),
+    );
+    let local_route_b =
+        LocalEntityRoute::new(node_b.local_node().id().clone(), system_b.clone(), {
+            let release = release.clone();
+            move |context: LocalEntityContext| BlockingCartEntity {
+                context,
+                delivered: delivered_b.clone(),
+                release: release.clone(),
+            }
+        })
+        .with_actor_options(ActorOptions::default().with_mailbox_capacity(1));
+    let region_b = ShardRegion::new(entity_type.clone(), config, local_route_b);
+    node_a
+        .register_entity_region(region_a.clone())
+        .expect("node a region should register");
+    node_b
+        .register_entity_region(region_b)
+        .expect("node b region should register");
+    apply_pair_discovery(&mut node_a, &mut node_b);
+
+    let coordinator = node_a
+        .sharding()
+        .coordinator(&entity_type)
+        .expect("coordinator should exist");
+    let owned_by_b: Vec<EntityId> = (0..4096)
+        .map(|index| EntityId::new(format!("cart-{index}")))
+        .filter(|entity_id| {
+            coordinator
+                .owner_for_entity(entity_id)
+                .is_ok_and(|owner| owner == node_b.local_node().id())
+        })
+        .take(2)
+        .collect();
+    let [busy, other] = owned_by_b.as_slice() else {
+        panic!("expected two entities on node b");
+    };
+    let tell = |entity_id: &EntityId, action: &str| {
+        EntityRef::<CartCommand>::new(entity_type.clone(), entity_id.clone())
+            .tell(
+                &region_a,
+                CartCommand {
+                    action: action.to_string(),
+                },
+            )
+            .expect("remote tell should enqueue");
+    };
+
+    // The busy entity handles one command and holds one: the third is refused.
+    tell(busy, "block");
+    let blocked = tokio::time::timeout(Duration::from_secs(1), received_b.recv())
+        .await
+        .expect("the first tell should arrive")
+        .expect("delivery channel should remain open");
+    assert_eq!(blocked, (busy.as_str().to_string(), "block".to_string()));
+    tell(busy, "held");
+    tell(busy, "refused");
+    wait_for(|| node_b.transport_snapshot().inbound_failures() == 1).await;
+
+    tell(other, "innocent");
+    let innocent = tokio::time::timeout(Duration::from_secs(1), received_b.recv())
+        .await
+        .expect("the tell after a refused one should arrive")
+        .expect("delivery channel should remain open");
+    assert_eq!(
+        innocent,
+        (other.as_str().to_string(), "innocent".to_string())
+    );
+    let snapshot = node_b.transport_snapshot();
+    assert_eq!(snapshot.inbound_connections(), 1, "node a reconnected");
+    assert_eq!(snapshot.inbound_failures(), 1);
+
+    release.notify_one();
+    let held = tokio::time::timeout(Duration::from_secs(1), received_b.recv())
+        .await
+        .expect("the held tell should be handled")
+        .expect("delivery channel should remain open");
+    assert_eq!(held, (busy.as_str().to_string(), "held".to_string()));
 
     system_a.shutdown();
     system_b.shutdown();
