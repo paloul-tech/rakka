@@ -519,6 +519,113 @@ async fn messages_queued_behind_a_self_stop_become_dead_letters() {
     fixture.system.shutdown();
 }
 
+/// Stops on the first message it takes, and counts the ones it took.
+struct StopsAtOnce {
+    taken: Arc<AtomicUsize>,
+}
+
+impl Actor for StopsAtOnce {
+    type Msg = StopMessage;
+
+    fn handle<'a>(
+        &'a mut self,
+        _ctx: &'a mut ActorContext<Self::Msg>,
+        _msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        self.taken.fetch_add(1, Ordering::SeqCst);
+        actor_future(async { Ok(ActorAction::Stop) })
+    }
+}
+
+/// Every message an actor accepts is handled or published as a dead letter, also
+/// one sent while the actor stops. Threads send to each actor until it refuses
+/// them, so sends are in flight as its mailbox closes. They use `offer`, so a
+/// refused message is no dead letter and the two counts must match exactly.
+///
+/// The loss this guards against needs a send caught between taking its place in
+/// the mailbox and filling it. A one-message mailbox hits that most often: about
+/// once in 20,000 actors before issue #327 was fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_accepted_as_its_actor_stops_is_handled_or_dead_lettered() {
+    const ACTORS: usize = 40_000;
+    const SENDERS: usize = 4;
+
+    let system = ActorSystem::new("stop-race");
+    let taken = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let dead = Arc::new(AtomicUsize::new(0));
+    let counter = tokio::spawn({
+        let mut dead_letters = system.subscribe_dead_letters();
+        let dead = dead.clone();
+        async move {
+            loop {
+                match dead_letters.recv().await {
+                    Ok(_dead_letter) => dead.fetch_add(1, Ordering::SeqCst),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        dead.fetch_add(usize::try_from(missed).unwrap(), Ordering::SeqCst)
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+            }
+        }
+    });
+
+    let targets = (0..SENDERS)
+        .map(|_sender| {
+            let (sender, receiver) =
+                std::sync::mpsc::channel::<rakka_core::ActorRef<StopMessage>>();
+            let accepted = accepted.clone();
+            let thread = std::thread::spawn(move || {
+                for actor in receiver {
+                    while let Ok(()) | Err(TellError::Full(_)) =
+                        actor.offer(StopMessage::Stop).inspect(|()| {
+                            accepted.fetch_add(1, Ordering::SeqCst);
+                        })
+                    {}
+                }
+            });
+            (sender, thread)
+        })
+        .collect::<Vec<_>>();
+    for index in 0..ACTORS {
+        let taken = taken.clone();
+        let actor = system
+            .spawn_actor_with_options(
+                format!("stops-{index}"),
+                move || StopsAtOnce {
+                    taken: taken.clone(),
+                },
+                ActorOptions::default().with_mailbox_capacity(1),
+            )
+            .unwrap();
+        for (sender, _thread) in &targets {
+            sender.send(actor.clone()).unwrap();
+        }
+        actor.when_terminated().await;
+    }
+    for (sender, thread) in targets {
+        drop(sender);
+        thread.join().unwrap();
+    }
+
+    let accepted = accepted.load(Ordering::SeqCst);
+    let accounted = || taken.load(Ordering::SeqCst) + dead.load(Ordering::SeqCst);
+    for _attempt in 0..100 {
+        if accounted() >= accepted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        accounted(),
+        accepted,
+        "{} accepted messages were neither handled nor dead-lettered",
+        accepted.saturating_sub(accounted())
+    );
+    counter.abort();
+    system.shutdown();
+}
+
 #[derive(Debug)]
 enum SupervisedMessage {
     Fail,
