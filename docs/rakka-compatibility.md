@@ -118,21 +118,44 @@ Rakka does not automatically diff Protobuf descriptors in v1. Schema compatibili
 ### Late replies
 
 A reply nobody waits for (its request stopped being pending because the ask
-timed out, or it is a second reply for a request already answered, or the
-request is still pending but the asker's future was dropped before its timeout)
-is dropped by the asker's `RemoteRequestRegistry`, which logs it at debug level
-and counts the envelope as handled. Before issue #288 the registry rejected it,
-which closed the owner-to-asker TCP connection, counted an inbound failure on
-the asker, and lost the owner's next envelope to that asker, written to the
-closed connection before the owner's peer task reconnected. That next envelope
-could be the reply to another ask. `RemoteRequestRegistry::complete_reply`
-still reports such a reply, as `RemoteRequestError::UnknownRequestId` or
-`RemoteRequestError::ReplyDropped`; only the envelope handler treats it as
-handled. An asker on an older binary still
-rejects a late reply, so during a mixed-version window a late reply to an older
-asker costs the reset and the lost envelope as before. Issue #288 makes late
-replies more common: an owner now answers an accepted ask whose entity dropped
-its reply handle, where it used to send nothing.
+timed out, the asker's future was dropped before its timeout, or the request was
+already answered) is dropped by the asker's `RemoteRequestRegistry`, which logs
+it at debug level and counts the envelope as handled. Before issue #288 the
+registry rejected it, which counted an inbound failure on the asker and closed
+the connection, with the cost described under "Refused envelopes" below.
+`RemoteRequestRegistry::complete_reply` still reports such a reply, as
+`RemoteRequestError::UnknownRequestId`, or as `RemoteRequestError::ReplyDropped`
+when the asker's future was dropped while the reply was being completed; only
+the envelope handler treats it as handled. An asker on an older binary still
+rejects a late reply. Issue #288 makes late replies more common: an owner now
+answers an accepted ask whose entity dropped its reply handle, where it used to
+send nothing.
+
+An asker's future that is dropped before its timeout (an outer deadline, a
+`select`, an HTTP or gRPC handler whose client went away) removes its request
+when it is dropped. Before issue #330 the request stayed pending until a reply
+came, and for good when none did. A caller of `RemoteRequestRegistry::register`
+that dropped the `RemotePendingReply` and completed the reply afterwards now gets
+`UnknownRequestId`, where it got `ReplyDropped`.
+
+### Refused envelopes
+
+An envelope the receiving endpoint refuses is lost, as at-most-once delivery
+allows, and costs nothing else. That is one that does not decode, one no handler
+is registered for, or one its handler rejected, such as a tell to an entity whose
+mailbox is full. The receiver drops it, counts it in `inbound_failures` and in
+`rakka.remote.failures` with `error="endpoint-error"`, logs a warning, and reads
+on. A frame carries its own length, so the stream is still at the next frame. A
+failed handshake, a malformed frame, or a second handshake still closes the
+connection.
+
+Before issue #329 the receiver closed the connection after a refused envelope.
+The sender only writes, so it did not see the close at once: its next envelope to
+that node, which could be for any other entity or the reply to another ask, was
+written to the closed connection and lost, and the sender reconnected after it.
+Nothing on the wire changes. The receiver decides, so in a mixed-version window an
+envelope refused by a node on an older binary still costs the sender that reset
+and its next envelope.
 
 ## A2A Adapter Surface
 

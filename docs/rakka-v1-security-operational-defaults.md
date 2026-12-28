@@ -69,7 +69,7 @@ RAKKA_REMOTING_TRUST_BOUNDARY=trusted-cluster
 RAKKA_REMOTING_ALLOWED_PEERS=discovery
 ```
 
-Unknown peers, unexpected peer ids, incompatible protocol handshakes, malformed frames, and decode failures fail closed with typed errors and metrics.
+Unknown peers, unexpected peer ids, incompatible protocol handshakes, malformed frames, and decode failures fail closed with typed errors and metrics. A failed handshake or a malformed frame closes the connection; an envelope that does not decode is dropped, and the connection stays open.
 
 ## Process Defaults
 
