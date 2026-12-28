@@ -11,15 +11,25 @@ pub enum SupervisionStrategy {
     Restart,
     /// Stop the actor after a failure.
     Stop,
-    /// Escalate to the parent. In Phase 1 root actors treat escalation as stop.
+    /// Stop the actor and mark its failure as escalated: it terminates with
+    /// [`TerminationReason::Escalated`](crate::TerminationReason::Escalated).
+    ///
+    /// The parent's own strategy is not applied to the failure. A parent that watches
+    /// the actor finds the reason in its [`ActorTerminated`](crate::ActorTerminated)
+    /// notice and decides what to do; a parent that does not watch it is not told.
     Escalate,
     /// Restart with exponential backoff and a finite restart budget.
+    ///
+    /// The delay and the budget cover the actor's whole life: a time without failures
+    /// resets neither. While the actor waits to restart it handles nothing, so
+    /// messages queue in its mailbox, and a stop takes effect after the restart.
     RestartWithBackoff {
-        /// Initial delay before the first restart.
+        /// Delay before the first restart. Each later restart doubles it.
         min_backoff: Duration,
-        /// Maximum restart delay.
+        /// Longest delay before a restart.
         max_backoff: Duration,
-        /// Maximum number of restarts before stopping.
+        /// Number of restarts the actor gets. The failure after the last one stops it
+        /// with [`TerminationReason::Failed`](crate::TerminationReason::Failed).
         max_restarts: usize,
     },
 }

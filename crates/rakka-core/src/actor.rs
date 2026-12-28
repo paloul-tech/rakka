@@ -1790,3 +1790,25 @@ impl DeathRecipient {
         (self.notify)(terminated);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backoff_delay_doubles_up_to_its_maximum() {
+        let delay = |restarts| {
+            backoff_delay(
+                Duration::from_millis(100),
+                Duration::from_millis(300),
+                restarts,
+            )
+            .as_millis()
+        };
+
+        assert_eq!(
+            [0, 1, 2, 3, usize::MAX].map(delay),
+            [100, 200, 300, 300, 300]
+        );
+    }
+}

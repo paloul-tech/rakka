@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rakka_core::{
-    actor_fn, actor_future, setup, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions,
-    ActorSystem, ActorSystemRuntimeSettings, ActorSystemShutdownConfig, Behavior,
-    CoordinatedShutdown, CoordinatedShutdownReason, DeadLetterReason, RakkaError, ReplyTo,
-    SerializedActorRef, ShutdownOutcome, ShutdownPhase, SupervisionStrategy, TellError,
+    actor_fn, actor_future, setup, Actor, ActorAction, ActorContext, ActorFailure, ActorFuture,
+    ActorOptions, ActorSystem, ActorSystemRuntimeSettings, ActorSystemShutdownConfig,
+    ActorTerminated, Behavior, CoordinatedShutdown, CoordinatedShutdownReason, DeadLetterReason,
+    RakkaError, ReplyTo, SerializedActorRef, ShutdownOutcome, ShutdownPhase, SupervisionStrategy,
+    TellError, TerminationReason,
 };
 use tokio::sync::{mpsc, Notify};
 
@@ -735,6 +736,168 @@ async fn resume_supervision_keeps_actor_instance() {
         .unwrap();
 
     assert_eq!(value, 1);
+    system.shutdown();
+}
+
+async fn termination_reason<M>(actor: &rakka_core::ActorRef<M>) -> TerminationReason
+where
+    M: rakka_core::Message,
+{
+    tokio::time::timeout(Duration::from_secs(5), actor.when_terminated())
+        .await
+        .expect("actor should terminate")
+        .reason
+}
+
+fn boom() -> ActorFailure {
+    ActorFailure::Error(RakkaError::core("boom", "actor failed"))
+}
+
+#[derive(Debug)]
+enum EscalationParentMessage {
+    Start,
+    ChildGone(ActorTerminated),
+    Generation(ReplyTo<usize>),
+}
+
+impl From<ActorTerminated> for EscalationParentMessage {
+    fn from(terminated: ActorTerminated) -> Self {
+        Self::ChildGone(terminated)
+    }
+}
+
+/// Starts and watches a child that escalates its failures, then makes it fail.
+struct EscalationParent {
+    generation: usize,
+    notices: mpsc::UnboundedSender<ActorTerminated>,
+}
+
+impl Actor for EscalationParent {
+    type Msg = EscalationParentMessage;
+
+    fn handle<'a>(
+        &'a mut self,
+        ctx: &'a mut ActorContext<Self::Msg>,
+        msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        actor_future(async move {
+            match msg {
+                EscalationParentMessage::Start => {
+                    let child = ctx.spawn_child_with_options(
+                        "child",
+                        || SupervisedActor { generation: 1 },
+                        ActorOptions::default().with_supervision(SupervisionStrategy::Escalate),
+                    )?;
+                    ctx.watch(&child);
+                    child.tell(SupervisedMessage::Fail).unwrap();
+                }
+                EscalationParentMessage::ChildGone(terminated) => {
+                    self.notices.send(terminated).unwrap();
+                }
+                EscalationParentMessage::Generation(reply_to) => {
+                    let _ = reply_to.reply(self.generation);
+                }
+            }
+            Ok(ActorAction::Continue)
+        })
+    }
+}
+
+/// `Escalate` stops the child with its own reason and tells a parent that watches
+/// it. The parent's strategy is `Restart`, so a failure handed to the parent's
+/// supervision would show as a second generation.
+#[tokio::test]
+async fn an_escalated_child_failure_stops_the_child_and_not_its_parent() {
+    let system = ActorSystem::new("escalate-child");
+    let (notices, mut received) = mpsc::unbounded_channel();
+    let generations = Arc::new(AtomicUsize::new(0));
+    let parent = system
+        .spawn_actor_with_options(
+            "parent",
+            move || EscalationParent {
+                generation: generations.fetch_add(1, Ordering::SeqCst) + 1,
+                notices: notices.clone(),
+            },
+            ActorOptions::default().with_supervision(SupervisionStrategy::Restart),
+        )
+        .unwrap();
+
+    parent.tell(EscalationParentMessage::Start).unwrap();
+    let notice = tokio::time::timeout(Duration::from_secs(1), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(notice.path, parent.path().child("child"));
+    assert_eq!(notice.reason, TerminationReason::Escalated(boom()));
+    let generation = parent
+        .ask(EscalationParentMessage::Generation, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(generation, 1, "the parent's own strategy was applied");
+    system.shutdown();
+}
+
+#[tokio::test]
+async fn an_escalated_root_failure_stops_the_actor() {
+    let system = ActorSystem::new("escalate-root");
+    let actor = system
+        .spawn_actor_with_options(
+            "root",
+            || SupervisedActor { generation: 1 },
+            ActorOptions::default().with_supervision(SupervisionStrategy::Escalate),
+        )
+        .unwrap();
+
+    actor.tell(SupervisedMessage::Fail).unwrap();
+
+    assert_eq!(
+        termination_reason(&actor).await,
+        TerminationReason::Escalated(boom())
+    );
+    system.shutdown();
+}
+
+/// The third restart waits for the third delay although the actor answered in
+/// between, and the failure after the last restart stops it.
+#[tokio::test]
+async fn backoff_supervision_restarts_within_a_lifetime_budget() {
+    let system = ActorSystem::new("backoff");
+    let generations = Arc::new(AtomicUsize::new(0));
+    let actor = system
+        .spawn_actor_with_options(
+            "supervised",
+            move || SupervisedActor {
+                generation: generations.fetch_add(1, Ordering::SeqCst) + 1,
+            },
+            ActorOptions::default().with_supervision(SupervisionStrategy::RestartWithBackoff {
+                min_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(60),
+                max_restarts: 3,
+            }),
+        )
+        .unwrap();
+
+    for (restart, delay) in [(1, 20), (2, 40), (3, 60)] {
+        let failed = tokio::time::Instant::now();
+        actor.tell(SupervisedMessage::Fail).unwrap();
+        let generation = actor
+            .ask(SupervisedMessage::Get, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(generation, restart + 1);
+        assert!(
+            failed.elapsed() >= Duration::from_millis(delay),
+            "restart {restart} came after {:?}",
+            failed.elapsed()
+        );
+    }
+
+    actor.tell(SupervisedMessage::Fail).unwrap();
+    assert_eq!(
+        termination_reason(&actor).await,
+        TerminationReason::Failed(boom())
+    );
     system.shutdown();
 }
 
