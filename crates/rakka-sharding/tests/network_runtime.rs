@@ -1454,6 +1454,56 @@ async fn networked_ask_failure_reply_after_the_asker_timed_out_is_dropped() {
     system_b.shutdown();
 }
 
+/// An ask whose caller gives up before the ask's own timeout (an outer deadline
+/// here) leaves no pending request, though its reply never comes (issue #330).
+#[tokio::test]
+async fn an_ask_given_up_before_its_timeout_leaves_no_pending_request() {
+    let Some(mut node_a) = build_runtime("rakka-0", "uid-a", cart_registry()).await else {
+        return;
+    };
+    // Node B's port answers nobody, so no reply can remove the request.
+    let Some(port) = unused_port() else {
+        return;
+    };
+    let entity_type = EntityType::new("CartAskGivenUp");
+    let config = ShardingConfig::new(8).expect("valid sharding config");
+    let region_a = ShardRegion::new(
+        entity_type.clone(),
+        config,
+        |_message: RoutedEntityMessage<CartAskCommand>| Ok(()),
+    );
+    node_a
+        .register_region(region_a.clone())
+        .expect("node a owner cache region should register");
+    let nodes = [node_a.local_node().clone(), node("rakka-1", "uid-b", port)];
+    node_a
+        .apply_discovery(DiscoverySnapshot::new("network-runtime-test", 1, nodes))
+        .expect("node a discovery should apply");
+    let entity_id = entity_owned_by(&node_a, &entity_type, "rakka-1");
+    let entity = EntityRef::<CartAskCommand>::new(entity_type, entity_id);
+    let requests = node_a.requests().clone();
+
+    let ask_client = node_a.ask_client();
+    let mut ask = Box::pin(ask_client.ask::<CartGet, CartAskCommand, CartReply>(
+        &region_a,
+        &entity,
+        CartGet {
+            prefix: "total".to_string(),
+        },
+        Duration::from_secs(60),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut ask)
+            .await
+            .is_err(),
+        "the outer deadline should end the ask"
+    );
+    assert_eq!(requests.pending_count(), 1, "the ask was sent and waits");
+
+    drop(ask);
+    assert_eq!(requests.pending_count(), 0);
+}
+
 #[tokio::test]
 async fn networked_ask_whose_reply_cannot_be_encoded_fails_promptly() {
     let Some(mut node_a) = build_runtime("rakka-0", "uid-a", cart_registry()).await else {
