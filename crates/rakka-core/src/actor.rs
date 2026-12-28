@@ -1468,7 +1468,10 @@ async fn run_actor_task<A, F>(
 
     cell.mark_stopping();
     receiver.close();
-    while let Ok(envelope) = receiver.try_recv() {
+    // `recv`, not `try_recv`: a send that took its place in the mailbox before the
+    // close may not have filled it yet, and only `recv` waits for it. The wait is
+    // short, since every send is a `try_send` and holds no place across an await.
+    while let Some(envelope) = receiver.recv().await {
         cell.mark_dequeued();
         if matches!(envelope, Envelope::User(_)) {
             let _ = cell.dead_letters.send(DeadLetter {
@@ -1785,5 +1788,27 @@ impl DeathRecipient {
 
     fn notify(self, terminated: ActorTerminated) {
         (self.notify)(terminated);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backoff_delay_doubles_up_to_its_maximum() {
+        let delay = |restarts| {
+            backoff_delay(
+                Duration::from_millis(100),
+                Duration::from_millis(300),
+                restarts,
+            )
+            .as_millis()
+        };
+
+        assert_eq!(
+            [0, 1, 2, 3, usize::MAX].map(delay),
+            [100, 200, 300, 300, 300]
+        );
     }
 }

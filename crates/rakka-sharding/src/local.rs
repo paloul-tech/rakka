@@ -514,8 +514,8 @@ where
         self.spawn_stop_watcher(entity_id.clone(), actor_ref);
     }
 
-    /// Spawns the next incarnation, drains `held` into it in order, then delivers
-    /// `message`. The slot is registered active on success.
+    /// Spawns the next incarnation, hands it `held` in order, then delivers `message`,
+    /// which is held too when the incarnation stopped part-way through `held`.
     fn activate_and_deliver(
         &self,
         actors: &mut SlotRegistry<M>,
@@ -529,6 +529,12 @@ where
                 return Err(EntityTellError::Delivery { message, failure });
             }
         };
+        if let Some(LocalEntitySlot::Stopping { held, .. }) = actors.get_mut(context.entity_id()) {
+            // The incarnation stopped part-way through `held` and the rest is held
+            // again. This message goes behind it, in the place of one it took.
+            held.push_back(message);
+            return Ok(None);
+        }
         // The message is handed back to the sender if refused: `offer`, not `tell`.
         match actor_ref.offer(message) {
             Ok(()) => {
@@ -546,17 +552,14 @@ where
         }
     }
 
-    /// Spawns the next incarnation for `context`, drains `held` into it in order, and
-    /// registers the slot as active. On a spawn failure the held messages are dropped
-    /// with a warning and no slot is registered.
-    ///
-    /// Every incarnation it registers starts its idle timer, held messages or not,
-    /// so one started by a remembered-entity replay passivates when it stays idle.
+    /// Spawns the next incarnation for `context`, hands it `held` in order, and
+    /// registers its slot. On a spawn failure the held messages are dropped with a
+    /// warning and no slot is registered.
     fn activate_slot(
         &self,
         actors: &mut SlotRegistry<M>,
         context: LocalEntityContext,
-        held: VecDeque<M>,
+        mut held: VecDeque<M>,
     ) -> Result<ActorRef<M>, EntityDeliveryFailure> {
         let actor_ref = match self.spawn_incarnation(&context) {
             Ok(actor_ref) => actor_ref,
@@ -571,19 +574,45 @@ where
                 return Err(failure);
             }
         };
-        let total = held.len();
-        for (index, message) in held.into_iter().enumerate() {
-            let reason = match actor_ref.tell(message) {
-                Ok(()) => continue,
-                Err(TellError::Closed(_)) => "next incarnation stopped before taking held messages",
-                Err(TellError::Full(_)) => {
-                    "next incarnation filled its mailbox before taking held messages"
-                }
-            };
-            warn_dropped(&context, total - index, reason);
-            break;
-        }
+        let taken = hand_over(&actor_ref, &mut held);
+        self.register_incarnation(actors, context, &actor_ref, taken, held);
+        Ok(actor_ref)
+    }
+
+    /// Registers the slot of an incarnation that took `taken` held messages and was
+    /// not handed the ones in `rest`.
+    ///
+    /// An incarnation that stopped after taking some of them gets a stopping slot
+    /// that holds `rest` for the one after it. It must have taken at least one: each
+    /// incarnation then leaves fewer than it was given, so an entity that stops every
+    /// time it starts cannot be restarted without end. Otherwise `rest` is dropped.
+    ///
+    /// Every slot it registers as active starts its idle timer, held messages or not,
+    /// so an incarnation started by a remembered-entity replay passivates when it
+    /// stays idle.
+    fn register_incarnation(
+        &self,
+        actors: &mut SlotRegistry<M>,
+        context: LocalEntityContext,
+        actor_ref: &ActorRef<M>,
+        taken: usize,
+        rest: VecDeque<M>,
+    ) {
         let entity_id = context.entity_id().clone();
+        if !rest.is_empty() && taken > 0 && actor_ref.is_stopping() {
+            actors.insert(
+                entity_id.clone(),
+                LocalEntitySlot::Stopping {
+                    context,
+                    actor_ref: actor_ref.clone(),
+                    held: rest,
+                    reactivate: false,
+                },
+            );
+            self.spawn_stop_watcher(entity_id, actor_ref.clone());
+            return;
+        }
+        drop_refused(&context, actor_ref, rest);
         actors.insert(
             entity_id.clone(),
             LocalEntitySlot::Active {
@@ -594,7 +623,6 @@ where
             },
         );
         self.note_delivery(actors, &entity_id);
-        Ok(actor_ref)
     }
 
     fn spawn_incarnation(
@@ -896,6 +924,51 @@ where
     }
 }
 
+/// Hands `held` to `actor_ref` in order until it refuses one, and returns how many it
+/// took. The refused message and the ones behind it stay in `held`.
+fn hand_over<M>(actor_ref: &ActorRef<M>, held: &mut VecDeque<M>) -> usize
+where
+    M: Message,
+{
+    let mut taken = 0;
+    while let Some(message) = held.pop_front() {
+        match actor_ref.offer(message) {
+            Ok(()) => taken += 1,
+            Err(TellError::Closed(message) | TellError::Full(message)) => {
+                held.push_front(message);
+                break;
+            }
+        }
+    }
+    taken
+}
+
+/// Drops the held messages an incarnation refused: each one is published as a dead
+/// letter, and one warning names their count. A full mailbox may have made room
+/// again, so each is told once more, which also publishes a refused one.
+fn drop_refused<M>(context: &LocalEntityContext, actor_ref: &ActorRef<M>, refused: VecDeque<M>)
+where
+    M: Message,
+{
+    let mut dropped = 0;
+    let mut reason = "";
+    for message in refused {
+        match actor_ref.tell(message) {
+            Ok(()) => continue,
+            Err(TellError::Closed(_)) => {
+                reason = "next incarnation stopped before taking held messages";
+            }
+            Err(TellError::Full(_)) => {
+                reason = "next incarnation filled its mailbox before taking held messages";
+            }
+        }
+        dropped += 1;
+    }
+    if dropped > 0 {
+        warn_dropped(context, dropped, reason);
+    }
+}
+
 /// Warns about held messages the route had to drop. The entity id is deliberately
 /// not logged: entity ids carry application identity (tenants, agents, runs) that
 /// operators keep out of logs; the entity type and shard id locate the entity
@@ -1039,5 +1112,164 @@ fn sanitize(value: &str) -> String {
         "entity".to_string()
     } else {
         sanitized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rakka_core::{actor_future, ActorAction, ActorContext, ActorFuture, DeadLetterReason};
+    use tokio::sync::Semaphore;
+
+    /// Records each number it takes with its incarnation, once the gate lets it.
+    struct Recorder {
+        incarnation: usize,
+        log: Arc<Mutex<Vec<(usize, u32)>>>,
+        gate: Arc<Semaphore>,
+    }
+
+    impl Actor for Recorder {
+        type Msg = u32;
+
+        fn handle<'a>(
+            &'a mut self,
+            _ctx: &'a mut ActorContext<Self::Msg>,
+            msg: Self::Msg,
+        ) -> ActorFuture<'a> {
+            actor_future(async move {
+                self.gate.acquire().await.expect("gate open").forget();
+                self.log.lock().unwrap().push((self.incarnation, msg));
+                Ok(ActorAction::Continue)
+            })
+        }
+    }
+
+    type RecorderFactory = Box<dyn Fn(LocalEntityContext) -> Recorder + Send + Sync>;
+
+    struct Fixture {
+        route: LocalEntityRoute<u32, Recorder, RecorderFactory>,
+        context: LocalEntityContext,
+        incarnations: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<(usize, u32)>>>,
+        gate: Arc<Semaphore>,
+        dead_letters: tokio::sync::broadcast::Receiver<rakka_core::DeadLetter>,
+    }
+
+    fn fixture(name: &str, mailbox_capacity: usize) -> Fixture {
+        let system = ActorSystem::new(name);
+        let dead_letters = system.subscribe_dead_letters();
+        let incarnations = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Semaphore::new(0));
+        let factory: RecorderFactory = Box::new({
+            let (incarnations, log, gate) = (incarnations.clone(), log.clone(), gate.clone());
+            move |_context| Recorder {
+                incarnation: incarnations.fetch_add(1, Ordering::SeqCst) + 1,
+                log: log.clone(),
+                gate: gate.clone(),
+            }
+        });
+        let node = NodeId::new("rakka-0", "uid-a");
+        let options = ActorOptions::default().with_mailbox_capacity(mailbox_capacity);
+        Fixture {
+            route: LocalEntityRoute::new(node.clone(), system, factory).with_actor_options(options),
+            context: LocalEntityContext::new(
+                node,
+                EntityType::new("Recorder"),
+                EntityId::new("entity-1"),
+                ShardId::new(0),
+            ),
+            incarnations,
+            log,
+            gate,
+            dead_letters,
+        }
+    }
+
+    impl Fixture {
+        async fn stopped_incarnation(&self) -> ActorRef<u32> {
+            let actor = self.route.spawn_incarnation(&self.context).unwrap();
+            actor.stop().unwrap();
+            actor.when_terminated().await;
+            actor
+        }
+
+        fn register(&self, actor: &ActorRef<u32>, taken: usize, rest: &[u32]) {
+            self.route.register_incarnation(
+                &mut self.route.lock_actors(),
+                self.context.clone(),
+                actor,
+                taken,
+                rest.iter().copied().collect(),
+            );
+        }
+
+        /// Dead letters published until none arrives for a while.
+        async fn dead_letter_reasons(&mut self) -> Vec<DeadLetterReason> {
+            let mut reasons = Vec::new();
+            while let Ok(Ok(dead_letter)) =
+                tokio::time::timeout(Duration::from_millis(100), self.dead_letters.recv()).await
+            {
+                reasons.push(dead_letter.reason);
+            }
+            reasons
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incarnation_that_stopped_after_taking_some_leaves_the_rest_to_the_next() {
+        let mut fixture = fixture("rest-held-again", 8);
+        let stopped = fixture.stopped_incarnation().await;
+        fixture.gate.add_permits(3);
+
+        fixture.register(&stopped, 1, &[1, 2, 3]);
+
+        assert_eq!(fixture.dead_letter_reasons().await, []);
+        assert_eq!(*fixture.log.lock().unwrap(), [(2, 1), (2, 2), (2, 3)]);
+        assert_eq!(fixture.route.entity_count(), 1);
+    }
+
+    /// Without this an entity that stops every time it starts would be started again
+    /// and again for the same messages.
+    #[tokio::test]
+    async fn an_incarnation_that_stopped_before_taking_any_ends_the_chain() {
+        let mut fixture = fixture("rest-dropped", 8);
+        let stopped = fixture.stopped_incarnation().await;
+
+        fixture.register(&stopped, 0, &[1, 2, 3]);
+
+        assert_eq!(
+            fixture.dead_letter_reasons().await,
+            [DeadLetterReason::MailboxClosed; 3]
+        );
+        assert_eq!(fixture.incarnations.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.route.entity_count(), 0);
+    }
+
+    /// The incarnation is alive, so the rest must not wait for it to stop.
+    #[tokio::test]
+    async fn a_full_incarnation_keeps_running_and_the_rest_are_dead_letters() {
+        let mut fixture = fixture("rest-refused-full", 1);
+        let actor = fixture.route.spawn_incarnation(&fixture.context).unwrap();
+        actor.tell(10).unwrap();
+        while actor.mailbox_depth() > 0 {
+            tokio::task::yield_now().await;
+        }
+        actor.tell(11).unwrap();
+
+        fixture.register(&actor, 1, &[1, 2]);
+
+        assert_eq!(
+            fixture.dead_letter_reasons().await,
+            [DeadLetterReason::MailboxFull; 2]
+        );
+        assert_eq!(
+            fixture
+                .route
+                .entity_actor(fixture.context.entity_id())
+                .map(|actor| actor.uid()),
+            Some(actor.uid())
+        );
+        fixture.gate.add_permits(2);
     }
 }

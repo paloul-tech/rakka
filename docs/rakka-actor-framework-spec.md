@@ -201,7 +201,7 @@ Strategies:
 - `Resume`: keep state and continue with the next message.
 - `Restart`: drop in-memory state, create a new actor instance, optionally recover durable state.
 - `Stop`: terminate permanently.
-- `Escalate`: let the parent decide.
+- `Escalate`: terminate with an escalated reason, which a parent that watches the actor receives. The parent's own strategy is not applied.
 
 Features:
 

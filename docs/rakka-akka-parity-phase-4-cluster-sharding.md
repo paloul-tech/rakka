@@ -79,8 +79,16 @@ delivered to the next incarnation in arrival order ahead of anything sent
 later; past that bound the sender gets `EntityDeliveryFailure::MailboxFull`
 with its message back. A held message is dropped, with a warning that names the
 count, only when the actor system is terminating, the entity's shard has left
-this node, or the next incarnation stops in `started` before taking it. Those
-warnings name the entity type and shard id, never the entity id.
+this node, or the next incarnation refuses it: it stopped before it took any held
+message, as one that stops in `started` can, or messages it sent itself filled
+its mailbox. Those warnings name the entity type and shard id, never the entity
+id.
+
+An incarnation that stops part-way through its held messages, on one of them for
+example, leaves the ones it was not handed yet to the incarnation after it, still
+ahead of anything sent later. Each incarnation has to take at least one, so an
+entity that stops every time it starts uses its held messages up instead of
+restarting without end.
 
 Idle passivation arms one timer task per active entity when its incarnation
 starts, whether a message, a remembered-entity replay, or a replay that arrived
@@ -102,9 +110,10 @@ it was handling is published as `MailboxClosed` dead letters, and a message that
 reaches the route afterwards is held for the next incarnation. Holding a message
 publishes no dead letter, and neither does a refusal the route hands back to its
 sender (`MailboxFull`): the route sends with `ActorRef::offer`, which hands a
-refused message back without publishing one. A held message the next
-incarnation refuses as the route drains it is dropped, and the first one of
-those is published as a dead letter. A message the region buffered during a
+refused message back without publishing one. A held message dropped because the
+next incarnation refused it is published as a dead letter; one dropped because
+its shard left or the system is terminating is only counted in the warning. A
+message the region buffered during a
 handoff or a facade passivation that its flush cannot deliver is dropped with a
 "buffered entity message dropped" warning naming the entity type, shard id and
 the failure's code, never the entity id.

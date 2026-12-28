@@ -1137,42 +1137,39 @@ async fn a_message_refused_for_a_full_mailbox_is_handed_back_without_a_dead_lett
     fixture.handle_gate.as_ref().unwrap().add_permits(2);
 }
 
-/// Rounds of one self-stop and 100 messages. A message the route accepted is
-/// handled (by this incarnation or, held, by the next) or published as a dead
-/// letter, never both, so the two together never exceed what was accepted.
-///
-/// They can fall short. Two older paths drop an accepted message without a dead
-/// letter for each: the drain of held messages into a next incarnation that stops
-/// itself on one of them part-way (one dead letter and a warning for the rest),
-/// and a send racing an actor's own stop, which the stopping mailbox can miss.
-/// This test is about the false dead letters, not those losses.
+/// Counts the dead letters `system` publishes from now on.
+fn count_dead_letters(system: &ActorSystem) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut receiver = system.subscribe_dead_letters();
+    tokio::spawn({
+        let count = count.clone();
+        async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(_dead_letter) => count.fetch_add(1, Ordering::SeqCst),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => count
+                        .fetch_add(
+                            usize::try_from(missed).expect("lag fits usize"),
+                            Ordering::SeqCst,
+                        ),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+            }
+        }
+    });
+    count
+}
+
+/// Rounds of one self-stop and 100 messages. Every message the route accepted is
+/// handled (by this incarnation or, held, by a later one) or published as a dead
+/// letter, and never both, so the two together are exactly what was accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn messages_held_across_a_self_stop_are_not_dead_lettered() {
     const ROUNDS: usize = 2_000;
     const MESSAGES_PER_ROUND: usize = 100;
 
     let fixture = fixture("self-stop-race", FixtureConfig::default());
-    let dead_letters = Arc::new(AtomicUsize::new(0));
-    let drain = tokio::spawn({
-        let mut receiver = fixture.system.subscribe_dead_letters();
-        let dead_letters = dead_letters.clone();
-        async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(_dead_letter) => {
-                        dead_letters.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        dead_letters.fetch_add(
-                            usize::try_from(missed).expect("lag fits usize"),
-                            Ordering::SeqCst,
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    });
+    let dead_letters = count_dead_letters(&fixture.system);
     let entity = fixture.entity("entity-1");
 
     let mut accepted = 0_usize;
@@ -1195,27 +1192,101 @@ async fn messages_held_across_a_self_stop_are_not_dead_lettered() {
     }
 
     let accounted = || fixture.log.lock().unwrap().len() + dead_letters.load(Ordering::SeqCst);
-    let mut last = accounted();
-    let mut quiet_polls = 0;
     let started = tokio::time::Instant::now();
-    while quiet_polls < 10 && started.elapsed() < Duration::from_secs(10) {
+    while accounted() < accepted && started.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let now = accounted();
-        if now == last {
-            quiet_polls += 1;
-        } else {
-            quiet_polls = 0;
-            last = now;
-        }
     }
+    // Time for a message counted twice to show.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let handled = fixture.log.lock().unwrap().len();
     let dead = dead_letters.load(Ordering::SeqCst);
-    assert!(
-        handled + dead <= accepted,
-        "a message was both handled and dead-lettered: handled {handled} + dead letters \
-         {dead} > accepted {accepted}"
+    assert_eq!(
+        handled + dead,
+        accepted,
+        "handled {handled} + dead letters {dead} should be every accepted message"
     );
-    drain.abort();
+}
+
+/// An incarnation that stops itself part-way through the held messages leaves the
+/// ones it was not handed yet to the incarnation after it, in order and ahead of
+/// anything sent later. What it was handed and did not handle is a dead letter, as
+/// for any self-stop.
+///
+/// The queue is long and its first message stops the entity, so the second
+/// incarnation stops well before the route has handed over the last one. That needs
+/// the hand-over to run on this thread, as part of a delivery: from the stop watcher
+/// it would run on the worker the incarnation is queued behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_messages_an_incarnation_stops_before_go_to_the_one_after_it() {
+    const HELD: usize = 50_000;
+
+    let mut fixture = fixture(
+        "held-again",
+        FixtureConfig {
+            mailbox_capacity: Some(HELD + 1),
+            stop_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let dead_letters = count_dead_letters(&fixture.system);
+    let entity = fixture.entity("entity-1");
+
+    fixture.record(&entity, "first").unwrap();
+    let first_incarnation = fixture.route.entity_actor(entity.entity_id()).unwrap();
+    // A passivation from a plain thread starts no stop watcher.
+    let passivated = std::thread::spawn({
+        let route = fixture.route.clone();
+        let entity_id = entity.entity_id().clone();
+        move || route.passivate_entity(&entity_id)
+    });
+    assert!(passivated.join().unwrap());
+    fixture.await_entered().await;
+    entity
+        .tell(&fixture.region, LifecycleCommand::Passivate)
+        .unwrap();
+    for index in 0..HELD {
+        fixture.record(&entity, &index.to_string()).unwrap();
+    }
+    fixture.release.notify_one();
+    first_incarnation.when_terminated().await;
+
+    let late = fixture.record(&entity, "late");
+    fixture.await_entered().await;
+    fixture.release.notify_one();
+
+    let expected = HELD + usize::from(late.is_ok());
+    let handled = || {
+        let mut log = fixture.log();
+        log.retain(|(incarnation, value)| *incarnation > 1 && value != "passivate");
+        log
+    };
+    let started = tokio::time::Instant::now();
+    while handled().len() + dead_letters.load(Ordering::SeqCst) < expected
+        && started.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let handled = handled();
+    let dead = dead_letters.load(Ordering::SeqCst);
+    assert_eq!(
+        handled.len() + dead,
+        expected,
+        "handled {} + dead letters {dead} should be every accepted message",
+        handled.len()
+    );
+    late.expect("a message behind the ones held again is held too");
+    assert!(
+        handled.len() > 1,
+        "the second incarnation was handed the whole queue before it stopped"
+    );
+    assert_eq!(
+        handled,
+        (dead..HELD)
+            .map(|index| (3, index.to_string()))
+            .chain([(3, "late".to_string())])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(fixture.route.entity_count(), 1);
 }
 
 /// A message the region buffered during a handoff, which its flush cannot

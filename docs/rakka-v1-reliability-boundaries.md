@@ -94,7 +94,10 @@ Guarantees:
   then handled by the entity's next incarnation in arrival order, except in
   three cases where an accepted message is dropped with a warning: the entity's
   shard leaves this node before the next incarnation starts, the actor system
-  is terminating, or the next incarnation stops in `started` before taking it.
+  is terminating, or the next incarnation refuses it (it stopped before it took
+  any held message, or messages it sent itself filled its mailbox), which also
+  publishes it as a dead letter. An incarnation that stops after it took some
+  leaves the rest to the one after it.
   An entity that stops itself by returning `ActorAction::Stop` also publishes
   whatever was already queued in its mailbox as `MailboxClosed` dead letters.
   Callers that must not lose a message in those cases keep their own retry.
