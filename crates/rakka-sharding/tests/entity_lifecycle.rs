@@ -1192,19 +1192,12 @@ async fn messages_held_across_a_self_stop_are_not_dead_lettered() {
     }
 
     let accounted = || fixture.log.lock().unwrap().len() + dead_letters.load(Ordering::SeqCst);
-    let mut last = accounted();
-    let mut quiet_polls = 0;
     let started = tokio::time::Instant::now();
-    while quiet_polls < 10 && started.elapsed() < Duration::from_secs(10) {
+    while accounted() < accepted && started.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let now = accounted();
-        if now == last {
-            quiet_polls += 1;
-        } else {
-            quiet_polls = 0;
-            last = now;
-        }
     }
+    // Time for a message counted twice to show.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let handled = fixture.log.lock().unwrap().len();
     let dead = dead_letters.load(Ordering::SeqCst);
     assert_eq!(

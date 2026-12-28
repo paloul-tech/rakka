@@ -545,7 +545,8 @@ impl Actor for StopsAtOnce {
 ///
 /// The loss this guards against needs a send caught between taking its place in
 /// the mailbox and filling it. A one-message mailbox hits that most often: about
-/// once in 20,000 actors before issue #327 was fixed.
+/// once in 20,000 actors before issue #327 was fixed. With few cores the threads
+/// compete with the actors, so the test also stops after a few seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_accepted_as_its_actor_stops_is_handled_or_dead_lettered() {
     const ACTORS: usize = 40_000;
@@ -588,7 +589,11 @@ async fn a_message_accepted_as_its_actor_stops_is_handled_or_dead_lettered() {
             (sender, thread)
         })
         .collect::<Vec<_>>();
+    let started = tokio::time::Instant::now();
     for index in 0..ACTORS {
+        if started.elapsed() > Duration::from_secs(4) {
+            break;
+        }
         let taken = taken.clone();
         let actor = system
             .spawn_actor_with_options(

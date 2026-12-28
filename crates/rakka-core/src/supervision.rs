@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-/// Local actor supervision strategy.
+/// Local actor supervision strategy: what happens when an actor fails on a message.
+///
+/// No strategy applies to a failure in `started` or `restarted`. That stops the
+/// actor with [`TerminationReason::Failed`](crate::TerminationReason::Failed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisionStrategy {
     /// Keep the current actor state and continue with the next message.
@@ -11,7 +14,7 @@ pub enum SupervisionStrategy {
     Restart,
     /// Stop the actor after a failure.
     Stop,
-    /// Stop the actor and mark its failure as escalated: it terminates with
+    /// Stop the actor and mark the failure as escalated: it terminates with
     /// [`TerminationReason::Escalated`](crate::TerminationReason::Escalated).
     ///
     /// The parent's own strategy is not applied to the failure. A parent that watches
@@ -24,12 +27,13 @@ pub enum SupervisionStrategy {
     /// resets neither. While the actor waits to restart it handles nothing, so
     /// messages queue in its mailbox, and a stop takes effect after the restart.
     RestartWithBackoff {
-        /// Delay before the first restart. Each later restart doubles it.
+        /// Delay before the first restart. Each later restart doubles it, at most 16
+        /// times.
         min_backoff: Duration,
         /// Longest delay before a restart.
         max_backoff: Duration,
-        /// Number of restarts the actor gets. The failure after the last one stops it
-        /// with [`TerminationReason::Failed`](crate::TerminationReason::Failed).
+        /// Most restarts the actor gets. The failure after the last one stops it with
+        /// [`TerminationReason::Failed`](crate::TerminationReason::Failed).
         max_restarts: usize,
     },
 }
