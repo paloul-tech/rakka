@@ -544,7 +544,8 @@ leaves behind is the same either way.
      run `WaitingForReconciliation` until a person answers. So a run parked
      on an approval past its deadline is ended by the fire, and the approval
      closes. A run waiting on its children or on a top-up is ended the same
-     way, and its children run on under their own limits. One waiting on its
+     way. Its end does not wait for its children, and cancels them ([Working
+     with other agents](#working-with-other-agents)). One waiting on its
      children reaches its active limit only if it had already crossed it when
      the wait began, since its active clock stands still. A run that has
      ended, or is winding down (for a cancel, say), is left as it is, and
@@ -1159,13 +1160,15 @@ from the beginning.
   stopped the run, and `cap_stop_bound_by` says whose: when it is `Agent` or
   `Both`, widen the agent; when it is `Deployment`, the deployment's gate holds
   the figure.
-- **Work can be done twice.** Child tasks the old run left open carry on under
-  their own budgets. The new run neither waits for them nor cancels them, and
-  it may delegate the same work again. To avoid that, cancel them before the
-  top-up. List them before it too: once the new run is assigned, the goal view
-  follows that run and no longer shows the old one or its children. After that,
-  the `AssignmentReleased` row in the task's history still names the old run
-  and its agent, and that run's snapshot lists the children.
+- **The old run's children are cancelled** as it ends (issue #337), whether or
+  not a top-up follows. The new run neither waits for them to stop nor reads
+  them, and may delegate the same work again. So work can still be done twice:
+  a cancel does not undo what a child has done, or stop a call it has already
+  sent. To see how they ended, list them before the top-up: once the new run
+  is assigned, the goal view follows that run and no longer shows the old one
+  or its children. After that, the `AssignmentReleased` row in the task's
+  history still names the old run and its agent, and that run's snapshot lists
+  the children.
 
 **A decided goal ends a root that has no run** (issue #254). A decided goal is
 assigned no new run, so an agent-owned finite root that holds no assignment
@@ -1506,16 +1509,32 @@ its own lag, and is a projection, never a second state machine.
 - **Cancellation, deadlines, and revocation** propagate durably down the tree
   through cancel exchanges and effects, never claiming a started effect
   stopped: a child with an ambiguous consequential effect stays nonterminal in
-  reconciliation, and the root finalizes only after its ledger closed. A
-  fan-in that resolves early chases the members it left behind with a
-  cancel. A straggler's workflow cancel that fails, because no executor is
-  wired, the executor refuses, its retries are spent or a person abandons
-  it, leaves the live run going: the child is left to report on its own,
-  and the goal view shows the cancel's status and error code beside the
-  invocation (`cancel_status`, `cancel_error_code`). A cancel closes a
-  continuous goal's wake gate at the request, whether or not its control
-  task holds a goal contract: the epochs already admitted run to their
-  ends, and no further one is admitted.
+  reconciliation, and the root finalizes only after its ledger closed.
+  - **What a run's end does to its children.** A cancelled run, a run that
+    fails on a call and a run whose budget is spent, in any dimension, each
+    cancel every child task and started workflow they have not seen settle. A
+    child gets its parent's reason, and passes it on to children of its own. A
+    run whose result was accepted leaves them working, and so does one whose
+    result was refused for good.
+  - **What waits for what.** A cancelled or failing run ends after its
+    children have. One out of budget does not wait for them (issue #337): it
+    ends as soon as the calls it sent are known, `Failed` and
+    `budget-exhausted`, and its children end cancelled after it. A workflow's
+    cancel is a call the run sends, so with a workflow still working the run
+    first shows `Cancelling`, and ends once that cancel is answered or has
+    failed. If the cancel's outcome is unknown, the run waits in
+    `WaitingForReconciliation` for a person. A workflow whose tool does not
+    support cancellation does not hold such an end up: it works on, and the
+    run records that it could not be asked.
+  - **Stragglers.** A fan-in that resolves early chases the members it left
+    behind with a cancel. A straggler's workflow cancel that fails, because no
+    executor is wired, the executor refuses, its retries are spent or a person
+    abandons it, leaves the live run going: the child is left to report on its
+    own, and the goal view shows the cancel's status and error code beside the
+    invocation (`cancel_status`, `cancel_error_code`).
+  - **A continuous goal.** A cancel closes its wake gate at the request,
+    whether or not its control task holds a goal contract: the epochs already
+    admitted run to their ends, and no further one is admitted.
 - **Handoff** transfers the same `AgentTaskId` to another agent: the source run
   is fenced, one target run is created, `HandedOff` is recorded strictly after
   the target's durable acceptance, and no session or private memory travels.
@@ -1840,7 +1859,8 @@ incorrectly.
   run's end event (see Observability below). A run does not end while it
   holds any other call it sent. When its end is decided for it (its result
   accepted, its proposal refused or its rejections spent, a budget spent
-  that cannot be topped up) it records that reason and waits: `Cancelling`,
+  that cannot be topped up) it records that reason and waits, for the cancels
+  a spent budget sends its workflows as well (issue #337): `Cancelling`,
   or `WaitingForReconciliation` while one of those calls has an unknown
   outcome. It takes their results and answers their parks as any live run
   does, and ends under the recorded reason when the last is known, so an

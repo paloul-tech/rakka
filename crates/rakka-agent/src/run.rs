@@ -613,10 +613,11 @@ impl AgentRunTerminalReason {
     /// the run entered: its result accepted, its proposal refused or its
     /// rejections spent, its budget spent, a newer generation in its place.
     ///
-    /// Such a run ends as soon as it holds no call of its own that an end
-    /// must wait for (`end_when_settled`). A wind-down's own reasons (a
-    /// cancellation, a failed or compensated effect, a handoff) wait for the
-    /// run's proposal and its children as well.
+    /// Such a run ends as soon as it holds nothing its end must wait for
+    /// (`end_when_settled`): a call of its own, or a workflow it still has
+    /// to cancel. A wind-down's own reasons (a cancellation, a failed or
+    /// compensated effect, a handoff) wait for the run's proposal and its
+    /// children as well.
     pub(crate) const fn is_decided_end(&self) -> bool {
         matches!(
             self,
@@ -626,6 +627,29 @@ impl AgentRunTerminalReason {
                 | Self::ResultRejectionsExhausted
                 | Self::BudgetExhausted { .. }
                 | Self::UndecodableDecision { .. }
+        )
+    }
+
+    /// Whether a run that ends, or winds down, under this reason owes a
+    /// cancel to every child and started workflow it has not seen settle,
+    /// whatever its status (`chase_context`).
+    ///
+    /// Two reasons say so: a cancellation, and a spent budget (issue #337).
+    /// A run out of budget leaves work no one will read, as a cancelled run
+    /// does. No later run takes its children over: the run a top-up starts
+    /// on a goal that waited for budget does the work from the beginning,
+    /// with delegations of its own (issue #254).
+    ///
+    /// The other wind-downs (a failed or compensated effect, a handoff)
+    /// cancel their children too, which is read from the run's status while
+    /// it winds down. The other decided ends
+    /// ([`Self::is_decided_end`]) leave them working. An accepted result
+    /// does by design: its children finish, and none is stopped because its
+    /// coordinator was done first.
+    pub(crate) const fn cancels_children(&self) -> bool {
+        matches!(
+            self,
+            Self::CancellationRequested { .. } | Self::BudgetExhausted { .. }
         )
     }
 
@@ -1213,18 +1237,43 @@ impl AgentRun {
             && !self.loop_state.has_indeterminate_effect()
     }
 
+    /// Whether the run holds something an end decided for it, under
+    /// `reason`, must wait for:
+    ///
+    /// - a call of its own ([`AgentLoopState::holds_call_an_end_waits_for`]);
+    /// - under a reason that cancels its children
+    ///   ([`AgentRunTerminalReason::cancels_children`]), a workflow it
+    ///   started and has not yet decided a cancel for
+    ///   ([`AgentLoopState::workflows_owed_a_cancel`]).
+    ///
+    /// The second is short. The settle pass decides those cancels right
+    /// after the write that decided the end (`commit_workflow_cancels`), and
+    /// each cancel it sends is a call of the run's own from then on. The end
+    /// waits for the cancel's answer and never for the workflow's: a cancel
+    /// whose outcome is unknown needs a person, and an ended run has no
+    /// checkpoint to ask one with (issue #123). A delegated child holds
+    /// nothing up, because its cancel is an exchange, which an ended run's
+    /// journal still sends.
+    fn holds_decided_end(&self, reason: &AgentRunTerminalReason) -> bool {
+        self.loop_state.holds_call_an_end_waits_for()
+            || (reason.cancels_children()
+                && self.loop_state.workflows_owed_a_cancel().next().is_some())
+    }
+
     /// Whether the record's end was decided, it has not ended, and it holds
-    /// no call an end waits for
-    /// ([`AgentLoopState::holds_call_an_end_waits_for`]).
+    /// nothing that end waits for ([`Self::holds_decided_end`]).
     ///
     /// A run whose end is decided while it still holds a call it sent waits
     /// for that call, and the transition that settles the last one ends the
     /// run (`end_when_settled`, `settle_run_disposition`). Under this binary
-    /// the shape is therefore unreachable. A binary before issues #123, #172
-    /// and #173 leaves it, in a mixed deployment: it takes the call's result
-    /// and then goes on waiting, as its wind-down waits, for the run's
-    /// children, or for a memory promotion or a claim append that is still
-    /// out. None of those holds a decided end.
+    /// one path leaves the shape, for as long as it takes the same pass to
+    /// come round: `commit_workflow_cancels` found that the last workflow the
+    /// end waited on supports no cancel, so there is no answer to wait for
+    /// (issue #337). A binary before issues #123, #172 and #173 leaves it
+    /// too, in a mixed deployment: it takes the call's result and then goes
+    /// on waiting, as its wind-down waits, for the run's children, or for a
+    /// memory promotion or a claim append that is still out. None of those
+    /// holds a decided end.
     ///
     /// The settle pass ends such a record on the first pass that touches it,
     /// with `settle_run_disposition`.
@@ -1233,8 +1282,7 @@ impl AgentRun {
             && self
                 .terminal_reason
                 .as_ref()
-                .is_some_and(AgentRunTerminalReason::is_decided_end)
-            && !self.loop_state.holds_call_an_end_waits_for()
+                .is_some_and(|reason| reason.is_decided_end() && !self.holds_decided_end(reason))
     }
 
     /// Whether the record is winding down, has not ended, and is not at a
@@ -2963,8 +3011,8 @@ fn terminate(
     Ok(())
 }
 
-/// Ends the run under `reason`, once it holds no call of its own that an end
-/// must wait for.
+/// Ends the run under `reason`, once it holds nothing that end must wait for
+/// ([`AgentRun::holds_decided_end`]).
 ///
 /// This is where an end that was decided for the run arrives: its result
 /// accepted, its proposal refused or its rejections spent, its budget spent.
@@ -2983,9 +3031,13 @@ fn terminate(
 /// result wins the race with a wind-down, and so does the task's refusal.
 /// The proposal the task answered is dropped from the record of a run that
 /// waits. One that ends here keeps it, as it always did.
-/// What the run waits for is [`AgentLoopState::holds_call_an_end_waits_for`].
-/// It is not the wind-down's wait: neither the proposal, whose answer decided
-/// this end, nor the run's children hold it.
+///
+/// This is not the wind-down's wait: neither the proposal, whose answer
+/// decided this end, nor the run's children hold it. An end that cancels the
+/// children (a spent budget, issue #337) owes each delegated one an exchange,
+/// which this same write puts in the journal and an ended run still sends.
+/// It waits only until each started workflow's cancel is decided and
+/// answered, which the settle pass that follows this write sees to.
 fn end_when_settled(
     state: &mut AgentRunState,
     reason: AgentRunTerminalReason,
@@ -2996,7 +3048,7 @@ fn end_when_settled(
     if run.status.is_terminal() {
         return Ok(());
     }
-    if !run.loop_state.holds_call_an_end_waits_for() {
+    if !run.holds_decided_end(&reason) {
         return terminate(state, reason, now);
     }
     run.terminal_reason = Some(reason);
@@ -3923,22 +3975,28 @@ fn chase_reason(run: &AgentRun) -> String {
 /// *before* resolving the group, so the unresolved set is empty by the time
 /// the chase reads it and the deadline branch would chase nobody.
 ///
-/// A run that waits for a call it sent before a decided end is `Cancelling`
-/// too, and its scope is not cancelled: its result was accepted, or its
-/// proposal refused, and it does to its children what it did when it ended
-/// on the spot. It still chases a straggler, as any run that has not ended
-/// does. So `Cancelling` is read as a cancelled scope only where the
-/// recorded reason is not a decided end
-/// ([`AgentRunTerminalReason::is_decided_end`]; issues #123, #172 and #173).
+/// The run's reason says so first: a cancellation and a spent budget each
+/// cancel every child, from the write that records the reason on and past the
+/// run's end ([`AgentRunTerminalReason::cancels_children`], issue #337).
+///
+/// The run's status says so for the other wind-downs. A run that waits for a
+/// call it sent before a decided end is `Cancelling` too, and its scope is
+/// not cancelled by that: its result was accepted, or its proposal refused,
+/// and it does to its children what it did when it ended on the spot. It
+/// still chases a straggler, as any run that has not ended does. So
+/// `Cancelling` is read as a cancelled scope only where the recorded reason
+/// is not a decided end ([`AgentRunTerminalReason::is_decided_end`]; issues
+/// #123, #172 and #173).
 fn chase_context(run: &AgentRun) -> (bool, Vec<crate::fan_in::AgentFanInMemberId>) {
     let waits_for_a_decided_end = run
         .terminal_reason
         .as_ref()
         .is_some_and(AgentRunTerminalReason::is_decided_end);
-    let winding_down_cancelled = matches!(
-        run.terminal_reason,
-        Some(AgentRunTerminalReason::CancellationRequested { .. })
-    ) || run.status == AgentRunStatus::Cancelled
+    let winding_down_cancelled = run
+        .terminal_reason
+        .as_ref()
+        .is_some_and(AgentRunTerminalReason::cancels_children)
+        || run.status == AgentRunStatus::Cancelled
         || (run.status == AgentRunStatus::Cancelling && !waits_for_a_decided_end);
     let stragglers = run
         .loop_state
@@ -3970,8 +4028,6 @@ fn chase_context(run: &AgentRun) -> (bool, Vec<crate::fan_in::AgentFanInMemberId
 /// may record `Unaffordable` again, and the next pass of this build repairs
 /// it again.
 fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId> {
-    use crate::workflow_tool::AgentWorkflowInvocationStatus;
-
     let (winding_down_cancelled, straggler_members) = chase_context(run);
     let stragglers: std::collections::BTreeSet<AgentWorkflowInvocationId> = straggler_members
         .into_iter()
@@ -3984,15 +4040,9 @@ fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId>
         return Vec::new();
     }
     run.loop_state
-        .workflow_invocations()
-        .iter()
-        .filter(|(id, cell)| {
-            matches!(cell.status, AgentWorkflowInvocationStatus::Started { .. })
-                && !cell.child_settled()
-                && cell.cancel_undecided()
-                && (winding_down_cancelled || stragglers.contains(*id))
-        })
-        .map(|(id, _)| id.clone())
+        .workflows_owed_a_cancel()
+        .filter(|id| winding_down_cancelled || stragglers.contains(*id))
+        .cloned()
         .collect()
 }
 
@@ -4002,10 +4052,12 @@ fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId>
 /// condition over durable state.
 ///
 /// A created, unsettled child is chased when the run is winding down under a
-/// cancellation — every child is then in the cancelled scope — or when the
-/// fan-in group has resolved without it: a deadline marked it timed out, or
-/// an early `Any`/`Quorum` satisfaction left it behind, and either way the
-/// group no longer waits for work the parent no longer wants. The cell's
+/// cancellation or its budget is spent — every child is then in the
+/// cancelled scope — or when the fan-in group has resolved without it: a
+/// deadline marked it timed out, or an early `Any`/`Quorum` satisfaction left
+/// it behind, and either way the group no longer waits for work the parent no
+/// longer wants. An ended run owes these as a live one does, so the end of a
+/// run out of budget waits for none of them (issue #337). The cell's
 /// settled cancel outcome is the durable once-guard past the journal's
 /// bounded window; owed cancels never touch the run's own terminal reason,
 /// so a chase can never wind the parent down.
@@ -4484,9 +4536,10 @@ fn advance_once(
         // authorization wait whose gate had closed without a grant: the same
         // settle releases it ([`AgentRun::needs_gate_wait_release`]).
         //
-        // And a record whose end was decided, which an older binary left
-        // waiting with no call out: the same settle ends it
-        // ([`AgentRun::needs_decided_end`]).
+        // And a record whose end was decided and which has nothing left to
+        // wait for: an older binary left it so, or this pass found that a
+        // workflow the end waited on supports no cancel. The same settle
+        // ends it ([`AgentRun::needs_decided_end`]).
         settle_run_disposition(state, now)?;
         return owed_run_exchanges(state, now);
     }
@@ -7264,17 +7317,17 @@ fn settle_run_disposition(
         return Ok(());
     }
 
-    // A run whose end was decided for it waits only for the calls of its own
-    // that an end must wait for, and ends under that reason when it holds
-    // none (`end_when_settled`). Before the park below, which reads every
-    // kind: a parked memory promotion or claim append is owed after the end
-    // and does not hold it.
+    // A run whose end was decided for it waits only for what that end must
+    // wait for, and ends under that reason when it holds none of it
+    // (`end_when_settled`). Before the park below, which reads every kind: a
+    // parked memory promotion or claim append is owed after the end and does
+    // not hold it.
     if let Some(reason) = run
         .terminal_reason
         .clone()
         .filter(AgentRunTerminalReason::is_decided_end)
     {
-        if !run.loop_state.holds_call_an_end_waits_for() {
+        if !run.holds_decided_end(&reason) {
             return terminate(state, reason, now);
         }
         run.status = if run.loop_state.has_indeterminate_call_of_its_own() {
@@ -11361,9 +11414,9 @@ where
             // before issue #166 left standing after its gate closed
             // ([`AgentRun::needs_gate_wait_release`]), and a gate a binary
             // before issue #133 left waiting with nothing to gate
-            // ([`AgentRun::needs_gate_close`]), and a decided end an older
-            // binary left waiting with no call out
-            // ([`AgentRun::needs_decided_end`]), and a wind-down an older
+            // ([`AgentRun::needs_gate_close`]), and a decided end that waits
+            // for nothing, which an older binary or a workflow that supports
+            // no cancel left ([`AgentRun::needs_decided_end`]), and a wind-down an older
             // binary left waiting for a proposal its task had answered
             // ([`AgentRunState::needs_answered_proposal_drop`]), and a call
             // an older binary committed on a run that was winding down, and
@@ -11932,15 +11985,17 @@ where
     /// pass lost between the wind-down and this commit re-derives the same
     /// decision, and a re-entered pass commits nothing.
     ///
-    /// Two bounds are deliberate. A **terminal** run commits nothing: it
-    /// dispatches nothing, so an effect recorded here could never leave, and
-    /// its cell would claim a request that was never made. For a cancelled
-    /// scope that costs nothing — `awaits_children` holds the wind-down open
-    /// until every child settles, so the chase always gets its chance before
-    /// terminal. For a *normally completing* parent the straggler chase is
-    /// therefore best-effort by construction: fan-in never blocks the
-    /// parent's own completion (slice 4.4), so a parent that completes in the
-    /// same window leaves its straggler running, exactly as it did before the
+    /// Two bounds are deliberate. A **terminal** run commits nothing: a cancel
+    /// whose outcome came back unknown would park it with no checkpoint, and
+    /// nobody could answer (issue #123). For a cancelled scope that costs
+    /// nothing, because the run does not end before this step has decided:
+    /// `awaits_children` holds a wind-down open until every child settles,
+    /// and `AgentRun::holds_decided_end` holds an end out of budget until
+    /// every cancel is decided and answered. Where no cancel is left to send,
+    /// the next round's advance step ends that run
+    /// ([`AgentRun::needs_decided_end`]). For a *normally completing* parent the straggler chase is therefore best-effort by
+    /// construction: fan-in never blocks the parent's own completion (slice
+    /// 4.4), so a parent that completes in the same window leaves its straggler running, exactly as it did before the
     /// chase existed. And the batch stops at the per-run outstanding-effect
     /// bound rather than overflowing it, because an overflow would abort the
     /// whole transition and re-abort identically on every later pass.
@@ -11982,13 +12037,11 @@ where
                         return Ok(());
                     };
                     if run.status.is_terminal() {
-                        // A terminal run dispatches nothing, so committing a
-                        // cancel effect here would persist a request that can
-                        // never leave — and its cell disposition would claim
-                        // one was made. The chase is best-effort *before* the
-                        // parent terminalizes; a cancelled scope always gets
-                        // its chance, because `awaits_children` holds the
-                        // wind-down open until every child settles.
+                        // An ended run sends no cancel, because it could not
+                        // have a person answer one whose outcome is unknown.
+                        // The chase is best-effort *before* the parent
+                        // terminalizes; a cancelled scope always gets its
+                        // chance, because its end waits for this step.
                         return Ok(());
                     }
                     let reason = chase_reason(run);

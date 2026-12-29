@@ -38,15 +38,15 @@ use rakka_agent::{
     AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetExhaustion, AgentCheckpointDecision,
     AgentCheckpointKind, AgentCheckpointSla, AgentDelegationId, AgentEffectPolicies,
     AgentEffectResolution, AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope,
-    AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter, AgentGoalEvaluationMethod,
-    AgentHandoffStatus, AgentHumanResultSubmission, AgentLoopPhase, AgentLoopState,
-    AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
-    AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRevisionNumber, AgentRunBudget,
-    AgentRunCancelRequest, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
-    AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunError,
-    AgentRunMemory, AgentRunState, AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy,
-    AgentTaskContent, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskId, AgentTaskScope,
-    AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter, AgentExchangeState as _,
+    AgentGoalEvaluationMethod, AgentHandoffStatus, AgentHumanResultSubmission, AgentLoopPhase,
+    AgentLoopState, AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId,
+    AgentOperationKind, AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRevisionNumber,
+    AgentRunBudget, AgentRunCancelRequest, AgentRunEffect, AgentRunEffectKind,
+    AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply,
+    AgentRunError, AgentRunMemory, AgentRunState, AgentRunStatus, AgentRunTerminalReason,
+    AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskId,
+    AgentTaskScope, AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, AgentToolId,
     InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
     InMemorySessionMemoryStore, MemorySequence, SessionMemoryPromotionExecutor, TenantId,
     AGENT_RUN_CANCEL_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
@@ -2197,15 +2197,14 @@ async fn assert_waits_on_children(fx: &Fixture, at: &str) {
 
 /// A run waiting on its children past its elapsed limit is ended by the
 /// fire, through the ordinary end path (review focus 3): both limits are
-/// its own. The fire does nothing to the children itself. The run's end is
-/// decided for it, as an accepted result's is, so its children are not
-/// chased: no cancel is owed to them, and each goes on under limits of its
-/// own.
+/// its own. It ends there and then, waiting for neither child, and the same
+/// write owes each of them a cancel (issue #337). What the children do with
+/// it is `budget_end_cancels_children.rs`'s.
 #[tokio::test]
 async fn a_run_waiting_on_its_children_is_ended_at_its_elapsed_limit() {
     let fx = Box::pin(waiting_on_children(elapsed_definition(LONG_MS))).await;
-    let children = loop_state(&fx).await.delegations().clone();
-    assert_eq!(children.len(), 2, "both children were created");
+    let created = loop_state(&fx).await.delegations().len();
+    assert_eq!(created, 2, "both children were created");
     let deadline = deadline_of(&fx).await;
     assert_reported(&fx, Some(deadline), "awaiting its children").await;
 
@@ -2222,11 +2221,18 @@ async fn a_run_waiting_on_its_children_is_ended_at_its_elapsed_limit() {
         Some(AgentTimestampMillis::new(deadline)),
         "it ended at the fire"
     );
-    assert_eq!(
-        loop_state(&fx).await.delegations(),
-        &children,
-        "the children are as they were: none is chased"
-    );
+    // Neither child exists behind this executor, so each cancel comes back
+    // refused.
+    for cell in loop_state(&fx).await.delegations().values() {
+        assert!(
+            matches!(
+                cell.cancel,
+                Some(rakka_agent::AgentDelegationCancelOutcome::Refused { .. })
+            ),
+            "each child was sent its cancel: {:?}",
+            cell.cancel
+        );
+    }
 }
 
 /// A fire past a time limit finds a run that is winding down for a cancel

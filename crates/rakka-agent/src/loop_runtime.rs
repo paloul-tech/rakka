@@ -1206,6 +1206,27 @@ impl AgentLoopState {
         })
     }
 
+    /// The workflows this run started, has no result from, and has decided no
+    /// cancel for: the ones a cancel is still to be decided for, once the run
+    /// wants them stopped.
+    ///
+    /// The cell's disposition is the once-guard. One that an earlier build
+    /// recorded `Unaffordable` counts as undecided (issue #257).
+    pub(crate) fn workflows_owed_a_cancel(
+        &self,
+    ) -> impl Iterator<Item = &AgentWorkflowInvocationId> {
+        self.workflow_invocations
+            .iter()
+            .filter(|(_, cell)| {
+                matches!(
+                    cell.status,
+                    crate::workflow_tool::AgentWorkflowInvocationStatus::Started { .. }
+                ) && !cell.child_settled()
+                    && cell.cancel_undecided()
+            })
+            .map(|(id, _)| id)
+    }
+
     /// Whether a call of the run's own, one not outside the turn, has an
     /// unknown outcome.
     pub(crate) fn has_indeterminate_call_of_its_own(&self) -> bool {
