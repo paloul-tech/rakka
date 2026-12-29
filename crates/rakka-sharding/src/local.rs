@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rakka_cluster::NodeId;
-use rakka_core::{
-    Actor, ActorOptions, ActorRef, ActorSystem, ActorUid, Message, StopError, TellError,
-};
+use rakka_core::{Actor, ActorOptions, ActorRef, ActorSystem, ActorUid, Message, TellError};
 
 use crate::handoff::ShardHandoffState;
 use crate::identity::{EntityId, EntityType, ShardId};
@@ -147,7 +145,7 @@ enum PassivationOutcome {
     AlreadyStopping,
     /// No live incarnation was registered.
     Absent,
-    /// The stop could not be queued (mailbox full); the incarnation stays active.
+    /// The mailbox was full and refused the stop message; the incarnation stays active.
     Abandoned,
 }
 
@@ -269,10 +267,10 @@ where
     /// the stop in the same critical section.
     ///
     /// Returns true when the entity is now stopping or was already stopping. Returns
-    /// false when no live incarnation exists or when the stop could not be queued
-    /// because the mailbox is full; in that case the entity stays active and a later
-    /// passivation delivers the stop message again, so stop messages must be
-    /// idempotent.
+    /// false when no live incarnation exists, or when its mailbox is full and refuses
+    /// the stop message; the entity then stays active, and the caller can passivate it
+    /// again. Without a stop message a full mailbox does not matter: the entity stops
+    /// once it has handled what is queued.
     ///
     /// A task watches the stopping incarnation and spawns the next one when
     /// messages were held for it. When this is called from a thread with no Tokio
@@ -292,10 +290,7 @@ where
     ///
     /// Returns the number of entities that entered the stopping state. Messages held
     /// for a stopping entity of that shard are dropped with a warning: the shard has
-    /// left this node, so its next incarnation must not start here. An entity whose
-    /// stop could not be queued because its mailbox was full is not counted; the
-    /// route keeps retrying that stop in the background (with a Tokio runtime
-    /// current) until it is queued, so the entity does not outlive the shard.
+    /// left this node, so its next incarnation must not start here.
     #[must_use]
     pub fn passivate_shard(&self, shard_id: ShardId) -> usize {
         let mut actors = self.lock_actors();
@@ -320,17 +315,13 @@ where
                     held.clear();
                     *reactivate = false;
                 }
-                _ => match self.passivate_slot(&mut actors, &entity_id, None) {
-                    PassivationOutcome::Stopping => passivated += 1,
-                    PassivationOutcome::Abandoned => {
-                        if let Some(LocalEntitySlot::Active { actor_ref, .. }) =
-                            actors.get(&entity_id)
-                        {
-                            self.spawn_owed_stop(entity_id.clone(), actor_ref.uid());
-                        }
+                _ => {
+                    if self.passivate_slot(&mut actors, &entity_id, None)
+                        == PassivationOutcome::Stopping
+                    {
+                        passivated += 1;
                     }
-                    PassivationOutcome::AlreadyStopping | PassivationOutcome::Absent => {}
-                },
+                }
             }
         }
 
@@ -379,41 +370,10 @@ where
     }
 
     /// The current Tokio runtime, when this call runs inside one. Route tasks (the
-    /// stop watcher, the idle timer, an owed stop) are spawned only then; on a plain
-    /// thread the route degrades to resolving a stop on the next delivery instead
-    /// of panicking.
+    /// stop watcher, the idle timer) are spawned only then; on a plain thread the
+    /// route degrades to resolving a stop on the next delivery instead of panicking.
     fn runtime_handle() -> Option<tokio::runtime::Handle> {
         tokio::runtime::Handle::try_current().ok()
-    }
-
-    /// Retries a stop that `passivate_shard` could not queue because the entity's
-    /// mailbox was full, until it is queued or the incarnation is gone.
-    fn spawn_owed_stop(&self, entity_id: EntityId, uid: ActorUid) {
-        let Some(handle) = Self::runtime_handle() else {
-            return;
-        };
-        let route = self.clone();
-        handle.spawn(async move {
-            let mut delay = Duration::from_millis(10);
-            loop {
-                tokio::time::sleep(delay).await;
-                let outcome = {
-                    let mut actors = route.lock_actors();
-                    let mine = matches!(
-                        actors.get(&entity_id),
-                        Some(LocalEntitySlot::Active { actor_ref, .. }) if actor_ref.uid() == uid
-                    );
-                    if !mine {
-                        return;
-                    }
-                    route.passivate_slot(&mut actors, &entity_id, None)
-                };
-                if outcome != PassivationOutcome::Abandoned {
-                    return;
-                }
-                delay = (delay * 2).min(Duration::from_secs(1));
-            }
-        });
     }
 
     /// Delivers one routed message under the registry lock. Returns the context to
@@ -666,10 +626,7 @@ where
                 Err(TellError::Full(_)) => return PassivationOutcome::Abandoned,
             }
         }
-        match actor_ref.stop() {
-            Ok(()) | Err(StopError::MailboxClosed) => {}
-            Err(StopError::MailboxFull) => return PassivationOutcome::Abandoned,
-        }
+        let _ = actor_ref.stop();
 
         let Some(LocalEntitySlot::Active { context, .. }) = actors.remove(entity_id) else {
             unreachable!("slot checked above")
@@ -847,10 +804,6 @@ where
     /// the lock, and passivates the incarnation once the deadline has passed. Exits when
     /// the incarnation is gone, stopping, or replaced by another uid.
     async fn run_idle_timer(self, entity_id: EntityId, uid: ActorUid, mut deadline: Instant) {
-        let Some(timeout) = self.idle_passivation_timeout else {
-            self.armed_idle_timers.fetch_sub(1, Ordering::AcqRel);
-            return;
-        };
         loop {
             tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
             let next = {
@@ -876,19 +829,8 @@ where
                     }
                     Some(Some(due)) if due > now => Some(due),
                     Some(Some(_due)) => {
-                        if self.passivate_slot(&mut actors, &entity_id, None)
-                            == PassivationOutcome::Abandoned
-                        {
-                            let pushed = now + timeout;
-                            if let Some(LocalEntitySlot::Active { idle_deadline, .. }) =
-                                actors.get_mut(&entity_id)
-                            {
-                                *idle_deadline = Some(pushed);
-                            }
-                            Some(pushed)
-                        } else {
-                            None
-                        }
+                        self.passivate_slot(&mut actors, &entity_id, None);
+                        None
                     }
                 }
                 .or_else(|| {

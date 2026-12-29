@@ -472,7 +472,7 @@ impl ActorRuntimeSnapshot {
         self.mailbox_capacity
     }
 
-    /// Current queued mailbox envelopes.
+    /// Messages waiting in the mailbox. A requested stop is not counted.
     #[must_use]
     pub const fn mailbox_depth(&self) -> usize {
         self.mailbox_depth
@@ -571,23 +571,13 @@ where
     }
 
     /// Requests actor termination.
+    ///
+    /// The actor first handles the messages sent before this call; the ones sent after
+    /// it are dead letters. A full mailbox does not refuse a stop, which has a place of
+    /// its own, and stopping an actor again changes nothing: this always returns `Ok`.
     pub fn stop(&self) -> Result<(), StopError> {
-        if self.is_terminated() || self.is_stopping() {
-            return Ok(());
-        }
-
-        self.cell.mark_enqueued();
-        match self.sender.try_send(Envelope::Stop) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.cell.mark_dequeued();
-                Err(StopError::MailboxFull)
-            }
-            Err(TrySendError::Closed(_)) => {
-                self.cell.mark_dequeued();
-                Err(StopError::MailboxClosed)
-            }
-        }
+        self.cell.request_stop();
+        Ok(())
     }
 
     /// Returns this actor's logical path.
@@ -643,7 +633,7 @@ where
         self.cell.mailbox_capacity()
     }
 
-    /// Current queued mailbox envelopes.
+    /// Messages waiting in the mailbox. A requested stop is not counted.
     #[must_use]
     pub fn mailbox_depth(&self) -> usize {
         self.cell.mailbox_depth()
@@ -656,12 +646,8 @@ where
     }
 
     pub(crate) fn stop_handle(&self) -> ActorStopHandle {
-        let cloned = self.clone();
         ActorStopHandle {
             cell: self.cell.clone(),
-            stop: Arc::new(move || {
-                let _ = cloned.stop();
-            }),
         }
     }
 
@@ -751,7 +737,8 @@ impl Display for AskError {
 
 impl Error for AskError {}
 
-/// Error returned by `ActorRef::stop`.
+/// Error returned by `ActorRef::stop`. A stop is always accepted, so neither variant is
+/// returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopError {
     /// Destination mailbox was full.
@@ -804,6 +791,9 @@ where
     }
 }
 
+/// How many children an actor remembers before it looks for ended ones to forget.
+const MIN_CHILDREN_LIMIT: usize = 16;
+
 /// Actor execution context passed to handlers.
 pub struct ActorContext<M>
 where
@@ -812,6 +802,8 @@ where
     system: ActorSystem,
     myself: ActorRef<M>,
     children: HashMap<String, ActorStopHandle>,
+    /// How many entries `children` may hold before the ended ones are dropped.
+    children_limit: usize,
     timers: HashMap<String, TimerHandle<M>>,
     receive_timeout: Option<ReceiveTimeout<M>>,
 }
@@ -825,6 +817,7 @@ where
             system,
             myself,
             children: HashMap::new(),
+            children_limit: MIN_CHILDREN_LIMIT,
             timers: HashMap::new(),
             receive_timeout: None,
         }
@@ -935,7 +928,7 @@ where
 
         let (name, path, uid) = self.system.anonymous_child_identity(self.path());
         let actor_ref = spawn_actor_task(self.system.clone(), path, uid, factory, options)?;
-        self.children.insert(name, actor_ref.stop_handle());
+        self.add_child(name, actor_ref.stop_handle());
         Ok(actor_ref)
     }
 
@@ -995,9 +988,19 @@ where
 
         let (path, uid) = self.system.child_identity(self.path(), name.as_ref())?;
         let actor_ref = spawn_actor_task(self.system.clone(), path, uid, factory, options)?;
-        let stop_handle = actor_ref.stop_handle();
-        self.children.insert(name.as_ref().to_string(), stop_handle);
+        self.add_child(name.as_ref().to_string(), actor_ref.stop_handle());
         Ok(actor_ref)
+    }
+
+    /// Remembers a child, and forgets the ended ones once the entries have doubled
+    /// since the last time, so adding a child costs the same on average however many
+    /// the actor starts.
+    fn add_child(&mut self, name: String, child: ActorStopHandle) {
+        if self.children.len() >= self.children_limit {
+            self.children.retain(|_name, child| !child.is_terminated());
+            self.children_limit = MIN_CHILDREN_LIMIT.max(2 * self.children.len());
+        }
+        self.children.insert(name, child);
     }
 
     /// Returns logical paths for live children known to this context.
@@ -1201,13 +1204,15 @@ where
         actor.stop()
     }
 
-    /// Requests a named child to stop.
+    /// Requests a named child to stop. Returns false when no child of that name is
+    /// running.
     pub fn stop_child_named(&self, name: &str) -> bool {
-        if let Some(child) = self.children.get(name) {
-            child.stop();
-            true
-        } else {
-            false
+        match self.children.get(name) {
+            Some(child) if !child.is_terminated() => {
+                child.stop();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1334,12 +1339,11 @@ where
 #[derive(Clone)]
 pub(crate) struct ActorStopHandle {
     cell: Arc<ActorCell>,
-    stop: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl ActorStopHandle {
     pub(crate) fn stop(&self) {
-        (self.stop)();
+        self.cell.request_stop();
     }
 
     pub(crate) fn snapshot(&self) -> ActorRuntimeSnapshot {
@@ -1370,13 +1374,22 @@ where
     A: Actor,
     F: Fn() -> A + Send + Sync + 'static,
 {
-    let (sender, receiver) = mpsc::channel(options.mailbox_capacity);
+    // One place more than the messages get. It is taken for the stop at once, so a
+    // mailbox full of messages cannot refuse one.
+    let (sender, receiver) = mpsc::channel(options.mailbox_capacity.saturating_add(1));
+    let stop_place = sender
+        .clone()
+        .try_reserve_owned()
+        .expect("a new mailbox has a free place");
     let cell = Arc::new(ActorCell::new(
         system.name().to_string(),
         path,
         uid,
         type_name::<A::Msg>(),
         Arc::new(sender.clone()),
+        Box::new(move || {
+            stop_place.send(Envelope::Stop);
+        }),
         system.dead_letters(),
         options.mailbox_capacity,
     ));
@@ -1426,13 +1439,13 @@ async fn run_actor_task<A, F>(
     } else {
         ctx.arm_receive_timeout();
         while let Some(envelope) = receiver.recv().await {
-            cell.mark_dequeued();
             match envelope {
                 Envelope::Stop => {
                     termination_reason = TerminationReason::Stopped;
                     break;
                 }
                 Envelope::User(msg) => {
+                    cell.mark_dequeued();
                     let outcome = catch_actor_result(|| actor.handle(&mut ctx, msg)).await;
                     match outcome {
                         Ok(Ok(ActorAction::Continue)) => {
@@ -1495,14 +1508,15 @@ async fn drain_mailbox<M>(receiver: &mut mpsc::Receiver<Envelope<M>>, cell: &Act
 where
     M: Message,
 {
+    // This also gives up the place kept for a stop, which `recv` would wait for.
     cell.mark_stopping();
     receiver.close();
     // `recv`, not `try_recv`: a send that took its place in the mailbox before the
     // close may not have filled it yet, and only `recv` waits for it. The wait is
-    // short, since every send is a `try_send` and holds no place across an await.
+    // short, since no send holds its place across an await.
     while let Some(envelope) = receiver.recv().await {
-        cell.mark_dequeued();
         if matches!(envelope, Envelope::User(_)) {
+            cell.mark_dequeued();
             let _ = cell.dead_letters.send(DeadLetter {
                 recipient: cell.path.clone(),
                 message_type: cell.message_type.to_string(),
@@ -1612,6 +1626,9 @@ pub(crate) struct ActorCell {
     uid: ActorUid,
     message_type: &'static str,
     sender: Arc<dyn Any + Send + Sync>,
+    /// Sends the stop through the mailbox place kept for it. Taken by the first stop
+    /// request, or by the actor when it ends without one.
+    send_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     dead_letters: tokio::sync::broadcast::Sender<DeadLetter>,
     mailbox_capacity: usize,
     mailbox_depth: AtomicUsize,
@@ -1629,6 +1646,7 @@ impl ActorCell {
         uid: ActorUid,
         message_type: &'static str,
         sender: Arc<dyn Any + Send + Sync>,
+        send_stop: Box<dyn FnOnce() + Send>,
         dead_letters: tokio::sync::broadcast::Sender<DeadLetter>,
         mailbox_capacity: usize,
     ) -> Self {
@@ -1638,6 +1656,7 @@ impl ActorCell {
             uid,
             message_type,
             sender,
+            send_stop: Mutex::new(Some(send_stop)),
             dead_letters,
             mailbox_capacity,
             mailbox_depth: AtomicUsize::new(0),
@@ -1673,8 +1692,19 @@ impl ActorCell {
         self.terminated.load(Ordering::Acquire)
     }
 
+    /// Asks the actor to end once it has handled the messages already sent to it.
+    /// Does nothing for an actor that was asked before or is ending.
+    fn request_stop(&self) {
+        let mut send_stop = self.send_stop.lock().expect("send stop mutex poisoned");
+        if let Some(send_stop) = send_stop.take() {
+            // Under the lock, so the stop is in the mailbox when any request returns.
+            send_stop();
+        }
+    }
+
     pub(crate) fn mark_stopping(&self) {
         self.stopping.store(true, Ordering::Release);
+        *self.send_stop.lock().expect("send stop mutex poisoned") = None;
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
@@ -1863,5 +1893,112 @@ mod tests {
             [0, 1, 2, 3, usize::MAX].map(delay),
             [100, 200, 300, 300, 300]
         );
+    }
+
+    /// Starts children and reports on what it still keeps about them.
+    struct Parent;
+
+    enum ParentMessage {
+        /// Outlives this many anonymous children, one at a time, next to `running`
+        /// ones, and replies with the most entries it held.
+        Outlive {
+            ended: usize,
+            running: usize,
+            reply_to: ReplyTo<usize>,
+        },
+        /// Replies with what stopping the child `one` said while it ran and after.
+        StopTwice(ReplyTo<[bool; 2]>),
+    }
+
+    struct Idle;
+
+    impl Actor for Idle {
+        type Msg = ();
+
+        fn handle<'a>(
+            &'a mut self,
+            _ctx: &'a mut ActorContext<Self::Msg>,
+            (): Self::Msg,
+        ) -> ActorFuture<'a> {
+            actor_future(async { Ok(ActorAction::Continue) })
+        }
+    }
+
+    impl Actor for Parent {
+        type Msg = ParentMessage;
+
+        fn handle<'a>(
+            &'a mut self,
+            ctx: &'a mut ActorContext<Self::Msg>,
+            msg: Self::Msg,
+        ) -> ActorFuture<'a> {
+            actor_future(async move {
+                match msg {
+                    ParentMessage::Outlive {
+                        ended,
+                        running,
+                        reply_to,
+                    } => {
+                        for index in 0..running {
+                            ctx.spawn(format!("running-{index}"), Idle)?;
+                        }
+                        let mut most = 0;
+                        for _ in 0..ended {
+                            let child = ctx.spawn_anonymous(Idle)?;
+                            most = most.max(ctx.children.len());
+                            child.stop().expect("a stop is always accepted");
+                            child.when_terminated().await;
+                        }
+                        assert_eq!(ctx.children().len(), running, "none was forgotten");
+                        let _ = reply_to.reply(most);
+                    }
+                    ParentMessage::StopTwice(reply_to) => {
+                        let child = ctx.spawn("one", Idle)?;
+                        let first = ctx.stop_child_named("one");
+                        child.when_terminated().await;
+                        let _ = reply_to.reply([first, ctx.stop_child_named("one")]);
+                    }
+                }
+                Ok(ActorAction::Continue)
+            })
+        }
+    }
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    #[tokio::test]
+    async fn a_parent_forgets_the_children_that_ended() {
+        let system = ActorSystem::new("ended-children");
+        for running in [0, 40] {
+            let parent = system
+                .spawn_actor(format!("parent-{running}"), Parent)
+                .unwrap();
+            let most = parent
+                .ask(
+                    |reply_to| ParentMessage::Outlive {
+                        ended: 1_000,
+                        running,
+                        reply_to,
+                    },
+                    LIMIT,
+                )
+                .await
+                .unwrap();
+            // At least twice the running ones: a clean-up for every new child would
+            // cost more the more children run.
+            assert!(
+                (2 * running..=2 * running + 32).contains(&most),
+                "{most} entries for {running} running children"
+            );
+        }
+        system.terminate().await.expect("every child ends");
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ended_is_not_there_to_stop() {
+        let system = ActorSystem::new("ended-child-by-name");
+        let parent = system.spawn_actor("parent", Parent).unwrap();
+        let said = parent.ask(ParentMessage::StopTwice, LIMIT).await.unwrap();
+        assert_eq!(said, [true, false]);
     }
 }
