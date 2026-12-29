@@ -92,9 +92,13 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 use rakka_persistence::DurableStateStore;
-use rakka_workflow::{OutboxMessageId, OutboxStatus, WorkflowClock, WorkflowState};
+use rakka_workflow::{
+    DeduplicationKey, OutboxMessageId, OutboxStatus, WorkflowClock, WorkflowMessageId,
+    WorkflowState,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::graph_state::bounded_node_error_code;
 use crate::{
     agent_run_workflow_id, validate_compiled_execution_plan, AgentCausationId, AgentCommand,
     AgentCommandKind, AgentCommandMetadata, AgentCompiledExecutionPlan, AgentCompiledNodeId,
@@ -109,7 +113,8 @@ use crate::{
     AgentOutboxError, AgentRunId, AgentRunInbox, AgentTelemetryContext, AgentTenantId,
     AgentTimerEntry, AgentTimerError, AgentTimerId, AgentTimerPolicy, AgentTimerStore,
     AgentTimerStoreState, AgentTimestampMillis, ArtifactRef, HumanCheckpoint, HumanCheckpointId,
-    HumanCheckpointStatus, AGENT_CREDENTIAL_BINDING_REF_ATTRIBUTE, ATTR_AGENT_EFFECT_MAX_ATTEMPTS,
+    HumanCheckpointStatus, AGENT_CREDENTIAL_BINDING_REF_ATTRIBUTE,
+    AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH, ATTR_AGENT_EFFECT_MAX_ATTEMPTS,
     CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 
@@ -303,6 +308,17 @@ pub enum AgentGraphEffectBridgeError {
         /// The active iteration's index.
         iteration_index: u32,
     },
+    /// An `Abandon` decision carries a code longer than a node stores
+    /// ([`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`]).
+    ///
+    /// The decision is refused before the inbox accepts it, so the same
+    /// command can be sent again under a shorter code.
+    AbandonCodeTooLong {
+        /// The parked node.
+        node_id: AgentCompiledNodeId,
+        /// Length of the refused code, in bytes.
+        length: usize,
+    },
 }
 
 impl AgentGraphEffectBridgeError {
@@ -334,6 +350,7 @@ impl AgentGraphEffectBridgeError {
             Self::HumanCheckpoint { error } => error.code(),
             Self::EffectGenerationAhead { .. } => "effect-generation-ahead",
             Self::EffectAlreadyScheduled { .. } => "effect-already-scheduled",
+            Self::AbandonCodeTooLong { .. } => "reconciliation-cause-too-long",
         }
     }
 }
@@ -441,6 +458,10 @@ impl Display for AgentGraphEffectBridgeError {
                 f,
                 "iterator `{node_id}` is running iteration {iteration_index}, but its effect `{effect_id}` is already listed: the iteration's generation is behind an effect it already scheduled"
             ),
+            Self::AbandonCodeTooLong { node_id, length } => write!(
+                f,
+                "node `{node_id}` cannot be abandoned under a code of {length} bytes: the most is {AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH}"
+            ),
         }
     }
 }
@@ -470,7 +491,8 @@ impl Error for AgentGraphEffectBridgeError {
             | Self::UnknownCheckpoint { .. }
             | Self::InvalidFailureDisposition { .. }
             | Self::EffectGenerationAhead { .. }
-            | Self::EffectAlreadyScheduled { .. } => None,
+            | Self::EffectAlreadyScheduled { .. }
+            | Self::AbandonCodeTooLong { .. } => None,
         }
     }
 }
@@ -1250,6 +1272,14 @@ impl AgentGraphEffectBridge {
     }
 
     /// Schedules one running graph timer node through the durable timer store.
+    ///
+    /// # Errors
+    ///
+    /// `revision-conflict` when another handle wrote the timer store since
+    /// `timers` last read it. Neither the timer nor the node changed, and the
+    /// same request on the same handle works on the current record. After any
+    /// other store error the timer may have landed; the same request then
+    /// finds it and answers `duplicate`.
     pub async fn schedule_node_timer<Store>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1538,6 +1568,9 @@ impl AgentGraphEffectBridge {
     /// a generation above its own is refused under
     /// [`AgentGraphEffectBridgeError::EffectGenerationAhead`] before
     /// acceptance, after the `Reconcile` entry check (issue #234).
+    ///
+    /// A code longer than [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes is
+    /// cut to it on the node; the report itself is never refused for it.
     pub async fn accept_and_apply_effect_failed<Store, Clock>(
         &self,
         plan: &AgentCompiledExecutionPlan,
@@ -1577,7 +1610,10 @@ impl AgentGraphEffectBridge {
     /// decision on a node that has resolved is a no-op; one on a node that
     /// was never parked is refused with
     /// [`AgentGraphEffectBridgeError::InvalidNodeStatus`]. An `Abandon`
-    /// whose code is blank is refused before acceptance. A decision on a
+    /// whose code is blank, or longer than
+    /// [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes, is refused before
+    /// acceptance. One an earlier build already accepted under a longer code
+    /// is applied when it is sent again, with the code cut. A decision on a
     /// superseded effect generation is a no-op.
     ///
     /// On an iterator with an effect body only the active iteration's
@@ -1603,6 +1639,7 @@ impl AgentGraphEffectBridge {
         ensure_command_kind(&command, "GraphReconciliationDecided")?;
         validate_command_inbox_matches_run(&command, inbox)?;
         ensure_decision_has_a_cause(&state, &command)?;
+        ensure_abandon_code_fits(&state, &command, inbox)?;
         ensure_generation_not_ahead(plan, &state, &command)?;
         let acceptance = inbox.accept_command(command.clone()).await?;
         let transition = apply_reconciliation_decision_command(plan, state, &command)?;
@@ -1980,6 +2017,50 @@ fn ensure_decision_has_a_cause(
     Ok(())
 }
 
+/// Refuses an `Abandon` whose code is longer than a node stores.
+///
+/// A decision the inbox already holds passes: a build before issue #291
+/// accepted it under any code, and refusing it here would leave it accepted
+/// and never applied. The scheduler cuts its code.
+fn ensure_abandon_code_fits<Store, Clock>(
+    state: &AgentGraphRunState,
+    command: &AgentCommand,
+    inbox: &AgentRunInbox<Store, Clock>,
+) -> AgentGraphEffectBridgeResult<()>
+where
+    Store: DurableStateStore<WorkflowState>,
+    Clock: WorkflowClock,
+{
+    let AgentCommandKind::GraphReconciliationDecided {
+        effect_id,
+        decision: AgentGraphReconciliationDecision::Abandon { error_code },
+    } = &command.kind
+    else {
+        return Ok(());
+    };
+    if error_code.len() <= AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH {
+        return Ok(());
+    }
+    let node_id = node_id_for_effect(state, effect_id)?;
+    let accepted = inbox.inner().state().map_err(AgentInboxError::from)?;
+    let metadata = &command.metadata;
+    if accepted
+        .inbox_entry(&WorkflowMessageId::new(metadata.command_id.as_str()))
+        .is_some()
+        || accepted
+            .inbox_entry_by_deduplication_key(&DeduplicationKey::new(
+                metadata.deduplication_key.as_str(),
+            ))
+            .is_some()
+    {
+        return Ok(());
+    }
+    Err(AgentGraphEffectBridgeError::AbandonCodeTooLong {
+        node_id,
+        length: error_code.len(),
+    })
+}
+
 fn apply_reconciliation_decision_command(
     plan: &AgentCompiledExecutionPlan,
     state: AgentGraphRunState,
@@ -2259,7 +2340,7 @@ fn apply_effect_failed_command(
         AgentCommandKind::EffectFailed {
             effect_id,
             error_code,
-        } => (effect_id, error_code.as_str()),
+        } => (effect_id, bounded_node_error_code(error_code)),
         _ => {
             return Err(AgentGraphEffectBridgeError::UnexpectedCommandKind {
                 expected: "EffectFailed",
@@ -2298,7 +2379,12 @@ fn apply_effect_failed_command(
     }
     let wait_reason = node_state.wait_reason.unwrap_or(kind_reason);
     let parked = wait_reason == AgentGraphWaitReason::Reconciliation;
-    let same_cause = node_state.error_code.as_deref() == Some(error_code);
+    // An earlier build may have stored the whole of a code this one cuts.
+    let same_cause = node_state
+        .error_code
+        .as_deref()
+        .map(bounded_node_error_code)
+        == Some(error_code);
 
     match failure_disposition(command)? {
         AgentGraphEffectFailureDisposition::RetryScheduled if parked => {
@@ -2324,7 +2410,7 @@ fn apply_effect_failed_command(
                     node_id: node_id.clone(),
                 }
             })?;
-            if node_state.error_code.as_deref() == Some(error_code) {
+            if same_cause {
                 return Ok(noop_transition(state));
             }
             node_state.error_code = Some(error_code.to_string());

@@ -17,6 +17,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
+use crate::graph_state::bounded_node_error_code;
 use crate::{
     AgentCompiledNodeId, AgentCompiledNodeKind, AgentCompiledPlanFingerprint, AgentDispatchEntry,
     AgentDispatchId, AgentDispatchStatus, AgentDispatchTargetClass, AgentDispatcherWorkerId,
@@ -552,6 +553,12 @@ impl AgentWorkflowRunQuery {
     }
 
     /// Filters to runs with at least one graph node carrying the given stable error code.
+    ///
+    /// A code longer than [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes
+    /// matches a node that holds it cut to that length, as nodes are indexed,
+    /// or whole, as a build before issue #291 indexed them.
+    ///
+    /// [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`]: crate::AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH
     #[must_use]
     pub fn graph_error_code(mut self, error_code: impl Into<String>) -> Self {
         self.graph_error_code = Some(error_code.into());
@@ -1094,11 +1101,12 @@ fn graph_node_matches_query(
     {
         return false;
     }
-    if query
-        .graph_error_code
-        .as_ref()
-        .is_some_and(|error_code| node.error_code.as_ref() != Some(error_code))
-    {
+    if query.graph_error_code.as_deref().is_some_and(|error_code| {
+        !node
+            .error_code
+            .as_deref()
+            .is_some_and(|held| held == error_code || held == bounded_node_error_code(error_code))
+    }) {
         return false;
     }
     true

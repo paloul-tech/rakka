@@ -1,6 +1,7 @@
 //! Durable timer model tests.
 
 use std::collections::BTreeMap;
+use std::future::Future as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -760,14 +761,347 @@ fn scanner_over(
     )
 }
 
+/// A handle on `store` that has read it once.
+async fn recovered_handle<Store>(store: &Store) -> AgentTimerStore<Store>
+where
+    Store: DurableStateStore<AgentTimerStoreState>,
+{
+    let mut timers = AgentTimerStore::new(store.clone());
+    timers
+        .recover(ts(100))
+        .await
+        .expect("timer store should recover");
+    timers
+}
+
+/// A pending timer `timer_id` of run `run-a`, due at 400.
+fn plain_timer(timer_id: &str) -> AgentTimerEntry {
+    timer(
+        &workflow(),
+        &AgentRunId::new("run-a"),
+        &AgentTimerId::new(timer_id),
+        400,
+    )
+}
+
+/// Every timer id in the store, as a fresh handle reads it.
+async fn stored_timer_ids<Store>(store: &Store) -> Vec<String>
+where
+    Store: DurableStateStore<AgentTimerStoreState>,
+{
+    recovered_handle(store)
+        .await
+        .state()
+        .expect("handle was recovered")
+        .timers()
+        .keys()
+        .map(|timer_id| timer_id.as_str().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_handle_that_lost_a_write_takes_the_next_one() {
+    let timer_store = TimerStoreBackend::new();
+    let mut timers = recovered_handle(&timer_store).await;
+    schedule(&timer_store, plain_timer("timer-b")).await;
+
+    // The write that lost is refused: the caller decides whether to send it
+    // again.
+    let error = timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect_err("the lost write should be refused");
+    assert_eq!(error.code(), "revision-conflict");
+    assert_eq!(stored_timer_ids(&timer_store).await, ["timer-b"]);
+
+    timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect("the next write should land on the current record");
+    timers
+        .schedule_timer(plain_timer("timer-c"))
+        .await
+        .expect("and so should the one after it");
+    assert_eq!(
+        stored_timer_ids(&timer_store).await,
+        ["timer-a", "timer-b", "timer-c"]
+    );
+}
+
+#[tokio::test]
+async fn a_handle_that_lost_a_write_lists_the_other_writers_timers() {
+    let timer_store = TimerStoreBackend::new();
+    let mut timers = recovered_handle(&timer_store).await;
+    schedule(&timer_store, plain_timer("timer-b")).await;
+    timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect_err("the lost write should be refused");
+
+    assert_eq!(
+        timers
+            .due_timer_count(ts(500))
+            .await
+            .expect("due timers should count"),
+        1
+    );
+
+    schedule(&timer_store, plain_timer("timer-c")).await;
+    timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect_err("the lost write should be refused");
+    let due: Vec<_> = timers
+        .due_timers(ts(500), 8)
+        .await
+        .expect("due timers should list")
+        .into_iter()
+        .map(|entry| entry.timer_id)
+        .collect();
+    assert_eq!(
+        due,
+        [AgentTimerId::new("timer-b"), AgentTimerId::new("timer-c")]
+    );
+}
+
+#[tokio::test]
+async fn a_timer_another_handle_added_is_found() {
+    let timer_store = TimerStoreBackend::new();
+    let mut canceller = recovered_handle(&timer_store).await;
+    let mut marker = recovered_handle(&timer_store).await;
+    schedule(&timer_store, plain_timer("timer-late")).await;
+    schedule(&timer_store, plain_timer("timer-later")).await;
+
+    let cancelled = canceller
+        .cancel_timer(&AgentTimerId::new("timer-late"), ts(300))
+        .await
+        .expect("a timer in the store should be cancelled");
+    assert_eq!(cancelled.status, AgentTimerStatus::Cancelled);
+    let marked = marker
+        .mark_fired(&AgentTimerId::new("timer-later"), ts(500))
+        .await
+        .expect("a timer in the store should be marked");
+    assert_eq!(marked.status, AgentTimerStatus::Fired);
+
+    assert_eq!(
+        timer_status(&timer_store, "timer-late").await,
+        AgentTimerStatus::Cancelled
+    );
+    assert_eq!(
+        timer_status(&timer_store, "timer-later").await,
+        AgentTimerStatus::Fired
+    );
+}
+
+#[tokio::test]
+async fn a_timer_no_handle_added_is_still_not_found() {
+    let timer_store = FailingCasStore::new();
+    let mut timers = recovered_handle(&timer_store).await;
+    schedule(&timer_store, plain_timer("timer-a")).await;
+    let before = timer_store.revision().await;
+
+    let error = timers
+        .cancel_timer(&AgentTimerId::new("timer-unknown"), ts(300))
+        .await
+        .expect_err("an unknown timer should be refused");
+    assert_eq!(error.code(), "timer-not-found");
+    assert_eq!(timer_store.revision().await, before);
+}
+
+#[tokio::test]
+async fn a_scheduler_goes_on_after_a_scanner_marks_its_timer() {
+    let workflow = workflow();
+    let run_store = RunStore::new();
+    let workflow_store = WorkflowStore::new();
+    let timer_store = TimerStoreBackend::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(900));
+    put_run_in_timer_wait(&workflow, &run_store, &AgentRunId::new("run-a")).await;
+    let mut scheduler = recovered_handle(&timer_store).await;
+    scheduler
+        .schedule_timer(plain_timer("timer-1"))
+        .await
+        .expect("timer should schedule");
+    let mut scanner = scanner(
+        &workflow,
+        &timer_store,
+        &workflow_store,
+        &run_store,
+        &clock,
+        8,
+    );
+    assert_eq!(
+        scanner
+            .scan_due()
+            .await
+            .expect("pass should complete")
+            .fired
+            .len(),
+        1
+    );
+
+    let error = scheduler
+        .schedule_timer(plain_timer("timer-2"))
+        .await
+        .expect_err("the write that lost to the scanner should be refused");
+    assert_eq!(error.code(), "revision-conflict");
+    for timer_id in ["timer-2", "timer-3"] {
+        scheduler
+            .schedule_timer(plain_timer(timer_id))
+            .await
+            .expect("the scheduler should go on");
+    }
+    assert_eq!(
+        stored_timer_ids(&timer_store).await,
+        ["timer-1", "timer-2", "timer-3"]
+    );
+}
+
+#[tokio::test]
+async fn an_operator_cancels_a_timer_scheduled_after_the_last_pass() {
+    let workflow = workflow();
+    let run_store = RunStore::new();
+    let workflow_store = WorkflowStore::new();
+    let timer_store = TimerStoreBackend::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(200));
+    let mut scanner = scanner(
+        &workflow,
+        &timer_store,
+        &workflow_store,
+        &run_store,
+        &clock,
+        8,
+    );
+    assert_eq!(
+        scanner
+            .scan_due()
+            .await
+            .expect("pass should complete")
+            .due_timer_count,
+        0
+    );
+    schedule(&timer_store, plain_timer("timer-late")).await;
+
+    scanner
+        .timers_mut()
+        .cancel_timer(&AgentTimerId::new("timer-late"), ts(300))
+        .await
+        .expect("the operator should cancel a timer the pass never saw");
+    assert_eq!(
+        timer_status(&timer_store, "timer-late").await,
+        AgentTimerStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn a_write_that_landed_without_an_answer_is_seen_by_the_next_one() {
+    let timer_store = FailingCasStore::new();
+    let mut timers = recovered_handle(&timer_store).await;
+
+    timer_store.lose_next_answer();
+    let error = timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect_err("a write with no answer should be refused");
+    assert_eq!(error.code(), "store-error");
+
+    // The timer did land, and the handle now says so rather than refusing
+    // the retry on the record it held before the write.
+    let error = timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect_err("the timer is already in the store");
+    assert_eq!(error.code(), "timer-already-exists");
+}
+
+#[tokio::test]
+async fn a_write_dropped_before_its_answer_leaves_the_handle_stale() {
+    let timer_store = FailingCasStore::new();
+    let mut timers = recovered_handle(&timer_store).await;
+
+    timer_store.hold_next_answer();
+    {
+        let mut write = Box::pin(timers.schedule_timer(plain_timer("timer-a")));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
+    assert!(timers.is_stale());
+    timers
+        .cancel_timer(&AgentTimerId::new("timer-a"), ts(300))
+        .await
+        .expect("the dropped write landed, and the next call should see it");
+}
+
+#[tokio::test]
+async fn a_handle_says_when_its_record_is_known_to_be_old() {
+    let timer_store = FailingCasStore::new();
+    let mut timers = recovered_handle(&timer_store).await;
+    assert!(!timers.is_stale());
+    schedule(&timer_store, plain_timer("timer-b")).await;
+    // It is behind, but nothing has told it so.
+    assert!(!timers.is_stale());
+
+    timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect_err("the lost write should be refused");
+    assert!(timers.is_stale());
+    // The record in hand is still readable.
+    assert!(timers
+        .state()
+        .expect("state should read")
+        .timers()
+        .is_empty());
+
+    // A reread that fails leaves it stale; one that succeeds does not.
+    timer_store.fail_next_load();
+    timers
+        .recover(ts(300))
+        .await
+        .expect_err("the injected load failure should surface");
+    assert!(timers.is_stale());
+    timers.recover(ts(300)).await.expect("store should read");
+    assert!(!timers.is_stale());
+
+    timers
+        .schedule_timer(plain_timer("timer-a"))
+        .await
+        .expect("a write on the current record should land");
+    assert!(!timers.is_stale());
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_be_reread_does_not_answer_timer_not_found() {
+    let timer_store = FailingCasStore::new();
+    let mut timers = recovered_handle(&timer_store).await;
+    schedule(&timer_store, plain_timer("timer-late")).await;
+
+    timer_store.fail_next_load();
+    let error = timers
+        .cancel_timer(&AgentTimerId::new("timer-late"), ts(300))
+        .await
+        .expect_err("a failed reread should be refused");
+    assert_eq!(error.code(), "store-error");
+
+    timers
+        .cancel_timer(&AgentTimerId::new("timer-late"), ts(300))
+        .await
+        .expect("the timer is in the store");
+}
+
 /// Timer store for tests: delegates to an in-memory store, and can fail
-/// upcoming compare-and-sets or let another writer write just before the
-/// next one.
+/// upcoming compare-and-sets, take one and lose or hold its answer, fail a
+/// load, or let another writer write just before the next compare-and-set.
 #[derive(Clone)]
 struct FailingCasStore {
     inner: TimerStoreBackend,
     skip: Arc<AtomicUsize>,
     fail: Arc<AtomicUsize>,
+    lost_answers: Arc<AtomicUsize>,
+    held_answers: Arc<AtomicUsize>,
+    failed_loads: Arc<AtomicUsize>,
     foreign_write: Arc<Mutex<Option<ForeignWrite>>>,
 }
 
@@ -783,6 +1117,9 @@ impl FailingCasStore {
             inner: TimerStoreBackend::new(),
             skip: Arc::new(AtomicUsize::new(0)),
             fail: Arc::new(AtomicUsize::new(0)),
+            lost_answers: Arc::new(AtomicUsize::new(0)),
+            held_answers: Arc::new(AtomicUsize::new(0)),
+            failed_loads: Arc::new(AtomicUsize::new(0)),
             foreign_write: Arc::new(Mutex::new(None)),
         }
     }
@@ -791,6 +1128,21 @@ impl FailingCasStore {
     fn arm(&self, skip: usize, fail: usize) {
         self.skip.store(skip, Ordering::SeqCst);
         self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// The next compare-and-set lands, and its writer is told it failed.
+    fn lose_next_answer(&self) {
+        self.lost_answers.store(1, Ordering::SeqCst);
+    }
+
+    /// The next compare-and-set lands, and its answer never comes.
+    fn hold_next_answer(&self) {
+        self.held_answers.store(1, Ordering::SeqCst);
+    }
+
+    /// The next load fails.
+    fn fail_next_load(&self) {
+        self.failed_loads.store(1, Ordering::SeqCst);
     }
 
     /// On the next compare-and-set, another handle marks `timer_id` fired
@@ -824,6 +1176,12 @@ impl DurableStateStore<AgentTimerStoreState> for FailingCasStore {
         &'a self,
         persistence_id: &'a PersistenceId,
     ) -> StoreFuture<'a, Option<StateRecord<AgentTimerStoreState>>> {
+        if self.failed_loads.load(Ordering::SeqCst) > 0 {
+            self.failed_loads.fetch_sub(1, Ordering::SeqCst);
+            return Box::pin(async {
+                Err(DurableError::store("failing-cas", "injected load failure"))
+            });
+        }
         self.inner.load(persistence_id)
     }
 
@@ -865,9 +1223,20 @@ impl DurableStateStore<AgentTimerStoreState> for FailingCasStore {
                     "injected compare-and-set failure",
                 ));
             }
-            self.inner
+            let written = self
+                .inner
                 .compare_and_set(persistence_id, expected_revision, state)
-                .await
+                .await;
+            if self.held_answers.load(Ordering::SeqCst) > 0 {
+                self.held_answers.fetch_sub(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            if self.lost_answers.load(Ordering::SeqCst) > 0 {
+                self.lost_answers.fetch_sub(1, Ordering::SeqCst);
+                written?;
+                return Err(DurableError::store("failing-cas", "injected lost answer"));
+            }
+            written
         })
     }
 

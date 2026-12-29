@@ -1322,6 +1322,95 @@ fn a_park_and_a_node_resume_stamp_the_initial_version() {
     );
 }
 
+/// Every transition that records a caller's code on a node cuts one over 512
+/// bytes, at the last whole character, and keeps a shorter one as given.
+#[test]
+fn a_node_code_over_the_limit_is_cut_by_every_transition_that_records_one() {
+    let scheduler = AgentGraphScheduler::new();
+    let plan = linear_plan();
+    let state = scheduler
+        .initialize_state(&plan, ts(100))
+        .expect("graph state should initialize");
+    let state = scheduler
+        .mark_ready_nodes_runnable(&plan, state, ts(110))
+        .expect("input should become runnable")
+        .state;
+    let running = scheduler
+        .start_node(&plan, state, "input", ts(120))
+        .expect("input should start")
+        .state;
+    let waiting = scheduler
+        .wait_node(
+            &plan,
+            running.clone(),
+            "input",
+            AgentGraphWaitReason::Timer,
+            ts(130),
+        )
+        .expect("input should wait for a timer")
+        .state;
+    let (body_plan, iterating) = body_iteration_waiting(&scheduler);
+
+    let at_limit = "c".repeat(512);
+    for (code, stored) in [
+        (at_limit.clone(), at_limit.clone()),
+        ("c".repeat(513), at_limit),
+        (
+            format!("x{}", "é".repeat(400)),
+            format!("x{}", "é".repeat(255)),
+        ),
+    ] {
+        let failed = scheduler
+            .fail_node(&plan, running.clone(), "input", code.clone(), ts(140))
+            .expect("a running node should fail")
+            .state;
+        let failed_waiting = scheduler
+            .fail_waiting_node(
+                &plan,
+                waiting.clone(),
+                "input",
+                AgentGraphWaitReason::Timer,
+                code.clone(),
+                ts(140),
+            )
+            .expect("a waiting node should fail")
+            .state;
+        let parked = scheduler
+            .park_waiting_node(
+                &plan,
+                waiting.clone(),
+                "input",
+                AgentGraphWaitReason::Timer,
+                code.clone(),
+                ts(140),
+            )
+            .expect("a waiting node should park")
+            .state;
+        for state in [failed, failed_waiting, parked] {
+            assert_eq!(
+                node_state(&state, "input").error_code.as_ref(),
+                Some(&stored)
+            );
+        }
+        let failed_iteration = scheduler
+            .fail_iterator_iteration(
+                &body_plan,
+                iterating.clone(),
+                "iterate",
+                AgentGraphWaitReason::Effect,
+                0,
+                code,
+                ts(190),
+            )
+            .expect("the iteration should fail")
+            .state;
+        assert_eq!(
+            node_state(&failed_iteration, "iterate").error_code.as_ref(),
+            Some(&stored)
+        );
+    }
+}
+
 #[test]
 fn park_waiting_node_requires_a_cause_code() {
     let scheduler = AgentGraphScheduler::new();
