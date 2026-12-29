@@ -2377,9 +2377,15 @@ pub struct AgentDispatchPass {
     /// Generations this pass parked as indeterminate: the ones the run's
     /// record holds so on this pass's word. A generation the run settled
     /// another way first, or that another worker parked, is not counted
-    /// (issue #297). The record is read once more to tell, after the run has
-    /// taken the word, so a park answered before that read is not counted
-    /// either.
+    /// (issue #297).
+    ///
+    /// It is never more than the parks this pass made, and can be fewer. Not
+    /// counted: a park answered before the pass read the record back; one
+    /// whose delivery failed after the run took it, or was answered as a
+    /// duplicate for a ticket the pass held no claim on; one made for a
+    /// finding that established nothing about a row another worker had
+    /// finished; and a handoff send whose attempts ran out, which the run
+    /// parks on.
     pub parked_indeterminate: usize,
     /// Attempts recorded as failed (retry scheduled or exhausted).
     pub failed_attempts: usize,
@@ -3542,7 +3548,7 @@ where
                         scope,
                         intent,
                         attempt,
-                        fence,
+                        ToldUnder::EndedTicket(fence),
                         code,
                         INDETERMINATE_OUTCOME_MESSAGE,
                         None,
@@ -5623,7 +5629,7 @@ where
             scope,
             intent,
             attempt,
-            claim.fencing_token,
+            ToldUnder::HeldClaim(claim.fencing_token),
             code,
             message,
             reason,
@@ -5653,8 +5659,11 @@ where
     /// another word for the generation by now, and the tell then changed
     /// nothing. The caller ends the ticket either way.
     ///
-    /// Every park goes through here, so each one is the same outcome on the
-    /// run, the same segment and the same count. A park under a claim ends
+    /// Every park a pass decides goes through here, so each one is the same
+    /// outcome on the run, the same segment and the same count. (Two more
+    /// words the run takes as a park do not: an unknown finding whose row
+    /// another worker had finished ([`Self::conclude_on_finished_row`]), and
+    /// a handoff send's exhausted budget.) A park under a claim ends
     /// the claim's ticket afterwards ([`Self::park_indeterminate_with`]).
     /// The wind-down fence parks without a claim, for a ticket no claim
     /// will come for ([`Self::settle_waited_effects`]), and has no ticket to end.
@@ -5664,7 +5673,7 @@ where
         scope: &AgentRunScope,
         intent: &AgentRunEffect,
         attempt: u32,
-        fence: u64,
+        under: ToldUnder,
         code: &str,
         message: &str,
         reason: Option<crate::failure::AgentFailureReason>,
@@ -5677,7 +5686,7 @@ where
                 scope,
                 intent,
                 attempt,
-                fence,
+                under.fence(),
                 // Bounded here rather than at the callers: one of them composes
                 // this message from an application refusal, and a bound that
                 // depends on every caller remembering it is not a bound.
@@ -5690,7 +5699,7 @@ where
                 pass,
             )
             .await?;
-        if !self.run_took_the_park(scope, intent, fence, applied).await {
+        if !self.run_took_the_park(scope, intent, under, applied).await {
             return Ok(());
         }
         // An indeterminate outcome is an error event a retention policy must
@@ -5739,7 +5748,7 @@ where
     }
 
     /// Whether the run's record holds the generation parked on the word this
-    /// dispatcher just told it under `fence`.
+    /// dispatcher just told it.
     ///
     /// The reply alone does not say. Every worker's word for a generation
     /// carries one operation id, so a duplicate can be another worker's
@@ -5750,6 +5759,11 @@ where
     /// the record is read: the generation, its status, and the fencing token
     /// of the claim that last spoke for it.
     ///
+    /// That token says whose word it was only while the teller holds the
+    /// claim. Told for an ended ticket, it is the ticket's last one, which
+    /// every worker that sweeps the run passes too, so there only a word the
+    /// run `applied` on this delivery is this dispatcher's.
+    ///
     /// The answer decides a segment and a count and nothing else. A read that
     /// fails is therefore no failure of the pass, and the reply stands in for
     /// it: a word the run `applied` on this delivery is taken for a park, and
@@ -5758,9 +5772,12 @@ where
         &self,
         scope: &AgentRunScope,
         intent: &AgentRunEffect,
-        fence: u64,
+        under: ToldUnder,
         applied: bool,
     ) -> bool {
+        if !applied && matches!(under, ToldUnder::EndedTicket(_)) {
+            return false;
+        }
         match self.run_state(scope).await {
             Ok(state) => state
                 .as_ref()
@@ -5770,7 +5787,7 @@ where
                         effect.effect_id == intent.effect_id
                             && effect.generation == intent.generation
                             && effect.status == AgentRunEffectStatus::Indeterminate
-                            && effect.last_fence == Some(fence)
+                            && effect.last_fence == Some(under.fence())
                     })
                 }),
             Err(_) => applied,
@@ -6935,7 +6952,7 @@ where
                         scope,
                         &intent,
                         attempt,
-                        last_fence,
+                        ToldUnder::EndedTicket(last_fence),
                         TICKET_ROW_MISSING,
                         TICKET_ROW_MISSING_MESSAGE,
                         None,
@@ -6982,7 +6999,7 @@ where
                             scope,
                             &intent,
                             attempt,
-                            fence,
+                            ToldUnder::EndedTicket(fence),
                             TICKET_ROW_MISSING,
                             TICKET_ROW_MISSING_MESSAGE,
                             None,
@@ -7002,7 +7019,7 @@ where
                         scope,
                         &intent,
                         attempt,
-                        entry.last_fence,
+                        ToldUnder::EndedTicket(entry.last_fence),
                         TICKET_ROW_MISSING,
                         TICKET_ROW_MISSING_MESSAGE,
                         None,
@@ -7127,7 +7144,7 @@ where
                     scope,
                     intent,
                     attempt,
-                    entry.last_fence,
+                    ToldUnder::EndedTicket(entry.last_fence),
                     TICKET_ROW_MISSING,
                     TICKET_ROW_MISSING_MESSAGE,
                     None,
@@ -7142,6 +7159,27 @@ where
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// Under what a worker tells the run that a generation's outcome is unknown
+/// ([`AgentRunEffectDispatcher::tell_indeterminate`]), with the fencing token
+/// it passes.
+#[derive(Clone, Copy)]
+enum ToldUnder {
+    /// The claim the worker holds. No other worker's word carries its token.
+    HeldClaim(u64),
+    /// A ticket already ended, by the worker itself or by another. The token
+    /// is the ticket's last, or 0, and every worker that finds the ticket so
+    /// passes the same one.
+    EndedTicket(u64),
+}
+
+impl ToldUnder {
+    const fn fence(self) -> u64 {
+        match self {
+            Self::HeldClaim(fence) | Self::EndedTicket(fence) => fence,
+        }
     }
 }
 

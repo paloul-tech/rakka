@@ -138,21 +138,28 @@ impl AgentRunResultDelivery for StagedDelivery {
 
 /// A run whose tool call was lost after `Started`, with its lease lapsed.
 async fn a_lost_call() -> AuthorityFixture {
+    a_lost_call_among(1).await
+}
+
+/// The same, where the turn asked for `calls` calls: the first is the lost
+/// one, and the others were never started.
+async fn a_lost_call_among(calls: usize) -> AuthorityFixture {
+    let turn = (1..=calls).fold(
+        AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION).with_text("Let me do that."),
+        |turn, call| {
+            turn.with_tool_call(
+                AgentToolCallRequest::new(
+                    AgentToolCallId::new(format!("call-{call}")).expect("the call id is valid"),
+                    AgentToolId::new(TOOL).expect("the tool id is valid"),
+                    serde_json::json!({ "amount": 42 }),
+                )
+                .expect("the tool call is bounded"),
+            )
+        },
+    );
     let fx = AuthorityFixture::over(
         DeterministicModelAdapter::new()
-            .with_turn_for(
-                1,
-                AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
-                    .with_text("Let me do that.")
-                    .with_tool_call(
-                        AgentToolCallRequest::new(
-                            AgentToolCallId::new("call-1").expect("the call id is valid"),
-                            AgentToolId::new(TOOL).expect("the tool id is valid"),
-                            serde_json::json!({ "amount": 42 }),
-                        )
-                        .expect("the tool call is bounded"),
-                    ),
-            )
+            .with_turn_for(1, turn)
             .with_turn_for(2, proposing_turn()),
         tool_registry_for_spec(TOOL, &AgentEffectSpec::non_idempotent()),
         None,
@@ -201,7 +208,7 @@ async fn the_parking_pass(
         )),
         Arc::new(delivery),
     )
-    .with_fleet_settings(AgentDispatcherFleetSettings::new(16, LEASE_MS))
+    .with_fleet_settings(AgentDispatcherFleetSettings::new(1, LEASE_MS))
     .with_segments(segments.clone());
 
     let pass = worker
@@ -303,9 +310,11 @@ async fn a_park_told_over_another_workers_park_is_not_counted_again() {
     );
 }
 
+/// The turn has a second call still out, so the run's record keeps the
+/// settled one: under this pass's own fencing token, and not parked.
 #[tokio::test]
 async fn a_tell_the_run_settles_as_executed_is_no_park() {
-    let fx = a_lost_call().await;
+    let fx = a_lost_call_among(2).await;
 
     let (pass, segments) = the_parking_pass(&fx, Stage::SettledAsExecuted, false).await;
 
@@ -313,6 +322,11 @@ async fn a_tell_the_run_settles_as_executed_is_no_park() {
         (pass.delivered, pass.parked_indeterminate, segments),
         (1, 0, 0),
         "the word is delivered, and the run holds no park"
+    );
+    assert_eq!(
+        the_run_holds(&fx).await,
+        (Some(AgentRunEffectStatus::Succeeded), false),
+        "the record still holds the call, as executed"
     );
 }
 

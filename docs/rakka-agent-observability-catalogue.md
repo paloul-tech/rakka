@@ -262,7 +262,10 @@ of its loop still to take closes none either (issue #297): the run stands
 where the pass stopped, and a clean pass may have taken it on to its next
 wait. Nor does the command that resumes the pass, which finds the run on no
 wait, so where a clean pass would have closed one, none is closed. A pass
-that fails with no step left to take is decided as a clean one is. A command
+that fails with no step left to take is decided on where it left the run: a
+run that ended or stands on its proposal closes one, also where the task has
+refused that proposal and the write that takes the refusal was the one lost.
+A command
 the run answers from a record it read again, because its cached one was
 behind another writer, is decided on the record it read, not on the cached
 one. When a command closes `run-resume` for a run it found parked on

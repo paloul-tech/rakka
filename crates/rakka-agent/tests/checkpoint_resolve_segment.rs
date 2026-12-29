@@ -766,6 +766,15 @@ async fn a_denial_that_ends_the_run_closes_on_its_first_call_what_a_clean_one_cl
         "the first call closes everything a clean denial closes: {:?}",
         sink.operations()
     );
+    assert!(run.state().is_err(), "the lost write dropped the record");
+    assert_eq!(
+        closed(&sink, "resume")[before.1]
+            .telemetry
+            .trace_parent
+            .as_deref(),
+        Some(INGRESS_PARENT),
+        "the resume is still a child of the run's own trace, read before the command"
+    );
 
     let mut run = fx.run();
     run.recover(fx.now()).await.expect("the run recovers");
@@ -954,12 +963,13 @@ async fn a_result_whose_settle_pass_an_outage_stops_part_way_closes_no_resume() 
     );
 }
 
-/// No failure of a model result's pass closes more `run-resume` segments than
-/// the clean pass, on that call or with its retry (issue #297). Every write
-/// of the pass is lost in turn: to an outage before it lands, to one after,
-/// and to a second writer. One model answer takes the run to its next wait,
-/// where a clean pass closes none. The other takes it to its end, where a
-/// clean pass closes one.
+/// A model result whose pass fails closes no more `run-resume` segments than
+/// one whose pass is clean, on that call or with its retry (issue #297), for
+/// an answer that asks for a tool and for one whose proposal is accepted.
+/// Every write of the pass is lost in turn: to an outage before it lands, to
+/// one after, and to a second writer. The first answer takes the run to its
+/// next wait, where a clean pass closes none. The second takes it to its end,
+/// where a clean pass closes one. A refused proposal is the test below.
 #[tokio::test]
 async fn no_failed_settle_pass_closes_more_resumes_than_a_clean_one() {
     for (turn, clean) in [(tool_turn(), 0), (proposing_turn(), 1)] {
@@ -971,7 +981,7 @@ async fn no_failed_settle_pass_closes_more_resumes_than_a_clean_one() {
         let writes = fx.runs.writes();
         assert!(writes >= 3, "the pass writes after the result: {writes}");
 
-        let mut closed_by_a_failed_call = 0;
+        let mut closed_on_a_live_run = 0;
         for point in [
             CrashPoint::BeforeWrite,
             CrashPoint::AfterWrite,
@@ -987,8 +997,13 @@ async fn no_failed_settle_pass_closes_more_resumes_than_a_clean_one() {
                 fx.runs.assert_crash_fired(nth, point);
                 fx.runs.survive();
                 let on_the_call = since(&sink, "resume", before);
-                if failed.is_err() {
-                    closed_by_a_failed_call += on_the_call;
+                let live = run
+                    .state()
+                    .ok()
+                    .and_then(AgentRunState::run)
+                    .is_some_and(|run| !run.status.is_terminal());
+                if failed.is_err() && live {
+                    closed_on_a_live_run += on_the_call;
                 }
                 applies(&fx, result).await;
                 assert!(
@@ -1001,14 +1016,60 @@ async fn no_failed_settle_pass_closes_more_resumes_than_a_clean_one() {
             }
         }
         // A pass that failed once the loop had no step left still closes the
-        // segment, where a clean pass would: the run stands on its proposal.
+        // segment, where a clean pass would: the run stands on its proposal,
+        // live, and only its task's answer was not recorded.
         assert_eq!(
-            closed_by_a_failed_call > 0,
+            closed_on_a_live_run > 0,
             clean > 0,
-            "{closed_by_a_failed_call} segments closed by a failed call, where a clean one \
-             closes {clean}"
+            "{closed_on_a_live_run} segments closed on a live run by a failed call, where a \
+             clean one closes {clean}"
         );
     }
+}
+
+/// A run its failed pass left standing on its proposal closes `run-resume`,
+/// whatever its task answers later: nothing holds the run there. It is so
+/// where the task cannot be reached, and it is so here, where the task
+/// refused the proposal and the write that takes the refusal is lost. The
+/// clean pass takes the refusal too, goes on to the next model call, and
+/// closes none.
+#[tokio::test]
+async fn a_pass_that_fails_on_the_runs_proposal_closes_a_resume() {
+    let refused = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION).with_proposal(
+        AgentTaskContent::inline(serde_json::json!({ "answer": "" }))
+            .expect("the proposal is inline-bounded"),
+    );
+    let (fx, sink, result) = model_call_out(refused.clone()).await;
+    let before = closed(&sink, "resume").len();
+    applies(&fx, result).await;
+    assert_eq!(since(&sink, "resume", before), 0, "the clean pass");
+
+    let (fx, sink, result) = model_call_out(refused).await;
+    let before = closed(&sink, "resume").len();
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    fx.runs.crash_at(5, CrashPoint::BeforeWrite);
+    let failed = run.apply(result.clone(), &fx.router, fx.now()).await;
+    fx.runs.assert_crash_fired(5, CrashPoint::BeforeWrite);
+    fx.runs.survive();
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(
+        run.state()
+            .expect("an outage leaves the record cached")
+            .loop_state()
+            .expect("the loop exists")
+            .proposal()
+            .is_some(),
+        "the run stands on its proposal"
+    );
+    assert_eq!(since(&sink, "resume", before), 1, "{:?}", sink.operations());
+
+    applies(&fx, result).await;
+    assert_eq!(
+        since(&sink, "resume", before),
+        1,
+        "the retry takes the refusal and closes no more"
+    );
 }
 
 /// A decision answered again against a re-read record leaves the trace it

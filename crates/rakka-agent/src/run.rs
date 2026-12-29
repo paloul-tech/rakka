@@ -72,7 +72,7 @@ use rakka_core::{
     actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, MetricsRecorder,
     NoopMetricsRecorder, ReplyTo,
 };
-use rakka_persistence::{DurableError, DurableStateStore, PersistenceId};
+use rakka_persistence::{DurableError, DurableStateStore, PersistenceId, Revision};
 use rakka_sharding::{
     ClusterNodeRuntime, ClusterNodeRuntimeResult, ClusterSharding, ClusterShardingResult, Entity,
     EntityContext, EntityId, EntityTypeKey, EntityTypeRegistration, ShardBufferConfig,
@@ -10440,6 +10440,7 @@ where
         let committed = self.committed.take().unwrap_or_default();
         self.resolving = None;
         let FoundRun {
+            revision: _,
             on_a_wait,
             from_a_park,
             winding_down: found_winding_down,
@@ -10556,6 +10557,7 @@ where
         // that is none ([`AgentRun::held_by_its_park_alone`]).
         let from_a_park = run.is_some_and(AgentRun::held_by_its_park_alone);
         FoundRun {
+            revision: self.host.revision(),
             on_a_wait: from_a_park || run.is_some_and(|run| run.loop_state.phase().is_waiting()),
             from_a_park,
             winding_down: self.shows_winding_down(),
@@ -10582,11 +10584,13 @@ where
     /// command is applied to: a park it never saw, a wait the run has left, a
     /// fan-in the other writer resolved and counted.
     ///
-    /// Not where the first pass committed, and its settle pass is what was
-    /// refused. The command found what the first pass read, and the record
-    /// read now already holds the command's own transition. Only a wind-down
-    /// is still added, so that one another writer committed in between is not
-    /// taken for the command's doing.
+    /// Not where the first pass wrote anything: its own transition, or, for a
+    /// replay, a step of its settle pass. The command found what the first
+    /// pass read, and the record read now holds what this very command did: a
+    /// fan-in it resolved would be taken for another writer's. Only a
+    /// wind-down is still added, so that one another writer committed in
+    /// between is not taken for the command's doing. A pass that wrote was
+    /// not behind another writer, or its write would have lost.
     ///
     /// A re-read that fails answers the call but does not end it: the first
     /// pass may have committed a resolution before its settle pass failed,
@@ -10599,8 +10603,9 @@ where
         router: &AgentExchangeRouter,
         now: AgentTimestampMillis,
     ) -> AgentRunResult<AgentRunEntityReply> {
+        let wrote = self.host.revision() != found.revision;
         self.rematerialize(now).await?;
-        if self.committed.is_none() {
+        if !wrote {
             *found = self.found_by(&command);
             self.resolving = found.resolving_checkpoint_id();
         } else {
@@ -13751,6 +13756,8 @@ struct CommittedTransition {
 /// it, and read again where the record is ([`AgentRunEntityStore::apply_again`]).
 #[derive(Debug)]
 struct FoundRun {
+    /// The revision of the record the facts were read from.
+    revision: Option<Revision>,
     /// The run stood on a wait the command can resume it from: a wait of its
     /// phase, or a park that alone held it. A resume is a durable wait being
     /// discharged

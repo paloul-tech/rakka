@@ -918,6 +918,185 @@ async fn a_resolution_read_back_from_the_record_is_not_counted_again() {
     assert_eq!(counted(), 1, "the timer resolved nothing");
 }
 
+/// Session memory whose next append fails once when told to.
+#[derive(Clone, Default)]
+struct FaultySessions {
+    inner: rakka_agent::InMemorySessionMemoryStore,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl rakka_agent::SessionMemoryStore for FaultySessions {
+    fn backend_name(&self) -> &'static str {
+        "faulty-sessions"
+    }
+
+    fn append<'a>(
+        &'a self,
+        scope: &'a rakka_agent::AgentRunScope,
+        entry: &'a rakka_agent::SessionMemoryEntry,
+    ) -> rakka_agent::MemoryFuture<'a, rakka_agent::SessionMemoryEntry> {
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async {
+                Err(rakka_agent::MemoryError::Backend {
+                    backend: "faulty-sessions".to_string(),
+                    message: "unreachable".to_string(),
+                })
+            });
+        }
+        self.inner.append(scope, entry)
+    }
+
+    fn read<'a>(
+        &'a self,
+        scope: &'a rakka_agent::AgentRunScope,
+        cursor: rakka_agent::SessionMemoryCursor,
+    ) -> rakka_agent::MemoryFuture<'a, rakka_agent::SessionMemoryPage> {
+        self.inner.read(scope, cursor)
+    }
+
+    fn purge_run<'a>(
+        &'a self,
+        scope: &'a rakka_agent::AgentRunScope,
+        policy: &'a rakka_agent::SessionRetentionPolicy,
+        terminal_at: rakka_agent_workflow::AgentTimestampMillis,
+        now: rakka_agent_workflow::AgentTimestampMillis,
+    ) -> rakka_agent::MemoryFuture<'a, rakka_agent::SessionPurgeOutcome> {
+        self.inner.purge_run(scope, policy, terminal_at, now)
+    }
+}
+
+/// A turn that makes one call of the loop's own tools.
+fn one_call_turn(
+    call: &str,
+    tool: rakka_agent::AgentToolId,
+    arguments: serde_json::Value,
+) -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("One moment.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new(call).expect("call id"),
+                tool,
+                arguments,
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
+/// A resolution the settle pass of a replay makes is counted once, also when
+/// that pass fails later and the call is answered again from a re-read record
+/// (issue #297). The child has settled before the turn that awaits it. An
+/// outage stops the pass of the model's result before its first step, so the
+/// replay's pass is the one that resolves the group. Its next append to
+/// session memory fails, the record is read again, and it shows the group
+/// this very command resolved: that is not another writer's.
+#[tokio::test]
+async fn a_resolution_a_replays_settle_pass_made_is_counted_though_the_pass_then_failed() {
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let sessions = FaultySessions::default();
+    let fixture = Fixture::new(
+        ScriptedDispatcher::with_adapter(
+            DeterministicModelAdapter::new()
+                .with_turn_for(
+                    1,
+                    one_call_turn(
+                        "delegate-1",
+                        delegation_tool_id(),
+                        json!({ "skill": SKILL, "input": { "text": "hello" } }),
+                    ),
+                )
+                .with_turn_for(2, one_call_turn("await-1", fan_in_tool_id(), json!({})))
+                .with_turn_for(3, proposing_turn()),
+        )
+        .with_a2a_send_executor(SkillNamedExecutor::new()),
+    )
+    .with_memory(rakka_agent::AgentRunMemory::new(
+        Arc::new(sessions.clone()),
+        Arc::new(rakka_agent::InMemoryContextSnapshotStore::new()),
+    ))
+    .with_delegation(delegation_config_with_fan_in())
+    .with_metrics(metrics.clone());
+    create_fan_out_task(&fixture, None).await;
+    let result_of = |effect: &AgentRunEffect, outcome| AgentRunEntityCommand::RecordEffectResult {
+        operation_id: effect
+            .result_operation_id(&run_scope())
+            .expect("the operation id derives"),
+        effect_id: effect.effect_id.clone(),
+        generation: effect.generation,
+        attempt: 1,
+        fence: 1,
+        outcome: Box::new(outcome),
+    };
+    // Answers everything out up to the model call of turn 2.
+    let mut second_turn = None;
+    for _ in 0..12 {
+        for (effect, _) in dispatched_effects(&fixture).await {
+            if effect.turn == 2 {
+                second_turn = Some(effect);
+                break;
+            }
+            let answer = fixture.dispatcher.answer(&effect).await;
+            let mut run = fixture.run();
+            run.recover(fixture.now()).await.expect("recover");
+            run.apply(result_of(&effect, answer), &fixture.router, fixture.now())
+                .await
+                .expect("the first turn's results apply");
+        }
+        if second_turn.is_some() {
+            break;
+        }
+    }
+    let model = second_turn.expect("the second turn's model call is out");
+    let children = committed_children(&fixture).await;
+    let settled = child_result_envelope(
+        &fixture,
+        &children[0].0,
+        &children[0].1,
+        AgentTaskStatus::Completed,
+    );
+    assert!(deliver(&fixture, &settled).await, "the child has settled");
+    let answer = fixture.dispatcher.answer(&model).await;
+    let result = result_of(&model, answer);
+    let counted = || {
+        metrics
+            .snapshot()
+            .observations_named(rakka_agent::METRIC_AGENT_FAN_IN_RESOLUTIONS)
+            .len()
+    };
+    let mut run = fixture.run();
+    run.recover(fixture.now()).await.expect("recover");
+    fixture
+        .runs
+        .crash_at(2, rakka_agent::testkit::CrashPoint::BeforeWrite);
+    let stopped = run
+        .apply(result.clone(), &fixture.router, fixture.now())
+        .await;
+    assert!(stopped.is_err(), "{stopped:?}");
+    fixture.runs.survive();
+    assert_eq!(counted(), 0, "nothing is resolved yet");
+    sessions
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let replay = run
+        .apply(result, &fixture.router, fixture.now())
+        .await
+        .expect("the replay is answered again after the fault");
+
+    assert!(
+        matches!(replay, AgentRunEntityReply::Duplicate { .. }),
+        "{replay:?}"
+    );
+    assert!(
+        !sessions.fail_next.load(std::sync::atomic::Ordering::SeqCst),
+        "the replay's settle pass met the fault"
+    );
+    assert_eq!(counted(), 1, "the group it resolved is counted once");
+}
+
 /// The fan-out turn with a wait deadline the parked group can time out on.
 fn fan_out_turn_with_deadline() -> AgentModelTurn {
     AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
