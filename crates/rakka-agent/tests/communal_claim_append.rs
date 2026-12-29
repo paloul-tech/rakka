@@ -467,6 +467,14 @@ async fn a_failed_claim_append_does_not_wind_the_run_down() {
         after.terminal_reason, None,
         "a failed append records no terminal reason"
     );
+    // The run keeps the last failed evaluation and promotion, and an append is
+    // neither (issue #294).
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("recover");
+    let state = run.state().expect("state");
+    let loop_state = state.loop_state().expect("the loop is started");
+    assert_eq!(loop_state.failed_evaluation(), None);
+    assert_eq!(loop_state.failed_promotion(), None);
 
     // An exhausted retry budget, likewise.
     let reply = apply_append(&fx, "append-exhausted", append_request("space-alpha"))

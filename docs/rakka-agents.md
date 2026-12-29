@@ -1215,7 +1215,8 @@ their criteria.
   continuous goal `Unsatisfied` for good, and an agent-owned root is then
   cancelled `goal-criteria-not-met`. An epoch run that evaluates after each
   epoch must return `AgentGoalEvaluationFinding::Refused` for "not met yet, keep
-  working", as `AgentGoalEvaluationOutcome` says. A goal with no evaluator
+  working", as `AgentGoalEvaluationOutcome` says; the run's `failed_evaluation`
+  then shows the code it refused with (issue #294). A goal with no evaluator
   configured is decided by an epoch's verdict too, as by its root's own run's.
 - **The root decides when the epoch's result arrives,** through the same fences
   as its own door: criteria revision, evaluator, required evidence, and room. It
@@ -1492,6 +1493,28 @@ reported. The checkpoint views keep `due_at` and
 `expires_at` as the record holds them. The session view by `AgentRunId`
 joins that snapshot with retained decision events and trace segments, exposes
 its own lag, and is a projection, never a second state machine.
+
+**A failed goal evaluation or memory promotion stays readable** (issue #294).
+Neither ends the run, and a finished effect can leave a live run's record at
+its next turn, so the run keeps the last failure of each kind until it commits
+the next one of that kind. `failed_evaluation` and `failed_promotion`, in the run
+snapshot's `collaboration` and on the run's node in the goal view, name the
+effect, its status, its error code and reason, and when it failed:
+
+- an evaluator that answers "not met yet"
+  (`AgentGoalEvaluationFinding::Refused`) is `failed` under its own code;
+- one whose attempts were spent is `exhausted`. If it answered with an error,
+  the code is `dispatch-collaborator-failed` and its own code is in the reason.
+  If a dispatcher was lost during the last attempt, the code is
+  `dispatcher-lost-after-started` and there is no reason;
+- one that is not wired is `failed` under `evaluation-executor-missing`, and a
+  promotion with no executor under `memory-promotion-executor-missing`.
+
+Match the `effect_id`: the failure is not always of the effect sent last. A run
+can have several promotions out at once, and only the last to fail is kept. An
+evaluation of unknown outcome does not stop the run from committing another, so
+it can fail, by a person's decision, after the newer one was sent. An effect
+that is still out is among the snapshot's pending effects.
 
 ## Working with other agents
 
@@ -1797,7 +1820,8 @@ incorrectly.
   neither is among the effects a turn waits on —
   one committed beside a turn's in-flight tool never holds the turn open,
   and its outcome never rests one — a failure of either stays on the effect
-  record rather than ending the run (except that, on a live run, a refusal
+  record, and a promotion's in the snapshot's `failed_promotion` once that
+  record has left (issue #294), rather than ending the run (except that, on a live run, a refusal
   because the run's own agent is terminated winds the run down as a cancel,
   issue #231), and a run that has ended still accepts
   both for a deployment-configured window after its terminal stamp, its
@@ -1904,7 +1928,9 @@ incorrectly.
     it was sent and its turn closed (issue #266): the cell stays, with a
     `null` input, and a workflow cancel then carries `null` too. What else the
     record holds never leaves: the cells themselves, the run's definition and
-    input, and the finished effects of other kinds from earlier turns. A run whose record rests above
+    input, and the finished effects of other kinds from earlier turns. A kept
+    failure (issue #294) leaves only when the run commits the next effect of
+    its kind. A run whose record rests above
     the room, less the command's own growth, refuses every `PromoteMemory`,
     `AppendClaim` and `EvaluateGoal` for the rest of its life, live or ended.
     A goal evaluation counts about 21.8 KB at ordinary identifiers, so on a

@@ -1735,6 +1735,13 @@ impl AgentRun {
     /// measured), 3,072 of them the terminal reason and 79 the two decision
     /// counters.
     ///
+    /// A failed evaluation or promotion leaves its failure on the loop state
+    /// (issue #294), which needs no piece of its own. A write that failed
+    /// holds no reconciliation checkpoint, and the widest failure is smaller
+    /// than the widest such checkpoint, already counted for every write: 1,479
+    /// bytes against 1,893 at short identifiers. The test
+    /// `a_kept_failure_fits_the_room_counted_for_its_effect` holds that.
+    ///
     /// A piece that cannot be built answers `usize::MAX`, so a room check
     /// refuses rather than guess.
     pub(crate) fn growth_of(&self, effect: &AgentRunEffect) -> usize {
@@ -6880,6 +6887,7 @@ fn apply_effect_outcome(
                 Some(bounded_escaped(code.clone(), AGENT_RUN_DETAIL_MAX_LENGTH));
             effect.last_error_reason = outcome.failure_reason().cloned();
             let run = state.run_mut()?;
+            run.loop_state.keep_failure(effect_id, now);
             run.loop_state.settle_unsent_cell(
                 effect_id,
                 &bounded_detail(code.clone()),
@@ -6903,6 +6911,7 @@ fn apply_effect_outcome(
             let failed_kind = effect.kind();
             let (attempts, max_attempts) = (effect.attempts, effect.max_attempts);
             let code = code.clone();
+            run.loop_state.keep_failure(effect_id, now);
             // A handoff send resolves before the shared wind-down logic: the
             // run *survives* its definitive failure — the transfer was never
             // recorded, the cell settles, the fence releases, and the model
@@ -6991,10 +7000,12 @@ fn apply_effect_outcome(
             // memory is never the correctness source
             // ([specification 13.1](../../../docs/plans/rakka-agent/spec.md)),
             // so a memory-store outage must not kill a live run. The failure
-            // stays on the effect record, and the initiator may re-issue the
-            // promotion under a new operation id. A failed communal claim
-            // append is exempt for the same reason, one tier over: a claim is
-            // a record *about* the run's work, not the work
+            // stays on the effect record until the run's next turn, and on
+            // the loop state until the next promotion (issue #294), and the
+            // initiator may re-issue the promotion under a new operation id.
+            // A failed communal claim append is exempt for the same reason,
+            // one tier over: a claim is a record *about* the run's work, not
+            // the work
             // ([specification 13.4](../../../docs/plans/rakka-agent/spec.md)),
             // so a claim-store outage must not kill a live run either — the
             // failure stays on the effect record and the initiator re-issues
@@ -7007,7 +7018,7 @@ fn apply_effect_outcome(
             // never evidence it sees wrongly. A failed goal evaluation is
             // the third exception: the coordinator run must outlive a refused
             // or unwired evaluation so the goal stays decidable — the failure
-            // stays on the effect record and the caller re-evaluates
+            // stays readable as a promotion's does and the caller re-evaluates
             // ([specification 8.3](../../../docs/plans/rakka-agent/spec.md)).
             //
             // A failed workflow cancel is the fourth (issue #197). A cancel is
@@ -17728,6 +17739,84 @@ mod tests {
         run.loop_state.settle_goal_evaluation(None);
         assert_eq!(run.evaluation_settle_growth(), 0);
         assert_eq!(run.pending_growth(), expected);
+    }
+
+    /// The failure an evaluation or a promotion leaves behind takes no more
+    /// than the room counted for the reconciliation checkpoint a failed write
+    /// does not hold, so it needs no room of its own (issue #294). The first
+    /// half compares the two at short identifiers, where a checkpoint is
+    /// small. The second walks both kinds, at the longest identifiers,
+    /// through every park and re-send to the widest failure, and measures the
+    /// record against the bound at every step.
+    #[test]
+    fn a_kept_failure_fits_the_room_counted_for_its_effect() {
+        let now = AgentTimestampMillis::new(1);
+        let start = AgentTimestampMillis::new(WALK_START_MILLIS);
+        let widest = || {
+            AgentRunEffectOutcome::exhausted(
+                "\"".repeat(AGENT_RUN_DETAIL_MAX_LENGTH),
+                "the attempts are spent",
+            )
+            .with_reason(Some(walk_failure_reason()))
+        };
+        // The bytes the loop state spends on `field`.
+        let kept = |run: &AgentRun, field: &str| -> usize {
+            let mut value = serde_json::to_value(&run.loop_state).expect("the loop state encodes");
+            let with = serialized_size(&value);
+            value
+                .as_object_mut()
+                .expect("the loop state is an object")
+                .remove(field)
+                .expect("the failure is kept");
+            with - serialized_size(&value)
+        };
+
+        for (kind, field) in [
+            (AgentRunEffectKind::GoalEvaluationCall, "failed_evaluation"),
+            (AgentRunEffectKind::MemoryPromotionCall, "failed_promotion"),
+        ] {
+            let commit = |state: &mut AgentRunState, evaluation, promotion, policies, at| {
+                if kind == AgentRunEffectKind::GoalEvaluationCall {
+                    evaluate_goal(state, evaluation, policies, at)
+                } else {
+                    promote_memory(state, promotion, true, policies, at)
+                }
+                .expect("the command records the effect");
+            };
+
+            let mut state = small_run_state();
+            let promotion = AgentMemoryPromotionRequest {
+                requested_by: small_claim(0).requested_by,
+                ..walk_promotion()
+            };
+            let policies = AgentEffectPolicies::default();
+            commit(&mut state, small_evaluation(), promotion, &policies, now);
+            let run = state.run().expect("the run is held");
+            let effect = run.loop_state.effects()[0].clone();
+            assert_eq!(effect.kind(), kind);
+            let counted = run.write_growth(&effect).expect("the pieces build");
+            apply_effect_outcome(&mut state, &effect.effect_id, &widest(), WIDEST_TIMESTAMP)
+                .expect("the failure applies");
+            let kept_bytes = kept(state.run().expect("the run is held"), field);
+            assert!(
+                kept_bytes <= counted.reconciliation.widest,
+                "{field} takes {kept_bytes} bytes, more than the {} counted for a checkpoint",
+                counted.reconciliation.widest
+            );
+            assert!(
+                kept_bytes > AGENT_RUN_DETAIL_MAX_LENGTH + 768,
+                "{field} is at its widest: {kept_bytes} bytes"
+            );
+
+            let evaluating = kind == AgentRunEffectKind::GoalEvaluationCall;
+            let mut state =
+                escaped_walk_state(&escaped_scope_segment(!evaluating), escaped_trace());
+            let policies = walk_policies();
+            let evaluation = escaped_evaluation(escaped_assertion());
+            commit(&mut state, evaluation, walk_promotion(), &policies, start);
+            let walk = GrowthWalk::accepted(field, state, policies, kind).walk(false, |_| widest());
+            assert!(kept(walk.run(), field) > AGENT_RUN_DETAIL_MAX_LENGTH + 768);
+        }
     }
 
     /// Records a claim append of [`small_claim`] at `step` straight onto the

@@ -1569,7 +1569,8 @@ Spec: [13.3](spec.md#133-agent-private-long-term-memory),
   `MemoryPromotionCall` failure deliberately records only the effect's
   failure, because [spec 13.1](spec.md#131-general-requirements) makes memory
   never the correctness source — a memory-store outage must not kill a live
-  run. The initiator observes the failed effect and may re-issue under a new
+  run. The initiator observes the failed effect, or the failure the run keeps
+  after the effect has left (issue #294), and may re-issue under a new
   operation id. The run keeps a bounded receipt ring
   (`AgentLoopState::memory_promotions`, identities and revisions only, the
   store is the source of truth); a promotion result racing the run's
@@ -2586,7 +2587,8 @@ current criteria revision against durable evidence).
   request alone against the definition and setup envelopes, so the agent's
   turn-bound settings profile never clobbers it. A failed evaluation is the
   second exception (beside memory promotion) to the run's effect-failure
-  wind-down: the coordinator must outlive it so the goal stays decidable.
+  wind-down: the coordinator must outlive it so the goal stays decidable. The
+  run keeps how the last one failed until the next is committed (issue #294).
 - **The decision door grew its remaining fences.** Beside 4.1's revision
   fence: evaluator identity (`goal-evaluator-mismatch`; `evaluator: None`
   keeps the 4.1 allow-any-commander contract), required-evidence coverage
