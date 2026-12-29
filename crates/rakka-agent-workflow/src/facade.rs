@@ -211,7 +211,11 @@ pub enum AgentCommandKind {
     EffectFailed {
         /// Effect whose dispatch failed.
         effect_id: AgentEffectId,
-        /// Stable bounded error code.
+        /// Stable error code, not blank. A graph node records at most
+        /// [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes of it and cuts
+        /// the rest.
+        ///
+        /// [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`]: crate::AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH
         error_code: String,
     },
     /// Resolve a graph node parked for reconciliation with a person's decision.

@@ -24,6 +24,34 @@ use crate::domain::{
     AgentEffectId, AgentTimerId, AgentTimestampMillis, ArtifactRef, HumanCheckpointId,
 };
 
+/// Longest error code a graph node stores, in bytes.
+///
+/// [`AgentGraphScheduler`] and the graph effect bridge cut a longer code to
+/// this length, at the last whole character, when they record it on a node: a
+/// failure report is never refused for the length of its code, because that
+/// would leave the effect with no outcome. A person's `Abandon` decision is refused instead
+/// ([`AgentGraphEffectBridgeError::AbandonCodeTooLong`]).
+///
+/// A state written by a build before issue #291 may hold a longer code. It is
+/// left as it is, and [`AgentGraphNodeProjection`] shows it cut.
+///
+/// [`AgentGraphScheduler`]: crate::AgentGraphScheduler
+/// [`AgentGraphEffectBridgeError::AbandonCodeTooLong`]: crate::AgentGraphEffectBridgeError::AbandonCodeTooLong
+pub const AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH: usize = 512;
+
+/// Cuts a node's error code to [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`]
+/// bytes, at the last whole character. A shorter code comes back as given.
+pub(crate) fn bounded_node_error_code(error_code: &str) -> &str {
+    if error_code.len() <= AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH {
+        return error_code;
+    }
+    let mut end = AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH;
+    while !error_code.is_char_boundary(end) {
+        end -= 1;
+    }
+    &error_code[..end]
+}
+
 /// The schema version a new graph state, a park and a node resume stamp.
 ///
 /// Version 2 is the first version that carries the reconciliation wait reason
@@ -270,7 +298,8 @@ pub struct AgentGraphNodeProjection {
     /// Waiting reason when status is waiting.
     #[serde(default)]
     pub wait_reason: Option<AgentGraphWaitReason>,
-    /// Stable error code when status is failed.
+    /// Stable error code when status is failed, or the cause of a park, cut to
+    /// [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes.
     #[serde(default)]
     pub error_code: Option<String>,
 }
@@ -284,7 +313,10 @@ impl AgentGraphNodeProjection {
             kind: node.kind,
             status: node.status,
             wait_reason: node.wait_reason,
-            error_code: node.error_code.clone(),
+            error_code: node
+                .error_code
+                .as_deref()
+                .map(|error_code| bounded_node_error_code(error_code).to_string()),
         }
     }
 }
@@ -327,7 +359,9 @@ pub struct AgentGraphNodeState {
     /// Waiting reason when status is waiting.
     #[serde(default)]
     pub wait_reason: Option<AgentGraphWaitReason>,
-    /// Stable error code when status is failed.
+    /// Stable error code when status is failed, or the cause of a park: at
+    /// most [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes, unless a build
+    /// before issue #291 wrote it.
     #[serde(default)]
     pub error_code: Option<String>,
     /// Node creation timestamp in the graph state.
@@ -427,7 +461,9 @@ impl AgentGraphNodeState {
         self
     }
 
-    /// Sets stable node error code.
+    /// Sets stable node error code, as given: only the scheduler and the
+    /// graph effect bridge cut one over
+    /// [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes.
     #[must_use]
     pub fn error_code(mut self, error_code: impl Into<String>) -> Self {
         self.error_code = Some(error_code.into());
@@ -551,7 +587,9 @@ pub enum AgentGraphReconciliationDecision {
     /// Give the node up under a bounded code; the run fails as any failed
     /// node fails it.
     Abandon {
-        /// Stable bounded error code recorded on the node.
+        /// Stable error code recorded on the node: not blank, and at most
+        /// [`AGENT_GRAPH_NODE_ERROR_CODE_MAX_LENGTH`] bytes. The graph effect
+        /// bridge refuses any other before it accepts the decision.
         error_code: String,
     },
 }

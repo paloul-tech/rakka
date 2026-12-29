@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio_postgres::{types::ToSql, Client, Row};
 
+use crate::graph_state::bounded_node_error_code;
 use crate::{
     AgentCompiledNodeId, AgentCompiledNodeKind, AgentCompiledPlanFingerprint, AgentDispatchId,
     AgentDispatchIndexEntry, AgentDispatchQuery, AgentDispatchStatus, AgentDispatchTargetClass,
@@ -551,9 +552,24 @@ impl AgentWorkflowQueryIndex for PostgresAgentWorkflowQueryIndex {
                 )
                 .await
                 .map_err(map_postgres_error)?;
+            // The rows are locked in the byte order of their ids, the order
+            // `upsert_run` writes them in: two orders could deadlock.
             client
                 .execute(
-                    "DELETE FROM rakka_agent_workflow_graph_node_index WHERE store_namespace = $1 AND run_id = $2",
+                    r#"
+WITH locked AS (
+SELECT node_id
+FROM rakka_agent_workflow_graph_node_index
+WHERE store_namespace = $1
+  AND run_id = $2
+ORDER BY node_id COLLATE "C"
+FOR UPDATE
+)
+DELETE FROM rakka_agent_workflow_graph_node_index
+WHERE store_namespace = $1
+  AND run_id = $2
+  AND node_id IN (SELECT node_id FROM locked)
+"#,
                     &[&namespace.as_ref(), &run_id.as_str()],
                 )
                 .await
@@ -641,6 +657,23 @@ impl AgentWorkflowQueryIndex for PostgresAgentWorkflowQueryIndex {
     }
 }
 
+/// Replaces a run's projection: its run row, its open checkpoint row and its
+/// graph node rows.
+///
+/// One statement, so the run is indexed whole or left as it was (issue #291).
+/// A transaction would not do: the index's clones share one connection, and
+/// another clone's statement could land inside it. The run row comes first
+/// and every other part reads it, so an entry older than the stored
+/// projection writes nothing, and two writers of one run take turns on that
+/// row.
+///
+/// The parts of one statement run in an order PostgreSQL does not specify, and
+/// each sees the rows as they were when the statement began. So no two parts
+/// touch the same row: the deletes leave out the checkpoint and the nodes the
+/// inserts name. For the same reason a row another writer added while this
+/// statement waited for the run row is not deleted, and stays until the run
+/// is projected again. That can leave a checkpoint `open` that this
+/// projection does not name; every projection of a run names the same nodes.
 async fn upsert_run(
     client: &Client,
     namespace: &str,
@@ -703,10 +736,23 @@ async fn upsert_run(
     let created_at = millis_to_i64(entry.created_at)?;
     let updated_at = millis_to_i64(entry.updated_at)?;
     let completed_at = optional_millis(entry.completed_at)?;
+    let nodes = graph.as_ref().map_or(&[][..], |graph| &graph.nodes);
+    let node_ids: Vec<_> = nodes.iter().map(|node| node.node_id.as_str()).collect();
+    let node_kinds: Vec<_> = nodes.iter().map(|node| node.kind.as_label()).collect();
+    let node_statuses: Vec<_> = nodes.iter().map(|node| node.status.as_label()).collect();
+    let node_wait_reasons: Vec<_> = nodes
+        .iter()
+        .map(|node| node.wait_reason.map(graph_wait_reason_label))
+        .collect();
+    let node_error_codes: Vec<_> = nodes
+        .iter()
+        .map(|node| node.error_code.as_deref())
+        .collect();
 
     let row = client
         .query_opt(
             r#"
+WITH run_row AS (
 INSERT INTO rakka_agent_workflow_run_index (
     store_namespace,
     run_id,
@@ -768,6 +814,74 @@ SET workflow_id = EXCLUDED.workflow_id,
     updated_at = now()
 WHERE rakka_agent_workflow_run_index.updated_at_millis <= EXCLUDED.updated_at_millis
 RETURNING revision
+), open_checkpoint AS (
+INSERT INTO rakka_agent_workflow_checkpoint_index (
+    store_namespace,
+    checkpoint_id,
+    workflow_id,
+    run_id,
+    tenant,
+    workflow_namespace,
+    status,
+    created_at_millis,
+    due_at_millis,
+    resolved_at_millis
+)
+SELECT $1, $12, $3, $2, $6, $7, 'open', $13, $14, NULL
+FROM run_row
+WHERE $12::TEXT IS NOT NULL
+  AND $13::BIGINT IS NOT NULL
+ON CONFLICT (store_namespace, checkpoint_id) DO UPDATE
+SET workflow_id = EXCLUDED.workflow_id,
+    run_id = EXCLUDED.run_id,
+    tenant = EXCLUDED.tenant,
+    workflow_namespace = EXCLUDED.workflow_namespace,
+    status = EXCLUDED.status,
+    created_at_millis = EXCLUDED.created_at_millis,
+    due_at_millis = EXCLUDED.due_at_millis,
+    resolved_at_millis = EXCLUDED.resolved_at_millis,
+    updated_at = now()
+), closed_checkpoints AS (
+DELETE FROM rakka_agent_workflow_checkpoint_index
+WHERE store_namespace = $1
+  AND run_id = $2
+  AND status = 'open'
+  AND ($12::TEXT IS NULL OR $13::BIGINT IS NULL OR checkpoint_id <> $12::TEXT)
+  AND EXISTS (SELECT 1 FROM run_row)
+), graph_nodes AS (
+INSERT INTO rakka_agent_workflow_graph_node_index (
+    store_namespace,
+    run_id,
+    node_id,
+    workflow_id,
+    graph_plan_fingerprint,
+    node_kind,
+    node_status,
+    wait_reason,
+    error_code,
+    updated_at_millis
+)
+SELECT $1, $2, node.node_id, $3, $19, node.kind, node.status, node.wait_reason, node.error_code, $25
+FROM run_row,
+    unnest($27::TEXT[], $28::TEXT[], $29::TEXT[], $30::TEXT[], $31::TEXT[])
+        AS node (node_id, kind, status, wait_reason, error_code)
+ON CONFLICT (store_namespace, run_id, node_id) DO UPDATE
+SET workflow_id = EXCLUDED.workflow_id,
+    graph_plan_fingerprint = EXCLUDED.graph_plan_fingerprint,
+    node_kind = EXCLUDED.node_kind,
+    node_status = EXCLUDED.node_status,
+    wait_reason = EXCLUDED.wait_reason,
+    error_code = EXCLUDED.error_code,
+    updated_at_millis = EXCLUDED.updated_at_millis,
+    updated_at = now()
+), removed_nodes AS (
+DELETE FROM rakka_agent_workflow_graph_node_index
+WHERE store_namespace = $1
+  AND run_id = $2
+  AND node_id <> ALL ($27::TEXT[])
+  AND EXISTS (SELECT 1 FROM run_row)
+)
+SELECT revision FROM run_row
 "#,
             &[
                 &namespace,
@@ -796,6 +910,11 @@ RETURNING revision
                 &created_at,
                 &updated_at,
                 &completed_at,
+                &node_ids,
+                &node_kinds,
+                &node_statuses,
+                &node_wait_reasons,
+                &node_error_codes,
             ],
         )
         .await
@@ -806,173 +925,6 @@ RETURNING revision
             "run index update was older than the current projection",
         ));
     }
-
-    upsert_open_checkpoint(client, namespace, &entry).await?;
-    upsert_graph_nodes(client, namespace, &entry).await?;
-    Ok(())
-}
-
-async fn upsert_graph_nodes(
-    client: &Client,
-    namespace: &str,
-    entry: &AgentRunIndexEntry,
-) -> AgentWorkflowQueryResult<()> {
-    client
-        .execute(
-            r#"
-DELETE FROM rakka_agent_workflow_graph_node_index
-WHERE store_namespace = $1
-  AND run_id = $2
-"#,
-            &[&namespace, &entry.run_id.as_str()],
-        )
-        .await
-        .map_err(map_postgres_error)?;
-
-    let Some(graph) = &entry.graph else {
-        return Ok(());
-    };
-
-    let updated_at = millis_to_i64(entry.updated_at)?;
-    for node in &graph.nodes {
-        let wait_reason = node.wait_reason.map(graph_wait_reason_label);
-        client
-            .execute(
-                r#"
-INSERT INTO rakka_agent_workflow_graph_node_index (
-    store_namespace,
-    run_id,
-    node_id,
-    workflow_id,
-    graph_plan_fingerprint,
-    node_kind,
-    node_status,
-    wait_reason,
-    error_code,
-    updated_at_millis
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
-)
-"#,
-                &[
-                    &namespace,
-                    &entry.run_id.as_str(),
-                    &node.node_id.as_str(),
-                    &entry.workflow_id.as_str(),
-                    &graph.plan_fingerprint.as_str(),
-                    &node.kind.as_label(),
-                    &node.status.as_label(),
-                    &wait_reason,
-                    &node.error_code,
-                    &updated_at,
-                ],
-            )
-            .await
-            .map_err(map_postgres_error)?;
-    }
-    Ok(())
-}
-
-async fn upsert_open_checkpoint(
-    client: &Client,
-    namespace: &str,
-    entry: &AgentRunIndexEntry,
-) -> AgentWorkflowQueryResult<()> {
-    let Some(checkpoint_id) = &entry.pending_human_checkpoint else {
-        delete_open_checkpoints(client, namespace, &entry.run_id, None).await?;
-        return Ok(());
-    };
-    let Some(created_at) = entry.open_checkpoint_created_at else {
-        delete_open_checkpoints(client, namespace, &entry.run_id, None).await?;
-        return Ok(());
-    };
-    let tenant = entry
-        .tenant
-        .as_ref()
-        .map(|tenant| tenant.as_str().to_string());
-    let created_at = millis_to_i64(created_at)?;
-    let due_at = optional_millis(entry.open_checkpoint_due_at)?;
-    client
-        .execute(
-            r#"
-INSERT INTO rakka_agent_workflow_checkpoint_index (
-    store_namespace,
-    checkpoint_id,
-    workflow_id,
-    run_id,
-    tenant,
-    workflow_namespace,
-    status,
-    created_at_millis,
-    due_at_millis,
-    resolved_at_millis
-) VALUES (
-    $1, $2, $3, $4, $5, $6, 'open', $7, $8, NULL
-)
-ON CONFLICT (store_namespace, checkpoint_id) DO UPDATE
-SET workflow_id = EXCLUDED.workflow_id,
-    run_id = EXCLUDED.run_id,
-    tenant = EXCLUDED.tenant,
-    workflow_namespace = EXCLUDED.workflow_namespace,
-    status = EXCLUDED.status,
-    created_at_millis = EXCLUDED.created_at_millis,
-    due_at_millis = EXCLUDED.due_at_millis,
-    resolved_at_millis = EXCLUDED.resolved_at_millis,
-    updated_at = now()
-"#,
-            &[
-                &namespace,
-                &checkpoint_id.as_str(),
-                &entry.workflow_id.as_str(),
-                &entry.run_id.as_str(),
-                &tenant,
-                &entry.namespace,
-                &created_at,
-                &due_at,
-            ],
-        )
-        .await
-        .map_err(map_postgres_error)?;
-    delete_open_checkpoints(client, namespace, &entry.run_id, Some(checkpoint_id)).await?;
-    Ok(())
-}
-
-async fn delete_open_checkpoints(
-    client: &Client,
-    namespace: &str,
-    run_id: &AgentRunId,
-    keep_checkpoint_id: Option<&HumanCheckpointId>,
-) -> AgentWorkflowQueryResult<()> {
-    match keep_checkpoint_id {
-        Some(checkpoint_id) => {
-            client
-                .execute(
-                    r#"
-DELETE FROM rakka_agent_workflow_checkpoint_index
-WHERE store_namespace = $1
-  AND run_id = $2
-  AND status = 'open'
-  AND checkpoint_id <> $3
-"#,
-                    &[&namespace, &run_id.as_str(), &checkpoint_id.as_str()],
-                )
-                .await
-        }
-        None => {
-            client
-                .execute(
-                    r#"
-DELETE FROM rakka_agent_workflow_checkpoint_index
-WHERE store_namespace = $1
-  AND run_id = $2
-  AND status = 'open'
-"#,
-                    &[&namespace, &run_id.as_str()],
-                )
-                .await
-        }
-    }
-    .map_err(map_postgres_error)?;
     Ok(())
 }
 
@@ -1302,6 +1254,11 @@ async fn query_runs(
     let graph_node_statuses = optional_graph_node_status_labels(&query.graph_node_statuses);
     let graph_node_kinds = optional_graph_node_kind_labels(&query.graph_node_kinds);
     let graph_wait_reasons = optional_graph_wait_reason_labels(&query.graph_wait_reasons);
+    // Whole, as a build before issue #291 indexed it, and cut, as this one does.
+    let graph_error_codes = query
+        .graph_error_code
+        .as_deref()
+        .map(|error_code| vec![error_code, bounded_node_error_code(error_code)]);
     let limit = limit_to_i64(query.limit)?;
 
     let params: &[&(dyn ToSql + Sync)] = &[
@@ -1324,7 +1281,7 @@ async fn query_runs(
         &graph_node_statuses,
         &graph_node_kinds,
         &graph_wait_reasons,
-        &query.graph_error_code,
+        &graph_error_codes,
         &limit,
     ];
     let rows = client
@@ -1369,7 +1326,7 @@ WHERE run.store_namespace = $1
   AND ($15::text IS NULL OR run.shard_id = $15)
   AND ($16::text IS NULL OR run.graph_plan_fingerprint = $16)
   AND (
-      ($17::text[] IS NULL AND $18::text[] IS NULL AND $19::text[] IS NULL AND $20::text IS NULL)
+      ($17::text[] IS NULL AND $18::text[] IS NULL AND $19::text[] IS NULL AND $20::text[] IS NULL)
       OR EXISTS (
           SELECT 1
           FROM rakka_agent_workflow_graph_node_index AS node
@@ -1378,7 +1335,7 @@ WHERE run.store_namespace = $1
             AND ($17::text[] IS NULL OR node.node_status = ANY($17))
             AND ($18::text[] IS NULL OR node.node_kind = ANY($18))
             AND ($19::text[] IS NULL OR node.wait_reason = ANY($19))
-            AND ($20::text IS NULL OR node.error_code = $20)
+            AND ($20::text[] IS NULL OR node.error_code = ANY($20))
       )
   )
 ORDER BY run.updated_at_millis, run.run_id

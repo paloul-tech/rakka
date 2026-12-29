@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
+use crate::graph_state::bounded_node_error_code;
 use crate::{
     validate_compiled_execution_plan, AgentCompiledEdgeId, AgentCompiledEdgeMergeBehavior,
     AgentCompiledExecutionPlan, AgentCompiledNodeId, AgentCompiledNodeKind, AgentCompiledPlanEdge,
@@ -89,7 +90,8 @@ pub enum AgentGraphSchedulerError {
         /// Terminal graph status.
         status: AgentGraphTerminalStatus,
     },
-    /// A node was parked for reconciliation without a cause code.
+    /// A node was parked for reconciliation, or abandoned from it, without a
+    /// cause code.
     EmptyCauseCode {
         /// Node id.
         node_id: AgentCompiledNodeId,
@@ -177,7 +179,10 @@ impl Display for AgentGraphSchedulerError {
                 )
             }
             Self::EmptyCauseCode { node_id } => {
-                write!(f, "node `{node_id}` cannot be parked without a cause code")
+                write!(
+                    f,
+                    "node `{node_id}` cannot be parked or abandoned without a cause code"
+                )
             }
             Self::InvalidNodeInputs { node_id, reason } => {
                 write!(f, "node `{node_id}` cannot record these inputs: {reason}")
@@ -853,7 +858,7 @@ impl AgentGraphScheduler {
             now,
             |node_state| {
                 node_state.completed_at = Some(now);
-                node_state.error_code = Some(error_code);
+                node_state.error_code = Some(bounded_node_error_code(&error_code).to_string());
                 node_state.wait_reason = None;
             },
         )?;
@@ -1042,7 +1047,7 @@ impl AgentGraphScheduler {
             now,
             |node_state| {
                 node_state.wait_reason = Some(AgentGraphWaitReason::Reconciliation);
-                node_state.error_code = Some(cause_code);
+                node_state.error_code = Some(bounded_node_error_code(&cause_code).to_string());
             },
         )?;
         state.graph_schema_version = state
@@ -1159,7 +1164,7 @@ impl AgentGraphScheduler {
             now,
             |node_state| {
                 node_state.completed_at = Some(now);
-                node_state.error_code = Some(error_code);
+                node_state.error_code = Some(bounded_node_error_code(&error_code).to_string());
                 node_state.wait_reason = None;
             },
         )?;
@@ -1196,7 +1201,7 @@ impl AgentGraphScheduler {
             now,
             |node_state| {
                 node_state.completed_at = Some(now);
-                node_state.error_code = Some(error_code);
+                node_state.error_code = Some(bounded_node_error_code(&error_code).to_string());
                 node_state.wait_reason = None;
             },
         )?;

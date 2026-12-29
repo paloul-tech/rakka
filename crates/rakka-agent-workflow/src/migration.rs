@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentRunId, AgentRunIndexEntry, AgentRunState, AgentWorkflowId, AgentWorkflowQueryIndex,
-    AgentWorkflowQueryResult, AgentWorkflowShardOwnership, StateSchemaVersion,
+    AgentRunId, AgentRunIndexEntry, AgentRunState, AgentRunStatus, AgentTimestampMillis,
+    AgentWorkflowId, AgentWorkflowQueryError, AgentWorkflowQueryIndex, AgentWorkflowQueryResult,
+    AgentWorkflowRunQuery, AgentWorkflowShardOwnership, StateSchemaVersion,
     WorkflowDefinitionVersion,
 };
 
@@ -311,6 +312,24 @@ impl AgentWorkflowBackfillAction {
     }
 }
 
+/// Why an index refused one run's projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorkflowBackfillFailure {
+    /// The index error's stable code ([`AgentWorkflowQueryError::code`]).
+    pub code: String,
+    /// The index error's message.
+    pub message: String,
+}
+
+impl From<&AgentWorkflowQueryError> for AgentWorkflowBackfillFailure {
+    fn from(error: &AgentWorkflowQueryError) -> Self {
+        Self {
+            code: error.code().to_string(),
+            message: error.to_string(),
+        }
+    }
+}
+
 /// Planned or completed repair action for one durable run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentWorkflowBackfillItem {
@@ -330,6 +349,10 @@ pub struct AgentWorkflowBackfillItem {
     pub run_assessment: AgentMigrationAssessment,
     /// Index-schema compatibility assessment used for this item.
     pub index_assessment: AgentMigrationAssessment,
+    /// Why the index refused this run, when a repair tried `action` and the
+    /// run was not written. Always `None` in a dry-run plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<AgentWorkflowBackfillFailure>,
 }
 
 impl AgentWorkflowBackfillItem {
@@ -349,6 +372,7 @@ impl AgentWorkflowBackfillItem {
             action,
             run_assessment,
             index_assessment,
+            failure: None,
         }
     }
 }
@@ -389,12 +413,23 @@ impl AgentWorkflowBackfillPlan {
         self.items.is_empty()
     }
 
-    /// Returns the number of items that will write index records.
+    /// Returns the number of items that will write index records or, after a
+    /// repair, that wrote them. A run the index refused is not counted.
     #[must_use]
     pub fn write_count(&self) -> usize {
         self.items
             .iter()
-            .filter(|item| item.action.writes_index())
+            .filter(|item| item.action.writes_index() && item.failure.is_none())
+            .count()
+    }
+
+    /// Returns the number of runs a repair tried to write and the index
+    /// refused.
+    #[must_use]
+    pub fn failed_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.failure.is_some())
             .count()
     }
 
@@ -438,6 +473,19 @@ pub fn plan_agent_workflow_index_backfill(
 /// This is intentionally small enough to use as an admin API handler body or a
 /// Kubernetes Job loop: page durable run states, wrap them as
 /// [`AgentWorkflowBackfillSource`] values, and call this function for each page.
+///
+/// A run the index refuses does not stop the page. It is reported in its
+/// item's [`failure`](AgentWorkflowBackfillItem::failure), and the rest are
+/// repaired, so a caller checks
+/// [`failed_count`](AgentWorkflowBackfillPlan::failed_count) and not only the
+/// result. A run whose projection is already newer than the state given here
+/// is refused, and reported, too.
+///
+/// # Errors
+///
+/// The index is down. After a refused write the repair queries the index
+/// once, and when that fails too it returns the write's error without trying
+/// the rest of the page.
 pub async fn repair_agent_workflow_index<I>(
     index: &mut I,
     sources: impl IntoIterator<Item = AgentWorkflowBackfillSource>,
@@ -453,7 +501,7 @@ where
     for source in sources {
         let run_assessment = policy.assess_run_state(&source.run_state);
         let action = backfill_action(run_assessment, index_assessment);
-        let item = AgentWorkflowBackfillItem::from_source(
+        let mut item = AgentWorkflowBackfillItem::from_source(
             &source,
             policy.current_index_schema_version,
             action,
@@ -461,12 +509,26 @@ where
             index_assessment,
         );
         if action.writes_index() {
-            index.upsert_run(source.run_index_entry()).await?;
+            if let Err(error) = index.upsert_run(source.run_index_entry()).await {
+                if index.query_runs(no_runs_query()).await.is_err() {
+                    return Err(error);
+                }
+                item.failure = Some(AgentWorkflowBackfillFailure::from(&error));
+            }
         }
         plan.push(item);
     }
 
     Ok(plan)
+}
+
+/// A query an index that is up answers with no runs, so that a stored row this
+/// build cannot read does not fail it.
+fn no_runs_query() -> AgentWorkflowRunQuery {
+    AgentWorkflowRunQuery::new()
+        .status(AgentRunStatus::Running)
+        .updated_at_to(AgentTimestampMillis::new(0))
+        .limit(1)
 }
 
 fn assess_version(

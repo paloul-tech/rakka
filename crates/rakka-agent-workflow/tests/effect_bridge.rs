@@ -1911,6 +1911,273 @@ async fn an_abandon_without_a_code_is_refused_before_acceptance() {
     );
 }
 
+/// The longest code a graph node stores, in bytes.
+const MAX_CODE: usize = 512;
+
+/// A code one two-byte character past the limit, whose cut would fall inside
+/// that character's neighbour if it ignored character boundaries.
+fn long_code() -> String {
+    format!("x{}", "é".repeat(MAX_CODE))
+}
+
+/// [`long_code`] as a node stores it: 511 bytes, the last whole character
+/// under the limit.
+fn cut_long_code() -> String {
+    format!("x{}", "é".repeat(MAX_CODE / 2 - 1))
+}
+
+#[tokio::test]
+async fn an_abandon_code_over_the_limit_is_refused_before_acceptance() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = payments_plan();
+    let run_id = AgentRunId::new("run-graph-decision-long-code");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (effect_id, state) = park(&bridge, &plan, &run_id, &mut inbox).await;
+    let abandon = |error_code: String| {
+        decision_command(
+            &bridge,
+            &plan,
+            &run_id,
+            "cmd-decide-long",
+            &effect_id,
+            AgentGraphReconciliationDecision::Abandon { error_code },
+        )
+    };
+
+    let error = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            state.clone(),
+            abandon("c".repeat(MAX_CODE + 1)),
+            &mut inbox,
+        )
+        .await
+        .expect_err("a code over the limit should be refused");
+    assert_eq!(error.code(), "reconciliation-cause-too-long");
+    let message = error.to_string();
+    assert!(
+        message.contains("513") && message.contains("512"),
+        "{message}"
+    );
+    assert!(!message.contains("ccc"), "{message}");
+
+    // The refusal recorded nothing: the same command id carries the longest
+    // code there is room for, and is accepted, not a duplicate.
+    let outcome = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            state,
+            abandon("c".repeat(MAX_CODE)),
+            &mut inbox,
+        )
+        .await
+        .expect("a code at the limit should apply");
+    assert!(outcome.acceptance.is_accepted());
+    assert_eq!(
+        node_state(&outcome.transition.state, "effect").error_code,
+        Some("c".repeat(MAX_CODE))
+    );
+}
+
+/// An earlier build accepted an abandon under any code. One it accepted and
+/// did not apply is still applied when it is sent again, and stored cut.
+#[tokio::test]
+async fn a_long_abandon_already_in_the_inbox_is_applied_with_its_code_cut() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = payments_plan();
+    let run_id = AgentRunId::new("run-graph-decision-long-accepted");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (effect_id, state) = park(&bridge, &plan, &run_id, &mut inbox).await;
+    let command = decision_command(
+        &bridge,
+        &plan,
+        &run_id,
+        "cmd-decide-long",
+        &effect_id,
+        AgentGraphReconciliationDecision::Abandon {
+            error_code: long_code(),
+        },
+    );
+    inbox
+        .accept_command(command.clone())
+        .await
+        .expect("the inbox itself takes any code");
+
+    // The inbox knows a resend by its command id or by its deduplication key,
+    // and so does the check.
+    let mut same_id = command.clone();
+    same_id.metadata.deduplication_key = AgentDeduplicationKey::new("dedupe-other");
+    let mut same_key = command.clone();
+    same_key.metadata.command_id = AgentCommandId::new("cmd-decide-other");
+    for resent in [same_id, same_key] {
+        let outcome = bridge
+            .accept_and_apply_reconciliation_decision(&plan, state.clone(), resent, &mut inbox)
+            .await
+            .expect("an accepted decision should apply");
+        assert!(outcome.acceptance.is_duplicate());
+        assert_eq!(
+            node_state(&outcome.transition.state, "effect").error_code,
+            Some(cut_long_code())
+        );
+    }
+
+    let outcome = bridge
+        .accept_and_apply_reconciliation_decision(&plan, state, command.clone(), &mut inbox)
+        .await
+        .expect("an accepted decision should apply");
+    assert!(outcome.acceptance.is_duplicate());
+    let node = node_state(&outcome.transition.state, "effect");
+    assert_eq!(node.status, AgentGraphNodeStatus::Failed);
+    assert_eq!(node.error_code, Some(cut_long_code()));
+
+    // Sent once more, after the node resolved, it is the no-op it always was.
+    let again = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            outcome.transition.state,
+            command,
+            &mut inbox,
+        )
+        .await
+        .expect("a replayed decision should be a no-op");
+    assert!(again.transition.changed_node_ids.is_empty());
+}
+
+#[tokio::test]
+async fn a_long_failure_code_is_cut_under_every_disposition() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = payments_plan();
+    for (suffix, disposition) in [
+        ("terminal", AgentGraphEffectFailureDisposition::Terminal),
+        ("exhausted", AgentGraphEffectFailureDisposition::Exhausted),
+        ("retry", AgentGraphEffectFailureDisposition::RetryScheduled),
+        ("reconcile", AgentGraphEffectFailureDisposition::Reconcile),
+    ] {
+        let run_id = AgentRunId::new(format!("run-graph-long-failure-{suffix}"));
+        let mut inbox = recovered_inbox(&run_id).await;
+        let (effect_id, state) = schedule_effect(&bridge, &plan, &run_id, &mut inbox).await;
+        if disposition == AgentGraphEffectFailureDisposition::Reconcile {
+            exhaust(&mut inbox, &effect_id).await;
+        }
+        let report = |command_id: &str| {
+            bridge
+                .effect_failed_command(
+                    command_metadata(&plan, run_id.clone(), command_id, 300),
+                    effect_id.clone(),
+                    long_code(),
+                    disposition,
+                )
+                .expect("a failure report should build under any code")
+        };
+
+        let outcome = bridge
+            .accept_and_apply_effect_failed(&plan, state, report("cmd-long-1"), &mut inbox)
+            .await
+            .expect("a failure report should apply under any code");
+        assert_eq!(
+            node_state(&outcome.transition.state, "effect").error_code,
+            Some(cut_long_code()),
+            "{suffix}"
+        );
+
+        // The same report again names the cause the node already holds.
+        let revision = outcome.transition.state.scheduler_revision;
+        let again = bridge
+            .accept_and_apply_effect_failed(
+                &plan,
+                outcome.transition.state,
+                report("cmd-long-2"),
+                &mut inbox,
+            )
+            .await
+            .expect("a repeated report should apply");
+        assert!(again.transition.changed_node_ids.is_empty(), "{suffix}");
+        assert_eq!(again.transition.state.scheduler_revision, revision);
+    }
+}
+
+/// A node an earlier build parked, or gave a retry report, holds the whole
+/// code. The same report sent again is still the same cause.
+#[tokio::test]
+async fn a_repeated_report_matches_a_long_code_an_earlier_build_stored() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = payments_plan();
+    for (suffix, disposition) in [
+        ("retry", AgentGraphEffectFailureDisposition::RetryScheduled),
+        ("reconcile", AgentGraphEffectFailureDisposition::Reconcile),
+    ] {
+        let run_id = AgentRunId::new(format!("run-graph-long-stored-{suffix}"));
+        let mut inbox = recovered_inbox(&run_id).await;
+        let (effect_id, mut state) = match disposition {
+            AgentGraphEffectFailureDisposition::Reconcile => {
+                park(&bridge, &plan, &run_id, &mut inbox).await
+            }
+            _ => schedule_effect(&bridge, &plan, &run_id, &mut inbox).await,
+        };
+        state
+            .node_states
+            .get_mut(&AgentCompiledNodeId::new("effect"))
+            .expect("effect node should exist")
+            .error_code = Some(long_code());
+        let command = bridge
+            .effect_failed_command(
+                command_metadata(&plan, run_id, "cmd-long-again", 300),
+                effect_id,
+                long_code(),
+                disposition,
+            )
+            .expect("failure command should build");
+
+        let outcome = bridge
+            .accept_and_apply_effect_failed(&plan, state.clone(), command, &mut inbox)
+            .await
+            .expect("a repeated report should apply");
+        assert!(outcome.transition.changed_node_ids.is_empty(), "{suffix}");
+        assert_eq!(outcome.transition.state, state, "{suffix}");
+    }
+}
+
+#[tokio::test]
+async fn a_node_timer_that_lost_its_write_schedules_when_sent_again() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = wait_plan(AgentCompiledNodeKind::TimerWait);
+    let timer_store = TestTimerStore::new();
+    let mut timers = AgentTimerStore::new(timer_store.clone());
+    timers
+        .recover(ts(100))
+        .await
+        .expect("timers should recover");
+    // Another run's handle writes the shared record first.
+    let mut other = AgentTimerStore::new(timer_store);
+    bridge
+        .schedule_node_timer(
+            &plan,
+            running_effect_state(&plan),
+            timer_request(AgentRunId::new("run-graph-timer-other"), "effect", 500, 200),
+            &mut other,
+        )
+        .await
+        .expect("the other run's timer should schedule");
+
+    let state = running_effect_state(&plan);
+    let request = timer_request(AgentRunId::new("run-graph-timer-lost"), "effect", 500, 200);
+    let error = bridge
+        .schedule_node_timer(&plan, state.clone(), request.clone(), &mut timers)
+        .await
+        .expect_err("the lost write should be refused");
+    assert_eq!(error.code(), "revision-conflict");
+
+    let scheduled = bridge
+        .schedule_node_timer(&plan, state, request, &mut timers)
+        .await
+        .expect("the same request on the same handle should schedule");
+    assert!(!scheduled.duplicate);
+    assert_eq!(
+        node_state(&scheduled.transition.state, "effect").timer_ids,
+        vec![scheduled.timer.timer_id]
+    );
+}
+
 #[tokio::test]
 async fn a_decision_on_an_unparked_node_is_refused() {
     let bridge = AgentGraphEffectBridge::new();

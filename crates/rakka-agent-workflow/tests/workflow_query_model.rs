@@ -332,6 +332,48 @@ async fn query_index_projects_and_filters_graph_state() {
     assert_eq!(run_ids(&failed_tool), vec!["run-graph-failed"]);
 }
 
+/// A state an earlier build wrote can hold a code of any length. The index
+/// holds it cut, and a search under the whole code still finds the run.
+#[tokio::test]
+async fn query_index_holds_a_long_stored_code_cut_and_finds_it_by_the_whole_one() {
+    let mut index = InMemoryAgentWorkflowQueryIndex::new();
+    let code = "c".repeat(10_000);
+    let mut failed = run_state("run-long-code", AgentRunStatus::Failed, "graph", 160, None);
+    failed.graph_state = Some(graph_state(
+        "plan-graph-v2",
+        "sha256:graph-v2",
+        "tool",
+        AgentCompiledNodeKind::ToolCall,
+        AgentGraphNodeStatus::Failed,
+        None,
+        Some(&code),
+    ));
+    upsert_run(&mut index, failed).await;
+
+    let found = index
+        .query_runs(AgentWorkflowRunQuery::new().graph_error_code(&code))
+        .await
+        .expect("graph error query should succeed");
+    assert_eq!(run_ids(&found), vec!["run-long-code"]);
+    let mut entry = found[0].clone();
+    let node = &mut entry
+        .graph
+        .as_mut()
+        .expect("graph should be projected")
+        .nodes[0];
+    assert_eq!(node.error_code, Some("c".repeat(512)));
+
+    // An entry that still holds the whole code, as an earlier build projected
+    // it, is found by it too.
+    node.error_code = Some(code.clone());
+    index.upsert_run(entry).await.expect("entry should index");
+    let found = index
+        .query_runs(AgentWorkflowRunQuery::new().graph_error_code(code))
+        .await
+        .expect("graph error query should succeed");
+    assert_eq!(run_ids(&found), vec!["run-long-code"]);
+}
+
 #[test]
 fn dispatch_projection_preserves_last_fencing_token_after_lease_clears() {
     let mut entry = dispatch("dispatch-completed", "run-completed", ts(120), ts(150));

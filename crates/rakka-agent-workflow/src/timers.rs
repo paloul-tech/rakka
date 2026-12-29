@@ -13,7 +13,8 @@
 //! store's other writers, not a failure, so several scanners may share one
 //! store. An operator cancels a timer that can never fire through
 //! [`AgentTimerStore::cancel_timer`], reached by
-//! [`AgentTimerScanner::timers_mut`].
+//! [`AgentTimerScanner::timers_mut`]; it finds a timer scheduled after the
+//! scanner's last pass too.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -453,6 +454,15 @@ impl AgentTimerStoreState {
 }
 
 /// Durable timer store facade.
+///
+/// A handle keeps the record it last read or wrote, and other handles write
+/// the same record, so a handle can fall behind the store. It then loses its
+/// next write, which is refused with the store's error (`revision-conflict`)
+/// and changes nothing: whether to send it again is the caller's decision.
+/// The handle does not stay behind. After a write that failed it is
+/// [stale](Self::is_stale), and its next call reads the store again first. A
+/// timer it does not hold is looked for in the store before the answer is
+/// `timer-not-found`.
 pub struct AgentTimerStore<Store>
 where
     Store: DurableStateStore<AgentTimerStoreState>,
@@ -460,6 +470,7 @@ where
     persistence_id: PersistenceId,
     store: Store,
     record: Option<StateRecord<AgentTimerStoreState>>,
+    stale: bool,
 }
 
 impl<Store> AgentTimerStore<Store>
@@ -479,6 +490,7 @@ where
             persistence_id,
             store,
             record: None,
+            stale: false,
         }
     }
 
@@ -486,6 +498,22 @@ where
     #[must_use]
     pub const fn persistence_id(&self) -> &PersistenceId {
         &self.persistence_id
+    }
+
+    /// Whether the record this handle holds is known to be out of date.
+    ///
+    /// True after a write that failed, until the store is read again. A lost
+    /// write means another handle wrote first; after any other store error
+    /// the write may have landed. Every call that reads or writes timers
+    /// reads the store again first while this is true, so a caller does not
+    /// have to act on it. [`Self::state`] is the exception: it returns the
+    /// record in hand.
+    ///
+    /// False does not mean the record is current: another handle may have
+    /// written since it was read.
+    #[must_use]
+    pub const fn is_stale(&self) -> bool {
+        self.stale
     }
 
     /// Recovers the latest timer-store state.
@@ -499,10 +527,12 @@ where
                 .await?
                 .unwrap_or_else(|| StateRecord::missing(AgentTimerStoreState::empty(now))),
         );
+        self.stale = false;
         Ok(&self.record.as_ref().expect("record set above").state)
     }
 
-    /// Current recovered state.
+    /// The state this handle last read or wrote, without reading the store,
+    /// even when the handle [is stale](Self::is_stale).
     pub fn state(&self) -> AgentTimerResult<&AgentTimerStoreState> {
         self.record
             .as_ref()
@@ -516,14 +546,19 @@ where
     }
 
     /// Schedules a pending durable timer.
+    ///
+    /// # Errors
+    ///
+    /// `revision-conflict` when another handle wrote the store since this one
+    /// read it. Nothing was written, and the same call sent again works on
+    /// the current record. After any other store error the timer may have
+    /// landed; sent again, it is then refused as `timer-already-exists`.
     pub async fn schedule_timer(
         &mut self,
         entry: AgentTimerEntry,
     ) -> AgentTimerResult<AgentTimerEntry> {
         entry.validate()?;
-        if self.record.is_none() {
-            self.recover(entry.created_at).await?;
-        }
+        self.read_if_needed(entry.created_at).await?;
         let record = self.current_record()?;
         if record.state.timers.contains_key(&entry.timer_id) {
             return Err(AgentTimerError::TimerAlreadyExists {
@@ -537,27 +572,28 @@ where
         Ok(entry)
     }
 
-    /// Returns due pending timers up to `limit`.
+    /// Returns due pending timers up to `limit`, from the record this handle
+    /// holds.
     pub async fn due_timers(
         &mut self,
         now: AgentTimestampMillis,
         limit: usize,
     ) -> AgentTimerResult<Vec<AgentTimerEntry>> {
-        if self.record.is_none() {
-            self.recover(now).await?;
-        }
+        self.read_if_needed(now).await?;
         Ok(self.state()?.due_timers(now, limit))
     }
 
-    /// Counts pending due timers.
+    /// Counts pending due timers, in the record this handle holds.
     pub async fn due_timer_count(&mut self, now: AgentTimestampMillis) -> AgentTimerResult<usize> {
-        if self.record.is_none() {
-            self.recover(now).await?;
-        }
+        self.read_if_needed(now).await?;
         Ok(self.state()?.due_timer_count(now))
     }
 
     /// Marks one timer fired. Re-marking an already fired timer is idempotent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cancel_timer`].
     pub async fn mark_fired(
         &mut self,
         timer_id: &AgentTimerId,
@@ -573,6 +609,13 @@ where
 
     /// Cancels one timer. Cancelling a fired or already cancelled timer is
     /// idempotent and leaves the existing terminal status intact.
+    ///
+    /// # Errors
+    ///
+    /// `timer-not-found` when the timer is not in the store: a timer this
+    /// handle does not hold is looked for there first. `revision-conflict`
+    /// when another handle wrote the store since this one read it: nothing
+    /// was written, and the same call sent again works on the current record.
     pub async fn cancel_timer(
         &mut self,
         timer_id: &AgentTimerId,
@@ -590,8 +633,11 @@ where
         timer_id: &AgentTimerId,
         update: impl FnOnce(AgentTimerEntry) -> AgentTimerEntry,
     ) -> AgentTimerResult<AgentTimerEntry> {
-        if self.record.is_none() {
-            self.recover(AgentTimestampMillis::new(0)).await?;
+        let epoch = AgentTimestampMillis::new(0);
+        let just_read = self.read_if_needed(epoch).await?;
+        if !just_read && self.state()?.timer(timer_id).is_none() {
+            // Another handle may have added it since this one last read.
+            self.recover(epoch).await?;
         }
         let record = self.current_record()?;
         let Some(entry) = record.state.timers.get(timer_id).cloned() else {
@@ -612,12 +658,27 @@ where
         expected_revision: Revision,
         next: AgentTimerStoreState,
     ) -> AgentTimerResult<StateRecord<AgentTimerStoreState>> {
+        // Set before the write and cleared once it is known to have landed,
+        // so a write that fails, or whose future is dropped, leaves the
+        // handle reading the store again before it uses the record.
+        self.stale = true;
         let persisted = self
             .store
             .compare_and_set(&self.persistence_id, expected_revision, next)
             .await?;
         self.record = Some(persisted.clone());
+        self.stale = false;
         Ok(persisted)
+    }
+
+    /// Reads the store unless this handle holds a record that is not known to
+    /// be out of date. Returns whether it read.
+    async fn read_if_needed(&mut self, now: AgentTimestampMillis) -> AgentTimerResult<bool> {
+        let needed = self.record.is_none() || self.stale;
+        if needed {
+            self.recover(now).await?;
+        }
+        Ok(needed)
     }
 
     fn current_record(&self) -> AgentTimerResult<StateRecord<AgentTimerStoreState>> {

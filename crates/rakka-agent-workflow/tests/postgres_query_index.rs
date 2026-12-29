@@ -5,6 +5,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rakka_agent_workflow::{
+    repair_agent_workflow_index, AgentWorkflowBackfillSource, AgentWorkflowIndexSchemaVersion,
+    AgentWorkflowMigrationPolicy,
+};
+use rakka_agent_workflow::{
     AgentCausationId, AgentCompiledNodeId, AgentCompiledNodeKind, AgentCompiledPlanFingerprint,
     AgentCompiledPlanId, AgentCorrelationId, AgentDeduplicationKey, AgentDispatchId,
     AgentDispatchIndexEntry, AgentDispatchQuery, AgentDispatchStatus, AgentDispatchTargetClass,
@@ -497,6 +501,566 @@ async fn postgres_query_index_round_trips_graph_projections_and_runtime_events()
         .delete_namespace()
         .await
         .expect("test namespace should clean up");
+}
+
+/// A code of `length` bytes that PostgreSQL cannot compress into an index
+/// row: a repeated character would shrink and fit.
+fn incompressible_code(length: usize) -> String {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[(state % 36) as usize])
+        })
+        .collect()
+}
+
+/// A run's projection holding one node per `(node_id, status, error_code)`.
+fn graph_run_index(
+    run_id: &str,
+    status: AgentRunStatus,
+    updated_at: u64,
+    open_checkpoint: Option<&str>,
+    nodes: &[(&str, AgentGraphNodeStatus, Option<&str>)],
+) -> AgentRunIndexEntry {
+    let mut run = run_state(
+        run_id,
+        status,
+        "graph",
+        updated_at,
+        open_checkpoint.map(|checkpoint_id| checkpoint(checkpoint_id, 40, None)),
+    );
+    let mut graph = AgentGraphRunState::new(
+        AgentCompiledPlanId::new("pg-plan-atomic"),
+        AgentCompiledPlanFingerprint::new("sha256:pg-atomic"),
+    );
+    for (node_id, status, error_code) in nodes {
+        let mut node = AgentGraphNodeState::new(
+            AgentCompiledNodeId::new(*node_id),
+            AgentCompiledNodeKind::ToolCall,
+            ts(20),
+        )
+        .status(*status);
+        if let Some(error_code) = error_code {
+            node = node.error_code(*error_code);
+        }
+        graph = graph.node_state(node);
+    }
+    run.graph_state = Some(graph);
+    run_index(run)
+}
+
+/// Every node row of a run, as `node:status:length of its code`.
+async fn node_rows(namespace: &str, run_id: &str) -> Vec<String> {
+    connect_client()
+        .await
+        .expect("the test database is configured")
+        .query(
+            r#"
+SELECT node_id || ':' || node_status || ':' || coalesce(length(error_code)::TEXT, '-')
+FROM rakka_agent_workflow_graph_node_index
+WHERE store_namespace = $1
+  AND run_id = $2
+ORDER BY node_id
+"#,
+            &[&namespace, &run_id],
+        )
+        .await
+        .expect("node rows should read")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+async fn indexed_run(index: &PostgresAgentWorkflowQueryIndex, run_id: &str) -> AgentRunIndexEntry {
+    index
+        .query_runs(AgentWorkflowRunQuery::new())
+        .await
+        .expect("runs should query")
+        .into_iter()
+        .find(|entry| entry.run_id == AgentRunId::new(run_id))
+        .expect("the run should be indexed")
+}
+
+#[tokio::test]
+async fn postgres_run_upsert_that_fails_leaves_the_earlier_projection_whole() {
+    let Some(mut index) = test_index("atomic_failure").await else {
+        return;
+    };
+    let namespace = index.namespace().to_string();
+    let run_id = "pg-run-atomic";
+    upsert_run(
+        &mut index,
+        graph_run_index(
+            run_id,
+            AgentRunStatus::WaitingForHuman,
+            100,
+            Some("pg-checkpoint-atomic"),
+            &[
+                ("effect", AgentGraphNodeStatus::Waiting, None),
+                ("input", AgentGraphNodeStatus::Completed, None),
+                ("terminal", AgentGraphNodeStatus::Pending, None),
+            ],
+        ),
+    )
+    .await;
+    let rows = node_rows(&namespace, run_id).await;
+    assert_eq!(
+        rows,
+        [
+            "effect:waiting:-",
+            "input:completed:-",
+            "terminal:pending:-"
+        ]
+    );
+    let before = indexed_run(&index, run_id).await;
+
+    // An entry built by hand can still carry a code no index row holds.
+    let mut refused = graph_run_index(
+        run_id,
+        AgentRunStatus::Failed,
+        200,
+        None,
+        &[
+            ("effect", AgentGraphNodeStatus::Completed, None),
+            ("input", AgentGraphNodeStatus::Failed, None),
+            ("terminal", AgentGraphNodeStatus::Cancelled, None),
+        ],
+    );
+    refused
+        .graph
+        .as_mut()
+        .expect("graph should be projected")
+        .nodes[1]
+        .error_code = Some(incompressible_code(10_000));
+    let error = index
+        .upsert_run(refused)
+        .await
+        .expect_err("a code no index row holds should be refused");
+    assert_eq!(error.code(), "workflow-query-store");
+
+    assert_eq!(node_rows(&namespace, run_id).await, rows);
+    assert_eq!(indexed_run(&index, run_id).await, before);
+    assert_eq!(open_checkpoint_count(&namespace, run_id).await, 1);
+}
+
+#[tokio::test]
+async fn postgres_run_upsert_indexes_a_long_stored_code_cut() {
+    let Some(mut index) = test_index("long_code").await else {
+        return;
+    };
+    let namespace = index.namespace().to_string();
+    let code = incompressible_code(10_000);
+    upsert_run(
+        &mut index,
+        graph_run_index(
+            "pg-run-long-code",
+            AgentRunStatus::Failed,
+            100,
+            None,
+            &[
+                ("effect", AgentGraphNodeStatus::Failed, Some(&code)),
+                ("terminal", AgentGraphNodeStatus::Cancelled, None),
+            ],
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        node_rows(&namespace, "pg-run-long-code").await,
+        ["effect:failed:512", "terminal:cancelled:-"]
+    );
+    let found = index
+        .query_runs(AgentWorkflowRunQuery::new().graph_error_code(code))
+        .await
+        .expect("graph error query should succeed");
+    assert_eq!(run_ids(&found), vec!["pg-run-long-code"]);
+}
+
+/// An earlier build indexed a code of up to about 2,650 bytes whole. Its rows
+/// are found by the code they hold, beside the ones this build cuts.
+#[tokio::test]
+async fn postgres_search_finds_a_long_code_an_earlier_build_indexed_whole() {
+    let Some(mut index) = test_index("whole_code").await else {
+        return;
+    };
+    let namespace = index.namespace().to_string();
+    let code = incompressible_code(1_000);
+    for run_id in ["pg-run-new", "pg-run-old"] {
+        let nodes = [("effect", AgentGraphNodeStatus::Failed, Some(code.as_str()))];
+        let entry = graph_run_index(run_id, AgentRunStatus::Failed, 100, None, &nodes);
+        upsert_run(&mut index, entry).await;
+    }
+    let rewritten = connect_client()
+        .await
+        .expect("the test database is configured")
+        .execute(
+            r#"
+UPDATE rakka_agent_workflow_graph_node_index
+SET error_code = $2
+WHERE store_namespace = $1
+  AND run_id = 'pg-run-old'
+"#,
+            &[&namespace, &code],
+        )
+        .await
+        .expect("the earlier build's row should be written");
+    assert_eq!(rewritten, 1);
+
+    let found = index
+        .query_runs(AgentWorkflowRunQuery::new().graph_error_code(code))
+        .await
+        .expect("graph error query should succeed");
+    assert_eq!(run_ids(&found), vec!["pg-run-new", "pg-run-old"]);
+}
+
+/// A projection locks its node rows in the order it names them, which is the
+/// byte order of their ids. A removal that took them in the database's own
+/// sort order would deadlock with it, so it must wait for the first row in
+/// byte order while it holds no other.
+#[tokio::test]
+async fn postgres_run_removal_locks_node_rows_in_the_order_a_projection_does() {
+    let Some(mut index) = test_index("removal_order").await else {
+        return;
+    };
+    let namespace = index.namespace().to_string();
+    // `B` sorts before `a` by bytes and after it in a language's order. `a`
+    // is written first, so a scan of the table meets it first too.
+    upsert_run(
+        &mut index,
+        graph_run_index(
+            "pg-run-removed",
+            AgentRunStatus::Running,
+            100,
+            None,
+            &[("a", AgentGraphNodeStatus::Running, None)],
+        ),
+    )
+    .await;
+    let holder = connect_client().await.expect("a second connection");
+    holder
+        .execute(
+            r#"
+INSERT INTO rakka_agent_workflow_graph_node_index (
+    store_namespace, run_id, node_id, workflow_id,
+    graph_plan_fingerprint, node_kind, node_status, updated_at_millis
+)
+SELECT store_namespace, run_id, 'B', workflow_id,
+    graph_plan_fingerprint, node_kind, node_status, updated_at_millis
+FROM rakka_agent_workflow_graph_node_index
+WHERE store_namespace = $1
+"#,
+            &[&namespace],
+        )
+        .await
+        .expect("the second node row should be written");
+    let lock_row = |node_id: &str, wait: &str| {
+        format!(
+            "SELECT 1 FROM rakka_agent_workflow_graph_node_index \
+             WHERE store_namespace = '{namespace}' AND node_id = '{node_id}' FOR UPDATE {wait}"
+        )
+    };
+    holder.batch_execute("BEGIN").await.expect("a transaction");
+    holder
+        .batch_execute(&lock_row("B", ""))
+        .await
+        .expect("the holder should lock the first row");
+
+    let remover = connect_client().await.expect("a third connection");
+    let remover_pid = backend_pid(&remover).await;
+    let holder_pid = backend_pid(&holder).await;
+    let mut remover = PostgresAgentWorkflowQueryIndex::with_namespace(remover, namespace.clone());
+    let removal =
+        tokio::spawn(async move { remover.remove_run(AgentRunId::new("pg-run-removed")).await });
+    let observer = connect_client().await.expect("a fourth connection");
+    until_blocked_by(&observer, remover_pid, holder_pid).await;
+    observer
+        .batch_execute(&lock_row("a", "NOWAIT"))
+        .await
+        .expect("the waiting removal should hold no other row");
+
+    holder
+        .batch_execute("COMMIT")
+        .await
+        .expect("the holder lets go");
+    removal
+        .await
+        .expect("the removal should finish")
+        .expect("the removal should succeed");
+    assert!(node_rows(&namespace, "pg-run-removed").await.is_empty());
+}
+
+async fn backend_pid(client: &Client) -> i32 {
+    client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .expect("a session answers its backend id")
+        .get(0)
+}
+
+/// Waits until `waiter` is blocked by `blocker`, as the database reports it.
+async fn until_blocked_by(observer: &Client, waiter: i32, blocker: i32) {
+    for _ in 0..1_000 {
+        let blocked: bool = observer
+            .query_one(
+                "SELECT $2 = ANY(pg_blocking_pids($1))",
+                &[&waiter, &blocker],
+            )
+            .await
+            .expect("the lock view should read")
+            .get(0);
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("session {waiter} was never blocked by session {blocker}");
+}
+
+/// The repair asks the index whether it still answers after a refused write.
+/// A run row this build cannot read, such as one a newer build wrote, must
+/// not pass for an index that is down.
+#[tokio::test]
+async fn postgres_index_repair_goes_on_past_a_row_it_cannot_read() {
+    let Some(mut index) = test_index("repair_unreadable").await else {
+        return;
+    };
+    let namespace = index.namespace().to_string();
+    upsert_run(
+        &mut index,
+        run_index(run_state(
+            "pg-run-unreadable",
+            AgentRunStatus::Running,
+            "step-plan",
+            50,
+            None,
+        )),
+    )
+    .await;
+    connect_client()
+        .await
+        .expect("the test database is configured")
+        .execute(
+            r#"
+UPDATE rakka_agent_workflow_run_index
+SET status = 'from-a-newer-build'
+WHERE store_namespace = $1
+"#,
+            &[&namespace],
+        )
+        .await
+        .expect("the newer build's row should be written");
+    index
+        .query_runs(AgentWorkflowRunQuery::new().limit(1))
+        .await
+        .expect_err("this build should not read the row");
+
+    let refused = incompressible_code(10_000);
+    let sources = [refused.as_str(), "pg-page-2"].map(|run_id| {
+        AgentWorkflowBackfillSource::from_run_state(
+            run_state(run_id, AgentRunStatus::Running, "step-plan", 100, None),
+            "research",
+        )
+    });
+    let plan = repair_agent_workflow_index(
+        &mut index,
+        sources,
+        &AgentWorkflowMigrationPolicy::n_plus_one(
+            StateSchemaVersion::new(1),
+            AgentWorkflowIndexSchemaVersion::new(1),
+        ),
+        AgentWorkflowIndexSchemaVersion::new(1),
+    )
+    .await
+    .expect("the page should be repaired around the refused run");
+    assert_eq!((plan.write_count(), plan.failed_count()), (1, 1));
+}
+
+#[tokio::test]
+async fn postgres_run_upsert_replaces_the_runs_node_and_checkpoint_rows() {
+    let Some(mut index) = test_index("replaces_rows").await else {
+        return;
+    };
+    let namespace = index.namespace().to_string();
+    let run_id = "pg-run-replaced";
+    let other = graph_run_index(
+        "pg-run-other",
+        AgentRunStatus::WaitingForHuman,
+        100,
+        Some("pg-checkpoint-other"),
+        &[("a", AgentGraphNodeStatus::Running, None)],
+    );
+    upsert_run(&mut index, other).await;
+    upsert_run(
+        &mut index,
+        graph_run_index(
+            run_id,
+            AgentRunStatus::WaitingForHuman,
+            100,
+            Some("pg-checkpoint-1"),
+            &[
+                ("a", AgentGraphNodeStatus::Completed, None),
+                ("b", AgentGraphNodeStatus::Waiting, None),
+            ],
+        ),
+    )
+    .await;
+
+    // An update keeps the nodes it names, adds new ones and drops the rest.
+    upsert_run(
+        &mut index,
+        graph_run_index(
+            run_id,
+            AgentRunStatus::WaitingForHuman,
+            200,
+            Some("pg-checkpoint-2"),
+            &[
+                ("b", AgentGraphNodeStatus::Failed, Some("tool-failed")),
+                ("c", AgentGraphNodeStatus::Pending, None),
+            ],
+        ),
+    )
+    .await;
+    let rows = ["b:failed:11", "c:pending:-"];
+    assert_eq!(node_rows(&namespace, run_id).await, rows);
+    assert_eq!(open_checkpoint_count(&namespace, run_id).await, 1);
+
+    // The same projection again changes nothing: its checkpoint stays open.
+    let again = graph_run_index(
+        run_id,
+        AgentRunStatus::WaitingForHuman,
+        200,
+        Some("pg-checkpoint-2"),
+        &[
+            ("b", AgentGraphNodeStatus::Failed, Some("tool-failed")),
+            ("c", AgentGraphNodeStatus::Pending, None),
+        ],
+    );
+    upsert_run(&mut index, again).await;
+    assert_eq!(node_rows(&namespace, run_id).await, rows);
+    assert_eq!(open_checkpoint_count(&namespace, run_id).await, 1);
+
+    // An older projection is refused, and changes no row.
+    let stale = index
+        .upsert_run(graph_run_index(
+            run_id,
+            AgentRunStatus::Running,
+            150,
+            None,
+            &[("a", AgentGraphNodeStatus::Running, None)],
+        ))
+        .await
+        .expect_err("an older projection should be refused");
+    assert!(stale.to_string().contains("older"), "{stale}");
+    assert_eq!(node_rows(&namespace, run_id).await, rows);
+    assert_eq!(open_checkpoint_count(&namespace, run_id).await, 1);
+
+    // One with no graph and no checkpoint leaves neither.
+    upsert_run(
+        &mut index,
+        run_index(run_state(
+            run_id,
+            AgentRunStatus::Completed,
+            "graph",
+            300,
+            None,
+        )),
+    )
+    .await;
+    assert!(node_rows(&namespace, run_id).await.is_empty());
+    assert_eq!(open_checkpoint_count(&namespace, run_id).await, 0);
+
+    // Another run's rows were never touched.
+    assert_eq!(node_rows(&namespace, "pg-run-other").await, ["a:running:-"]);
+    assert_eq!(open_checkpoint_count(&namespace, "pg-run-other").await, 1);
+}
+
+/// Several writers project one run at once. Each write is taken whole or
+/// refused as older, and the rows left are the newest projection's.
+#[tokio::test]
+async fn postgres_run_upserts_of_one_run_do_not_mix() {
+    let Some(index) = test_index("concurrent_upserts").await else {
+        return;
+    };
+    let namespace = index.namespace().to_string();
+    let run_id = "pg-run-concurrent";
+    let mut writers = Vec::new();
+    for writer in 0..4_u64 {
+        let client = connect_client().await.expect("a second connection");
+        let mut index = PostgresAgentWorkflowQueryIndex::with_namespace(client, namespace.clone());
+        writers.push(tokio::spawn(async move {
+            for round in 0..50_u64 {
+                let version = round * 4 + writer;
+                let code = format!("code-{version}");
+                let nodes: Vec<_> = ["a", "b", "c", "d"]
+                    .into_iter()
+                    .map(|node_id| (node_id, AgentGraphNodeStatus::Failed, Some(code.as_str())))
+                    .collect();
+                let entry = graph_run_index(
+                    run_id,
+                    AgentRunStatus::Running,
+                    1_000 + version,
+                    None,
+                    &nodes,
+                );
+                if let Err(error) = index.upsert_run(entry).await {
+                    assert!(error.to_string().contains("older"), "{error}");
+                }
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.expect("a writer should finish");
+    }
+
+    let newest = index
+        .query_runs(AgentWorkflowRunQuery::new().graph_error_code("code-199"))
+        .await
+        .expect("graph error query should succeed");
+    assert_eq!(run_ids(&newest), vec![run_id]);
+    assert_eq!(
+        node_rows(&namespace, run_id).await,
+        ["a:failed:8", "b:failed:8", "c:failed:8", "d:failed:8"]
+    );
+}
+
+#[tokio::test]
+async fn postgres_index_repair_reports_a_run_it_cannot_store_and_goes_on() {
+    let Some(mut index) = test_index("repair").await else {
+        return;
+    };
+    // A run id no index row holds: nothing shortens an id.
+    let refused = incompressible_code(10_000);
+    let sources = ["pg-page-1", refused.as_str(), "pg-page-3"].map(|run_id| {
+        AgentWorkflowBackfillSource::from_run_state(
+            run_state(run_id, AgentRunStatus::Running, "step-plan", 100, None),
+            "research",
+        )
+    });
+    let policy = AgentWorkflowMigrationPolicy::n_plus_one(
+        StateSchemaVersion::new(1),
+        AgentWorkflowIndexSchemaVersion::new(1),
+    );
+
+    let plan = repair_agent_workflow_index(
+        &mut index,
+        sources,
+        &policy,
+        AgentWorkflowIndexSchemaVersion::new(1),
+    )
+    .await
+    .expect("a page with one bad run should be repaired around it");
+    assert_eq!(plan.len(), 3);
+    assert_eq!(plan.write_count(), 2);
+    assert_eq!(plan.failed_count(), 1);
+    assert!(plan.items[1].failure.is_some());
+    let indexed = index
+        .query_runs(AgentWorkflowRunQuery::new())
+        .await
+        .expect("runs should query");
+    assert_eq!(run_ids(&indexed), vec!["pg-page-1", "pg-page-3"]);
 }
 
 #[tokio::test]
