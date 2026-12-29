@@ -298,8 +298,9 @@ async fn a_message_sent_after_a_repeated_stop_is_never_handled() {
             let (actors, together) = (actors.clone(), together.clone());
             std::thread::spawn(move || {
                 for actor in actors.iter() {
+                    // No panic between two waits: it would leave the others waiting.
                     together.wait();
-                    actor.stop().unwrap();
+                    let _ = actor.stop();
                     let _ = actor.tell(());
                 }
             })
