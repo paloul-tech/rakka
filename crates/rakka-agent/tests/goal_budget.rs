@@ -1336,11 +1336,12 @@ async fn a_goal_deadline_that_passes_after_the_run_was_let_go_ends_the_task() {
     assert_ended_with_its_goal(&fx, 1, AgentGoalTerminalReason::DeadlineExpired).await;
 }
 
-/// The run delegated part of its work and then spent its budget. The child
-/// works on under its own task's budget: neither letting the run go nor the
-/// run the top-up starts cancels it.
+/// The run delegated part of its work and then spent its budget. Its end
+/// cancels the child (issue #337), although the goal waits and a top-up can
+/// still start a new run: that run does the work from the beginning, and
+/// would never read this child's. The new run and its task go on to complete.
 #[tokio::test]
-async fn children_the_old_run_left_open_are_not_cancelled() {
+async fn children_the_old_run_left_open_are_cancelled() {
     let fx = Fixture::new(
         ScriptedDispatcher::new()
             .with_turn(calling(
@@ -1381,7 +1382,10 @@ async fn children_the_old_run_left_open_are_not_cancelled() {
         drive_run(&fx, 1).await;
     }
 
-    // The old run owes its child no cancel, and the child never got one.
+    // The old run cancelled its child, and takes its report.
+    fx.settle_task_at(&child_scope)
+        .await
+        .expect("the child settles");
     let old = load_agent_run_state(&fx.runs, &run_of(1), &AgentSchemaPolicy::default())
         .await
         .expect("the run state loads")
@@ -1391,12 +1395,18 @@ async fn children_the_old_run_left_open_are_not_cancelled() {
         .expect("the loop exists")
         .delegation(delegation)
         .expect("the delegation is on record");
-    assert!(cell.cancel.is_none(), "{:?}", cell.cancel);
-    assert!(cell.result.is_none(), "the child has not reported");
-    let journal = serde_json::to_value(&old).expect("the state encodes")["journal"].to_string();
     assert!(
-        journal.contains("\"budget-return\"") && !journal.contains("\"delegation-cancel\""),
-        "the journal names the kinds it holds, and a cancel is not one: {journal}"
+        matches!(
+            cell.cancel,
+            Some(rakka_agent::AgentDelegationCancelOutcome::Accepted { .. })
+        ),
+        "{:?}",
+        cell.cancel
+    );
+    assert_eq!(
+        cell.result.as_ref().map(|result| result.status),
+        Some(AgentTaskStatus::Cancelled),
+        "the child has reported"
     );
     let child = load_agent_task_state(&fx.tasks, &child_scope, &AgentSchemaPolicy::default())
         .await
@@ -1405,6 +1415,11 @@ async fn children_the_old_run_left_open_are_not_cancelled() {
         .task()
         .expect("the child is created")
         .clone();
-    assert_eq!(child.status, AgentTaskStatus::WaitingForInput);
-    assert!(child.cancellation.is_none());
+    assert_eq!(child.status, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        child.terminal_reason,
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "budget-exhausted".to_string()
+        })
+    );
 }

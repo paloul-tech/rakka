@@ -673,6 +673,15 @@ propagated durably to active child runs and workflows. Propagation is a request
 with an observable outcome; it is not proof that an already-started external
 effect was cancelled.
 
+A run that ends out of budget, in any dimension, or because its task rejected
+its result as often as it allows, MUST propagate a cancel to every child task
+and started workflow it has not seen settle, as a cancelled run does (issue
+#337). Its end MUST NOT wait for them to stop. A child task's
+cancel MUST be owed in the same transition that decides the end, so that
+recovery alone sends it. A workflow's cancel is an effect of the run, which the
+run waits for as for any effect it started. A run whose result was accepted
+leaves its children working.
+
 Acceptance of a cancellation request MUST immediately fence new model, tool,
 workflow, and delegation dispatch for the affected scope. Cancellation MUST
 track durable progress through request, propagation, quiescence, optional
@@ -1042,8 +1051,9 @@ counts the run's time less the time its status is a wait for a person
 (`WaitingForApproval`, `WaitingForAuthorization` or
 `WaitingForReconciliation`), even while its other calls run, and less the time
 it rests on a fan-in wait, its group closed and unresolved and none of its
-turn's effects out, a goal evaluation included (issue #336); it is counted at each write of the run's record and
-stops for good once the run winds down or ends. The runtime MUST NOT release a call a turn committed for dispatch past
+turn's effects out, a goal evaluation included (issue #336); it is counted at
+each write of the run's record and stops for good once the run winds down or
+ends. The runtime MUST NOT release a call a turn committed for dispatch past
 either limit, and MUST end a live run past either one when its timers fire,
 through the run's ordinary end. A run resting on its result proposal, or
 awaiting the answer to a handoff whose send has left it (out, in flight or

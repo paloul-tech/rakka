@@ -2885,7 +2885,8 @@ where
             // follows its run. A refused one stands in `last_refusal`, so the
             // view names no run, although the highest generation did run.
             // Either way the view no longer reaches the children the old run
-            // delegated, which may still be at work, and no omission says so.
+            // delegated, which its end cancelled (issue #337) and which may
+            // still be stopping, and no omission says so.
             let pending_handoff_source = task
                 .handoff
                 .as_deref()
