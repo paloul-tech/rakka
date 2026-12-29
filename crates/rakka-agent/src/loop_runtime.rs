@@ -84,8 +84,10 @@ use crate::checkpoints::{AgentCheckpoint, AgentCheckpointGrant};
 use crate::definition::{AgentRevisionNumber, AgentTaskDefinitionId, AgentToolId};
 use crate::delegation::{AgentDelegationCell, AgentDelegationStatus, AgentRunDelegationEnvelope};
 use crate::effect::{
-    AgentEffectError, AgentRunEffect, AgentToolResult, AGENT_RUN_MAX_PENDING_EFFECTS,
+    AgentEffectError, AgentRunEffect, AgentRunEffectKind, AgentRunEffectStatus, AgentToolResult,
+    AGENT_RUN_MAX_PENDING_EFFECTS,
 };
+use crate::failure::AgentFailureReason;
 use crate::identity::{
     AgentDelegationId, AgentGoalId, AgentOperationId, AgentRunScope, AgentTaskId,
     AgentWorkflowInvocationId,
@@ -215,6 +217,31 @@ pub struct AgentMemoryPromotionRecord {
     pub promoted: Vec<AgentPromotedMemoryRef>,
     /// When the receipt was recorded.
     pub recorded_at: AgentTimestampMillis,
+}
+
+/// How a goal evaluation or a memory promotion failed (issue #294).
+///
+/// The run goes on after either fails, and the failed effect leaves the record
+/// when the run next records a turn. This stays, so that whoever asked for the
+/// effect can still read how it ended. Codes and identities only, never
+/// content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AgentRunEffectFailure {
+    /// The effect that failed.
+    pub effect_id: AgentEffectId,
+    /// `failed` when it was refused or could not run, `exhausted` when its
+    /// attempts were spent.
+    pub status: AgentRunEffectStatus,
+    /// Stable code of the failure, as the effect recorded it: the executor's
+    /// own code when it refused, or a code such as
+    /// `evaluation-executor-missing`. At most 512 serialized bytes.
+    pub error_code: String,
+    /// Which decision failed it, when the outcome named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_reason: Option<AgentFailureReason>,
+    /// When the run recorded the failure.
+    pub failed_at: AgentTimestampMillis,
 }
 
 /// Where one run stands in its durable loop
@@ -554,6 +581,14 @@ pub struct AgentLoopState {
     /// state persisted before this field decodes without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<Box<crate::coordination::AgentHandoffCell>>,
+    /// How the last goal evaluation to fail did so, until the next one is
+    /// committed (issue #294). A loop state persisted before this field
+    /// decodes without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_evaluation: Option<Box<AgentRunEffectFailure>>,
+    /// The same for the last memory promotion to fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_promotion: Option<Box<AgentRunEffectFailure>>,
 }
 
 /// One completed goal evaluation and where its report to the coordinating
@@ -683,6 +718,8 @@ impl AgentLoopState {
             fan_in: None,
             workflow_invocations: BTreeMap::new(),
             handoff: None,
+            failed_evaluation: None,
+            failed_promotion: None,
         }
     }
 
@@ -1939,8 +1976,46 @@ impl AgentLoopState {
         if !effect.is_repeatable() {
             self.clear_repeatable();
         }
+        // The kept failure answers for the last evaluation or promotion, so
+        // the next one starts without it (issue #294).
+        if let Some(kept) = self.kept_failure_mut(effect.kind()) {
+            *kept = None;
+        }
         self.effects.push(effect);
         Ok(())
+    }
+
+    /// Keeps how the failed effect `effect_id` failed, when it is a goal
+    /// evaluation or a memory promotion: the run goes on after either, and its
+    /// next turn drops the effect (issue #294).
+    pub(crate) fn keep_failure(&mut self, effect_id: &AgentEffectId, now: AgentTimestampMillis) {
+        let Some(effect) = self.effect_mut(effect_id) else {
+            return;
+        };
+        let kind = effect.kind();
+        let failure = AgentRunEffectFailure {
+            effect_id: effect.effect_id.clone(),
+            status: effect.status,
+            error_code: effect.last_error_code.clone().unwrap_or_default(),
+            error_reason: effect.last_error_reason.clone(),
+            failed_at: now,
+        };
+        if let Some(kept) = self.kept_failure_mut(kind) {
+            *kept = Some(Box::new(failure));
+        }
+    }
+
+    /// Where the last failure of a `kind` is kept, for the two kinds that have
+    /// such a place.
+    fn kept_failure_mut(
+        &mut self,
+        kind: AgentRunEffectKind,
+    ) -> Option<&mut Option<Box<AgentRunEffectFailure>>> {
+        match kind {
+            AgentRunEffectKind::GoalEvaluationCall => Some(&mut self.failed_evaluation),
+            AgentRunEffectKind::MemoryPromotionCall => Some(&mut self.failed_promotion),
+            _ => None,
+        }
     }
 
     pub(crate) fn effect_mut(&mut self, effect_id: &AgentEffectId) -> Option<&mut AgentRunEffect> {
@@ -2035,6 +2110,20 @@ impl AgentLoopState {
             cell.reported = true;
             cell.refusal = refusal;
         }
+    }
+
+    /// How the last goal evaluation to fail did so, until the next one is
+    /// committed.
+    #[must_use]
+    pub fn failed_evaluation(&self) -> Option<&AgentRunEffectFailure> {
+        self.failed_evaluation.as_deref()
+    }
+
+    /// How the last memory promotion to fail did so, until the next one is
+    /// committed.
+    #[must_use]
+    pub fn failed_promotion(&self) -> Option<&AgentRunEffectFailure> {
+        self.failed_promotion.as_deref()
     }
 
     /// The delegations this run has committed, keyed by their identity.

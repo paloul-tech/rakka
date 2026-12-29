@@ -73,7 +73,9 @@ use crate::identity::{
     AgentIdentityError, AgentOperationId, AgentRunId, AgentRunScope, AgentTaskId, AgentTaskScope,
     AgentWakeId, AgentWorkflowInvocationId, KnowledgeSpaceId, TenantId,
 };
-use crate::loop_runtime::{AgentGoalEvaluationCell, AgentLoopPhase, AgentLoopState};
+use crate::loop_runtime::{
+    AgentGoalEvaluationCell, AgentLoopPhase, AgentLoopState, AgentRunEffectFailure,
+};
 use crate::observability::{
     AgentDecisionEvent, AgentDecisionEventSink, AgentObservabilityError,
     AGENT_DECISION_EVENT_RETENTION,
@@ -708,6 +710,25 @@ pub struct AgentRunCollaborationView {
     pub workflow_invocations: Vec<AgentGoalWorkflowInvocationView>,
     /// The completed goal evaluation the run holds, when one exists.
     pub evaluation: Option<AgentGoalEvaluationView>,
+    /// How the last goal evaluation to fail did so (issue #294), until the
+    /// run commits the next one. An evaluator that means "not met yet"
+    /// refuses: the status is `failed` and the code is its own. One whose
+    /// attempts were spent is `exhausted`, and a missing one is `failed` with
+    /// `evaluation-executor-missing`.
+    ///
+    /// The failure names its effect, because it can be of an older evaluation
+    /// than the last one committed: one of unknown outcome does not stop the
+    /// run from committing another, and fails when a person says so.
+    /// [`Self::evaluation`] is the last one that completed, before this
+    /// failure or after it. Views persisted before this field load without
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_evaluation: Option<AgentRunEffectFailure>,
+    /// How the last memory promotion to fail did so, until the run commits
+    /// the next one. A run can have several promotions out at once, so the
+    /// failure names its effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_promotion: Option<AgentRunEffectFailure>,
     /// The claim-append effects the run still retains. On a live run a
     /// finished claim append leaves the view when the run next records a turn
     /// (issue #259), so a count of finished ones is not stable; an outstanding,
@@ -741,6 +762,8 @@ impl AgentRunCollaborationView {
             evaluation: loop_state
                 .goal_evaluation()
                 .map(AgentGoalEvaluationView::derive),
+            failed_evaluation: loop_state.failed_evaluation().cloned(),
+            failed_promotion: loop_state.failed_promotion().cloned(),
             claim_appends: loop_state
                 .effects()
                 .iter()
@@ -769,6 +792,8 @@ impl AgentRunCollaborationView {
             && self.fan_in.is_none()
             && self.workflow_invocations.is_empty()
             && self.evaluation.is_none()
+            && self.failed_evaluation.is_none()
+            && self.failed_promotion.is_none()
             && self.claim_appends.is_empty()
             && self.handoff.is_none()
     }

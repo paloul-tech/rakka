@@ -34,7 +34,10 @@ before the change decode unchanged.
   - counting a window's `Exhausted` records;
   - taking a `Succeeded` record as proof that a re-send landed.
 
-  Keep your own account of what you sent and what came back.
+  Keep your own account of what you sent and what came back. Since issue #294
+  the snapshot's `failed_promotion` still shows the last promotion to fail, and
+  `failed_evaluation` the last evaluation to, until the run commits the next of
+  that kind. A failed claim append still leaves with its record.
 - **An ended run keeps its records.** Nothing changes there.
 - **A write still owed anything stays** until it is answered: one that is
   outstanding, `Indeterminate`, or gated behind an open checkpoint.
@@ -55,7 +58,8 @@ The command was not recorded, because the run has no room for it.
 - **What never leaves:** delegation and workflow-tool cells (their stored
   input does leave, once it was sent and its turn closed), the run's
   definition and input, and finished effects of other kinds from earlier
-  turns.
+  turns. The last failed evaluation and the last failed promotion (issue #294)
+  stay until the next of their kind is recorded.
 - A run whose record rests above the room refuses these commands for the rest
   of its life, live or ended.
 - A goal evaluation counts about 21.8 KB at ordinary identifiers, so on a
