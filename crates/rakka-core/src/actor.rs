@@ -1404,10 +1404,10 @@ async fn run_actor_task<A, F>(
     A: Actor,
     F: Fn() -> A + Send + Sync + 'static,
 {
-    // The factory, the hooks and the handler are called only through `catch_panic` and
-    // `catch_actor_result`. A panic that escaped would end this task before it marks
-    // the actor terminated: its watchers would not be told, and its path would stay
-    // taken.
+    // The application's code (the factory, the hooks, the handler, the messages) runs
+    // only through `catch_panic` and `catch_actor_result`. A panic that escaped would
+    // end this task before it marks the actor terminated: its watchers would not be
+    // told, and its path would stay taken.
     let mut actor = match catch_panic(|| factory()) {
         Ok(actor) => actor,
         Err(failure) => {
@@ -1509,6 +1509,8 @@ where
                 reason: DeadLetterReason::MailboxClosed,
             });
         }
+        // Dropping the message runs its own code, which can panic.
+        let _ = catch_panic(|| drop(envelope));
     }
 }
 

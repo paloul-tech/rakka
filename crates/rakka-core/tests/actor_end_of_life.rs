@@ -2,14 +2,14 @@
 //! and the actor system forgets it (issues #332 and #333).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rakka_core::{
     actor_fn, actor_future, Actor, ActorAction, ActorContext, ActorFailure, ActorFuture,
-    ActorOptions, ActorRef, ActorSystem, ActorTerminated, DeadLetterReason,
-    InMemoryMetricsRecorder, RakkaError, ReplyTo, SupervisionStrategy, TerminationReason,
-    METRIC_ACTOR_MAILBOX_DEPTH,
+    ActorOptions, ActorRef, ActorSystem, ActorSystemShutdownConfig, ActorTerminated,
+    DeadLetterReason, InMemoryMetricsRecorder, MetricAttributes, MetricsRecorder, RakkaError,
+    ReplyTo, SupervisionStrategy, TerminationReason, METRIC_ACTOR_MAILBOX_DEPTH,
 };
 use tokio::sync::mpsc;
 
@@ -253,9 +253,18 @@ async fn a_panic_as_an_instance_is_created_or_replaced_ends_the_actor() {
         for spot in [Spot::FirstFactory, Spot::SecondFactory, Spot::Drop] {
             let case = format!("{spot:?} {supervision:?}");
             let system = ActorSystem::new("factory-panic");
+            let mut dead_letters = system.subscribe_dead_letters();
             let actor = spawn_fragile(&system, spot, When::Before, supervision.clone());
-            let _ = actor.tell(FragileMessage::Fail);
+            actor.tell(FragileMessage::Fail).unwrap();
+            actor.tell(FragileMessage::Fail).unwrap();
             assert_eq!(ended(&system, &actor, &case).await, PANICKED, "{case}");
+            // The first instance never took one, and the others took the first.
+            let expected = if spot == Spot::FirstFactory { 2 } else { 1 };
+            assert_eq!(dead_letters.len(), expected, "{case}");
+            assert_eq!(
+                dead_letters.try_recv().unwrap().reason,
+                DeadLetterReason::MailboxClosed
+            );
         }
     }
 }
@@ -360,6 +369,135 @@ async fn a_snapshot_lists_running_actors_and_counts_every_start() {
     assert_eq!(snapshot.total_actors(), 202);
 }
 
+#[derive(Debug)]
+struct PanicsWhenDropped;
+
+impl Drop for PanicsWhenDropped {
+    fn drop(&mut self) {
+        panic!("message dropped");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_message_that_panics_when_dropped_does_not_keep_the_actor_from_ending() {
+    let system = ActorSystem::new("message-drop");
+    let mut dead_letters = system.subscribe_dead_letters();
+    let actor = system
+        .spawn_actor(
+            "actor",
+            actor_fn(|_ctx, _msg: PanicsWhenDropped| Ok(ActorAction::Continue)),
+        )
+        .unwrap();
+
+    actor.stop().unwrap();
+    actor.tell(PanicsWhenDropped).unwrap();
+    actor.tell(PanicsWhenDropped).unwrap();
+
+    let reason = ended(&system, &actor, "message drop").await;
+    assert_eq!(reason, TerminationReason::Stopped);
+    assert_eq!(dead_letters.len(), 2);
+    assert!(dead_letters.try_recv().is_ok());
+}
+
+/// Threads start actors while the system terminates. Each is refused or is stopped
+/// with the rest: one that slipped in between would be waited for and never stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actor_started_as_the_system_terminates_is_refused_or_stopped() {
+    let config = ActorSystemShutdownConfig::new(Duration::from_secs(2));
+    let started = tokio::time::Instant::now();
+    for round in 0..400 {
+        // About 1 second on 14 cores, and longer on few.
+        if started.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        let system = ActorSystem::builder("start-race")
+            .with_shutdown_config(config)
+            .build()
+            .await
+            .unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let starters = (0..3)
+            .map(|_starter| {
+                let (system, runtime) = (system.clone(), runtime.clone());
+                std::thread::spawn(move || {
+                    let _entered = runtime.enter();
+                    while system
+                        .spawn_anonymous(actor_fn(|_ctx, _msg: ()| Ok(ActorAction::Continue)))
+                        .is_ok()
+                    {}
+                })
+            })
+            .collect::<Vec<_>>();
+        tokio::time::sleep(Duration::from_micros(200)).await;
+        let terminated = system.terminate().await;
+        for starter in starters {
+            starter.join().unwrap();
+        }
+        assert!(terminated.is_ok(), "round {round}: {terminated:?}");
+        assert_eq!(system.snapshot().active_actors(), 0, "round {round}");
+    }
+}
+
+/// Holds the first mailbox depth above zero until it is released.
+struct SlowRecorder {
+    recorded: Mutex<Vec<f64>>,
+    reached: std::sync::mpsc::Sender<()>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl MetricsRecorder for SlowRecorder {
+    fn increment_counter(&self, _name: &str, _value: u64, _attributes: MetricAttributes<'_>) {}
+
+    fn record_gauge(&self, name: &str, value: f64, _attributes: MetricAttributes<'_>) {
+        if name != METRIC_ACTOR_MAILBOX_DEPTH {
+            return;
+        }
+        if value > 0.0 {
+            if let Some(release) = self.release.lock().unwrap().take() {
+                self.reached.send(()).unwrap();
+                release.recv().unwrap();
+            }
+        }
+        self.recorded.lock().unwrap().push(value);
+    }
+
+    fn record_histogram(&self, _name: &str, _value: f64, _attributes: MetricAttributes<'_>) {}
+}
+
+/// The actor stops while one call is still recording its backlog. The zero from the
+/// next call must come after that, or the backlog would stay the last value.
+#[tokio::test]
+async fn overlapping_metric_calls_leave_a_stopped_actor_empty() {
+    let (reached, was_reached) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let recorder = Arc::new(SlowRecorder {
+        recorded: Mutex::new(Vec::new()),
+        reached,
+        release: Mutex::new(Some(released)),
+    });
+    let system = ActorSystem::with_metrics("overlap", recorder.clone());
+    let actor = system
+        .spawn_actor("busy", actor_fn(|_ctx, _msg: ()| Ok(ActorAction::Stop)))
+        .unwrap();
+    actor.tell(()).unwrap();
+    let record = |system: &ActorSystem| {
+        let system = system.clone();
+        std::thread::spawn(move || drop(system.record_metrics()))
+    };
+
+    let first = record(&system);
+    was_reached.recv().unwrap();
+    actor.when_terminated().await;
+    let second = record(&system);
+    // Long enough for the second call to finish if nothing holds it back.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release.send(()).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+
+    assert_eq!(*recorder.recorded.lock().unwrap(), [1.0, 0.0]);
+}
+
 /// An exporter keeps the last value of each series. A stopped actor is in no later
 /// snapshot, so without a last zero it would show its old backlog for good.
 #[tokio::test]
@@ -400,6 +538,12 @@ struct SuccessorStarted;
 impl From<ActorTerminated> for SuccessorStarted {
     fn from(terminated: ActorTerminated) -> Self {
         let system = SUCCESSOR_SYSTEM.get().unwrap();
+        // Still registered, and not running: a snapshot leaves it out.
+        assert!(!system
+            .snapshot()
+            .actors()
+            .iter()
+            .any(|actor| actor.uid() == terminated.uid));
         let name = terminated.path.as_str().rsplit('/').next().unwrap();
         system
             .spawn_actor(name, actor_fn(|_ctx, _msg: ()| Ok(ActorAction::Continue)))

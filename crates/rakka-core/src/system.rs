@@ -498,8 +498,16 @@ impl ActorSystem {
     ///
     /// An actor that stopped since the last call and had messages queued then is
     /// recorded once more with a depth of zero, so an exporter that keeps the last
-    /// value of each series does not go on showing its old backlog.
+    /// value of each series does not go on showing its old backlog. Overlapping calls
+    /// record one after the other, so the recorder must not call this itself.
     pub fn record_metrics(&self) -> ActorSystemSnapshot {
+        // Held to the end, so that overlapping calls record one after the other: a
+        // backlog recorded after the zero that ends it would never be corrected.
+        let mut recorded_backlogs = self
+            .inner
+            .recorded_backlogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = self.snapshot();
         let total = snapshot.total_actors().to_string();
         let active = snapshot.active_actors().to_string();
@@ -514,30 +522,19 @@ impl ActorSystem {
             ],
         );
 
-        let backlogs = snapshot
-            .actors()
-            .iter()
-            .filter(|actor| actor.mailbox_depth() > 0)
-            .map(|actor| (actor.path().clone(), actor.mailbox_capacity()))
-            .collect();
-        let mut emptied = std::mem::replace(
-            &mut *self
-                .inner
-                .recorded_backlogs
-                .lock()
-                .expect("recorded backlog mutex poisoned"),
-            backlogs,
-        );
+        let mut emptied = std::mem::take(&mut *recorded_backlogs);
         for actor in snapshot.actors() {
             emptied.remove(&(actor.path().clone(), actor.mailbox_capacity()));
-            self.record_mailbox_depth(
-                actor.path(),
-                actor.mailbox_capacity(),
-                actor.mailbox_depth(),
-            );
         }
         for (path, capacity) in emptied {
             self.record_mailbox_depth(&path, capacity, 0);
+        }
+        for actor in snapshot.actors() {
+            let (path, capacity) = (actor.path(), actor.mailbox_capacity());
+            self.record_mailbox_depth(path, capacity, actor.mailbox_depth());
+            if actor.mailbox_depth() > 0 {
+                recorded_backlogs.insert((path.clone(), capacity));
+            }
         }
 
         snapshot
@@ -830,6 +827,13 @@ impl ActorSystem {
     }
 
     pub(crate) fn register_actor(&self, actor: ActorStopHandle) -> RakkaResult<()> {
+        let mut live = self
+            .inner
+            .live_actors
+            .lock()
+            .expect("live actor registry mutex poisoned");
+        // Read under the registry lock: `terminate` sets the flag before it lists the
+        // actors to stop, so an actor either sees it here or is in that list.
         if self
             .inner
             .terminating
@@ -840,12 +844,6 @@ impl ActorSystem {
                 "cannot spawn actor while actor system is terminating",
             ));
         }
-
-        let mut live = self
-            .inner
-            .live_actors
-            .lock()
-            .expect("live actor registry mutex poisoned");
         if live
             .get(actor.path())
             .is_some_and(|registered| !registered.is_terminated())
