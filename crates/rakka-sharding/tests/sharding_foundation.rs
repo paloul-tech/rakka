@@ -2500,8 +2500,12 @@ async fn ids_that_differ_only_in_special_characters_run_side_by_side() {
         ShardRegion::from_snapshot(entity_type, config, &coordinator.snapshot(), route.clone())
             .unwrap();
     // The last two are how the agent crates address a task: one tenant's and
-    // another's.
-    let ids = ["a/b", "a:b", "acme/eu_42", "acme_eu/42"];
+    // another's, which share a shard of the default 128 too.
+    let ids = ["a/b", "a:b", "acme/north_1", "acme_north/1"];
+    let tasks = EntityType::new("RakkaAgentTask");
+    let default_shard =
+        |id: &str| ShardId::for_entity(&tasks, &EntityId::new(id), &ShardingConfig::default());
+    assert_eq!(default_shard(ids[2]), default_shard(ids[3]));
 
     for id in ids {
         region

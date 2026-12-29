@@ -50,15 +50,16 @@ routing.
 does not return `PersistenceId` directly because a direct dependency from
 `rakka-sharding` to `rakka-persistence` currently creates a crate cycle.
 
-`actor_name()` is `shard-<type>-<shard>-<id>`, with the type and the id escaped
-as in a URL: ASCII letters, digits, `-`, `_` and `.` stay as they are, and every
-other byte is `%` and two hexadecimal digits. Entity `a/b` of type `Cart` in
-shard 3 is `shard-Cart-3-a%2Fb`. A hyphen before a number in the type is escaped
-too (`cart-2` is `cart%2D2`), and an empty type or id is `%`. So two entities
-that differ in type, shard or id never have the same name, and can run at the
-same time (issue #334). The name is for this process's actor paths and logs.
-Name durable data after the type and the id, as `persistence_id()` does, since
-the format can change.
+`actor_name()` is `shard-<type>-<shard>-<id>`, with the type and the id escaped:
+ASCII letters, digits, `-`, `_` and `.` stay as they are, and every other byte is
+`%` and two hexadecimal digits. Entity `a/b` of type `Cart` in shard 3 is
+`shard-Cart-3-a%2Fb`. A hyphen before an all-digit part of the type is escaped too
+(`cart-2` is `cart%2D2`, and `cart-v2` stays), and an empty type or id is `%`. So
+two entities that differ in type, shard or id never have the same name, and can
+run at the same time (issue #334). The name is for this process's actor paths,
+its logs and the `actor` label of `rakka.actor.mailbox.depth`. Name durable data
+with `rakka_persistence::PersistenceId::of(type, id)` instead, since the format
+can change.
 
 ## Passivation And State
 

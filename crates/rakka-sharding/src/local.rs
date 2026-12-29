@@ -1045,9 +1045,9 @@ fn local_entity_actor_name(
     )
 }
 
-/// The type's part of the name. A hyphen before a number is escaped too, as
-/// in `cart%2D2` for `cart-2`. The first number between hyphens is then the
-/// shard, and entity `1-x` in shard 2 of `cart` is not named as entity `x` in
+/// The type's part of the name. A hyphen before an all-digit part is escaped
+/// too, as in `cart%2D2` for `cart-2`. The first number between hyphens is
+/// then the shard, and entity `1-x` in shard 2 of `cart` is not named as entity `x` in
 /// shard 1 of `cart-2` is.
 fn type_segment(entity_type: &EntityType) -> String {
     let escaped = escape_actor_path_segment(entity_type.as_str());
@@ -1092,9 +1092,9 @@ mod tests {
             ("T", 0, "a%2Fb"),
             ("T", 0, "a2Fb"),
             // One tenant's task and another's, as the agent crates name them.
-            ("T", 0, "acme/eu_42"),
-            ("T", 0, "acme_eu/42"),
-            ("T", 0, "acme_eu_42"),
+            ("T", 0, "acme/north_1"),
+            ("T", 0, "acme_north/1"),
+            ("T", 0, "acme_north_1"),
             // As many characters each, and none of them Latin.
             ("T", 0, "\u{6ce8}\u{6587}"),
             ("T", 0, "\u{9867}\u{5ba2}"),
@@ -1136,6 +1136,9 @@ mod tests {
             ("order.v2", 0, "A_1.b-2", "shard-order.v2-0-A_1.b-2"),
             ("agent-run", 12, "7-x", "shard-agent-run-12-7-x"),
             ("run-v2", 3, "..", "shard-run-v2-3-.."),
+            // No part of these types is a number.
+            ("cart-", 3, "a", "shard-cart--3-a"),
+            ("a--b-2x", 3, "a", "shard-a--b-2x-3-a"),
         ] {
             assert_eq!(name_of(entity_type, shard, entity_id), name);
         }
