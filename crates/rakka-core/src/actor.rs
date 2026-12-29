@@ -572,9 +572,10 @@ where
 
     /// Requests actor termination.
     ///
-    /// The actor first handles the messages sent before this call; the ones sent after
-    /// it are dead letters. A full mailbox does not refuse a stop, which has a place of
-    /// its own, and stopping an actor again changes nothing: this always returns `Ok`.
+    /// The actor first handles the messages sent before this call, unless it ends for
+    /// another reason before it gets to them. The ones sent after it are dead letters. A
+    /// full mailbox does not refuse a stop, which has a place of its own, and stopping an
+    /// actor again changes nothing: this always returns `Ok`.
     pub fn stop(&self) -> Result<(), StopError> {
         self.cell.request_stop();
         Ok(())
@@ -1382,7 +1383,7 @@ where
         .try_reserve_owned()
         .expect("a new mailbox has a free place");
     let cell = Arc::new(ActorCell::new(
-        system.name().to_string(),
+        &system,
         path,
         uid,
         type_name::<A::Msg>(),
@@ -1390,7 +1391,6 @@ where
         Box::new(move || {
             stop_place.send(Envelope::Stop);
         }),
-        system.dead_letters(),
         options.mailbox_capacity,
     ));
     let actor_ref = ActorRef {
@@ -1641,23 +1641,22 @@ pub(crate) struct ActorCell {
 
 impl ActorCell {
     fn new(
-        system_name: String,
+        system: &ActorSystem,
         path: ActorPath,
         uid: ActorUid,
         message_type: &'static str,
         sender: Arc<dyn Any + Send + Sync>,
         send_stop: Box<dyn FnOnce() + Send>,
-        dead_letters: tokio::sync::broadcast::Sender<DeadLetter>,
         mailbox_capacity: usize,
     ) -> Self {
         Self {
-            system_name,
+            system_name: system.name().to_string(),
             path,
             uid,
             message_type,
             sender,
             send_stop: Mutex::new(Some(send_stop)),
-            dead_letters,
+            dead_letters: system.dead_letters(),
             mailbox_capacity,
             mailbox_depth: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),

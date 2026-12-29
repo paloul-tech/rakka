@@ -1,12 +1,13 @@
 //! A stop request always reaches its actor, also through a full mailbox, and keeps its
 //! place behind the messages sent before it (issue #338).
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use rakka_core::{
     actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, ActorRef,
-    ActorSystem, ActorSystemShutdownConfig, DeadLetterReason, ReplyTo, TellError,
+    ActorSystem, ActorSystemShutdownConfig, DeadLetterReason, ReplyTo, Routers, TellError,
     TerminationReason,
 };
 use tokio::sync::{broadcast, mpsc, Semaphore};
@@ -241,6 +242,81 @@ async fn a_stop_takes_no_place_from_messages_and_adds_no_depth() {
     assert_eq!(outside.handled(), [0]);
 }
 
+#[tokio::test]
+async fn a_pool_with_full_mailboxes_stops() {
+    let system = ActorSystem::new("full-mailbox-pool");
+    let (worker, mut outside) = worker();
+    let pool = Routers::pool("pool", 2, move || worker.clone())
+        .with_options(places(CAPACITY))
+        .spawn(&system)
+        .unwrap();
+    let routees = pool.routees();
+    for routee in &routees {
+        outside.fill(routee).await;
+    }
+
+    pool.stop_routees();
+    outside.open();
+
+    for routee in &routees {
+        assert_eq!(ended(routee).await, TerminationReason::Stopped);
+    }
+    assert_eq!(outside.handled().len(), 2 * (CAPACITY + 1));
+}
+
+/// Counts the messages it handles.
+struct Counter(Arc<AtomicUsize>);
+
+impl Actor for Counter {
+    type Msg = ();
+
+    fn handle<'a>(
+        &'a mut self,
+        _ctx: &'a mut ActorContext<Self::Msg>,
+        _msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        actor_future(async { Ok(ActorAction::Continue) })
+    }
+}
+
+/// Whoever asked first, the stop is in the mailbox once any request has returned: no
+/// message sent after that is handled. Four threads stop the same actor at once, each
+/// then sends to it. A stop sent after its lock was released let through about one
+/// message in 1,000 actors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_sent_after_a_repeated_stop_is_never_handled() {
+    const THREADS: usize = 4;
+    let system = ActorSystem::new("repeated-stop");
+    let handled = Arc::new(AtomicUsize::new(0));
+    let actors = (0..20_000)
+        .map(|_index| system.spawn_anonymous(Counter(handled.clone())).unwrap())
+        .collect::<Arc<[_]>>();
+    let together = Arc::new(Barrier::new(THREADS));
+    let threads = (0..THREADS)
+        .map(|_thread| {
+            let (actors, together) = (actors.clone(), together.clone());
+            std::thread::spawn(move || {
+                for actor in actors.iter() {
+                    together.wait();
+                    actor.stop().unwrap();
+                    let _ = actor.tell(());
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    for actor in actors.iter() {
+        tokio::time::timeout(LIMIT, actor.when_terminated())
+            .await
+            .expect("the actor ends");
+    }
+
+    assert_eq!(handled.load(Ordering::SeqCst), 0);
+}
+
 /// Ends itself on its first message.
 struct EndsItself;
 
@@ -256,23 +332,30 @@ impl Actor for EndsItself {
     }
 }
 
-/// The place kept for the stop must not keep the mailbox of a closing actor open,
-/// whether the stop is sent before, while or after the actor closes it.
+/// The place kept for the stop must not keep the mailbox of an ending actor open,
+/// whether the stop is sent before, while or after the actor closes it, or never.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_actor_stopped_while_it_ends_itself_still_ends() {
     let system = ActorSystem::new("stop-while-ending");
     for index in 0..2_000 {
+        let started = std::time::Instant::now();
         let actor = system
             .spawn_actor_with_options(format!("ends-{index}"), || EndsItself, places(1))
             .unwrap();
-        let stopper = std::thread::spawn({
+        let stopper = (index % 2 == 0).then(|| {
             let actor = actor.clone();
-            move || while actor.stop().is_ok() && !actor.is_terminated() {}
+            std::thread::spawn(move || {
+                while !actor.is_terminated() && started.elapsed() < LIMIT {
+                    actor.stop().unwrap();
+                }
+            })
         });
         let _ = actor.tell(());
         tokio::time::timeout(LIMIT, actor.when_terminated())
             .await
             .expect("the actor ends");
-        stopper.join().unwrap();
+        if let Some(stopper) = stopper {
+            stopper.join().unwrap();
+        }
     }
 }

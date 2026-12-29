@@ -21,7 +21,7 @@ Guarantees:
 
 - Typed actor refs only accept the message type they were created for.
 - Bounded mailboxes reject sends when capacity is exhausted. They never reject a
-  stop: the actor handles the messages sent before it, then stops.
+  stop, which keeps its place behind the messages sent before it.
 - Stopped actors reject new sends.
 - Supervision and watch/dead-letter behavior make local failure visible.
 - `ask` has an explicit timeout boundary.
