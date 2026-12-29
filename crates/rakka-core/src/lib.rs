@@ -56,7 +56,7 @@ pub use operational::{
     DEFAULT_REMOTE_CONNECT_TIMEOUT, DEFAULT_REMOTE_IDLE_TIMEOUT,
     DEFAULT_REMOTE_OUTBOUND_QUEUE_CAPACITY, DEFAULT_STREAM_DRAIN_TIMEOUT,
 };
-pub use path::{validate_actor_path_segment, ActorPath, ActorUid};
+pub use path::{escape_actor_path_segment, validate_actor_path_segment, ActorPath, ActorUid};
 pub use receptionist::{
     Listing, Receptionist, ReceptionistError, ReceptionistRegistration, ReceptionistResult,
     ReceptionistSubscription, ServiceKey,

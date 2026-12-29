@@ -115,6 +115,35 @@ The helper APIs are:
 
 Rakka does not automatically diff Protobuf descriptors in v1. Schema compatibility is enforced by the explicit registry policy and by tests owned by the application.
 
+### Entity names and working directories
+
+Issue #334 changes two names derived from a sharded entity's type and id. Both
+used to replace every character other than ASCII letters, digits, `-`, `_` and
+`.` with `_`, so entities whose types or ids differ only in such characters
+shared them. Both now escape those characters as in a URL (`a/b` is `a%2Fb`). A
+type and an id with none of them keep their names, with the exceptions below. No
+API signature, wire format, persistence id or shard assignment changes.
+
+- **The actor name** (`actor_name()` on the entity contexts). Ids such as
+  `tenant/task`, which the agent crates use, now read `tenant%2Ftask` in actor
+  paths and in logs that print them. A hyphen before a number in the type is
+  escaped too, so entities of a type such as `cart-2` are renamed whatever their
+  ids. An empty id was `entity` and is `%`. Nothing Rakka stores is keyed by the
+  name, and each process derives its own, so builds can be mixed. An application
+  that stores data under the name must move it, or key it by the type and the id.
+- **The working directory** (`ProcessBackedEntityContext::working_dir_under`). An
+  entity whose type or id has such a character is given another directory than
+  before, and does not find the files its child process left in the old one.
+  Where those files matter, stop the entity and rename its directory when you
+  upgrade: `<root>/<type>/shard-<shard>/a_b` becomes `.../a%2Fb`. Entities that
+  shared the old directory also shared its files, and only the application can
+  tell whose they are. A type or id of `.` or `..` used to name a directory above
+  the entity's own, and an empty one was `_`; they are `%2E`, `%2E%2E` and `%`.
+  An earlier build looks in the old place, so a rollback needs the renames undone.
+  An id's escaped form is up to three times its length in bytes, and one longer
+  than the file system allows a name (255 bytes on most) cannot be created: a
+  concern for long ids outside ASCII, at nine characters for each Japanese one.
+
 ### Late replies
 
 A reply nobody waits for (its request stopped being pending because the ask
