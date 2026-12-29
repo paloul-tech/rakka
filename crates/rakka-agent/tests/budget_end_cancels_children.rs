@@ -31,7 +31,7 @@ use rakka_agent::{
     AgentA2aSendExecutor, AgentA2aSendFinding, AgentAssignmentGeneration, AgentBudgetCeilings,
     AgentBudgetDimension, AgentCheckpointDecision, AgentCheckpointKind, AgentDelegationCell,
     AgentDelegationRecord, AgentDispatchFuture, AgentExchangeRouter, AgentExchangeState as _,
-    AgentLoopPhase, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentFanInPolicy, AgentLoopPhase, AgentModelTurn, AgentOperationId, AgentOperationKind,
     AgentReconciliationDecision, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
     AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunScope, AgentRunState,
     AgentRunStatus, AgentRunTerminalReason, AgentRunWorkflowConfig, AgentSchemaPolicy, AgentScope,
@@ -136,7 +136,7 @@ impl ChildMaker {
                         capability_scopes: Default::default(),
                         credential_bindings: Vec::new(),
                         result_schema: None,
-                        budget: record.budget.clone(),
+                        budget: record.budget,
                         deadline: record.deadline,
                         environments: Default::default(),
                         knowledge_spaces: Default::default(),
@@ -286,7 +286,8 @@ async fn coordinator(
     definition: AgentTaskDefinition,
     cancels: Cancels,
 ) -> World {
-    Box::pin(coordinator_ending_with(
+    Box::pin(coordinator_scripted(
+        None,
         proposing_turn(),
         calls,
         definition,
@@ -295,8 +296,10 @@ async fn coordinator(
     .await
 }
 
-/// [`coordinator`], with `last` for its second turn.
-async fn coordinator_ending_with(
+/// [`coordinator`], with `last` for its second turn and `policy` for the
+/// fan-in of the children it waits on.
+async fn coordinator_scripted(
+    policy: Option<AgentFanInPolicy>,
     last: AgentModelTurn,
     calls: Vec<AgentToolCallRequest>,
     definition: AgentTaskDefinition,
@@ -335,7 +338,7 @@ async fn coordinator_ending_with(
     }
     Box::pin(fx.apply_task_command(goal_task_creation_command(
         definition,
-        goal_spec_draft(goal_spec_with_workflow(None), true),
+        goal_spec_draft(goal_spec_with_workflow(policy), true),
     )))
     .await
     .expect("the goal task creates");
@@ -610,8 +613,9 @@ async fn assert_working(fx: &Fixture, skill: &str) {
     );
 }
 
-/// How many times the child of `skill` was asked to stop, as its published
-/// history counts it.
+/// How many requests to stop the child of `skill` recorded, as its published
+/// history counts them. A cancel is delivered until its answer is kept, so a
+/// crash can deliver one twice, and the child records the first alone.
 async fn requests_to_stop(fx: &Fixture, skill: &str) -> usize {
     let scope = child_scope(skill);
     let mut requests = 0;
@@ -633,7 +637,7 @@ async fn requests_to_stop(fx: &Fixture, skill: &str) -> usize {
 }
 
 /// Asserts the child of `skill` ended cancelled, task and run, because its
-/// coordinator's budget was spent, and that it was asked once.
+/// coordinator's budget was spent, and that it recorded one request to stop.
 async fn assert_stopped(fx: &Fixture, skill: &str, context: &str) {
     let task = task_state(fx, &child_scope(skill)).await;
     let task = task.task().expect("the child exists");
@@ -656,7 +660,7 @@ async fn assert_stopped(fx: &Fixture, skill: &str, context: &str) {
     assert_eq!(
         requests_to_stop(fx, skill).await,
         1,
-        "{context}: {skill} was asked once"
+        "{context}: {skill} recorded one request"
     );
 }
 
@@ -889,7 +893,8 @@ async fn a_coordinator_whose_result_is_refused_for_good_leaves_its_children_work
     let unusable = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION).with_proposal(
         AgentTaskContent::inline(json!({ "answer": 7 })).expect("the proposal is inline-bounded"),
     );
-    let World { fx, workflows, .. } = Box::pin(coordinator_ending_with(
+    let World { fx, workflows, .. } = Box::pin(coordinator_scripted(
+        None,
         unusable,
         vec![delegate(SKILL), start_workflow("invoke-1")],
         out_of_time().with_limits(AgentTaskLimits::new().with_max_result_rejections(1)),
@@ -1317,6 +1322,228 @@ async fn a_workflow_whose_start_was_out_at_the_end_is_cancelled() {
     answer(&fx, AgentRunEffectKind::WorkflowCancelCall).await;
     assert_ended_out_of(&fx, AgentBudgetDimension::WallClock, "once it is answered").await;
     assert_eq!(workflows.cancels().len(), 1);
+}
+
+/// Asserts the pass that decided the end also decided the workflow's cancel,
+/// so that no later pass has to find out one is owed: either the cancel is
+/// out, or there is none to send and the run has ended.
+async fn assert_cancel_decided(fx: &Fixture, cancels: Cancels, context: &str) {
+    if cancels == Cancels::Unsupported {
+        assert_ended_out_of(fx, AgentBudgetDimension::WallClock, context).await;
+        assert_eq!(
+            workflow_cells(fx).await[0].cancel,
+            Some(AgentWorkflowCancelDisposition::Unsupported),
+            "{context}"
+        );
+        return;
+    }
+    assert_eq!(
+        run_state(fx, &run_scope()).await.status(),
+        Some(AgentRunStatus::Cancelling),
+        "{context}"
+    );
+    assert_eq!(
+        call_of(fx, AgentRunEffectKind::WorkflowCancelCall)
+            .await
+            .status,
+        AgentRunEffectStatus::Ready,
+        "{context}: the cancel is out"
+    );
+    answer(fx, AgentRunEffectKind::WorkflowCancelCall).await;
+    assert_ended_out_of(fx, AgentBudgetDimension::WallClock, context).await;
+}
+
+/// A coordinator whose first turn starts a workflow and makes a tool call,
+/// one at a time: the tool call waits for the workflow's start to come back.
+async fn one_call_at_a_time(cancels: Cancels) -> World {
+    let World {
+        fx,
+        children,
+        workflows,
+    } = Box::pin(coordinator(
+        vec![
+            start_workflow("invoke-1"),
+            tool_call_as("look", "lookup", json!({})),
+        ],
+        task_definition().with_budgets(AgentBudgetCeilings {
+            max_wall_clock_millis: Some(LIMIT_MS),
+            max_concurrent_effects: Some(1),
+            ..AgentBudgetCeilings::unbounded()
+        }),
+        cancels,
+    ))
+    .await;
+    answer(&fx, AgentRunEffectKind::ModelCall).await;
+    World {
+        fx,
+        children,
+        workflows,
+    }
+}
+
+/// The send step can decide the end too: it has a slot for a call that
+/// waited, and the limit has passed. The end comes late in the pass, and the
+/// workflow's cancel is still decided in that pass.
+#[tokio::test]
+async fn an_end_decided_by_the_send_step_cancels_the_workflow_in_that_pass() {
+    for cancels in [Cancels::Delivered, Cancels::Unsupported] {
+        let World { fx, .. } = Box::pin(one_call_at_a_time(cancels)).await;
+        reach_the_deadline(&fx).await;
+        answer(&fx, AgentRunEffectKind::WorkflowStartCall).await;
+        assert_cancel_decided(&fx, cancels, "in the command that freed the slot").await;
+    }
+}
+
+/// The same where the pass is a sweep's: the owner died with the start's
+/// result written, and the limit passed before the run was picked up again.
+#[tokio::test]
+async fn an_end_decided_by_a_sweep_cancels_the_workflow_in_that_sweep() {
+    for cancels in [Cancels::Delivered, Cancels::Unsupported] {
+        let World { fx, .. } = Box::pin(one_call_at_a_time(cancels)).await;
+        let start = call_of(&fx, AgentRunEffectKind::WorkflowStartCall).await;
+        let outcome = Box::pin(fx.dispatcher.answer(&start)).await;
+        fx.runs.crash_at(1, CrashPoint::AfterWrite);
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("the run recovers");
+        Box::pin(run.apply(result_of(&start, outcome), &fx.router, fx.now()))
+            .await
+            .expect_err("the owner dies with the result written");
+        fx.runs.survive();
+        assert_eq!(
+            run_state(&fx, &run_scope()).await.status(),
+            Some(AgentRunStatus::WaitingForEffect),
+            "no end is decided yet"
+        );
+
+        reach_the_deadline(&fx).await;
+        let mut run = fx.run();
+        run.recover(fx.now()).await.expect("the run recovers");
+        Box::pin(run.settle_side_effects(&fx.router, fx.now()))
+            .await
+            .expect("the sweep succeeds");
+        assert_cancel_decided(&fx, cancels, "in the sweep").await;
+    }
+}
+
+/// A delivery can decide the end as well. One child's report settles an
+/// `Any` group past the limit, and the turn it lets begin is refused for
+/// time. The workflow left behind is cancelled in that delivery.
+#[tokio::test]
+async fn an_end_decided_by_a_delivery_cancels_the_workflow_in_that_delivery() {
+    for cancels in [Cancels::Delivered, Cancels::Unsupported] {
+        let World { fx, .. } = Box::pin(coordinator_scripted(
+            Some(AgentFanInPolicy::Any),
+            proposing_turn(),
+            vec![delegate(SKILL), start_workflow("invoke-1"), await_them()],
+            out_of_time(),
+            cancels,
+        ))
+        .await;
+        Box::pin(fx.pump()).await.expect("the run parks");
+        reach_the_deadline(&fx).await;
+        report_completed(&fx, SKILL).await;
+        assert_cancel_decided(&fx, cancels, "in the delivery").await;
+    }
+}
+
+/// A run is told in a delivery that its task was cancelled, too, and decides
+/// its workflow's cancel there, as it does for an end of its own.
+#[tokio::test]
+async fn a_cancel_delivered_to_a_run_cancels_its_workflow_in_that_delivery() {
+    let World { fx, .. } = Box::pin(waiting(
+        vec![start_workflow("invoke-1"), await_them()],
+        out_of_time(),
+        Cancels::Delivered,
+    ))
+    .await;
+    Box::pin(
+        fx.apply_task_command(AgentTaskEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Cancellation,
+                [TENANT, TASK, "operator-cancel"],
+            )
+            .expect("the operation id derives"),
+            reason: "operator".to_string(),
+        }),
+    )
+    .await
+    .expect("the task takes the cancel, and tells its run");
+    assert_eq!(
+        run_state(&fx, &run_scope()).await.status(),
+        Some(AgentRunStatus::Cancelling)
+    );
+    assert_eq!(
+        call_of(&fx, AgentRunEffectKind::WorkflowCancelCall)
+            .await
+            .status,
+        AgentRunEffectStatus::Ready,
+        "the cancel is out, and no other pass has run"
+    );
+}
+
+/// The first limit a run is ended for is the one it reports. This one had
+/// asked its task for more model calls, and the answer comes after its time
+/// ran out, while it waits for a workflow's cancel. The answer, that there
+/// are none to give, does not turn the reason into model calls.
+#[tokio::test]
+async fn a_top_up_refused_after_the_end_does_not_change_the_reason() {
+    let World { fx, .. } = Box::pin(coordinator(
+        vec![start_workflow("invoke-1")],
+        task_definition().with_budgets(AgentBudgetCeilings {
+            max_wall_clock_millis: Some(LIMIT_MS),
+            max_model_calls: Some(1),
+            ..AgentBudgetCeilings::unbounded()
+        }),
+        Cancels::Delivered,
+    ))
+    .await;
+    answer(&fx, AgentRunEffectKind::ModelCall).await;
+    let unreachable = AgentExchangeRouter::new();
+    let start = call_of(&fx, AgentRunEffectKind::WorkflowStartCall).await;
+    let outcome = Box::pin(fx.dispatcher.answer(&start)).await;
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    Box::pin(run.apply(result_of(&start, outcome), &unreachable, fx.now()))
+        .await
+        .expect("the start's result lands");
+    assert!(
+        run_state(&fx, &run_scope())
+            .await
+            .loop_state()
+            .expect("the loop is started")
+            .pending_top_up()
+            .is_some(),
+        "its question is on the way"
+    );
+
+    reach_the_deadline(&fx).await;
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    Box::pin(run.apply(timers("out-of-time"), &unreachable, fx.now()))
+        .await
+        .expect("the fire is taken");
+    let ended_for = run_state(&fx, &run_scope())
+        .await
+        .run()
+        .expect("the run accepted")
+        .terminal_reason
+        .clone();
+    assert_out_of(
+        ended_for.as_ref(),
+        AgentBudgetDimension::WallClock,
+        "at the fire",
+    );
+
+    assert!(Box::pin(sweep(&fx, &[])).await, "at rest");
+    assert_ended_out_of(&fx, AgentBudgetDimension::WallClock, "once it is answered").await;
+    assert_eq!(
+        run_state(&fx, &run_scope())
+            .await
+            .run()
+            .expect("the run accepted")
+            .terminal_reason,
+        ended_for
+    );
 }
 
 // ---------------------------------------------------------------------------

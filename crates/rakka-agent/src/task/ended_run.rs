@@ -406,7 +406,8 @@ pub(super) fn settle_ended_run(
 ///
 /// The assignee is kept, so a new run goes to the same agent, and the next
 /// generation gives it a new id. The run refused nothing, so no refusal is
-/// recorded. What the run's children still do is theirs: none is cancelled.
+/// recorded. The run's children are the run's to cancel, and its end did
+/// (issue #337): the task does nothing about them, and waits for none.
 /// This counts no retry: the caller does, when the release is one.
 fn release_ended_run(
     state: &mut AgentTaskState,

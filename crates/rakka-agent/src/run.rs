@@ -1246,14 +1246,15 @@ impl AgentRun {
     ///   started and has not yet decided a cancel for
     ///   ([`AgentLoopState::workflows_owed_a_cancel`]).
     ///
-    /// The second is short. The settle pass decides those cancels right
-    /// after the write that decided the end (`commit_workflow_cancels`), and
-    /// each cancel it sends is a call of the run's own from then on. The end
-    /// waits for the cancel's answer and never for the workflow's: a cancel
-    /// whose outcome is unknown needs a person, and an ended run has no
-    /// checkpoint to ask one with (issue #123). A delegated child holds
-    /// nothing up, because its cancel is an exchange, which an ended run's
-    /// journal still sends.
+    /// The second is short. The pass that decides the end, or that follows
+    /// the write that did, decides those cancels too
+    /// (`commit_workflow_cancels`), be it a command's, a delivery's or a
+    /// sweep's, and each cancel it sends is a call of the run's own from then
+    /// on. The end waits for the cancel's answer and never for the
+    /// workflow's: a cancel whose outcome is unknown needs a person, and an
+    /// ended run has no checkpoint to ask one with (issue #123). A delegated
+    /// child holds nothing up, because its cancel is an exchange, which an
+    /// ended run's journal still sends.
     fn holds_decided_end(&self, reason: &AgentRunTerminalReason) -> bool {
         self.loop_state.holds_call_an_end_waits_for()
             || (reason.cancels_children()
@@ -3037,7 +3038,8 @@ fn terminate(
 /// children (a spent budget, issue #337) owes each delegated one an exchange,
 /// which this same write puts in the journal and an ended run still sends.
 /// It waits only until each started workflow's cancel is decided and
-/// answered, which the settle pass that follows this write sees to.
+/// answered. The pass this write is part of, or the one that follows it,
+/// decides them (`commit_workflow_cancels`).
 fn end_when_settled(
     state: &mut AgentRunState,
     reason: AgentRunTerminalReason,
@@ -3057,6 +3059,10 @@ fn end_when_settled(
     // and a wind-down that took this run over would wait for it for good.
     // A budget's end finds none.
     run.loop_state.clear_answered_proposal();
+    // A request for more budget is over too, as in `terminate`: the task's
+    // answer would otherwise end the run again, for the limit it had asked
+    // about and not the one it ended on.
+    run.loop_state.clear_pending_top_up();
     fence_unsent(run, &scope, false, now);
     settle_run_disposition(state, now)
 }
@@ -4404,9 +4410,9 @@ fn settle_goal_evaluation_exchange(
 /// stops the run with the *original* structured exhaustion, because a run must
 /// not park on an empty answer forever.
 ///
-/// A grant that arrives after the run has ended is ignored: the end cleared
-/// the park, and the task's escrow already recorded the grant and frees it on
-/// the run's return, so there is nothing for the run to do.
+/// A grant that arrives after the run's end was decided is ignored: the end
+/// cleared the park, and the task's escrow already recorded the grant and
+/// frees it on the run's return, so there is nothing for the run to do.
 ///
 /// The grant moves no status. A run parks under `Running` and takes no step
 /// while it is parked, so it is `Running` still when the grant arrives unless
@@ -10983,10 +10989,14 @@ where
             // snapshot, so a snapshot sees the prior turn the loop just recorded.
             let flushed = self.flush_session_memory(now).await?;
             let snapshotted = self.persist_context_snapshots(now).await?;
-            let dispatched = self.dispatch_effects(now).await?;
+            // A delivery that decides an end must not leave the cancels it
+            // calls for undecided: nothing on the record would say a pass is
+            // owed.
+            let (cancels, dispatched) = self.send_what_is_owed(now).await?;
             let decisions = self.flush_decision_events(now).await?;
             if advanced == 0
                 && dispatched == 0
+                && cancels == 0
                 && flushed == 0
                 && snapshotted == 0
                 && decisions == 0
@@ -11047,13 +11057,9 @@ where
         let mut progress = AgentRunProgress::default();
         for _round in 0..AGENT_RUN_MAX_SETTLE_ROUNDS {
             let advanced = self.advance_loop(now).await?;
-            // The wind-down's owed workflow-cancel decisions commit before
-            // the flush, so a committed cancel effect reaches the outbox in
-            // this same round ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)).
-            let cancels = self.commit_workflow_cancels(now).await?;
             let flushed = self.flush_session_memory(now).await?;
             let snapshotted = self.persist_context_snapshots(now).await?;
-            let dispatched = self.dispatch_effects(now).await?;
+            let (cancels, dispatched) = self.send_what_is_owed(now).await?;
             let decisions = self.flush_decision_events(now).await?;
             // Settling a reply commits a transition of its own: the children's
             // refusals of a parked run's cancel can end it, and so its wait
@@ -11966,6 +11972,32 @@ where
         })
     }
 
+    /// Decides the workflow cancels the run owes, then sends what can be
+    /// sent. Answers how many cancels it decided, and how many effects it
+    /// marked `Ready`.
+    ///
+    /// The cancels are decided before the send step, so that one goes out in
+    /// this same round and the step counts it against the run's limit on
+    /// calls at once before it sends a turn's call beside it (issue #257).
+    ///
+    /// They are decided again after the step if it began a wind-down, as it
+    /// does when it finds a call to send past one of the run's time limits:
+    /// that end calls for cancels nothing had asked for (issue #337). A
+    /// decision counts as progress, so the caller goes round again, and that
+    /// round hands the cancel over, or ends a run that has none to send.
+    async fn send_what_is_owed(
+        &mut self,
+        now: AgentTimestampMillis,
+    ) -> AgentRunResult<(usize, usize)> {
+        let mut cancels = self.commit_workflow_cancels(now).await?;
+        let winding_down = self.shows_winding_down();
+        let dispatched = self.dispatch_effects(now).await?;
+        if !winding_down && self.shows_winding_down() {
+            cancels += self.commit_workflow_cancels(now).await?;
+        }
+        Ok((cancels, dispatched))
+    }
+
     /// Commits the workflow-cancel decisions a wind-down or straggler chase
     /// owes ([specification 8.7](../../../docs/plans/rakka-agent/spec.md)):
     /// for each started, unsettled invocation in a cancelled scope, either
@@ -11973,8 +12005,9 @@ where
     /// `supports_cancellation`, and reserving its attempts like the
     /// compensation it parallels, never refused for the run's (issue #257) —
     /// or a durable `Unsupported` disposition: the request's observable
-    /// outcome when no effect may exist, leaving the parent to wait for the
-    /// child's natural terminal result. This build never records
+    /// outcome when no effect may exist, leaving a wind-down to wait for the
+    /// child's natural terminal result, and an end out of budget with nothing
+    /// to wait for. This build never records
     /// `Unaffordable`, and reads a cell an earlier build recorded it on as
     /// undecided: this pass records that cell's decision, the cancel or
     /// `Unsupported`, and the decision replaces the mark. A cell past the
@@ -11993,10 +12026,11 @@ where
     /// and `AgentRun::holds_decided_end` holds an end out of budget until
     /// every cancel is decided and answered. Where no cancel is left to send,
     /// the next round's advance step ends that run
-    /// ([`AgentRun::needs_decided_end`]). For a *normally completing* parent the straggler chase is therefore best-effort by
-    /// construction: fan-in never blocks the parent's own completion (slice
-    /// 4.4), so a parent that completes in the same window leaves its straggler running, exactly as it did before the
-    /// chase existed. And the batch stops at the per-run outstanding-effect
+    /// ([`AgentRun::needs_decided_end`]). For a *normally completing* parent
+    /// the straggler chase is therefore best-effort by construction: fan-in
+    /// never blocks the parent's own completion (slice 4.4), so a parent that
+    /// completes in the same window leaves its straggler running, exactly as
+    /// it did before the chase existed. And the batch stops at the per-run outstanding-effect
     /// bound rather than overflowing it, because an overflow would abort the
     /// whole transition and re-abort identically on every later pass.
     async fn commit_workflow_cancels(
@@ -12170,8 +12204,9 @@ where
     /// and the transition carries the exchanges the end owes. The end comes
     /// first, and the plan is made again for a run that is winding down, so
     /// nothing the fence forbids is made `Ready` beside it. What this returns
-    /// counts only the effects marked: the end's decision events and the
-    /// exchanges it owes are flushed and driven later in the same round.
+    /// counts only the effects marked: the workflow cancels the end calls for
+    /// are decided, its decision events flushed and the exchanges it owes
+    /// driven, later in the same round.
     ///
     /// The ordering is the fence's foundation: the transition that marks an
     /// effect `Ready` commits **before** any sink write for it starts, so a
