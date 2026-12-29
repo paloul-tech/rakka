@@ -1,9 +1,9 @@
 //! Local actor system.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug, Formatter};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,8 +49,11 @@ pub(crate) struct ActorSystemInner {
     shutdown_config: ActorSystemShutdownConfig,
     coordinated_shutdown: CoordinatedShutdown,
     receptionist: Arc<ReceptionistRegistry>,
-    actors: Mutex<Vec<ActorStopHandle>>,
-    live_actors: Mutex<HashMap<ActorPath, Arc<ActorCell>>>,
+    live_actors: Mutex<HashMap<ActorPath, ActorStopHandle>>,
+    started_actors: AtomicUsize,
+    /// Path and mailbox capacity of the actors whose backlog `record_metrics` last
+    /// recorded as more than zero.
+    recorded_backlogs: Mutex<HashSet<(ActorPath, usize)>>,
     terminating: std::sync::atomic::AtomicBool,
     terminated: std::sync::atomic::AtomicBool,
     termination_notify: Notify,
@@ -323,13 +326,13 @@ impl ActorSystemSnapshot {
         self.active_actors
     }
 
-    /// Number of actors ever registered with this system.
+    /// Number of actors ever started in this system, stopped ones included.
     #[must_use]
     pub const fn total_actors(&self) -> usize {
         self.total_actors
     }
 
-    /// Actor runtime snapshots.
+    /// Runtime snapshots of the actors that have not terminated.
     #[must_use]
     pub fn actors(&self) -> &[ActorRuntimeSnapshot] {
         &self.actors
@@ -400,8 +403,9 @@ impl ActorSystem {
                     metrics,
                 ),
                 receptionist: Arc::new(ReceptionistRegistry::new()),
-                actors: Mutex::new(Vec::new()),
                 live_actors: Mutex::new(HashMap::new()),
+                started_actors: AtomicUsize::new(0),
+                recorded_backlogs: Mutex::new(HashSet::new()),
                 terminating: std::sync::atomic::AtomicBool::new(false),
                 terminated: std::sync::atomic::AtomicBool::new(false),
                 termination_notify: Notify::new(),
@@ -473,21 +477,37 @@ impl ActorSystem {
     }
 
     /// Returns a serializable actor-system snapshot.
+    ///
+    /// It lists the actors that have not terminated, in the order they started, and
+    /// counts every actor ever started. The snapshot of a stopped actor, with its
+    /// termination reason, is available from [`ActorRef::snapshot`].
     #[must_use]
     pub fn snapshot(&self) -> ActorSystemSnapshot {
         let actors = self
-            .inner
-            .actors
-            .lock()
-            .expect("actor registry mutex poisoned")
+            .live_actors()
             .iter()
             .map(ActorStopHandle::snapshot)
+            .filter(|actor| !actor.terminated())
             .collect();
-        ActorSystemSnapshot::new(self.name(), actors)
+        let mut snapshot = ActorSystemSnapshot::new(self.name(), actors);
+        snapshot.total_actors = self.inner.started_actors.load(Ordering::Relaxed);
+        snapshot
     }
 
     /// Records actor-count and mailbox-depth metrics and returns the same snapshot.
+    ///
+    /// An actor that stopped since the last call and had messages queued then is
+    /// recorded once more with a depth of zero, so an exporter that keeps the last
+    /// value of each series does not go on showing its old backlog. Overlapping calls
+    /// record one after the other, so the recorder must not call this itself.
     pub fn record_metrics(&self) -> ActorSystemSnapshot {
+        // Held to the end, so that overlapping calls record one after the other: a
+        // backlog recorded after the zero that ends it would never be corrected.
+        let mut recorded_backlogs = self
+            .inner
+            .recorded_backlogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = self.snapshot();
         let total = snapshot.total_actors().to_string();
         let active = snapshot.active_actors().to_string();
@@ -502,21 +522,34 @@ impl ActorSystem {
             ],
         );
 
+        let mut emptied = std::mem::take(&mut *recorded_backlogs);
         for actor in snapshot.actors() {
-            let path = actor.path().to_string();
-            let capacity = actor.mailbox_capacity().to_string();
-            self.inner.metrics.record_gauge(
-                METRIC_ACTOR_MAILBOX_DEPTH,
-                actor.mailbox_depth() as f64,
-                &[
-                    ("system", snapshot.name()),
-                    ("actor", path.as_str()),
-                    ("capacity", capacity.as_str()),
-                ],
-            );
+            emptied.remove(&(actor.path().clone(), actor.mailbox_capacity()));
+        }
+        for (path, capacity) in emptied {
+            self.record_mailbox_depth(&path, capacity, 0);
+        }
+        for actor in snapshot.actors() {
+            let (path, capacity) = (actor.path(), actor.mailbox_capacity());
+            self.record_mailbox_depth(path, capacity, actor.mailbox_depth());
+            if actor.mailbox_depth() > 0 {
+                recorded_backlogs.insert((path.clone(), capacity));
+            }
         }
 
         snapshot
+    }
+
+    fn record_mailbox_depth(&self, path: &ActorPath, capacity: usize, depth: usize) {
+        self.inner.metrics.record_gauge(
+            METRIC_ACTOR_MAILBOX_DEPTH,
+            depth as f64,
+            &[
+                ("system", self.name()),
+                ("actor", path.as_str()),
+                ("capacity", capacity.to_string().as_str()),
+            ],
+        );
     }
 
     /// Spawns a local actor with default options.
@@ -716,14 +749,7 @@ impl ActorSystem {
 
     /// Sends stop signals to all actors known by this system.
     pub fn shutdown(&self) {
-        let actors = self
-            .inner
-            .actors
-            .lock()
-            .expect("actor registry mutex poisoned")
-            .clone();
-
-        for actor in actors {
+        for actor in self.live_actors() {
             actor.stop();
         }
     }
@@ -800,7 +826,14 @@ impl ActorSystem {
         self.inner.dead_letters.clone()
     }
 
-    pub(crate) fn register_actor_cell(&self, cell: Arc<ActorCell>) -> RakkaResult<()> {
+    pub(crate) fn register_actor(&self, actor: ActorStopHandle) -> RakkaResult<()> {
+        let mut live = self
+            .inner
+            .live_actors
+            .lock()
+            .expect("live actor registry mutex poisoned");
+        // Read under the registry lock: `terminate` sets the flag before it lists the
+        // actors to stop, so an actor either sees it here or is in that list.
         if self
             .inner
             .terminating
@@ -811,26 +844,22 @@ impl ActorSystem {
                 "cannot spawn actor while actor system is terminating",
             ));
         }
-
-        let mut live = self
-            .inner
-            .live_actors
-            .lock()
-            .expect("live actor registry mutex poisoned");
         if live
-            .get(cell.path())
+            .get(actor.path())
             .is_some_and(|registered| !registered.is_terminated())
         {
             return Err(RakkaError::core(
                 "actor-path-in-use",
-                format!("actor path '{}' is already live", cell.path()),
+                format!("actor path '{}' is already live", actor.path()),
             ));
         }
-        live.insert(cell.path().clone(), cell);
+        live.insert(actor.path().clone(), actor);
+        self.inner.started_actors.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    pub(crate) fn unregister_actor_cell(&self, cell: &Arc<ActorCell>) {
+    /// Forgets a terminated actor, unless its path has passed to a newer one.
+    pub(crate) fn unregister_actor(&self, cell: &ActorCell) {
         let mut live = self
             .inner
             .live_actors
@@ -838,7 +867,7 @@ impl ActorSystem {
             .expect("live actor registry mutex poisoned");
         if live
             .get(cell.path())
-            .is_some_and(|registered| registered.uid() == cell.uid())
+            .is_some_and(|registered| registered.cell().uid() == cell.uid())
         {
             live.remove(cell.path());
         }
@@ -846,12 +875,18 @@ impl ActorSystem {
         self.inner.termination_notify.notify_waiters();
     }
 
-    pub(crate) fn register_actor(&self, actor: ActorStopHandle) {
-        self.inner
-            .actors
+    /// The registered actors in the order they started.
+    fn live_actors(&self) -> Vec<ActorStopHandle> {
+        let mut actors = self
+            .inner
+            .live_actors
             .lock()
-            .expect("actor registry mutex poisoned")
-            .push(actor);
+            .expect("live actor registry mutex poisoned")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        actors.sort_unstable_by_key(|actor| actor.cell().uid().value());
+        actors
     }
 
     fn register_actor_system_shutdown_tasks(&self) -> RakkaResult<()> {
@@ -918,15 +953,8 @@ impl ActorSystem {
     }
 
     fn stop_actors_in_namespace(&self, namespace: ActorNamespace) -> usize {
-        let actors = self
-            .inner
-            .actors
-            .lock()
-            .expect("actor registry mutex poisoned")
-            .clone();
-
         let mut stopped = 0usize;
-        for actor in actors {
+        for actor in self.live_actors() {
             if !actor.is_terminated() && self.actor_in_namespace(actor.path(), namespace) {
                 actor.stop();
                 stopped += 1;
@@ -1020,12 +1048,15 @@ impl ActorSystem {
             .live_actors
             .lock()
             .expect("live actor registry mutex poisoned");
-        let cell = live.get(serialized.path()).ok_or_else(|| {
-            RakkaError::core(
-                "actor-ref-not-found",
-                format!("actor ref '{}' is not live", serialized.path()),
-            )
-        })?;
+        let cell = live
+            .get(serialized.path())
+            .map(ActorStopHandle::cell)
+            .ok_or_else(|| {
+                RakkaError::core(
+                    "actor-ref-not-found",
+                    format!("actor ref '{}' is not live", serialized.path()),
+                )
+            })?;
 
         if cell.uid() != serialized.uid() {
             return Err(RakkaError::core(

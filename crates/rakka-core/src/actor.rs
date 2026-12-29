@@ -263,12 +263,12 @@ where
     SetupActor::new(setup)
 }
 
-/// Failure observed while executing an actor handler.
+/// Failure observed while executing an actor's code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActorFailure {
-    /// Actor handler returned an error.
+    /// Actor handler or lifecycle hook returned an error.
     Error(RakkaError),
-    /// Actor handler panicked.
+    /// Actor handler, lifecycle hook or factory panicked.
     Panic,
 }
 
@@ -1353,6 +1353,10 @@ impl ActorStopHandle {
     pub(crate) fn is_terminated(&self) -> bool {
         self.cell.is_terminated()
     }
+
+    pub(crate) fn cell(&self) -> &Arc<ActorCell> {
+        &self.cell
+    }
 }
 
 pub(crate) fn spawn_actor_task<A, F>(
@@ -1376,12 +1380,11 @@ where
         system.dead_letters(),
         options.mailbox_capacity,
     ));
-    system.register_actor_cell(cell.clone())?;
     let actor_ref = ActorRef {
         sender,
         cell: cell.clone(),
     };
-    system.register_actor(actor_ref.stop_handle());
+    system.register_actor(actor_ref.stop_handle())?;
     let factory = Arc::new(factory);
     let task_ref = actor_ref.clone();
     tokio::spawn(run_actor_task(
@@ -1401,12 +1404,24 @@ async fn run_actor_task<A, F>(
     A: Actor,
     F: Fn() -> A + Send + Sync + 'static,
 {
-    let mut actor = factory();
+    // The application's code (the factory, the hooks, the handler, the messages) runs
+    // only through `catch_panic` and `catch_actor_result`. A panic that escaped would
+    // end this task before it marks the actor terminated: its watchers would not be
+    // told, and its path would stay taken.
+    let mut actor = match catch_panic(|| factory()) {
+        Ok(actor) => actor,
+        Err(failure) => {
+            drain_mailbox(&mut receiver, &cell).await;
+            cell.mark_terminated(TerminationReason::Failed(failure));
+            system.unregister_actor(&cell);
+            return;
+        }
+    };
     let mut ctx = ActorContext::new(system.clone(), actor_ref);
     let mut restart_count = 0usize;
     let mut termination_reason = TerminationReason::Normal;
 
-    if let Some(reason) = lifecycle_failure(catch_actor_result(actor.started(&mut ctx)).await) {
+    if let Some(reason) = lifecycle_failure(catch_actor_result(|| actor.started(&mut ctx)).await) {
         termination_reason = reason;
     } else {
         ctx.arm_receive_timeout();
@@ -1418,7 +1433,7 @@ async fn run_actor_task<A, F>(
                     break;
                 }
                 Envelope::User(msg) => {
-                    let outcome = catch_actor_result(actor.handle(&mut ctx, msg)).await;
+                    let outcome = catch_actor_result(|| actor.handle(&mut ctx, msg)).await;
                     match outcome {
                         Ok(Ok(ActorAction::Continue)) => {
                             ctx.arm_receive_timeout();
@@ -1466,6 +1481,20 @@ async fn run_actor_task<A, F>(
         }
     }
 
+    drain_mailbox(&mut receiver, &cell).await;
+
+    let _ = catch_actor_result(|| actor.stopped(&mut ctx, &termination_reason)).await;
+    ctx.stop_runtime_owned_tasks();
+    cell.mark_terminated(termination_reason);
+    system.unregister_actor(&cell);
+}
+
+/// Closes the mailbox of an actor that takes no more messages, and publishes what is
+/// left in it as dead letters.
+async fn drain_mailbox<M>(receiver: &mut mpsc::Receiver<Envelope<M>>, cell: &ActorCell)
+where
+    M: Message,
+{
     cell.mark_stopping();
     receiver.close();
     // `recv`, not `try_recv`: a send that took its place in the mailbox before the
@@ -1480,12 +1509,9 @@ async fn run_actor_task<A, F>(
                 reason: DeadLetterReason::MailboxClosed,
             });
         }
+        // Dropping the message runs its own code, which can panic.
+        let _ = catch_panic(|| drop(envelope));
     }
-
-    let _ = catch_actor_result(actor.stopped(&mut ctx, &termination_reason)).await;
-    ctx.stop_runtime_owned_tasks();
-    cell.mark_terminated(termination_reason);
-    system.unregister_actor_cell(&cell);
 }
 
 fn lifecycle_failure(outcome: Result<ActorResult, ActorFailure>) -> Option<TerminationReason> {
@@ -1511,10 +1537,7 @@ where
 {
     match strategy {
         SupervisionStrategy::Resume => None,
-        SupervisionStrategy::Restart => {
-            *actor = factory.as_ref()();
-            lifecycle_failure(catch_actor_result(actor.restarted(ctx, failure)).await)
-        }
+        SupervisionStrategy::Restart => restart(actor, ctx, factory.as_ref(), failure).await,
         SupervisionStrategy::Stop => Some(TerminationReason::Failed(failure.clone())),
         SupervisionStrategy::Escalate => Some(TerminationReason::Escalated(failure.clone())),
         SupervisionStrategy::RestartWithBackoff {
@@ -1529,10 +1552,29 @@ where
             let delay = backoff_delay(*min_backoff, *max_backoff, *restart_count);
             *restart_count += 1;
             tokio::time::sleep(delay).await;
-            *actor = factory.as_ref()();
-            lifecycle_failure(catch_actor_result(actor.restarted(ctx, failure)).await)
+            restart(actor, ctx, factory.as_ref(), failure).await
         }
     }
+}
+
+/// Replaces the actor instance and runs its `restarted` hook. Returns the reason the
+/// actor ends with when either panics or the hook fails: a second restart would run
+/// the same code again.
+async fn restart<A, F>(
+    actor: &mut A,
+    ctx: &mut ActorContext<A::Msg>,
+    factory: &F,
+    failure: &ActorFailure,
+) -> Option<TerminationReason>
+where
+    A: Actor,
+    F: Fn() -> A + Send + Sync + 'static,
+{
+    // The assignment also drops the old instance, which can panic too.
+    if let Err(panic) = catch_panic(|| *actor = factory()) {
+        return Some(TerminationReason::Failed(panic));
+    }
+    lifecycle_failure(catch_actor_result(|| actor.restarted(ctx, failure)).await)
 }
 
 fn backoff_delay(min_backoff: Duration, max_backoff: Duration, restart_count: usize) -> Duration {
@@ -1540,11 +1582,20 @@ fn backoff_delay(min_backoff: Duration, max_backoff: Duration, restart_count: us
     min_backoff.saturating_mul(factor).min(max_backoff)
 }
 
-async fn catch_actor_result(future: ActorFuture<'_>) -> Result<ActorResult, ActorFailure> {
+/// Runs a handler or hook and turns a panic into a failure, whether it comes before
+/// the call returns its future or inside the future.
+async fn catch_actor_result<'a>(
+    call: impl FnOnce() -> ActorFuture<'a>,
+) -> Result<ActorResult, ActorFailure> {
+    let future = catch_panic(call)?;
     AssertUnwindSafe(future)
         .catch_unwind()
         .await
         .map_err(|_panic| ActorFailure::Panic)
+}
+
+fn catch_panic<T>(call: impl FnOnce() -> T) -> Result<T, ActorFailure> {
+    std::panic::catch_unwind(AssertUnwindSafe(call)).map_err(|_panic| ActorFailure::Panic)
 }
 
 enum Envelope<M>
@@ -1756,7 +1807,9 @@ impl ActorCell {
         };
 
         for watcher in watchers {
-            watcher.notify(terminated.clone());
+            // The watcher's own code turns the notice into its message. A panic there
+            // must not stop this actor from ending or the next watcher from being told.
+            let _ = catch_panic(|| watcher.notify(terminated.clone()));
         }
     }
 }

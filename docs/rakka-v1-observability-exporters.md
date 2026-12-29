@@ -91,6 +91,13 @@ rakka_http::register_coordinated_shutdown_snapshot(
 );
 ```
 
+An actor system snapshot lists the actors that have not terminated, in the order
+they started. `total_actors` counts every actor ever started. `record_metrics()`
+records a mailbox depth for each listed actor, and one last depth of zero for an
+actor that had messages queued at the previous call and has stopped since. The
+end of one actor is on its own `ActorRef::snapshot()`, or in the `ActorTerminated`
+notice its watchers receive.
+
 Common snapshot providers include actor system snapshots, coordinated shutdown
 state, cluster membership operational snapshots, shard ownership snapshots,
 process actor status, stream status, Kubernetes health, HTTP/gRPC adapter state,
