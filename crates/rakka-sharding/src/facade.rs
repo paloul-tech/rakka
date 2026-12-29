@@ -133,6 +133,13 @@ impl<M> EntityContext<M> {
         self.local.actor_name()
     }
 
+    /// Name for an actor this entity starts beside itself, which no entity has.
+    /// See [`LocalEntityContext::child_actor_name`].
+    #[must_use]
+    pub fn child_actor_name(&self, suffix: &str) -> String {
+        self.local.child_actor_name(suffix)
+    }
+
     /// Low-level local entity context.
     #[must_use]
     pub const fn local_context(&self) -> &LocalEntityContext {

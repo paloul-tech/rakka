@@ -159,6 +159,24 @@ wire format, persistence id or shard assignment changes.
     created: a concern for long ids outside ASCII, at nine characters for each
     Japanese one.
 
+### Child actor names and routes shared by two types
+
+Issue #347 changes two things in this process alone. Nothing stored, no wire format
+and no public signature changes, and builds can be mixed.
+
+- **The A2A host names a run's child actor `<entity name>~agent-run-<n>`,** where it
+  was `<entity name>-agent-run-<n>`, a name another entity could have. The child's
+  actor path changes, in logs and in the `actor` label of
+  `rakka.actor.mailbox.depth`. An application that joins a suffix to `actor_name()`
+  itself has the same weakness, and should use `child_actor_name(suffix)`.
+- **A `LocalEntityRoute` refuses a second entity type** with
+  `EntityDeliveryFailure::Rejected` (`entity-rejected`), and a start of one with
+  `ShardingError::RememberedEntityReplay`. It served both before, but took equal
+  ids of the two for one entity, and a handoff of one type's shard stopped the
+  other's shard of the same number. Only an application that wires routes by hand
+  and gives one route, or its clones, to regions of two types is affected: give each
+  type its own. The type is the first the route is asked to deliver to or to start.
+
 ### Late replies
 
 A reply nobody waits for (its request stopped being pending because the ask

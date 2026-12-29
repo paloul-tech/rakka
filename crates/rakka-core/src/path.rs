@@ -104,9 +104,9 @@ pub fn validate_actor_path_segment(segment: &str) -> RakkaResult<()> {
 /// ASCII letters and digits, `-`, `_` and `.` stay as they are, and every
 /// other byte of the value becomes `%` and its two hexadecimal digits: `a/b`
 /// is `a%2Fb`. A URL decoder reads it back, but a URL encoder can leave more
-/// characters as they are, such as `~`. So a value made of those characters alone is its
-/// own segment, and the value can be read back from any segment. An empty
-/// value is `%`, which is no other value's segment.
+/// characters as they are, such as `~`. So a value made of those characters
+/// alone is its own segment, and the value can be read back from any segment.
+/// An empty value is `%`, which is no other value's segment.
 ///
 /// A segment is up to three times as long as its value in bytes.
 #[must_use]

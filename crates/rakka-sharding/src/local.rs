@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rakka_cluster::NodeId;
@@ -77,9 +77,31 @@ impl LocalEntityContext {
     pub fn actor_name(&self) -> &str {
         &self.actor_name
     }
+
+    /// Name for an actor this entity starts beside itself in the
+    /// `ActorSystem`: the entity's [`actor_name`](Self::actor_name), `~` and
+    /// the suffix.
+    ///
+    /// No entity's name contains `~`, so the name is not another entity's, and
+    /// it is this entity's alone. A suffix joined with a hyphen has neither
+    /// property: `task-1` and the suffix `run` give the name of the entity
+    /// `task-1-run` in the same shard, and one of the two cannot start (issue
+    /// #347).
+    ///
+    /// The suffix is taken as it is, so spawning refuses one with a character
+    /// no actor name may have, such as `/`.
+    #[must_use]
+    pub fn child_actor_name(&self, suffix: &str) -> String {
+        format!("{}~{suffix}", self.actor_name)
+    }
 }
 
 /// Local route that starts sharded entity actors on demand.
+///
+/// A route serves one entity type, the first it is asked to deliver to or to
+/// start, and refuses every other as [`EntityDeliveryFailure::Rejected`]. Its
+/// lookups and its shard handoff states name no type, so a second one's
+/// entities would be taken for the first's (issue #347). Clones share the type.
 ///
 /// Each entity occupies one slot that is either active or stopping. Delivery, the
 /// decision to stop an incarnation, and the stop itself all run under the slot
@@ -96,6 +118,8 @@ where
     system: ActorSystem,
     actor_options: ActorOptions,
     factory: Arc<F>,
+    /// The type this route serves, set by the first delivery or activation.
+    entity_type: Arc<OnceLock<EntityType>>,
     actors: Arc<Mutex<SlotRegistry<M>>>,
     shard_states: Arc<Mutex<BTreeMap<ShardId, ShardHandoffState>>>,
     armed_idle_timers: Arc<AtomicUsize>,
@@ -166,6 +190,7 @@ where
             system,
             actor_options: ActorOptions::default(),
             factory: Arc::new(factory),
+            entity_type: Arc::new(OnceLock::new()),
             actors: Arc::new(Mutex::new(BTreeMap::new())),
             shard_states: Arc::new(Mutex::new(BTreeMap::new())),
             armed_idle_timers: Arc::new(AtomicUsize::new(0)),
@@ -707,6 +732,7 @@ where
                 shard_id,
                 message: failure.to_string(),
             };
+        self.ensure_serves(entity_type).map_err(replay_error)?;
         let context = LocalEntityContext::new(
             self.local_node_id.clone(),
             entity_type.clone(),
@@ -757,6 +783,19 @@ where
             .lock()
             .expect("local shard state registry mutex poisoned")
             .insert(shard_id, state);
+    }
+
+    /// Refuses every entity type but the first one the route was given.
+    fn ensure_serves(&self, entity_type: &EntityType) -> Result<(), EntityDeliveryFailure> {
+        let served = self.entity_type.get_or_init(|| entity_type.clone());
+        if served == entity_type {
+            Ok(())
+        } else {
+            Err(EntityDeliveryFailure::Rejected(format!(
+                "this local route serves entity type {served}, not {entity_type}; \
+                 give each entity type a route of its own"
+            )))
+        }
     }
 
     fn ensure_shard_accepts_delivery(
@@ -940,6 +979,7 @@ where
             system: self.system.clone(),
             actor_options: self.actor_options.clone(),
             factory: self.factory.clone(),
+            entity_type: self.entity_type.clone(),
             actors: self.actors.clone(),
             shard_states: self.shard_states.clone(),
             armed_idle_timers: self.armed_idle_timers.clone(),
@@ -977,6 +1017,13 @@ where
                     owner: message.owner().clone(),
                 },
                 message: message.into_message(),
+            });
+        }
+
+        if let Err(failure) = self.ensure_serves(message.entity_type()) {
+            return Err(EntityTellError::Delivery {
+                message: message.into_message(),
+                failure,
             });
         }
 
@@ -1066,6 +1113,28 @@ mod tests {
     use super::*;
     use rakka_core::{actor_future, ActorAction, ActorContext, ActorFuture, DeadLetterReason};
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn a_childs_name_is_no_entitys_name() {
+        let context = |entity_id: &str| {
+            LocalEntityContext::new(
+                NodeId::new("rakka-0", "uid-a"),
+                EntityType::new("T"),
+                EntityId::new(entity_id),
+                ShardId::new(0),
+            )
+        };
+        let child = context("task-1").child_actor_name("run");
+        assert_eq!(child, "shard-T-0-task-1~run");
+        rakka_core::validate_actor_path_segment(&child).expect("an actor can have the name");
+
+        // An entity that asks for the name, and one whose child would share it.
+        for entity_id in ["task-1-run", "task-1~run", "task-1%7Erun"] {
+            assert_ne!(context(entity_id).actor_name(), child);
+        }
+        assert_ne!(context("task").child_actor_name("1~run"), child);
+        assert_ne!(context("task-1~run").child_actor_name("run"), child);
+    }
 
     fn name_of(entity_type: &str, shard: u32, entity_id: &str) -> String {
         LocalEntityContext::new(

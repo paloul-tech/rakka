@@ -2525,6 +2525,76 @@ async fn ids_that_differ_only_in_special_characters_run_side_by_side() {
     assert_eq!(route.entity_count(), ids.len());
 }
 
+/// A local route serves one entity type: it keeps its entities by id alone and
+/// its handoff states by shard alone, so a second type's entity with an equal
+/// id would be taken for the first's (issue #347).
+#[tokio::test]
+async fn a_local_route_refuses_a_second_entity_type() {
+    let membership = membership_with_up_nodes(vec![node("rakka-0", "uid-a")]);
+    let config = ShardingConfig::new(1).unwrap();
+    let route = LocalEntityRoute::new(
+        membership.local_node_id().clone(),
+        ActorSystem::new("one-type-per-route"),
+        |context: LocalEntityContext| CartEntity {
+            context,
+            items: Vec::new(),
+        },
+    );
+    let region_of = |entity_type: &str| {
+        let entity_type = EntityType::new(entity_type);
+        let mut coordinator = ShardCoordinator::new(entity_type.clone(), config.clone());
+        coordinator.reconcile(&membership);
+        // Clones of one route, as two regions wired by hand would hold them.
+        ShardRegion::from_snapshot(
+            entity_type,
+            config.clone(),
+            &coordinator.snapshot(),
+            route.clone(),
+        )
+        .unwrap()
+    };
+    let carts = region_of("Cart");
+    let orders = region_of("Order");
+
+    carts
+        .entity_ref("one")
+        .tell(&carts, CartCommand::Add("a cart's item".to_string()))
+        .unwrap();
+
+    // An equal id and one the route has not seen: both are another type's.
+    for id in ["one", "two"] {
+        let refused = orders
+            .entity_ref(id)
+            .tell(&orders, CartCommand::Add("an order's item".to_string()))
+            .expect_err("the route serves carts");
+        let EntityTellError::Delivery {
+            message: CartCommand::Add(item),
+            failure: failure @ EntityDeliveryFailure::Rejected(_),
+        } = refused
+        else {
+            panic!("expected a refused delivery, got {refused:?}");
+        };
+        assert_eq!(item, "an order's item", "the sender gets its message back");
+        let reason = failure.to_string();
+        assert!(
+            reason.contains("Cart") && reason.contains("Order"),
+            "the reason names both types: {reason}"
+        );
+        let refused = orders
+            .activate_entity(&EntityId::new(id))
+            .expect_err("a second type cannot be started either");
+        assert_eq!(refused.code(), "remembered-entity-replay");
+    }
+
+    let reply = carts
+        .entity_ref("one")
+        .ask(&carts, CartCommand::Get, Duration::from_millis(250))
+        .await
+        .expect("the cart is served as before");
+    assert_eq!(reply, "one:a cart's item");
+    assert_eq!(route.entity_count(), 1);
+}
+
 #[tokio::test]
 async fn local_entity_route_recreates_entity_after_self_passivation() {
     let membership = membership_with_up_nodes(vec![node("rakka-0", "uid-a")]);

@@ -43,6 +43,7 @@ routing.
 - `shard_id()`
 - `local_node_id()`
 - `actor_name()`
+- `child_actor_name(suffix)`
 - `persistence_id()`
 
 `persistence_id()` returns the same string format used by
@@ -60,6 +61,19 @@ run at the same time (issue #334). The name is for this process's actor paths,
 its logs and the `actor` label of `rakka.actor.mailbox.depth`. Name durable data
 with `rakka_persistence::PersistenceId::of(type, id)` instead, since the format
 can change.
+
+`child_actor_name(suffix)` names an actor the entity starts beside itself in the
+`ActorSystem`, such as the durable actor behind a routing shell:
+`shard-Cart-3-a%2Fb~durable`. No entity's name contains `~`, so no entity can take
+the name. Do not join a suffix to `actor_name()` with a hyphen: `task-1` and `run`
+give the name of the entity `task-1-run` in the same shard, and whichever starts
+second is refused `actor-path-in-use` (issue #347).
+
+A `LocalEntityRoute` wired by hand serves one entity type, the first it is asked to
+deliver to or to start. It refuses every other with
+`EntityDeliveryFailure::Rejected`, whose reason names both types. Give each type a
+route of its own, as `ClusterSharding` does: a route keeps its entities by id and
+its handoff states by shard, and neither names a type.
 
 ## Passivation And State
 
