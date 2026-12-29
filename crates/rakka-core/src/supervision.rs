@@ -4,8 +4,9 @@ use std::time::Duration;
 
 /// Local actor supervision strategy: what happens when an actor fails on a message.
 ///
-/// No strategy applies to a failure in `started` or `restarted`. That stops the
-/// actor with [`TerminationReason::Failed`](crate::TerminationReason::Failed).
+/// No strategy applies to a failure in `started` or `restarted`, or to a panic in the
+/// actor's factory. That stops the actor with
+/// [`TerminationReason::Failed`](crate::TerminationReason::Failed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisionStrategy {
     /// Keep the current actor state and continue with the next message.

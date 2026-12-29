@@ -1347,3 +1347,68 @@ async fn a_buffered_message_the_flush_cannot_deliver_is_dropped_with_a_warning()
     );
     fixture.handle_gate.as_ref().unwrap().add_permits(2);
 }
+
+/// Panics on `Passivate` before it returns its future, and counts what it records.
+struct PanickingEntity {
+    recorded: usize,
+}
+
+impl Actor for PanickingEntity {
+    type Msg = LifecycleCommand;
+
+    fn handle<'a>(
+        &'a mut self,
+        _ctx: &'a mut ActorContext<Self::Msg>,
+        msg: Self::Msg,
+    ) -> ActorFuture<'a> {
+        match msg {
+            LifecycleCommand::Passivate => panic!("before the future"),
+            LifecycleCommand::Record(_) => self.recorded += 1,
+            LifecycleCommand::Get(reply_to) => {
+                let _ = reply_to.reply(vec![self.recorded.to_string()]);
+            }
+        }
+        actor_future(async { Ok(ActorAction::Continue) })
+    }
+}
+
+/// The panic ends the incarnation like any failure, so the entity starts again for
+/// the next message. It used to hold every later message for an end that never came.
+#[tokio::test]
+async fn an_entity_whose_handler_panics_starts_again_on_its_next_message() {
+    let system = ActorSystem::new("panicking-entity");
+    let sharding = ClusterSharding::get(&system);
+    let key = EntityTypeKey::<LifecycleCommand>::new("Panicking")
+        .with_number_of_shards(4)
+        .unwrap();
+    let registration = sharding
+        .init(Entity::of(key.clone(), |_context| PanickingEntity {
+            recorded: 0,
+        }))
+        .unwrap();
+    let entity = registration.entity_ref_for("entity-1");
+
+    entity
+        .tell(LifecycleCommand::Record("a".to_string()))
+        .unwrap();
+    entity.tell(LifecycleCommand::Passivate).unwrap();
+    for _attempt in 0..200 {
+        if sharding
+            .registration_state(&key)
+            .is_some_and(|state| state.local_entity_count() == 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    entity
+        .tell(LifecycleCommand::Record("b".to_string()))
+        .unwrap();
+    let recorded = entity
+        .ask(LifecycleCommand::Get, Duration::from_secs(2))
+        .await
+        .expect("the entity should start again");
+    assert_eq!(recorded, strings(&["1"]));
+    system.shutdown();
+}
