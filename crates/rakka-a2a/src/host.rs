@@ -263,20 +263,10 @@ impl Actor for A2ARunEntity {
         _ctx: &'a mut ActorContext<Self::Msg>,
         _reason: &'a TerminationReason,
     ) -> ActorFuture<'a> {
-        let child = self.child.clone();
-        let run_id = self.run_id.clone();
-        actor_future(async move {
-            if let Some(child) = child {
-                if let Err(error) = child.stop() {
-                    tracing::warn!(
-                        run_id = run_id.as_str(),
-                        error = %error,
-                        "a2a run entity could not stop its run actor"
-                    );
-                }
-            }
-            Ok(ActorAction::Continue)
-        })
+        if let Some(child) = &self.child {
+            let _ = child.stop();
+        }
+        actor_future(async { Ok(ActorAction::Continue) })
     }
 }
 

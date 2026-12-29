@@ -466,9 +466,9 @@ async fn self_passivating_entity_answers_two_consecutive_asks_without_buffering(
 }
 
 #[tokio::test]
-async fn stop_that_cannot_be_queued_leaves_entity_active() {
+async fn an_idle_entity_with_a_full_mailbox_stops_once_it_has_handled_it() {
     let fixture = fixture(
-        "abandoned-stop",
+        "idle-full-mailbox",
         FixtureConfig {
             idle: Some(Duration::from_millis(20)),
             mailbox_capacity: Some(1),
@@ -481,16 +481,11 @@ async fn stop_that_cannot_be_queued_leaves_entity_active() {
     fixture.record(&entity, "blocked").unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
     fixture.record(&entity, "queued").unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-
-    assert_eq!(fixture.route.entity_count(), 1);
-    assert!(fixture.route.entity_actor(entity.entity_id()).is_some());
-
-    fixture.handle_gate.as_ref().unwrap().add_permits(2);
-    wait_for_entity_count(&fixture.route, 0, Duration::from_millis(200)).await;
-
-    fixture.handle_gate.as_ref().unwrap().add_permits(1);
+    // Still in its first message, with the second one queued.
+    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(1)).await;
     fixture.record(&entity, "after").unwrap();
+
+    fixture.handle_gate.as_ref().unwrap().add_permits(3);
     fixture.wait_for_handled(2, "after").await;
     assert_eq!(fixture.get(&entity).await, strings(&["after"]));
     assert_eq!(fixture.route.entity_count(), 1);
@@ -823,14 +818,46 @@ async fn shard_transfer_stops_an_entity_whose_mailbox_was_full() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     fixture.record(&entity, "queued").unwrap();
 
-    // The stop cannot be queued behind "queued": the entity stays active and
-    // registered, and the route owes it a stop.
-    assert_eq!(fixture.route.mark_shard_transferring(shard), 0);
-    assert_eq!(fixture.route.entity_count(), 1);
+    let actor = fixture.route.entity_actor(entity.entity_id()).unwrap();
+
+    assert_eq!(fixture.route.mark_shard_transferring(shard), 1);
+    assert_eq!(fixture.route.entity_count(), 0);
 
     fixture.handle_gate.as_ref().unwrap().add_permits(2);
-    wait_for_entity_count(&fixture.route, 0, Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(2), actor.when_terminated())
+        .await
+        .expect("the entity stops");
     assert!(fixture.route.entity_actor(entity.entity_id()).is_none());
+    assert_eq!(fixture.log(), log_entries(&[(1, "blocked"), (1, "queued")]));
+}
+
+#[tokio::test]
+async fn a_full_mailbox_refuses_a_stop_message_but_not_a_stop() {
+    let fixture = fixture(
+        "stop-message-full-mailbox",
+        FixtureConfig {
+            mailbox_capacity: Some(1),
+            handle_gate: true,
+            ..FixtureConfig::default()
+        },
+    );
+    let entity = fixture.entity("entity-1");
+    fixture.record(&entity, "blocked").unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    fixture.record(&entity, "queued").unwrap();
+    let actor = fixture.route.entity_actor(entity.entity_id()).unwrap();
+
+    let stop_message = Some(LifecycleCommand::Record("last".into()));
+    assert!(!fixture
+        .route
+        .passivate_entity_with(entity.entity_id(), stop_message));
+    assert_eq!(fixture.route.entity_count(), 1, "still active");
+    assert!(fixture.route.passivate_entity(entity.entity_id()));
+
+    fixture.handle_gate.as_ref().unwrap().add_permits(3);
+    tokio::time::timeout(Duration::from_secs(2), actor.when_terminated())
+        .await
+        .expect("the entity stops");
     assert_eq!(fixture.log(), log_entries(&[(1, "blocked"), (1, "queued")]));
 }
 
