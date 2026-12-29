@@ -1639,6 +1639,75 @@ async fn a_mixed_fan_out_resolves_over_delegations_and_workflow_members() {
     assert_eq!(resolution.satisfied_by.len(), 2);
 }
 
+/// A run that waits for a workflow it started rests on the same group, so its
+/// active clock stands still as well (issue #336): with ten minutes of
+/// active time it waits an hour for the result, a fire within the hour finds
+/// nothing to do, and it completes on its own turns' time.
+#[tokio::test]
+async fn a_wait_for_a_workflow_stops_the_active_clock() {
+    const HOUR_MS: u64 = 3_600_000;
+    let fixture = workflow_fixture(
+        RecordingWorkflowExecutor::new(StartMode::Started),
+        workflow_await_turn(),
+    );
+    fixture.instantiate_agent().await;
+    fixture
+        .apply_task_command(goal_task_creation_command(
+            task_definition().with_budgets(rakka_agent::AgentBudgetCeilings {
+                max_active_millis: Some(HOUR_MS / 6),
+                ..rakka_agent::AgentBudgetCeilings::unbounded()
+            }),
+            goal_spec_draft(goal_spec_with_workflow(None), true),
+        ))
+        .await
+        .expect("the goal task should create");
+    fixture.pump().await.expect("the loop should converge");
+    let (phase, _, _) = parked_phase(&fixture).await;
+    assert_eq!(phase, AgentLoopPhase::AwaitingChildren);
+    let (invocation, _) = committed_invocation(&fixture).await;
+
+    fixture
+        .clock
+        .store(HOUR_MS, std::sync::atomic::Ordering::SeqCst);
+    let fired = deliver_command(
+        &fixture,
+        AgentRunEntityCommand::FireCheckpointTimers {
+            operation_id: rakka_agent::AgentOperationId::new(
+                rakka_agent::AgentOperationKind::Command,
+                [TENANT, "checkpoint-timers", "waiting"],
+            )
+            .expect("the operation id derives"),
+        },
+    )
+    .await
+    .expect("the fire is taken");
+    assert!(
+        matches!(fired, rakka_agent::AgentRunEntityReply::Unchanged { .. }),
+        "{fired:?}"
+    );
+
+    deliver_result(
+        &fixture,
+        &invocation,
+        child_workflow_run_id(&invocation),
+        AgentWorkflowTerminalStatus::Completed,
+    )
+    .await
+    .expect("the workflow result applies");
+    fixture.pump().await.expect("the loop should converge");
+    let mut run = fixture.run();
+    run.recover(fixture.now()).await.expect("recover");
+    let state = run.state().expect("state");
+    assert_eq!(state.status(), Some(AgentRunStatus::Completed));
+    let active = state
+        .loop_state()
+        .expect("loop state")
+        .budget()
+        .active_millis(fixture.now())
+        .expect("the run has an active limit");
+    assert!(active < 1_000, "its own turns alone, not {active} ms");
+}
+
 /// A send executor that reports one named child, for the mixed test.
 fn sending_executor() -> Arc<dyn rakka_agent::AgentA2aSendExecutor> {
     struct Sending;

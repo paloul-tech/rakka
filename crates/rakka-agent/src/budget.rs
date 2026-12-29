@@ -551,7 +551,8 @@ pub struct AgentBudgetLimits {
     pub max_wall_clock_millis: Option<u64>,
     /// Maximum active time, in milliseconds: the run's time less the time it
     /// rests on a wait for a person (`WaitingForApproval`,
-    /// `WaitingForAuthorization`, `WaitingForReconciliation`).
+    /// `WaitingForAuthorization`, `WaitingForReconciliation`) or on a fan-in
+    /// wait for the agents and workflows it handed work to (issue #336).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_active_millis: Option<u64>,
     /// The limit on calls at once: how many calls the run may have out.
@@ -1393,11 +1394,12 @@ pub struct AgentRunBudget {
 /// it was last counted, and whether it has stood still since.
 ///
 /// Active time is the time elapsed less the time the run's status was a
-/// wait for a person: `WaitingForApproval`, `WaitingForAuthorization` or
-/// `WaitingForReconciliation`. It stands still for good once the run winds
-/// down or ends. The clock is counted at each write of the run's record,
-/// with the status the write leaves ([`AgentRunBudget::count_active`]), and
-/// read in between without a write ([`AgentRunBudget::active_millis`]).
+/// wait for a person (`WaitingForApproval`, `WaitingForAuthorization` or
+/// `WaitingForReconciliation`) and less the time it rested on a fan-in wait
+/// (issue #336). It stands still for good once the run winds down or ends.
+/// The clock is counted at each write of the run's record, for where the
+/// write leaves the run ([`AgentRunBudget::count_active`]), and read in
+/// between without a write ([`AgentRunBudget::active_millis`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct AgentActiveClock {
     /// The active time counted up to `counted_at`, in milliseconds.
@@ -1571,15 +1573,21 @@ impl AgentRunBudget {
     }
 
     /// Whether the run's active clock stands still: its last write left it
-    /// waiting for a person, or winding down, or ended (issue #257). `false`
-    /// for a run with no active-time limit.
+    /// waiting for a person, resting on a fan-in wait (issue #336), winding
+    /// down, or ended (issue #257). `false` for a run with no active-time
+    /// limit.
+    ///
+    /// It reads the record's own mark. A build before issue #336 marked the
+    /// clock running over a fan-in wait, and the mark stays so until the
+    /// run's next write; the run's time limits do not go by it
+    /// ([`crate::AgentOperationalSnapshot::time_limit_at`]).
     #[must_use]
     pub fn active_clock_stopped(&self) -> bool {
         self.active.is_some_and(|clock| clock.stopped)
     }
 
     /// Counts the run's active clock at a write made at `now`, and stops the
-    /// clock or runs it as `stop` says, for the status the write leaves
+    /// clock or runs it as `stop` says, for where the write leaves the run
     /// (issue #257):
     ///
     /// - A clock that ran adds the stretch since its last count, and the last
@@ -1591,7 +1599,7 @@ impl AgentRunBudget {
     ///   keeps reporting the instant it crossed it ([`Self::active_end`]).
     ///
     /// The run's seal calls it once per write that changes the record, so a
-    /// stretch is always counted under the status that held over it. A run
+    /// stretch is always counted for where the run rested over it. A run
     /// with no active-time limit has no clock, and this does nothing.
     ///
     /// The last count never moves back. A `now` earlier than it, as a pod
@@ -1607,6 +1615,19 @@ impl AgentRunBudget {
             clock.used_millis = clock.millis_at(now);
             clock.counted_at = clock.counted_at.max(now);
             clock.stopped = stop;
+        }
+    }
+
+    /// Holds the run's active clock still from its last count on, so nothing
+    /// since then is active time (issue #336). It changes nothing for a clock
+    /// that already stands still, or for a run with no active-time limit.
+    ///
+    /// It is for a run that rests where the clock stands still on a record
+    /// whose clock is marked running, as a build before issue #336 left a
+    /// run resting on a fan-in wait.
+    pub(crate) fn hold_active_clock(&mut self) {
+        if let Some(clock) = self.active.as_mut() {
+            clock.stopped = true;
         }
     }
 

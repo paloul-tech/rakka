@@ -807,20 +807,58 @@ impl AgentRun {
     /// Whether the run's active clock stands still while the run stays as it
     /// is (issue #257): its status is a wait for a person —
     /// `WaitingForApproval`, `WaitingForAuthorization` or
-    /// `WaitingForReconciliation` — or it is winding down or has ended.
+    /// `WaitingForReconciliation` — or it rests on a fan-in wait
+    /// ([`Self::rests_on_fan_in`], issue #336), or it is winding down or has
+    /// ended.
     ///
-    /// The wait is read from the status alone, by the owner's ruling, so it
-    /// stops the clock even while the run's other calls run. A run that
-    /// winds down does so until it ends, and an end is final, so from either
-    /// the clock stands still for good.
+    /// A wait for a person is read from the status alone, by the owner's
+    /// ruling, so it stops the clock even while the run's other calls run. A
+    /// run that winds down does so until it ends, and an end is final, so
+    /// from either the clock stands still for good.
     pub(crate) fn stops_the_active_clock(&self) -> bool {
         matches!(
             self.status,
             AgentRunStatus::WaitingForApproval
                 | AgentRunStatus::WaitingForAuthorization
                 | AgentRunStatus::WaitingForReconciliation
-        ) || self.winding_down()
+        ) || self.rests_on_fan_in()
+            || self.winding_down()
             || self.status.is_terminal()
+    }
+
+    /// Whether the run rests on its fan-in wait and has no work of its own:
+    /// its phase is `AwaitingChildren` and its closed group is unresolved
+    /// (issue #336).
+    ///
+    /// The phase alone would not do. A run awaiting its handoff's answer
+    /// rests there too, and stays timed. Nor would the group alone: while a
+    /// call of the turn is out the phase is `AwaitingTools` ([`turn_rest`]),
+    /// and the run is at work. A memory promotion or a claim append still
+    /// out is outside the turn, a copy of work already done, and leaves the
+    /// run at rest.
+    ///
+    /// The group may hold delegated agents, workflows or both, and the rule
+    /// is the same for each.
+    fn rests_on_fan_in(&self) -> bool {
+        self.loop_state.phase() == AgentLoopPhase::AwaitingChildren
+            && self.loop_state.awaits_fan_in()
+    }
+
+    /// The run's ledger as its time limits read it: with its active clock
+    /// standing still when the run rests where one does
+    /// ([`Self::stops_the_active_clock`]), whatever the record says.
+    ///
+    /// The two differ only on a record a build before issue #336 wrote,
+    /// which left the clock running over a fan-in wait. The run has rested
+    /// there since that write, the clock's last count, so nothing after the
+    /// count is active time. The run's next write puts the record right
+    /// ([`count_active_time`]).
+    fn timed_budget(&self) -> AgentRunBudget {
+        let mut budget = *self.loop_state.budget();
+        if self.stops_the_active_clock() {
+            budget.hold_active_clock();
+        }
+        budget
     }
 
     /// Whether a time limit can end the run where it rests (issue #257): it
@@ -863,14 +901,15 @@ impl AgentRun {
     /// active end ([`AgentRunBudget::time_limit_at`]) while a time
     /// limit can end it ([`Self::time_limit_acts`]), and `None` otherwise.
     ///
-    /// While the run waits for a person its active clock stands still, so
-    /// this is the instant its elapsed limit ends it, or `None` without one.
+    /// While the run waits for a person, or rests on a fan-in wait, its
+    /// active clock stands still, so this is the instant its elapsed limit
+    /// ends it, or `None` without one.
     /// The one exception is a run whose clock stopped after it crossed its
     /// active limit: it reports the earlier of the instant it crossed, which
     /// is already due, and its elapsed deadline.
     pub(crate) fn time_limit_at(&self) -> Option<AgentTimestampMillis> {
         if self.time_limit_acts() {
-            self.loop_state.budget().time_limit_at()
+            self.timed_budget().time_limit_at()
         } else {
             None
         }
@@ -9089,7 +9128,7 @@ fn fire_checkpoint_timers(
     let crossed = state
         .run()
         .filter(|run| run.time_limit_acts())
-        .and_then(|run| run.loop_state.budget().check_time(now).err());
+        .and_then(|run| run.timed_budget().check_time(now).err());
     match crossed {
         Some(exhaustion) => end_when_settled(
             state,
@@ -9762,22 +9801,26 @@ impl AgentExchangeParticipant for AgentRunParticipant {
 }
 
 /// Counts the run's active clock at one write (issue #257): the stretch
-/// since the last count, under the status that held over it, and whether the
-/// clock stands still from here, from the status the write leaves
+/// since the last count, for where the run rested over it, and whether the
+/// clock stands still from here, for where the write leaves the run
 /// ([`AgentRun::stops_the_active_clock`]).
 ///
-/// The seal runs once per write on every path a status can change by — a
+/// The seal runs once per write on every path the run can move by — a
 /// command's transition, a settle pass, an accepted exchange, a settled
 /// reply — so the clock is counted wherever a stretch could end. The two
 /// writes that bypass it, a refusal the courier cannot settle and a failed
-/// delivery, touch the exchange journal alone and leave the status as it
+/// delivery, touch the exchange journal alone and leave the run where it
 /// was, so the stretch they fall in is counted by the next write.
+///
+/// `before` decides the stretch, not the clock's own mark alone: a build
+/// before issue #336 marked the clock running over a fan-in wait
+/// ([`AgentRun::timed_budget`]).
 ///
 /// A write that changes nothing is not counted, and the comparison comes
 /// before the count: an accepted delivery that leaves the record as it found
 /// it is not written ([`AgentExchangeHost::accept`]), and a count would make
 /// it a write, burning a revision on each re-delivery. Skipping it loses no
-/// time, since the status, and so the clock, did not move. A run with no
+/// time, since the run, and so its clock, did not move. A run with no
 /// active clock pays for no comparison.
 fn count_active_time(before: &AgentRunState, after: &mut AgentRunState, now: AgentTimestampMillis) {
     let timed = after
@@ -9787,9 +9830,17 @@ fn count_active_time(before: &AgentRunState, after: &mut AgentRunState, now: Age
     if !timed || *before == *after {
         return;
     }
+    let rested = before
+        .run
+        .as_ref()
+        .is_some_and(AgentRun::stops_the_active_clock);
     if let Some(run) = after.run.as_mut() {
         let stop = run.stops_the_active_clock();
-        run.loop_state.budget_mut().count_active(now, stop);
+        let budget = run.loop_state.budget_mut();
+        if rested {
+            budget.hold_active_clock();
+        }
+        budget.count_active(now, stop);
     }
 }
 
@@ -14409,12 +14460,14 @@ mod tests {
         );
     }
 
-    /// Exactly the three waits for a person stop a live run's active clock
-    /// (issue #257): `WaitingForApproval`, `WaitingForAuthorization` and
-    /// `WaitingForReconciliation`. Every other status a live run that is not
-    /// winding down can hold runs it. `Cancelling` is a wind-down and the
-    /// terminal statuses are ends, so each stops it for good, as a recorded
-    /// end does under any status.
+    /// By its status alone, a live run's active clock is stopped by exactly
+    /// the three waits for a person (issue #257): `WaitingForApproval`,
+    /// `WaitingForAuthorization` and `WaitingForReconciliation`. Every other
+    /// status a live run that is not winding down can hold runs it, unless
+    /// the run rests on a fan-in wait (issue #336), which is no status and
+    /// stops it under any. `Cancelling` is a wind-down and the terminal
+    /// statuses are ends, so each stops it for good, as a recorded end does
+    /// under any status.
     ///
     /// The match below is exhaustive, so a new status does not compile until
     /// it is decided here. It also names each status's successor in
@@ -14423,7 +14476,7 @@ mod tests {
     /// new status must be linked into it, and the count below raised, for
     /// the walk to check it.
     #[test]
-    fn only_the_waits_for_a_person_stop_a_live_runs_active_clock() {
+    fn of_the_statuses_only_the_waits_for_a_person_stop_a_live_runs_active_clock() {
         use AgentRunStatus as S;
 
         /// What a status does to the active clock of a run with no end
@@ -14490,6 +14543,7 @@ mod tests {
             terminal_at: None,
         };
 
+        let at = AgentTimestampMillis::new(1);
         let mut walked = Vec::new();
         let mut next = Some(S::Accepted);
         while let Some(status) = next {
@@ -14513,6 +14567,24 @@ mod tests {
             assert!(
                 ending.stops_the_active_clock(),
                 "{status:?} with an end recorded: the clock stops for good"
+            );
+            let mut resting = run_under(status, None);
+            let member = crate::fan_in::AgentFanInMemberId::Delegation(
+                crate::identity::AgentDelegationId::new("child").expect("the id is valid"),
+            );
+            let state = &mut resting.loop_state;
+            state.join_fan_in(crate::fan_in::AgentFanInPolicy::All, member, 1, at);
+            state.set_phase(AgentLoopPhase::AwaitingChildren);
+            assert_eq!(
+                resting.stops_the_active_clock(),
+                clock != Clock::Runs,
+                "{status:?} with a group still open: the status decides"
+            );
+            let call = AgentToolCallId::new("await").expect("the call id is valid");
+            assert!(resting.loop_state.close_fan_in(call, None, 1));
+            assert!(
+                resting.stops_the_active_clock(),
+                "{status:?} resting on a fan-in wait: the clock stops"
             );
             walked.push((status, clock));
             next = after;

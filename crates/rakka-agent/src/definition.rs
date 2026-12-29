@@ -443,7 +443,8 @@ pub struct AgentBudgetCeilings {
     pub max_wall_clock_millis: Option<u64>,
     /// Maximum active time, in milliseconds: the run's time less the time it
     /// rests on a wait for a person (`WaitingForApproval`,
-    /// `WaitingForAuthorization`, `WaitingForReconciliation`).
+    /// `WaitingForAuthorization`, `WaitingForReconciliation`) or on a fan-in
+    /// wait for the agents and workflows it handed work to (issue #336).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_active_millis: Option<u64>,
     /// The limit on calls at once: how many calls a run may have out.

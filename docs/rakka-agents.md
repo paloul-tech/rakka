@@ -468,13 +468,29 @@ leaves behind is the same either way.
      is fixed then: `started_at` plus the limit. It ends the run on
      `wall-clock`.
    - **The active limit,** `max_active_millis`, counts the run's time less the
-     time its status is `WaitingForApproval`, `WaitingForAuthorization` or
-     `WaitingForReconciliation`. It ends the run on `active-time`. The status
-     alone decides, so the clock stops even while the run's other calls run:
-     a turn with one call behind a gate shows `WaitingForApproval` while the
-     rest are out. Every other status runs the clock, so a run waiting on a
-     call, on its children or on a top-up counts that time. The clock stops
-     for good once the run is winding down or has ended.
+     time it waits for a person or for the work it handed on. It ends the run
+     on `active-time`. The clock stops for good once the run is winding down
+     or has ended.
+     - **A wait for a person** is a status: `WaitingForApproval`,
+       `WaitingForAuthorization` or `WaitingForReconciliation`. The status
+       alone decides, so the clock stops even while the run's other calls
+       run: a turn with one call behind a gate shows `WaitingForApproval`
+       while the rest are out.
+     - **A wait for the work it handed on** is a fan-in wait (issue #336): the
+       run called the await verb, its group has not resolved, and no call of
+       its turn is out, so it rests in the phase `AwaitingChildren`. The group
+       may hold agents, workflows or both. The clock starts again when the
+       group resolves: the policy is met, every member settled, or the wait's
+       own deadline fired. How the children spend the time makes no
+       difference, a child's own wait for a person included.
+     - **Every other wait counts:** for a call, for a top-up, for the task's
+       decision on a proposal, or for the answer to a handoff.
+     - **Bound the fan-in wait another way.** The active limit no longer does.
+       The wait ends at the earliest of the deadline the model gave the await
+       call and the goal's own, when either is set, and the run ends at its
+       elapsed limit. A coordinator with none of the three waits for as long
+       as its children take, so set `max_wall_clock_millis` beside
+       `max_active_millis` for an agent that delegates.
    - **Where they are set.** Both are fields of `AgentBudgetCeilings` and
      `AgentBudgetLimits`, and the active limit is narrowed down the hierarchy
      as the elapsed one is: a grant takes the smaller of the two, unbounded
@@ -489,7 +505,7 @@ leaves behind is the same either way.
      stopped (`active`, written only for a run with the limit). Each write
      that changes the run's record counts the stretch since the last count,
      unless the clock was stopped over it, then stops or starts the clock for
-     the status the write leaves. A delivery that changes nothing writes
+     where the write leaves the run. A delivery that changes nothing writes
      nothing, and counts nothing. In between,
      `AgentRunBudget::active_millis(now)` reads it without a write. A clock
      that reads earlier on another pod adds nothing, and the last count never
@@ -522,7 +538,9 @@ leaves behind is the same either way.
      run `WaitingForReconciliation` until a person answers. So a run parked
      on an approval past its deadline is ended by the fire, and the approval
      closes. A run waiting on its children or on a top-up is ended the same
-     way, and its children run on under their own limits. A run that has
+     way, and its children run on under their own limits. One waiting on its
+     children reaches its active limit only if it had already crossed it when
+     the wait began, since its active clock stands still. A run that has
      ended, or is winding down (for a cancel, say), is left as it is, and
      keeps its reason. The command reads the clock and never counts it,
      so a fire with nothing due still changes nothing and answers
@@ -546,7 +564,8 @@ leaves behind is the same either way.
      earlier of the deadline and the instant the run's active time reaches
      its limit (`AgentRunBudget::time_limit_at`). While the run waits for a
      person its active clock is stopped, so it is the deadline, or `None`
-     with no elapsed limit: the instant to show the person being asked. A run
+     with no elapsed limit: the instant to show the person being asked. The
+     same holds while it rests on a fan-in wait. A run
      whose clock stopped after it crossed its active limit, as a park on an
      unknown outcome can leave it, reports the earlier of the instant it
      crossed, already due, and the deadline. `next_wake` is the earlier of

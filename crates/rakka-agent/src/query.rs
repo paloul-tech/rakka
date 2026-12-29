@@ -856,7 +856,8 @@ pub struct AgentOperationalSnapshot {
     /// While the run waits for a person (an approval, an authorization or a
     /// reconciliation) its active clock stands still, so this is the instant
     /// its elapsed limit ends it, or `None` without one: what the person
-    /// being asked should see. A run whose clock stopped after it crossed
+    /// being asked should see. The same holds while it rests on a fan-in wait
+    /// (issue #336). A run whose clock stopped after it crossed
     /// its active limit reports the earlier of the instant it crossed, which
     /// is already due, and its elapsed deadline. Snapshots serialized before
     /// this field load with it unset.
