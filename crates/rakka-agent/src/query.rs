@@ -845,8 +845,7 @@ pub struct AgentOperationalSnapshot {
     /// `None` (issue #257): the earlier of its elapsed deadline
     /// ([`crate::AgentBudgetLimits::max_wall_clock_millis`]) and the instant
     /// its active time reaches its limit
-    /// ([`crate::AgentBudgetLimits::max_active_millis`]), as
-    /// [`crate::AgentRunBudget::time_limit_at`] reads them. It is `None` for
+    /// ([`crate::AgentBudgetLimits::max_active_millis`]). It is `None` for
     /// a run with neither limit, and for a run that has ended, is winding
     /// down, rests on its result proposal or awaits the answer to a handoff
     /// whose send has left it, which no time limit ends. A run whose
@@ -856,7 +855,8 @@ pub struct AgentOperationalSnapshot {
     /// While the run waits for a person (an approval, an authorization or a
     /// reconciliation) its active clock stands still, so this is the instant
     /// its elapsed limit ends it, or `None` without one: what the person
-    /// being asked should see. A run whose clock stopped after it crossed
+    /// being asked should see. The same holds while it rests on a fan-in wait
+    /// (issue #336). A run whose clock stopped after it crossed
     /// its active limit reports the earlier of the instant it crossed, which
     /// is already due, and its elapsed deadline. Snapshots serialized before
     /// this field load with it unset.

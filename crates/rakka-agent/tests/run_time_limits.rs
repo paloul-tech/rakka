@@ -4,12 +4,13 @@
 //! assignment. `max_active_millis` bounds its active time: the time elapsed
 //! less the time its status was `WaitingForApproval`,
 //! `WaitingForAuthorization` or `WaitingForReconciliation`, read from the
-//! status alone, so even while the run's other calls run. Active time stops
-//! for good once the run winds down or ends.
+//! status alone, so even while the run's other calls run, and less the time
+//! it rested on a fan-in wait with none of its turn's work out (issue #336).
+//! Active time stops for good once the run winds down or ends.
 //!
 //! The run's ledger keeps the active clock: the time counted so far, when it
 //! was last counted, and whether it stood still since. Every write of the
-//! run's record counts it, with the status the write leaves. A write that
+//! run's record counts it, for where the write leaves the run. A write that
 //! changes nothing is not made, and is not counted. Between writes, a check
 //! reads the time counted plus the stretch since, unless the clock stands
 //! still, and changes nothing.
@@ -32,24 +33,26 @@ use std::sync::Arc;
 
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    agent_operational_snapshot, promotion_operation_id, run_cancel_operation_id,
-    AgentApprovalDecision, AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension,
-    AgentBudgetExhaustion, AgentCheckpointDecision, AgentCheckpointKind, AgentCheckpointSla,
-    AgentEffectPolicies, AgentEffectResolution, AgentEffectSpec, AgentEntityAddress,
-    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter,
-    AgentHandoffStatus, AgentLoopPhase, AgentLoopState, AgentMemoryPromotionRequest,
-    AgentModelTurn, AgentOperationId, AgentOperationKind, AgentOperationalSnapshot,
-    AgentPrivateMemoryKind, AgentRunBudget, AgentRunCancelRequest, AgentRunEffect,
-    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand,
-    AgentRunEntityReply, AgentRunError, AgentRunMemory, AgentRunState, AgentRunStatus,
-    AgentRunTerminalReason, AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition,
-    AgentToolCallId, AgentToolCallRequest, AgentToolId, InMemoryAgentPrivateMemoryStore,
-    InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore, InMemorySessionMemoryStore,
-    MemorySequence, SessionMemoryPromotionExecutor, AGENT_RUN_CANCEL_PAYLOAD_TYPE,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    agent_operational_snapshot, evaluation_operation_id, human_result_operation_id,
+    promotion_operation_id, run_cancel_operation_id, AgentApprovalDecision, AgentBudgetAllocation,
+    AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetExhaustion, AgentCheckpointDecision,
+    AgentCheckpointKind, AgentCheckpointSla, AgentDelegationId, AgentEffectPolicies,
+    AgentEffectResolution, AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope,
+    AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter, AgentGoalEvaluationMethod,
+    AgentHandoffStatus, AgentHumanResultSubmission, AgentLoopPhase, AgentLoopState,
+    AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRevisionNumber, AgentRunBudget,
+    AgentRunCancelRequest, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
+    AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunError,
+    AgentRunMemory, AgentRunState, AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy,
+    AgentTaskContent, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskId, AgentTaskScope,
+    AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
+    InMemorySessionMemoryStore, MemorySequence, SessionMemoryPromotionExecutor, TenantId,
+    AGENT_RUN_CANCEL_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{
-    AgentCorrelationId, AgentTimestampMillis, HumanCheckpointId, PrincipalRef,
+    AgentCausationId, AgentCorrelationId, AgentTimestampMillis, HumanCheckpointId, PrincipalRef,
 };
 use rakka_persistence::DurableStateStore;
 use serde_json::{json, Value};
@@ -355,6 +358,19 @@ fn operator() -> PrincipalRef {
         principal_type: "user".to_string(),
         principal_id: "operator".to_string(),
         display_name: None,
+    }
+}
+
+/// A promotion of the run's first session-memory entry.
+fn first_entry_promotion() -> AgentMemoryPromotionRequest {
+    AgentMemoryPromotionRequest {
+        from_sequence: MemorySequence::new(1),
+        to_sequence: MemorySequence::new(1),
+        kind: AgentPrivateMemoryKind::Semantic,
+        target: None,
+        confidence_bps: 9_000,
+        requested_by: operator(),
+        roles: None,
     }
 }
 
@@ -1112,15 +1128,7 @@ async fn an_ended_run_adds_no_active_time() {
         AgentRunEntityCommand::PromoteMemory {
             operation_id: promotion_operation_id(&run_scope(), "after-the-end")
                 .expect("the operation id derives"),
-            promotion: Box::new(AgentMemoryPromotionRequest {
-                from_sequence: MemorySequence::new(1),
-                to_sequence: MemorySequence::new(1),
-                kind: AgentPrivateMemoryKind::Semantic,
-                target: None,
-                confidence_bps: 9_000,
-                requested_by: operator(),
-                roles: None,
-            }),
+            promotion: Box::new(first_entry_promotion()),
         },
     )
     .await
@@ -1596,8 +1604,8 @@ fn handing_off() -> AgentModelTurn {
         )
 }
 
-/// The handoff's task definition, under an elapsed limit of `LONG_MS`. Its
-/// per-run allocation is bounded, as in `handoff_record.rs`, so the task
+/// The handoff's task definition, under an elapsed limit of `LONG_MS` and an
+/// active limit it never reaches first. Its per-run allocation is bounded, as in `handoff_record.rs`, so the task
 /// can afford the target's generation beside the source's escrow, which
 /// stays open across the transfer.
 fn handoff_definition() -> AgentTaskDefinition {
@@ -1607,6 +1615,7 @@ fn handoff_definition() -> AgentTaskDefinition {
         .with_budgets(AgentBudgetCeilings {
             max_loop_iterations: Some(12),
             max_wall_clock_millis: Some(LONG_MS),
+            max_active_millis: Some(2 * LONG_MS),
             ..AgentBudgetCeilings::unbounded()
         })
         .with_run_allocation(per_run)
@@ -1693,6 +1702,10 @@ async fn awaiting_the_handoff(target: bool) -> Fixture {
     );
     assert_eq!(held.phase(), AgentLoopPhase::AwaitingChildren);
     assert_eq!(status(&fx).await, AgentRunStatus::Running);
+    assert!(
+        !held.budget().active_clock_stopped(),
+        "the wait for a handoff's answer is not a fan-in wait: the clock runs (issue #336)"
+    );
     fx
 }
 
@@ -2149,6 +2162,39 @@ async fn a_clock_started_again_past_its_limit_is_ended_by_the_fire() {
     .await;
 }
 
+/// A world whose run fans out to two children in its first turn, under
+/// `definition`'s ceilings, awaits them both and rests on the wait. Its
+/// second turn proposes.
+async fn waiting_on_children(definition: AgentTaskDefinition) -> Fixture {
+    let fx = fan_out_fixture(SkillNamedExecutor::new());
+    Box::pin(create_goal_task(&fx, definition)).await;
+    Box::pin(fx.pump())
+        .await
+        .expect("the run parks awaiting its children");
+    assert_waits_on_children(&fx, "once its sends answered").await;
+    fx
+}
+
+/// Instantiates the agent and creates the fan-out goal task under
+/// `definition`.
+async fn create_goal_task(fx: &Fixture, definition: AgentTaskDefinition) {
+    Box::pin(fx.instantiate_agent()).await;
+    Box::pin(fx.apply_task_command(goal_task_creation_command(
+        definition,
+        goal_spec_draft(goal_spec_with_fan_out(None, None), true),
+    )))
+    .await
+    .expect("the goal task creates");
+}
+
+/// Asserts the run rests on a closed group no policy has resolved yet.
+async fn assert_waits_on_children(fx: &Fixture, at: &str) {
+    let parked = loop_state(fx).await;
+    assert_eq!(parked.phase(), AgentLoopPhase::AwaitingChildren, "{at}");
+    assert!(parked.awaits_fan_in(), "{at}: the group is unresolved");
+    assert_eq!(status(fx).await, AgentRunStatus::Running, "{at}");
+}
+
 /// A run waiting on its children past its elapsed limit is ended by the
 /// fire, through the ordinary end path (review focus 3): both limits are
 /// its own. The fire does nothing to the children itself. The run's end is
@@ -2157,25 +2203,8 @@ async fn a_clock_started_again_past_its_limit_is_ended_by_the_fire() {
 /// own.
 #[tokio::test]
 async fn a_run_waiting_on_its_children_is_ended_at_its_elapsed_limit() {
-    let fx = fan_out_fixture(SkillNamedExecutor::new());
-    Box::pin(fx.instantiate_agent()).await;
-    Box::pin(fx.apply_task_command(goal_task_creation_command(
-        elapsed_definition(LONG_MS),
-        goal_spec_draft(goal_spec_with_fan_out(None, None), true),
-    )))
-    .await
-    .expect("the goal task creates");
-    Box::pin(fx.pump())
-        .await
-        .expect("the run parks awaiting its children");
-    let parked = loop_state(&fx).await;
-    assert_eq!(parked.phase(), AgentLoopPhase::AwaitingChildren);
-    assert!(
-        parked.fan_in().is_some_and(|group| group.closed),
-        "the await closed the group"
-    );
-    assert_eq!(status(&fx).await, AgentRunStatus::Running);
-    let children = parked.delegations().clone();
+    let fx = Box::pin(waiting_on_children(elapsed_definition(LONG_MS))).await;
+    let children = loop_state(&fx).await.delegations().clone();
     assert_eq!(children.len(), 2, "both children were created");
     let deadline = deadline_of(&fx).await;
     assert_reported(&fx, Some(deadline), "awaiting its children").await;
@@ -2265,4 +2294,457 @@ async fn a_fire_finds_a_cancelling_run_as_it_is() {
     let run = ended.run().expect("the run accepted");
     assert_eq!(run.status, AgentRunStatus::Cancelled);
     assert_eq!(run.terminal_reason, reason, "the cancel's reason");
+}
+
+// ---------------------------------------------------------------------------
+// The wait for a fan-in stops the active clock (issue #336)
+// ---------------------------------------------------------------------------
+
+/// Ten minutes, the active limit of the coordinators below.
+const TEN_MINUTES_MS: u64 = 600_000;
+
+/// An hour, how long their children take.
+const HOUR_MS: u64 = 3_600_000;
+
+/// More than the fixture's clock moves by itself over a whole test. An
+/// active time below it holds the coordinator's own turns and nothing of a
+/// wait.
+const OWN_TURNS_MS: u64 = 1_000;
+
+/// Delivers `child`'s result to the run, at the fixture's next instant.
+async fn deliver_child_result(
+    fx: &Fixture,
+    (delegation, child_task): &(AgentDelegationId, AgentTaskId),
+) {
+    let envelope = child_result_envelope(fx, delegation, child_task, AgentTaskStatus::Completed);
+    let now = fx.now();
+    let mut run = fx.run();
+    run.recover(now).await.expect("the run recovers");
+    let reply = Box::pin(run.accept(&envelope, &fx.router, now))
+        .await
+        .expect("the delivery succeeds");
+    assert!(reply.result().is_accepted(), "{:?}", reply.result());
+}
+
+/// Asserts the run completed, and that its active time holds its own turns
+/// alone, however long it waited.
+async fn assert_completed_on_its_own_turns(fx: &Fixture) {
+    assert_eq!(status(fx).await, AgentRunStatus::Completed);
+    let active = budget(fx)
+        .await
+        .active_millis(AgentTimestampMillis::new(clock_now(fx)))
+        .expect("the run has an active limit");
+    assert!(
+        active < OWN_TURNS_MS,
+        "the run's active time holds its own turns alone, not {active} ms"
+    );
+}
+
+/// A coordinator with ten minutes of active time waits an hour for its
+/// children, and its timers fire all the while. No fire finds anything to
+/// do, no snapshot names an instant a time limit ends it, and the first
+/// child's result, which leaves it waiting for the second, leaves its clock
+/// standing still. Then it wakes, reads the results and completes.
+#[tokio::test]
+async fn the_wait_for_its_children_stops_a_coordinators_active_clock() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    let parked = budget(&fx).await;
+    assert!(parked.active_clock_stopped(), "the wait stops the clock");
+    assert_eq!(parked.active_end(), None, "no active end can be told");
+    assert_reported(&fx, None, "waiting on its children").await;
+
+    let children = committed_children(&fx).await;
+    let began = clock_now(&fx);
+    for fire in 1..=11_u64 {
+        let at = began + fire * HOUR_MS / 12;
+        assert_fire_changes_nothing(&fx, at, &format!("fire-{fire}"), "waiting").await;
+        if fire == 6 {
+            deliver_child_result(&fx, &children[0]).await;
+            assert_waits_on_children(&fx, "after the first result").await;
+            assert!(
+                budget(&fx).await.active_clock_stopped(),
+                "the wait goes on, and the clock stands still"
+            );
+            assert_reported(&fx, None, "waiting on the second child").await;
+        }
+    }
+
+    move_clock(&fx, began + HOUR_MS);
+    deliver_child_result(&fx, &children[1]).await;
+    Box::pin(fx.pump())
+        .await
+        .expect("the run reads the results");
+    assert_completed_on_its_own_turns(&fx).await;
+}
+
+/// What the children do with their time is no part of it. One of them is a
+/// person's task, and the person takes the hour to answer it.
+#[tokio::test]
+async fn a_childs_wait_for_a_person_does_not_count_against_its_coordinator() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    let children = committed_children(&fx).await;
+    let (delegation, child_task) = &children[0];
+    create_real_child(&fx, delegation, child_task, SKILL).await;
+    deliver_child_result(&fx, &children[1]).await;
+
+    let answered = clock_now(&fx) + HOUR_MS;
+    assert_fire_changes_nothing(&fx, answered, "fire-on-the-person", "a person decides").await;
+    let tenant = TenantId::new(TENANT);
+    let child =
+        AgentTaskScope::new(tenant.clone(), child_task.clone()).expect("the scope is valid");
+    fx.apply_task_command_at(
+        &child,
+        AgentTaskEntityCommand::SubmitHumanResult {
+            operation_id: human_result_operation_id(&tenant, child_task, "answer")
+                .expect("the operation id derives"),
+            submission: Box::new(AgentHumanResultSubmission {
+                principal: "operator".to_string(),
+                definition_id: task_definition_id(),
+                definition_version: AgentRevisionNumber::INITIAL,
+                result_schema: schema("ticket-result"),
+                content: AgentTaskContent::inline(json!({ "answer": "resolved" }))
+                    .expect("the content is inline-bounded"),
+                evidence: Vec::new(),
+                causation_id: AgentCausationId::new("cause-answer"),
+                submitted_at: AgentTimestampMillis::new(answered),
+            }),
+        },
+    )
+    .await
+    .expect("the person's answer is taken");
+    for _ in 0..4 {
+        Box::pin(fx.settle_task_at(&child))
+            .await
+            .expect("the child reports its end");
+    }
+    Box::pin(fx.pump())
+        .await
+        .expect("the run reads the results");
+    assert_completed_on_its_own_turns(&fx).await;
+}
+
+/// The elapsed limit bounds the wait. The snapshot reports its deadline all
+/// through it, long after the active limit would have been reached, and the
+/// fire at the deadline ends the run on the elapsed limit.
+#[tokio::test]
+async fn the_elapsed_limit_still_ends_a_run_that_waits_on_its_children() {
+    let both = task_definition().with_budgets(AgentBudgetCeilings {
+        max_wall_clock_millis: Some(HOUR_MS),
+        max_active_millis: Some(TEN_MINUTES_MS),
+        ..AgentBudgetCeilings::unbounded()
+    });
+    let fx = Box::pin(waiting_on_children(both)).await;
+    let deadline = deadline_of(&fx).await;
+    assert_reported(&fx, Some(deadline), "waiting on its children").await;
+    assert_fire_changes_nothing(&fx, deadline - 1, "fire-early", "a millisecond early").await;
+    assert_reported(&fx, Some(deadline), "just before the deadline").await;
+    assert_fire_acts(&fx, deadline, "fire-at-the-deadline").await;
+    let exhaustion =
+        assert_ended_out_of(&fx, AgentBudgetDimension::WallClock, "at the deadline").await;
+    assert_eq!((exhaustion.limit, exhaustion.consumed), (HOUR_MS, HOUR_MS));
+}
+
+/// The clock starts again when the group resolves. Here the wait's own
+/// deadline resolves it, an hour in: the snapshot reports an active end once
+/// more, which allows the run what it had left, and a run still at work then
+/// is ended there.
+#[tokio::test]
+async fn active_time_counts_again_once_the_group_resolves() {
+    let mut fan_out = calling(&[]);
+    for (call_id, tool, arguments) in [
+        (
+            "delegate-1",
+            delegation_tool_id(),
+            json!({ "skill": SKILL, "input": { "text": "hello" } }),
+        ),
+        ("await-1", fan_in_tool_id(), json!({ "deadline": HOUR_MS })),
+    ] {
+        fan_out = fan_out.with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new(call_id).expect("the call id is valid"),
+                tool,
+                arguments,
+            )
+            .expect("the tool call is bounded"),
+        );
+    }
+    let fx = Fixture::new(
+        ScriptedDispatcher::with_adapter(
+            DeterministicModelAdapter::new()
+                .with_turn_for(1, fan_out)
+                .with_turn_for(2, proposing()),
+        )
+        .with_a2a_send_executor(SkillNamedExecutor::new()),
+    )
+    .with_delegation(delegation_config_with_fan_in());
+    Box::pin(create_goal_task(
+        &fx,
+        active_definition(TEN_MINUTES_MS, None),
+    ))
+    .await;
+    Box::pin(fx.pump()).await.expect("the run parks");
+    assert_waits_on_children(&fx, "once its send answered").await;
+    let (used, _, stopped) = clock(&fx).await;
+    assert!(stopped, "the wait stops the clock");
+
+    move_clock(&fx, HOUR_MS);
+    apply(
+        &fx,
+        AgentRunEntityCommand::FireFanInDeadline {
+            operation_id: decision_key("the-wait-is-over"),
+            telemetry: rakka_agent_workflow::AgentTelemetryContext::default(),
+        },
+    )
+    .await;
+    let model = model_call(&fx, 2).await;
+    assert!(
+        !budget(&fx).await.active_clock_stopped(),
+        "the run is at work again"
+    );
+    let end = HOUR_MS + TEN_MINUTES_MS - used;
+    assert_reported(&fx, Some(end), "its next turn's call is out").await;
+    assert_fire_changes_nothing(&fx, end - 1, "fire-early", "a millisecond early").await;
+
+    assert_fire_acts(&fx, end, "fire-at-the-end").await;
+    let exhaustion = assert_end_waits(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        AgentRunStatus::Cancelling,
+        "after the fire",
+    )
+    .await;
+    assert_eq!(
+        (exhaustion.limit, exhaustion.consumed),
+        (TEN_MINUTES_MS, TEN_MINUTES_MS)
+    );
+    answer(&fx, &model).await;
+    assert_ended_out_of(
+        &fx,
+        AgentBudgetDimension::ActiveTime,
+        "when the model's answer lands",
+    )
+    .await;
+}
+
+/// A coordinator whose own call is still out is at work, though its group is
+/// closed and waits too: its clock runs until the call comes back.
+#[tokio::test]
+async fn a_coordinator_with_a_call_of_its_own_out_is_timed() {
+    let fx = Fixture::new(
+        ScriptedDispatcher::with_adapter(
+            DeterministicModelAdapter::new()
+                .with_turn_for(1, fan_out_turn().with_tool_call(call("a")))
+                .with_turn_for(2, proposing()),
+        )
+        .with_a2a_send_executor(SkillNamedExecutor::new()),
+    )
+    .with_delegation(delegation_config_with_fan_in());
+    Box::pin(create_goal_task(
+        &fx,
+        active_definition(TEN_MINUTES_MS, None),
+    ))
+    .await;
+    // The task assigns the run; its model answers, and both sends do. The
+    // call to `a` stays out.
+    Box::pin(fx.settle_task_at(&task_scope()))
+        .await
+        .expect("the task assigns the run");
+    commit_the_turn(&fx).await;
+    let sends: Vec<AgentRunEffect> = loop_state(&fx)
+        .await
+        .effects()
+        .iter()
+        .filter(|effect| effect.kind() == AgentRunEffectKind::A2aSendCall)
+        .cloned()
+        .collect();
+    assert_eq!(sends.len(), 2);
+    for send in &sends {
+        answer(&fx, send).await;
+    }
+    let held = loop_state(&fx).await;
+    assert_eq!(held.phase(), AgentLoopPhase::AwaitingTools);
+    assert!(held.awaits_fan_in(), "the group is closed and unresolved");
+    assert!(
+        !held.budget().active_clock_stopped(),
+        "the run's own call is out: the clock runs"
+    );
+    let end = active_end_of(&fx).await;
+    assert_reported(&fx, Some(end), "its own call is out").await;
+
+    move_clock(&fx, end - 100);
+    let a = call_to(&fx, "a").await;
+    answer(&fx, &a).await;
+    assert_waits_on_children(&fx, "once its call came back").await;
+    let rested = budget(&fx).await;
+    assert!(rested.active_clock_stopped(), "it only waits now");
+    assert_eq!(
+        rested.active_millis(AgentTimestampMillis::new(end + HOUR_MS)),
+        Some(TEN_MINUTES_MS - 100),
+        "the time its call took counts, and the wait does not"
+    );
+}
+
+/// Rewrites the run's record with its active clock marked running, as a
+/// build before issue #336 left it over a fan-in wait.
+async fn mark_the_clock_running(fx: &Fixture) {
+    let id = run_scope().persistence_id();
+    let stored = DurableStateStore::load(&fx.runs, &id)
+        .await
+        .expect("the record loads")
+        .expect("the record exists");
+    let mut value = serde_json::to_value(&stored.state).expect("the record serializes");
+    value["run"]["loop_state"]["budget"]["active"]["stopped"] = json!(false);
+    let marked = serde_json::from_value(value).expect("the record deserializes");
+    fx.runs
+        .compare_and_set(&id, stored.revision, marked)
+        .await
+        .expect("the record as the older build left it persists");
+}
+
+/// A coordinator a build before issue #336 left waiting has a clock its
+/// record says is running. The run rests on the wait all the same, and has
+/// since that write, so nothing of the wait counts: no active end is
+/// reported, no fire ends it, and the next write adds nothing, whether it
+/// leaves the run waiting or resolves its group.
+#[tokio::test]
+async fn a_wait_an_older_build_recorded_as_running_does_not_count() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    mark_the_clock_running(&fx).await;
+    let (used, counted_at, stopped) = clock(&fx).await;
+    assert!(!stopped, "as the older build left it");
+
+    assert_reported(&fx, None, "waiting on its children").await;
+    assert_fire_changes_nothing(&fx, counted_at + HOUR_MS, "fire-later", "waiting").await;
+
+    let children = committed_children(&fx).await;
+    deliver_child_result(&fx, &children[0]).await;
+    assert_waits_on_children(&fx, "after the first result").await;
+    assert_eq!(
+        clock(&fx).await,
+        (used, counted_at, true),
+        "the write stops the clock where the older build last counted it"
+    );
+
+    mark_the_clock_running(&fx).await;
+    move_clock(&fx, counted_at + 2 * HOUR_MS);
+    deliver_child_result(&fx, &children[1]).await;
+    Box::pin(fx.pump())
+        .await
+        .expect("the run reads the results");
+    assert_completed_on_its_own_turns(&fx).await;
+}
+
+/// A goal evaluation is the run judging its own work, and one of its turn's
+/// effects. One requested during the wait starts the clock, exactly as one
+/// requested just before it would have held the turn open and kept the clock
+/// running. Its result leaves the run with nothing but the wait, and the
+/// clock stands still again.
+#[tokio::test]
+async fn a_goal_evaluation_requested_during_the_wait_is_timed() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    let (used, _, _) = clock(&fx).await;
+    let requested = clock_now(&fx) + HOUR_MS;
+    move_clock(&fx, requested);
+    apply(
+        &fx,
+        AgentRunEntityCommand::EvaluateGoal {
+            operation_id: evaluation_operation_id(&run_scope(), "during-the-wait")
+                .expect("the operation id derives"),
+            evaluation: Box::new(goal_evaluation_request(AgentRevisionNumber::INITIAL)),
+        },
+    )
+    .await;
+    assert_waits_on_children(&fx, "with the evaluation out").await;
+    assert_eq!(
+        clock(&fx).await,
+        (used, requested, false),
+        "the evaluation starts the clock, with nothing added for the wait before it"
+    );
+    let end = requested + TEN_MINUTES_MS - used;
+    assert_reported(&fx, Some(end), "with the evaluation out").await;
+
+    let evaluation = loop_state(&fx)
+        .await
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::GoalEvaluationCall)
+        .cloned()
+        .expect("the run holds the evaluation");
+    move_clock(&fx, end - 100);
+    answer(&fx, &evaluation).await;
+    assert_waits_on_children(&fx, "once the evaluation came back").await;
+    let rested = budget(&fx).await;
+    assert!(rested.active_clock_stopped(), "it only waits now");
+    assert_eq!(
+        rested.active_millis(AgentTimestampMillis::new(end + HOUR_MS)),
+        Some(TEN_MINUTES_MS - 100),
+        "the evaluation's time counts, and the wait's does not"
+    );
+}
+
+/// A memory promotion copies work the run already recorded, and is no part
+/// of its turn. One requested during the wait and still out leaves the run
+/// at rest: the clock stands still, and a fire finds nothing to do.
+#[tokio::test]
+async fn a_memory_promotion_during_the_wait_is_not_timed() {
+    let memory = AgentRunMemory::new(
+        Arc::new(InMemorySessionMemoryStore::new()),
+        Arc::new(InMemoryContextSnapshotStore::new()),
+    )
+    .with_private_store(Arc::new(InMemoryAgentPrivateMemoryStore::new()));
+    let fx = fan_out_fixture(SkillNamedExecutor::new()).with_memory(memory);
+    Box::pin(create_goal_task(
+        &fx,
+        active_definition(TEN_MINUTES_MS, None),
+    ))
+    .await;
+    Box::pin(fx.pump()).await.expect("the run parks");
+    assert_waits_on_children(&fx, "once its sends answered").await;
+    apply(
+        &fx,
+        AgentRunEntityCommand::PromoteMemory {
+            operation_id: promotion_operation_id(&run_scope(), "during-the-wait")
+                .expect("the operation id derives"),
+            promotion: Box::new(first_entry_promotion()),
+        },
+    )
+    .await;
+    assert!(
+        loop_state(&fx).await.effects().iter().any(|effect| {
+            effect.kind() == AgentRunEffectKind::MemoryPromotionCall && effect.is_outstanding()
+        }),
+        "the promotion is out"
+    );
+    assert_waits_on_children(&fx, "with the promotion out").await;
+    assert!(budget(&fx).await.active_clock_stopped());
+    assert_reported(&fx, None, "with the promotion out").await;
+    let later = clock_now(&fx) + HOUR_MS;
+    assert_fire_changes_nothing(&fx, later, "fire-later", "with the promotion out").await;
+}
+
+/// A person's review of the goal is an evaluation too, and no status shows
+/// it: the run stays `Running`, so the review is timed during the wait as it
+/// is anywhere else.
+#[tokio::test]
+async fn a_persons_review_of_the_goal_during_the_wait_is_timed() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    let mut review = goal_evaluation_request(AgentRevisionNumber::INITIAL);
+    review.method = AgentGoalEvaluationMethod::HumanReview;
+    apply(
+        &fx,
+        AgentRunEntityCommand::EvaluateGoal {
+            operation_id: evaluation_operation_id(&run_scope(), "review")
+                .expect("the operation id derives"),
+            evaluation: Box::new(review),
+        },
+    )
+    .await;
+    assert_waits_on_children(&fx, "with the review open").await;
+    assert_eq!(loop_state(&fx).await.open_checkpoints().len(), 1);
+    let end = active_end_of(&fx).await;
+    assert_eq!(
+        snapshot_now(&fx).await.time_limit_at,
+        Some(AgentTimestampMillis::new(end)),
+        "the review is timed"
+    );
 }
