@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use rakka_cluster::NodeId;
 use rakka_core::{
-    actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorSystem, Message, RakkaError,
-    Subsystem,
+    actor_future, escape_actor_path_segment, Actor, ActorAction, ActorContext, ActorFuture,
+    ActorSystem, Message, RakkaError, Subsystem,
 };
 use rakka_sharding::{LocalEntityContext, LocalEntityRoute};
 
@@ -133,12 +133,23 @@ impl ProcessBackedEntityContext {
     }
 
     /// Recommended sandbox directory for this entity under a caller-owned root.
+    ///
+    /// The path is `<root>/<type>/shard-<shard>/<id>`, with the type and the
+    /// id escaped by [`rakka_core::escape_actor_path_segment`], and `.` and
+    /// `..` as `%2E` and `%2E%2E`, so entities that differ have different
+    /// directories, each its own. Before issue #334, ids such as
+    /// `a/b` and `a:b` shared `a_b`, and an entity whose type or id has a
+    /// character that is escaped is now given another directory than it was.
+    ///
+    /// The file system can still refuse or merge them: a long id with many
+    /// escaped characters can exceed the length it allows a name, and one
+    /// that ignores case takes `Cart` and `cart` for the same name.
     #[must_use]
     pub fn working_dir_under(&self, root: impl AsRef<Path>) -> PathBuf {
         root.as_ref()
-            .join(sanitize_path_segment(self.entity_type().as_str()))
+            .join(directory_name(self.entity_type().as_str()))
             .join(format!("shard-{}", self.shard_id().as_u32()))
-            .join(sanitize_path_segment(self.entity_id().as_str()))
+            .join(directory_name(self.entity_id().as_str()))
     }
 }
 
@@ -447,21 +458,76 @@ fn process_backed_rakka_error(error: ProcessError) -> RakkaError {
     )
 }
 
-fn sanitize_path_segment(value: &str) -> String {
-    let sanitized = value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
+/// The directory name of an entity's type or id: its escaped form, which is
+/// the value itself when it has nothing to escape. `.` and `..` have nothing
+/// to escape and are no names of their own, so their dots are escaped.
+fn directory_name(value: &str) -> String {
+    match value {
+        "." | ".." => value.replace('.', "%2E"),
+        _ => escape_actor_path_segment(value),
+    }
+}
 
-    if sanitized.is_empty() {
-        "_".to_string()
-    } else {
-        sanitized
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rakka_sharding::{EntityId, EntityType, ShardId};
+    use std::collections::BTreeMap;
+    use std::path::Component;
+
+    fn directory_of(entity_type: &str, entity_id: &str) -> PathBuf {
+        ProcessBackedEntityContext::new(LocalEntityContext::new(
+            NodeId::new("rakka-0", "uid-a"),
+            EntityType::new(entity_type),
+            EntityId::new(entity_id),
+            ShardId::new(3),
+        ))
+        .working_dir_under("root")
+    }
+
+    /// Entities that differ have different directories, each three steps
+    /// under the root (issue #334).
+    #[test]
+    fn entities_that_differ_have_different_working_directories() {
+        let mut directories = BTreeMap::new();
+        for entity @ (entity_type, entity_id) in [
+            ("T", "a/b"),
+            ("T", "a:b"),
+            ("T", "a_b"),
+            ("T", "a%2Fb"),
+            ("T", ""),
+            ("T", "_"),
+            ("T", "."),
+            ("T", ".."),
+            ("T", "..."),
+            ("T/x", "a"),
+            ("T_x", "a"),
+            ("", "a"),
+            ("_", "a"),
+            (".", "a"),
+            ("..", "a"),
+        ] {
+            let directory = directory_of(entity_type, entity_id);
+            let steps: Vec<_> = directory.components().collect();
+            assert!(
+                steps.len() == 4
+                    && steps
+                        .iter()
+                        .all(|step| matches!(step, Component::Normal(_))),
+                "{entity:?} stays in a directory of its own: {directory:?}"
+            );
+            if let Some(other) = directories.insert(directory.clone(), entity) {
+                panic!("{entity:?} and {other:?} share {directory:?}");
+            }
+        }
+    }
+
+    /// A directory with nothing to replace in its name is where it always was.
+    #[test]
+    fn a_working_directory_with_nothing_to_escape_does_not_move() {
+        assert_eq!(
+            directory_of("Legacy.v1", "legacy_1-a"),
+            Path::new("root/Legacy.v1/shard-3/legacy_1-a")
+        );
     }
 }

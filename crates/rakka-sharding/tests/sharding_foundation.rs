@@ -2478,6 +2478,53 @@ async fn local_entity_route_spawns_and_reuses_entity_actors() {
     assert!(created[0].actor_name().contains("cart-42"));
 }
 
+/// Two entities of one shard whose ids differ only in a special character run
+/// side by side (issue #334). They used to get one actor name, so the second
+/// could not start while the first ran, and its sender was refused.
+#[tokio::test]
+async fn ids_that_differ_only_in_special_characters_run_side_by_side() {
+    let membership = membership_with_up_nodes(vec![node("rakka-0", "uid-a")]);
+    let entity_type = EntityType::new("Cart");
+    let config = ShardingConfig::new(1).unwrap();
+    let mut coordinator = ShardCoordinator::new(entity_type.clone(), config.clone());
+    coordinator.reconcile(&membership);
+    let route = LocalEntityRoute::new(
+        membership.local_node_id().clone(),
+        ActorSystem::new("special-characters"),
+        |context: LocalEntityContext| CartEntity {
+            context,
+            items: Vec::new(),
+        },
+    );
+    let region =
+        ShardRegion::from_snapshot(entity_type, config, &coordinator.snapshot(), route.clone())
+            .unwrap();
+    // The last two are how the agent crates address a task: one tenant's and
+    // another's, which share a shard of the default 128 too.
+    let ids = ["a/b", "a:b", "acme/north_1", "acme_north/1"];
+    let tasks = EntityType::new("RakkaAgentTask");
+    let default_shard =
+        |id: &str| ShardId::for_entity(&tasks, &EntityId::new(id), &ShardingConfig::default());
+    assert_eq!(default_shard(ids[2]), default_shard(ids[3]));
+
+    for id in ids {
+        region
+            .entity_ref(id)
+            .tell(&region, CartCommand::Add(format!("item of {id}")))
+            .unwrap_or_else(|error| panic!("{id} starts beside the others: {error:?}"));
+    }
+
+    for id in ids {
+        let reply = region
+            .entity_ref(id)
+            .ask(&region, CartCommand::Get, Duration::from_millis(250))
+            .await
+            .expect("each entity answers for itself");
+        assert_eq!(reply, format!("{id}:item of {id}"));
+    }
+    assert_eq!(route.entity_count(), ids.len());
+}
+
 #[tokio::test]
 async fn local_entity_route_recreates_entity_after_self_passivation() {
     let membership = membership_with_up_nodes(vec![node("rakka-0", "uid-a")]);

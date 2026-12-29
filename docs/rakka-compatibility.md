@@ -115,6 +115,50 @@ The helper APIs are:
 
 Rakka does not automatically diff Protobuf descriptors in v1. Schema compatibility is enforced by the explicit registry policy and by tests owned by the application.
 
+### Entity names and working directories
+
+Issue #334 changes two names derived from a sharded entity's type and id. Both
+used to replace every character other than ASCII letters, digits, `-`, `_` and
+`.` with `_`, so entities whose types or ids differ only in such characters could
+share them. Both now escape every such byte as `%` and two hexadecimal digits
+(`a/b` is `a%2Fb`), with `rakka_core::escape_actor_path_segment`. A type and an id
+with none of them keep their names, with the exceptions below. No API signature,
+wire format, persistence id or shard assignment changes.
+
+- **The actor name** (`actor_name()` on the entity contexts). Ids such as
+  `tenant/task`, which the agent crates use, now read `tenant%2Ftask` in actor
+  paths, in logs that print them, and in the `actor` label of
+  `rakka.actor.mailbox.depth`: a dashboard or an alert that matches the old label
+  has to be changed. A hyphen before an all-digit part of the type is escaped too,
+  so entities of a type such as `cart-2` are renamed whatever their ids, and those
+  of `cart-v2` are not. An empty type or id was `entity` and is `%`. Nothing Rakka
+  stores is keyed by the name, and each process derives its own, so builds can be
+  mixed. An application that stores data under the name must move it, or key it by
+  the type and the id.
+- **The working directory** (`ProcessBackedEntityContext::working_dir_under`). An
+  entity whose type or id has such a character is given another directory than
+  before, and does not find the files its child process left in the old one.
+  - **To keep the files,** stop the entity and rename its directory before the new
+    build first starts it. Started first, the new build can create the new
+    directory, and a rename into it would leave the files one level too deep. For
+    an id, `<root>/<type>/shard-<shard>/a_b` becomes `.../a%2Fb`. For a type, the
+    directory of all its entities is renamed: `<root>/T_x` becomes `<root>/T%2Fx`.
+    Take the new names from `escape_actor_path_segment`: URL encoders differ on a
+    few characters, such as `~`, which is escaped here.
+  - Entities that shared the old directory also shared its files, and only the
+    application can tell whose they are.
+  - A type or id of `.` or `..` did not name a directory of the entity's own, and
+    an empty one was `_`. They are `%2E`, `%2E%2E` and `%`.
+  - **Mixed builds and rollback.** An earlier build uses the old place. On a volume
+    that nodes share, an entity that moves between builds during a rolling upgrade
+    finds each build's directory in turn, so upgrade the nodes that can own such
+    entities together, or keep those entities stopped meanwhile. A rollback needs
+    the renames undone.
+  - **Length.** An escaped id is up to three times its length in bytes, and one
+    longer than the file system allows a name (255 bytes on most) cannot be
+    created: a concern for long ids outside ASCII, at nine characters for each
+    Japanese one.
+
 ### Late replies
 
 A reply nobody waits for (its request stopped being pending because the ask

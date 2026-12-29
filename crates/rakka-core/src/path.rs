@@ -1,6 +1,6 @@
 //! Actor path and incarnation identity types.
 
-use std::fmt::{self, Display, Formatter};
+use std::fmt::{self, Display, Formatter, Write as _};
 
 use serde::{Deserialize, Serialize};
 
@@ -96,4 +96,60 @@ pub fn validate_actor_path_segment(segment: &str) -> RakkaResult<()> {
     }
 
     Ok(())
+}
+
+/// Turns any value into one path segment, and different values into
+/// different segments.
+///
+/// ASCII letters and digits, `-`, `_` and `.` stay as they are, and every
+/// other byte of the value becomes `%` and its two hexadecimal digits: `a/b`
+/// is `a%2Fb`. A URL decoder reads it back, but a URL encoder can leave more
+/// characters as they are, such as `~`. So a value made of those characters alone is its
+/// own segment, and the value can be read back from any segment. An empty
+/// value is `%`, which is no other value's segment.
+///
+/// A segment is up to three times as long as its value in bytes.
+#[must_use]
+pub fn escape_actor_path_segment(value: &str) -> String {
+    if value.is_empty() {
+        return "%".to_string();
+    }
+    let mut segment = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            segment.push(char::from(byte));
+        } else {
+            // Writing to a string does not fail.
+            let _ = write!(segment, "%{byte:02X}");
+        }
+    }
+    segment
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_value_is_its_own_segment() {
+        for value in ["cart-42", "A_1.b", "..", "-", "_"] {
+            assert_eq!(escape_actor_path_segment(value), value);
+        }
+    }
+
+    #[test]
+    fn every_other_byte_is_escaped() {
+        for (value, segment) in [
+            ("a/b", "a%2Fb"),
+            ("a:b", "a%3Ab"),
+            ("a~b", "a%7Eb"),
+            ("a%2Fb", "a%252Fb"),
+            ("a b\n", "a%20b%0A"),
+            ("\u{e9}", "%C3%A9"),
+            ("", "%"),
+        ] {
+            assert_eq!(escape_actor_path_segment(value), segment);
+            validate_actor_path_segment(segment).expect("a path takes the segment");
+        }
+    }
 }

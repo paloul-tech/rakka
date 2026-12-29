@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rakka_cluster::NodeId;
-use rakka_core::{Actor, ActorOptions, ActorRef, ActorSystem, ActorUid, Message, TellError};
+use rakka_core::{
+    escape_actor_path_segment, Actor, ActorOptions, ActorRef, ActorSystem, ActorUid, Message,
+    TellError,
+};
 
 use crate::handoff::ShardHandoffState;
 use crate::identity::{EntityId, EntityType, ShardId};
@@ -1025,6 +1028,10 @@ where
     }
 }
 
+/// The name of an entity's actor: `shard-<type>-<shard>-<id>`, with the type
+/// and the id escaped ([`escape_actor_path_segment`]). Entities that differ
+/// in any of the three have different names (issue #334): two that shared one
+/// could not run at the same time.
 fn local_entity_actor_name(
     entity_type: &EntityType,
     entity_id: &EntityId,
@@ -1032,29 +1039,26 @@ fn local_entity_actor_name(
 ) -> String {
     format!(
         "shard-{}-{}-{}",
-        sanitize(entity_type.as_str()),
+        type_segment(entity_type),
         shard_id.as_u32(),
-        sanitize(entity_id.as_str())
+        escape_actor_path_segment(entity_id.as_str())
     )
 }
 
-fn sanitize(value: &str) -> String {
-    let sanitized = value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-
-    if sanitized.is_empty() {
-        "entity".to_string()
-    } else {
-        sanitized
+/// The type's part of the name. A hyphen before an all-digit part is escaped
+/// too, as in `cart%2D2` for `cart-2`. The first number between hyphens is
+/// then the shard, and entity `1-x` in shard 2 of `cart` is not named as entity `x` in
+/// shard 1 of `cart-2` is.
+fn type_segment(entity_type: &EntityType) -> String {
+    let escaped = escape_actor_path_segment(entity_type.as_str());
+    let mut parts = escaped.split('-');
+    let mut segment = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let number = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        segment.push_str(if number { "%2D" } else { "-" });
+        segment.push_str(part);
     }
+    segment
 }
 
 #[cfg(test)]
@@ -1062,6 +1066,83 @@ mod tests {
     use super::*;
     use rakka_core::{actor_future, ActorAction, ActorContext, ActorFuture, DeadLetterReason};
     use tokio::sync::Semaphore;
+
+    fn name_of(entity_type: &str, shard: u32, entity_id: &str) -> String {
+        LocalEntityContext::new(
+            NodeId::new("rakka-0", "uid-a"),
+            EntityType::new(entity_type),
+            EntityId::new(entity_id),
+            ShardId::new(shard),
+        )
+        .actor_name()
+        .to_string()
+    }
+
+    /// Entities that differ in type, shard or id have different names, and a
+    /// path takes every one of them (issue #334).
+    #[test]
+    fn entities_that_differ_have_different_actor_names() {
+        let entities = [
+            ("T", 0, "a/b"),
+            ("T", 0, "a:b"),
+            ("T", 0, "a_b"),
+            ("T", 0, "a b"),
+            // What an id that needs no escape would have to be to look like
+            // an escaped one.
+            ("T", 0, "a%2Fb"),
+            ("T", 0, "a2Fb"),
+            // One tenant's task and another's, as the agent crates name them.
+            ("T", 0, "acme/north_1"),
+            ("T", 0, "acme_north/1"),
+            ("T", 0, "acme_north_1"),
+            // As many characters each, and none of them Latin.
+            ("T", 0, "\u{6ce8}\u{6587}"),
+            ("T", 0, "\u{9867}\u{5ba2}"),
+            ("T", 0, "__"),
+            ("T", 0, ""),
+            ("T", 0, "entity"),
+            ("T", 0, "%"),
+            // The type is escaped too.
+            ("T/x", 0, "a"),
+            ("T:x", 0, "a"),
+            ("T_x", 0, "a"),
+            ("", 0, "a"),
+            ("entity", 0, "a"),
+            // The parts are joined with a character each may hold.
+            ("T", 0, "1-x"),
+            ("T-0", 1, "x"),
+            ("T-0-1", 2, "x"),
+            ("T-0", 1, "2-x"),
+            ("T", 0, "1-2-x"),
+            ("T-", 0, "a"),
+            ("T", 0, "-a"),
+            ("T", 1, "a/b"),
+        ];
+        let mut names = std::collections::BTreeMap::new();
+        for entity @ (entity_type, shard, entity_id) in entities {
+            let name = name_of(entity_type, shard, entity_id);
+            rakka_core::validate_actor_path_segment(&name).expect("the path takes the name");
+            if let Some(other) = names.insert(name.clone(), entity) {
+                panic!("{entity:?} and {other:?} are both named {name}");
+            }
+        }
+    }
+
+    /// A name with nothing to replace is the one it always was.
+    #[test]
+    fn a_name_with_nothing_to_escape_does_not_change() {
+        for (entity_type, shard, entity_id, name) in [
+            ("Cart", 7, "cart-42", "shard-Cart-7-cart-42"),
+            ("order.v2", 0, "A_1.b-2", "shard-order.v2-0-A_1.b-2"),
+            ("agent-run", 12, "7-x", "shard-agent-run-12-7-x"),
+            ("run-v2", 3, "..", "shard-run-v2-3-.."),
+            // No part of these types is a number.
+            ("cart-", 3, "a", "shard-cart--3-a"),
+            ("a--b-2x", 3, "a", "shard-a--b-2x-3-a"),
+        ] {
+            assert_eq!(name_of(entity_type, shard, entity_id), name);
+        }
+    }
 
     /// Records each number it takes with its incarnation, once the gate lets it.
     struct Recorder {
