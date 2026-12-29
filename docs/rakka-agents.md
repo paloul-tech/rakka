@@ -482,13 +482,19 @@ leaves behind is the same either way.
        may hold agents, workflows or both. The clock starts again when the
        group resolves: the policy is met, every member settled, or the wait's
        own deadline fired. How the children spend the time makes no
-       difference, a child's own wait for a person included.
+       difference, a child's own wait for a person included. A goal
+       evaluation requested during the wait is the run's own work, so the
+       clock runs until its result is in, a person's review of the goal
+       included. A memory promotion or a claim append is not, and leaves the
+       clock standing still.
      - **Every other wait counts:** for a call, for a top-up, for the task's
        decision on a proposal, or for the answer to a handoff.
      - **Bound the fan-in wait another way.** The active limit no longer does.
-       The wait ends at the earliest of the deadline the model gave the await
-       call and the goal's own, when either is set, and the run ends at its
-       elapsed limit. A coordinator with none of the three waits for as long
+       The wait has a deadline when the model gave the await call one, or when
+       the run's task has one: its goal's, or for a delegated task the one its
+       parent set. The earlier holds, and the host fires it, as
+       `AgentRunEntityCommand::FireFanInDeadline`. The run's elapsed limit
+       ends the run itself. A coordinator with none of these waits for as long
        as its children take, so set `max_wall_clock_millis` beside
        `max_active_millis` for an agent that delegates.
    - **Where they are set.** Both are fields of `AgentBudgetCeilings` and

@@ -827,21 +827,24 @@ impl AgentRun {
     }
 
     /// Whether the run rests on its fan-in wait and has no work of its own:
-    /// its phase is `AwaitingChildren` and its closed group is unresolved
-    /// (issue #336).
+    /// its phase is `AwaitingChildren`, its closed group is unresolved, and
+    /// none of its turn's effects is out (issue #336).
     ///
-    /// The phase alone would not do. A run awaiting its handoff's answer
-    /// rests there too, and stays timed. Nor would the group alone: while a
-    /// call of the turn is out the phase is `AwaitingTools` ([`turn_rest`]),
-    /// and the run is at work. A memory promotion or a claim append still
-    /// out is outside the turn, a copy of work already done, and leaves the
-    /// run at rest.
+    /// Each part is needed. A run awaiting its handoff's answer rests in the
+    /// same phase, and stays timed. While a call of the turn is out the
+    /// phase is `AwaitingTools` ([`turn_rest`]), though the group waits too,
+    /// and the run is at work. And a goal evaluation requested during the
+    /// wait leaves the phase as it is, though it is the turn's work, as one
+    /// requested before the wait is. A memory promotion or a claim append
+    /// still out is outside the turn, a copy of work already done, and
+    /// leaves the run at rest.
     ///
     /// The group may hold delegated agents, workflows or both, and the rule
     /// is the same for each.
     fn rests_on_fan_in(&self) -> bool {
         self.loop_state.phase() == AgentLoopPhase::AwaitingChildren
             && self.loop_state.awaits_fan_in()
+            && !self.loop_state.awaits_turn_effect()
     }
 
     /// The run's ledger as its time limits read it: with its active clock

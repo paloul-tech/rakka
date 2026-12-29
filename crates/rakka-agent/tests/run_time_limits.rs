@@ -5,7 +5,7 @@
 //! less the time its status was `WaitingForApproval`,
 //! `WaitingForAuthorization` or `WaitingForReconciliation`, read from the
 //! status alone, so even while the run's other calls run, and less the time
-//! it rested on a fan-in wait with no call of its turn out (issue #336).
+//! it rested on a fan-in wait with none of its turn's work out (issue #336).
 //! Active time stops for good once the run winds down or ends.
 //!
 //! The run's ledger keeps the active clock: the time counted so far, when it
@@ -33,19 +33,20 @@ use std::sync::Arc;
 
 use rakka_agent::testkit::{CrashPoint, DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    agent_operational_snapshot, human_result_operation_id, promotion_operation_id,
-    run_cancel_operation_id, AgentApprovalDecision, AgentBudgetAllocation, AgentBudgetCeilings,
-    AgentBudgetDimension, AgentBudgetExhaustion, AgentCheckpointDecision, AgentCheckpointKind,
-    AgentCheckpointSla, AgentDelegationId, AgentEffectPolicies, AgentEffectResolution,
-    AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope, AgentExchangeKind,
-    AgentExchangePayload, AgentExchangeRouter, AgentHandoffStatus, AgentHumanResultSubmission,
-    AgentLoopPhase, AgentLoopState, AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRevisionNumber,
-    AgentRunBudget, AgentRunCancelRequest, AgentRunEffect, AgentRunEffectKind,
-    AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply,
-    AgentRunError, AgentRunMemory, AgentRunState, AgentRunStatus, AgentRunTerminalReason,
-    AgentSchemaPolicy, AgentTaskContent, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskId,
-    AgentTaskScope, AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    agent_operational_snapshot, evaluation_operation_id, human_result_operation_id,
+    promotion_operation_id, run_cancel_operation_id, AgentApprovalDecision, AgentBudgetAllocation,
+    AgentBudgetCeilings, AgentBudgetDimension, AgentBudgetExhaustion, AgentCheckpointDecision,
+    AgentCheckpointKind, AgentCheckpointSla, AgentDelegationId, AgentEffectPolicies,
+    AgentEffectResolution, AgentEffectSpec, AgentEntityAddress, AgentExchangeEnvelope,
+    AgentExchangeKind, AgentExchangePayload, AgentExchangeRouter, AgentGoalEvaluationMethod,
+    AgentHandoffStatus, AgentHumanResultSubmission, AgentLoopPhase, AgentLoopState,
+    AgentMemoryPromotionRequest, AgentModelTurn, AgentOperationId, AgentOperationKind,
+    AgentOperationalSnapshot, AgentPrivateMemoryKind, AgentRevisionNumber, AgentRunBudget,
+    AgentRunCancelRequest, AgentRunEffect, AgentRunEffectKind, AgentRunEffectOutcome,
+    AgentRunEffectStatus, AgentRunEntityCommand, AgentRunEntityReply, AgentRunError,
+    AgentRunMemory, AgentRunState, AgentRunStatus, AgentRunTerminalReason, AgentSchemaPolicy,
+    AgentTaskContent, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskId, AgentTaskScope,
+    AgentTaskStatus, AgentToolCallId, AgentToolCallRequest, AgentToolId,
     InMemoryAgentPrivateMemoryStore, InMemoryAgentRunEffectSink, InMemoryContextSnapshotStore,
     InMemorySessionMemoryStore, MemorySequence, SessionMemoryPromotionExecutor, TenantId,
     AGENT_RUN_CANCEL_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
@@ -357,6 +358,19 @@ fn operator() -> PrincipalRef {
         principal_type: "user".to_string(),
         principal_id: "operator".to_string(),
         display_name: None,
+    }
+}
+
+/// A promotion of the run's first session-memory entry.
+fn first_entry_promotion() -> AgentMemoryPromotionRequest {
+    AgentMemoryPromotionRequest {
+        from_sequence: MemorySequence::new(1),
+        to_sequence: MemorySequence::new(1),
+        kind: AgentPrivateMemoryKind::Semantic,
+        target: None,
+        confidence_bps: 9_000,
+        requested_by: operator(),
+        roles: None,
     }
 }
 
@@ -1114,15 +1128,7 @@ async fn an_ended_run_adds_no_active_time() {
         AgentRunEntityCommand::PromoteMemory {
             operation_id: promotion_operation_id(&run_scope(), "after-the-end")
                 .expect("the operation id derives"),
-            promotion: Box::new(AgentMemoryPromotionRequest {
-                from_sequence: MemorySequence::new(1),
-                to_sequence: MemorySequence::new(1),
-                kind: AgentPrivateMemoryKind::Semantic,
-                target: None,
-                confidence_bps: 9_000,
-                requested_by: operator(),
-                roles: None,
-            }),
+            promotion: Box::new(first_entry_promotion()),
         },
     )
     .await
@@ -2578,27 +2584,32 @@ async fn a_coordinator_with_a_call_of_its_own_out_is_timed() {
     );
 }
 
-/// A coordinator a build before issue #336 left waiting has a clock its
-/// record says is running. The run rests on the wait all the same, and has
-/// since that write, so nothing of the wait counts: no active end is
-/// reported, no fire ends it, and the next write adds nothing.
-#[tokio::test]
-async fn a_wait_an_older_build_recorded_as_running_does_not_count() {
-    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
-    let stored = DurableStateStore::load(&fx.runs, &run_scope().persistence_id())
+/// Rewrites the run's record with its active clock marked running, as a
+/// build before issue #336 left it over a fan-in wait.
+async fn mark_the_clock_running(fx: &Fixture) {
+    let id = run_scope().persistence_id();
+    let stored = DurableStateStore::load(&fx.runs, &id)
         .await
         .expect("the record loads")
         .expect("the record exists");
     let mut value = serde_json::to_value(&stored.state).expect("the record serializes");
     value["run"]["loop_state"]["budget"]["active"]["stopped"] = json!(false);
+    let marked = serde_json::from_value(value).expect("the record deserializes");
     fx.runs
-        .compare_and_set(
-            &run_scope().persistence_id(),
-            stored.revision,
-            serde_json::from_value(value).expect("the record deserializes"),
-        )
+        .compare_and_set(&id, stored.revision, marked)
         .await
         .expect("the record as the older build left it persists");
+}
+
+/// A coordinator a build before issue #336 left waiting has a clock its
+/// record says is running. The run rests on the wait all the same, and has
+/// since that write, so nothing of the wait counts: no active end is
+/// reported, no fire ends it, and the next write adds nothing, whether it
+/// leaves the run waiting or resolves its group.
+#[tokio::test]
+async fn a_wait_an_older_build_recorded_as_running_does_not_count() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    mark_the_clock_running(&fx).await;
     let (used, counted_at, stopped) = clock(&fx).await;
     assert!(!stopped, "as the older build left it");
 
@@ -2613,9 +2624,127 @@ async fn a_wait_an_older_build_recorded_as_running_does_not_count() {
         (used, counted_at, true),
         "the write stops the clock where the older build last counted it"
     );
+
+    mark_the_clock_running(&fx).await;
+    move_clock(&fx, counted_at + 2 * HOUR_MS);
     deliver_child_result(&fx, &children[1]).await;
     Box::pin(fx.pump())
         .await
         .expect("the run reads the results");
     assert_completed_on_its_own_turns(&fx).await;
+}
+
+/// A goal evaluation is the run judging its own work, and one of its turn's
+/// effects. One requested during the wait starts the clock, exactly as one
+/// requested just before it would have held the turn open and kept the clock
+/// running. Its result leaves the run with nothing but the wait, and the
+/// clock stands still again.
+#[tokio::test]
+async fn a_goal_evaluation_requested_during_the_wait_is_timed() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    let (used, _, _) = clock(&fx).await;
+    let requested = clock_now(&fx) + HOUR_MS;
+    move_clock(&fx, requested);
+    apply(
+        &fx,
+        AgentRunEntityCommand::EvaluateGoal {
+            operation_id: evaluation_operation_id(&run_scope(), "during-the-wait")
+                .expect("the operation id derives"),
+            evaluation: Box::new(goal_evaluation_request(AgentRevisionNumber::INITIAL)),
+        },
+    )
+    .await;
+    assert_waits_on_children(&fx, "with the evaluation out").await;
+    assert_eq!(
+        clock(&fx).await,
+        (used, requested, false),
+        "the evaluation starts the clock, with nothing added for the wait before it"
+    );
+    let end = requested + TEN_MINUTES_MS - used;
+    assert_reported(&fx, Some(end), "with the evaluation out").await;
+
+    let evaluation = loop_state(&fx)
+        .await
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == AgentRunEffectKind::GoalEvaluationCall)
+        .cloned()
+        .expect("the run holds the evaluation");
+    move_clock(&fx, end - 100);
+    answer(&fx, &evaluation).await;
+    assert_waits_on_children(&fx, "once the evaluation came back").await;
+    let rested = budget(&fx).await;
+    assert!(rested.active_clock_stopped(), "it only waits now");
+    assert_eq!(
+        rested.active_millis(AgentTimestampMillis::new(end + HOUR_MS)),
+        Some(TEN_MINUTES_MS - 100),
+        "the evaluation's time counts, and the wait's does not"
+    );
+}
+
+/// A memory promotion copies work the run already recorded, and is no part
+/// of its turn. One requested during the wait and still out leaves the run
+/// at rest: the clock stands still, and a fire finds nothing to do.
+#[tokio::test]
+async fn a_memory_promotion_during_the_wait_is_not_timed() {
+    let memory = AgentRunMemory::new(
+        Arc::new(InMemorySessionMemoryStore::new()),
+        Arc::new(InMemoryContextSnapshotStore::new()),
+    )
+    .with_private_store(Arc::new(InMemoryAgentPrivateMemoryStore::new()));
+    let fx = fan_out_fixture(SkillNamedExecutor::new()).with_memory(memory);
+    Box::pin(create_goal_task(
+        &fx,
+        active_definition(TEN_MINUTES_MS, None),
+    ))
+    .await;
+    Box::pin(fx.pump()).await.expect("the run parks");
+    assert_waits_on_children(&fx, "once its sends answered").await;
+    apply(
+        &fx,
+        AgentRunEntityCommand::PromoteMemory {
+            operation_id: promotion_operation_id(&run_scope(), "during-the-wait")
+                .expect("the operation id derives"),
+            promotion: Box::new(first_entry_promotion()),
+        },
+    )
+    .await;
+    assert!(
+        loop_state(&fx).await.effects().iter().any(|effect| {
+            effect.kind() == AgentRunEffectKind::MemoryPromotionCall && effect.is_outstanding()
+        }),
+        "the promotion is out"
+    );
+    assert_waits_on_children(&fx, "with the promotion out").await;
+    assert!(budget(&fx).await.active_clock_stopped());
+    assert_reported(&fx, None, "with the promotion out").await;
+    let later = clock_now(&fx) + HOUR_MS;
+    assert_fire_changes_nothing(&fx, later, "fire-later", "with the promotion out").await;
+}
+
+/// A person's review of the goal is an evaluation too, and no status shows
+/// it: the run stays `Running`, so the review is timed during the wait as it
+/// is anywhere else.
+#[tokio::test]
+async fn a_persons_review_of_the_goal_during_the_wait_is_timed() {
+    let fx = Box::pin(waiting_on_children(active_definition(TEN_MINUTES_MS, None))).await;
+    let mut review = goal_evaluation_request(AgentRevisionNumber::INITIAL);
+    review.method = AgentGoalEvaluationMethod::HumanReview;
+    apply(
+        &fx,
+        AgentRunEntityCommand::EvaluateGoal {
+            operation_id: evaluation_operation_id(&run_scope(), "review")
+                .expect("the operation id derives"),
+            evaluation: Box::new(review),
+        },
+    )
+    .await;
+    assert_waits_on_children(&fx, "with the review open").await;
+    assert_eq!(loop_state(&fx).await.open_checkpoints().len(), 1);
+    let end = active_end_of(&fx).await;
+    assert_eq!(
+        snapshot_now(&fx).await.time_limit_at,
+        Some(AgentTimestampMillis::new(end)),
+        "the review is timed"
+    );
 }

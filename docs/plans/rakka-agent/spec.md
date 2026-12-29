@@ -1041,8 +1041,8 @@ the time since the run durably accepted its assignment. Active execution time
 counts the run's time less the time its status is a wait for a person
 (`WaitingForApproval`, `WaitingForAuthorization` or
 `WaitingForReconciliation`), even while its other calls run, and less the time
-it rests on a fan-in wait, its group closed and unresolved and no call of its
-turn out (issue #336); it is counted at each write of the run's record and
+it rests on a fan-in wait, its group closed and unresolved and none of its
+turn's effects out, a goal evaluation included (issue #336); it is counted at each write of the run's record and
 stops for good once the run winds down or ends. The runtime MUST NOT release a call a turn committed for dispatch past
 either limit, and MUST end a live run past either one when its timers fire,
 through the run's ordinary end. A run resting on its result proposal, or
