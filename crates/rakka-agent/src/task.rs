@@ -16358,6 +16358,7 @@ where
         if owed_ends.is_empty() {
             return Ok((0, 0));
         }
+        let admitted_before = self.wake_admitted_total();
         let lifecycle_before = self.goal_lifecycle_status();
         let goal_before = self.goal_contract_status();
         let mut settled = Vec::new();
@@ -16367,10 +16368,12 @@ where
             Ok(owed)
         })
         .await?;
-        // A settlement can escalate the goal into suspension, or observe its
-        // expiry, and the gate's projection can move the goal contract: each
-        // is counted from the transition that commits it, as on an epoch's
-        // result.
+        // A settlement can promote a parked occurrence into the place it
+        // frees (issue #297), escalate the goal into suspension, or observe
+        // its expiry, and the gate's projection can move the goal contract:
+        // each is counted from the transition that commits it, as on an
+        // epoch's result.
+        self.record_admitted_epochs(admitted_before);
         self.record_lifecycle_transition(lifecycle_before);
         self.record_goal_status_transition(goal_before);
         for end in &settled {

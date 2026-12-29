@@ -923,6 +923,17 @@ is still working on it, and from being run by two:
   (`review_tool_response`, `review_model_response`) comes after the call
   and is not checked. A worker that stalls between the check and what
   follows it can still act.
+- **What is thrown away is logged** (issue #297). A late answer, finding or
+  refusal of the three kinds above leaves one warning, because
+  `AgentDispatchPass::lapsed` counts claims and does not say whose. It names
+  the `effect_id`, `generation`, `attempt`, `worker` and the claim's
+  `fence`. A late authority answer adds `answer` (`granted` or `refused`)
+  and, for a refusal, its `code`; a late finding adds `answer` (`executed`,
+  `not-executed` or `unknown`); a late policy conflict adds its `code`. A
+  refusal's message and an executed finding's outcome are application
+  content and are never logged. An `executed` line that repeats for one
+  effect is a call that is done, on a run that waits because its reconciler
+  answers slower than the lease.
 
 A renewed batch stays with its worker. A ticket claimed behind long calls
 waits for every one of them, and no other worker can take it meanwhile,

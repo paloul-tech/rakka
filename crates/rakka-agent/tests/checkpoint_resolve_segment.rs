@@ -596,6 +596,56 @@ async fn a_resolution_whose_re_read_fails_after_its_settle_pass_still_leaves_its
     );
 }
 
+/// A resolution whose settle pass fails in a way the call re-answers, and
+/// whose re-read works, leaves its trace once too. The record read again no
+/// longer holds the checkpoint, because this command resolved it: what the
+/// command found is what its first pass read (issue #297).
+#[tokio::test]
+async fn a_resolution_answered_again_after_it_committed_still_leaves_its_trace_once() {
+    let sink = Arc::new(InMemoryAgentSegmentSink::new());
+    let sessions = OutageSessions::default();
+    let fx = reconciliation_fixture()
+        .with_segments(sink.clone())
+        .with_memory(AgentRunMemory::new(
+            Arc::new(sessions.clone()),
+            Arc::new(InMemoryContextSnapshotStore::new()),
+        ));
+    let (checkpoint, effect) = park_indeterminate(&fx).await;
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    sessions.down.store(true, Ordering::SeqCst);
+
+    let failed = run
+        .apply(confirm_completed(&checkpoint, "d1"), &fx.router, fx.now())
+        .await;
+
+    assert!(
+        sessions.refused.load(Ordering::SeqCst) >= 2,
+        "the settle pass met the outage, and so did the one after the re-read"
+    );
+    assert!(
+        matches!(failed, Err(AgentRunError::Memory(_))),
+        "the call answers the outage: {failed:?}"
+    );
+    let resolved = closed(&sink, "resolve");
+    assert_eq!(resolved.len(), 1, "{:?}", sink.operations());
+    let identity =
+        AgentCheckpoint::resolve_span_identity(&effect.telemetry, &checkpoint.checkpoint_id)
+            .expect("the resolve identity derives");
+    assert_eq!(
+        resolved[0].span_id.as_deref(),
+        Some(identity.span_id.as_str())
+    );
+
+    sessions.down.store(false, Ordering::SeqCst);
+    applies(&fx, confirm_completed(&checkpoint, "d1")).await;
+    assert_eq!(
+        closed(&sink, "resolve").len(),
+        1,
+        "the retry closes no more"
+    );
+}
+
 #[tokio::test]
 async fn a_replayed_resolution_closes_nothing() {
     let sink = Arc::new(InMemoryAgentSegmentSink::new());
@@ -789,4 +839,285 @@ async fn an_ordinary_run_closes_the_resume_segments_it_always_closed() {
     // park the run on the next wait in their own settle pass. The count is
     // the one the run closed before this rule existed.
     assert_eq!(closed(&sink, "resume").len(), 1, "{:?}", sink.operations());
+}
+
+/// How many segments of `wanted` the sink holds, since `before` of them.
+fn since(sink: &InMemoryAgentSegmentSink, wanted: &str, before: usize) -> usize {
+    closed(sink, wanted).len() - before
+}
+
+/// A traced run whose one model call is out: `turn` is the model's answer.
+async fn model_call_out(
+    turn: AgentModelTurn,
+) -> (
+    Fixture,
+    Arc<InMemoryAgentSegmentSink>,
+    AgentRunEntityCommand,
+) {
+    let sink = Arc::new(InMemoryAgentSegmentSink::new());
+    let fx = Fixture::new(ScriptedDispatcher::new().with_turn(turn)).with_segments(sink.clone());
+    fx.instantiate_agent().await;
+    fx.create_task_traced(context(INGRESS_PARENT)).await;
+    let state = load_agent_run_state(&fx.runs, &run_scope(), &AgentSchemaPolicy::default())
+        .await
+        .expect("the run state loads")
+        .expect("the run exists");
+    let model = state
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .first()
+        .expect("the model call is out")
+        .clone();
+    let answer = fx.dispatcher.answer(&model).await;
+    let command = result_of(&model, answer);
+    (fx, sink, command)
+}
+
+/// The durable result command that tells the run `outcome` for `effect`.
+fn result_of(effect: &AgentRunEffect, outcome: AgentRunEffectOutcome) -> AgentRunEntityCommand {
+    AgentRunEntityCommand::RecordEffectResult {
+        operation_id: effect
+            .result_operation_id(&run_scope())
+            .expect("the operation id derives"),
+        effect_id: effect.effect_id.clone(),
+        generation: effect.generation,
+        attempt: 1,
+        fence: 1,
+        outcome: Box::new(outcome),
+    }
+}
+
+/// Applies `command` through a fresh facade, and requires an answer.
+async fn applies(fx: &Fixture, command: AgentRunEntityCommand) {
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.apply(command, &fx.router, fx.now())
+        .await
+        .expect("the command answers");
+}
+
+fn tool_turn() -> AgentModelTurn {
+    AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
+        .with_text("Let me look that up.")
+        .with_tool_call(
+            AgentToolCallRequest::new(
+                AgentToolCallId::new("call-1").expect("call id"),
+                AgentToolId::new("lookup").expect("tool id"),
+                serde_json::json!({ "query": "ticket" }),
+            )
+            .expect("the tool call is bounded"),
+        )
+}
+
+/// A model's result whose settle pass is stopped by a store outage part-way
+/// through the loop closes no `run-resume` (issue #297). The clean pass takes
+/// the run on to its tool call, its next wait, and closes none. The stopped
+/// pass leaves the run between the two waits, under `Running`, with the
+/// loop's next step still to take. That is where the pass stopped and not
+/// where the command left the run, and it used to close a segment.
+#[tokio::test]
+async fn a_result_whose_settle_pass_an_outage_stops_part_way_closes_no_resume() {
+    let (fx, sink, result) = model_call_out(tool_turn()).await;
+    let before = closed(&sink, "resume").len();
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    // Write 1 is the model's result. Write 2 is the loop's first step.
+    fx.runs.crash_at(2, CrashPoint::BeforeWrite);
+
+    let stopped = run.apply(result.clone(), &fx.router, fx.now()).await;
+
+    fx.runs.assert_crash_fired(2, CrashPoint::BeforeWrite);
+    fx.runs.survive();
+    assert!(stopped.is_err(), "{stopped:?}");
+    assert_eq!(
+        run.state()
+            .expect("an outage leaves the record cached")
+            .loop_state()
+            .expect("the loop exists")
+            .phase(),
+        rakka_agent::AgentLoopPhase::EvaluatingModelOutput,
+        "the pass stopped between two waits"
+    );
+    assert_eq!(since(&sink, "resume", before), 0, "{:?}", sink.operations());
+
+    let retried = run
+        .apply(result, &fx.router, fx.now())
+        .await
+        .expect("the retry answers");
+    assert!(matches!(retried, AgentRunEntityReply::Duplicate { .. }));
+    assert_eq!(
+        since(&sink, "resume", before),
+        0,
+        "the retry takes the run to its next wait, as a clean pass does: {:?}",
+        sink.operations()
+    );
+}
+
+/// No failure of a model result's pass closes more `run-resume` segments than
+/// the clean pass, on that call or with its retry (issue #297). Every write
+/// of the pass is lost in turn: to an outage before it lands, to one after,
+/// and to a second writer. One model answer takes the run to its next wait,
+/// where a clean pass closes none. The other takes it to its end, where a
+/// clean pass closes one.
+#[tokio::test]
+async fn no_failed_settle_pass_closes_more_resumes_than_a_clean_one() {
+    for (turn, clean) in [(tool_turn(), 0), (proposing_turn(), 1)] {
+        let (fx, sink, result) = model_call_out(turn.clone()).await;
+        let before = closed(&sink, "resume").len();
+        fx.runs.reset_writes();
+        applies(&fx, result).await;
+        assert_eq!(since(&sink, "resume", before), clean, "the measure itself");
+        let writes = fx.runs.writes();
+        assert!(writes >= 3, "the pass writes after the result: {writes}");
+
+        let mut closed_by_a_failed_call = 0;
+        for point in [
+            CrashPoint::BeforeWrite,
+            CrashPoint::AfterWrite,
+            CrashPoint::ConflictBeforeWrite,
+        ] {
+            for nth in 1..=writes {
+                let (fx, sink, result) = model_call_out(turn.clone()).await;
+                let before = closed(&sink, "resume").len();
+                let mut run = fx.run();
+                run.recover(fx.now()).await.expect("the run recovers");
+                fx.runs.crash_at(nth, point);
+                let failed = run.apply(result.clone(), &fx.router, fx.now()).await;
+                fx.runs.assert_crash_fired(nth, point);
+                fx.runs.survive();
+                let on_the_call = since(&sink, "resume", before);
+                if failed.is_err() {
+                    closed_by_a_failed_call += on_the_call;
+                }
+                applies(&fx, result).await;
+                assert!(
+                    on_the_call <= clean && since(&sink, "resume", before) <= clean,
+                    "write {nth} lost {point:?}: {on_the_call} on the call, {} with its retry, \
+                     and a clean pass closes {clean}: {:?}",
+                    since(&sink, "resume", before),
+                    sink.operations()
+                );
+            }
+        }
+        // A pass that failed once the loop had no step left still closes the
+        // segment, where a clean pass would: the run stands on its proposal.
+        assert_eq!(
+            closed_by_a_failed_call > 0,
+            clean > 0,
+            "{closed_by_a_failed_call} segments closed by a failed call, where a clean one \
+             closes {clean}"
+        );
+    }
+}
+
+/// A decision answered again against a re-read record leaves the trace it
+/// leaves on a cache that saw the park (issue #297). The resident facade read
+/// the run's record before the run existed, and everything up to the park
+/// reached it through other facades. Its cache refuses the decision, it reads
+/// the record again, and the decision applies. It used to close neither
+/// segment, because what the decision resolves was read from the cache.
+#[tokio::test]
+async fn a_decision_answered_again_against_a_re_read_record_closes_what_a_clean_one_closes() {
+    let sink = Arc::new(InMemoryAgentSegmentSink::new());
+    let fx = checkpointed_fixture().with_segments(sink.clone());
+    let mut resident = fx.run();
+    resident
+        .recover(fx.now())
+        .await
+        .expect("the resident facade recovers");
+    let (checkpoint, effect) = park(&fx).await;
+    let before = counts_since(&sink, (0, 0));
+
+    let reply = resident
+        .apply(deny(&checkpoint, "d1"), &fx.router, fx.now())
+        .await
+        .expect("the denial is answered again against the record and applies");
+
+    assert!(matches!(reply, AgentRunEntityReply::Applied { .. }));
+    assert_eq!(
+        counts_since(&sink, before),
+        (1, 1),
+        "a clean denial resolves the checkpoint once and ends the wait once: {:?}",
+        sink.operations()
+    );
+    let resolved = closed(&sink, "resolve");
+    let identity =
+        AgentCheckpoint::resolve_span_identity(&effect.telemetry, &checkpoint.checkpoint_id)
+            .expect("the resolve identity derives");
+    assert_eq!(
+        resolved[0].span_id.as_deref(),
+        Some(identity.span_id.as_str()),
+        "under the identity the park linked forward to"
+    );
+    assert_eq!(
+        resolved[0].telemetry.trace_parent.as_deref(),
+        Some(INGRESS_PARENT)
+    );
+    for kind in [LINK_KIND_PARKED_CHECKPOINT, LINK_KIND_RESUME_REQUEST] {
+        assert!(
+            resolved[0].telemetry.span_links.iter().any(|link| {
+                link.attributes.get(ATTR_AGENT_TELEMETRY_LINK_KIND) == Some(&kind.to_string())
+            }),
+            "a `{kind}` link: {:?}",
+            resolved[0].telemetry.span_links
+        );
+    }
+}
+
+/// A command that a re-read record answers, and that changed nothing, closes
+/// no `run-resume` (issue #297). The resident facade cached the run on its
+/// model call, and the run then finished through other facades. A second
+/// delivery of its tool's result is refused by the cache, which never saw the
+/// call, and answered as a duplicate by the record. The wait was the cache's
+/// alone: the record it was answered from had ended before the command came.
+#[tokio::test]
+async fn a_replay_answered_from_a_re_read_record_closes_no_resume() {
+    let sink = Arc::new(InMemoryAgentSegmentSink::new());
+    let fx = reconciliation_fixture().with_segments(sink.clone());
+    fx.instantiate_agent().await;
+    fx.create_task_traced(context(INGRESS_PARENT)).await;
+    let mut resident = fx.run();
+    resident
+        .recover(fx.now())
+        .await
+        .expect("the resident facade recovers");
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    fx.dispatcher
+        .drive(&mut run, &fx.router, fx.now())
+        .await
+        .expect("the model call is answered");
+    let tool = run
+        .state()
+        .expect("state reads")
+        .loop_state()
+        .expect("the loop exists")
+        .effects()
+        .iter()
+        .find(|effect| effect.request.tool_call().is_some())
+        .expect("the tool effect exists")
+        .clone();
+    let result = result_of(
+        &tool,
+        AgentRunEffectOutcome::Tool {
+            call_id: AgentToolCallId::new("call-1").expect("call id"),
+            content: AgentTaskContent::inline(serde_json::json!({ "receipt": "r-9" }))
+                .expect("the content is inline-bounded"),
+        },
+    );
+    applies(&fx, result.clone()).await;
+    fx.pump().await.expect("the run completes");
+    let before = closed(&sink, "resume").len();
+
+    let replay = resident
+        .apply(result, &fx.router, fx.now())
+        .await
+        .expect("the replay answers");
+
+    assert!(
+        matches!(replay, AgentRunEntityReply::Duplicate { .. }),
+        "{replay:?}"
+    );
+    assert_eq!(since(&sink, "resume", before), 0, "{:?}", sink.operations());
 }

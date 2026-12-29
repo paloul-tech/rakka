@@ -839,6 +839,85 @@ async fn a_deadline_resolution_is_counted_like_a_result_resolution() {
     );
 }
 
+/// A resolution another facade made and counted is not counted again by a
+/// command that only read it (issue #297). The resident facade cached the run
+/// on its open group, and the deadline then fired through another. A timer
+/// with nothing due is answered from the cache, then answered again from the
+/// record it re-reads, which shows the group resolved.
+#[tokio::test]
+async fn a_resolution_read_back_from_the_record_is_not_counted_again() {
+    let metrics = Arc::new(InMemoryMetricsRecorder::new());
+    let fixture = Fixture::new(
+        ScriptedDispatcher::with_adapter(
+            DeterministicModelAdapter::new()
+                .with_turn(fan_out_turn_with_deadline())
+                .with_turn(proposing_turn()),
+        )
+        .with_a2a_send_executor(SkillNamedExecutor::new()),
+    )
+    .with_delegation(delegation_config_with_fan_in())
+    .with_metrics(metrics.clone());
+    create_fan_out_task(&fixture, None).await;
+    fixture.pump().await.expect("the loop should converge");
+    assert_eq!(
+        parked_phase(&fixture).await.0,
+        AgentLoopPhase::AwaitingChildren
+    );
+    let mut resident = fixture.run();
+    resident.recover(fixture.now()).await.expect("recover");
+    let operation = |timer: &str| {
+        rakka_agent::AgentOperationId::new(
+            rakka_agent::AgentOperationKind::Command,
+            [TENANT, "timer", timer],
+        )
+        .expect("the operation id derives")
+    };
+    let counted = || {
+        metrics
+            .snapshot()
+            .observations_named(rakka_agent::METRIC_AGENT_FAN_IN_RESOLUTIONS)
+            .len()
+    };
+
+    fixture
+        .clock
+        .store(10_000, std::sync::atomic::Ordering::SeqCst);
+    let mut run = fixture.run();
+    run.recover(fixture.now()).await.expect("recover");
+    run.apply(
+        AgentRunEntityCommand::FireFanInDeadline {
+            telemetry: Default::default(),
+            operation_id: operation("deadline"),
+        },
+        &fixture.router,
+        fixture.now(),
+    )
+    .await
+    .expect("the deadline fires");
+    assert_eq!(
+        counted(),
+        1,
+        "the command that resolved the group counts it"
+    );
+
+    let reply = resident
+        .apply(
+            AgentRunEntityCommand::FireCheckpointTimers {
+                operation_id: operation("checkpoints"),
+            },
+            &fixture.router,
+            fixture.now(),
+        )
+        .await
+        .expect("the timer answers");
+
+    assert!(
+        matches!(reply, AgentRunEntityReply::Unchanged { .. }),
+        "{reply:?}"
+    );
+    assert_eq!(counted(), 1, "the timer resolved nothing");
+}
+
 /// The fan-out turn with a wait deadline the parked group can time out on.
 fn fan_out_turn_with_deadline() -> AgentModelTurn {
     AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
