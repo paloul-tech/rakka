@@ -1518,6 +1518,57 @@ async fn an_epoch_the_pass_promotes_is_created_on_the_next_pass() {
     assert!(state_at(&fx, &epoch).await.is_some(), "created");
 }
 
+/// How many admissions `rakka.agent.epochs` counted, over its observations.
+fn admissions_counted(metrics: &InMemoryMetricsRecorder) -> u64 {
+    metrics
+        .snapshot()
+        .observations_named(METRIC_AGENT_EPOCHS)
+        .iter()
+        .filter(|observation| {
+            observation
+                .attributes()
+                .iter()
+                .any(|attribute| attribute.key() == "outcome" && attribute.value() == "admitted")
+        })
+        .map(|observation| observation.value() as u64)
+        .sum()
+}
+
+/// The epoch the repair promotes counts as admitted, as one any other
+/// transition admits does (issue #297). The repair settles the stranded
+/// epoch, which frees the place, and the parked occurrence takes it. The
+/// controller's own counter moved and the metric did not.
+#[tokio::test]
+async fn an_epoch_the_repair_promotes_is_counted_as_admitted() {
+    let (fx, metrics) = fixture();
+    let (a, b) = live_world_on(&fx, true).await;
+    let admitted = controller(&fx).await.counters().admitted;
+    assert_eq!(admissions_counted(&metrics), admitted, "the measure itself");
+    strand_the_result(&fx, &a, refused_for_size()).await;
+
+    settle(&fx, &task_scope()).await;
+
+    let repaired = controller(&fx).await;
+    assert_eq!(
+        repaired
+            .active()
+            .iter()
+            .map(|active| active.binding().wake_id().clone())
+            .collect::<Vec<_>>(),
+        vec![b.wake_id().clone()],
+        "the repair promoted the parked occurrence"
+    );
+    assert_eq!(repaired.counters().admitted, admitted + 1);
+    assert_eq!(admissions_counted(&metrics), admitted + 1);
+
+    settle(&fx, &task_scope()).await;
+    assert_eq!(
+        admissions_counted(&metrics),
+        admitted + 1,
+        "a pass that admits nothing counts nothing"
+    );
+}
+
 /// Why the host rule asks for a closed ledger. An epoch owes its result only
 /// once its run's budget is home, so an ended epoch can report nothing owed
 /// and still come to owe its result later.

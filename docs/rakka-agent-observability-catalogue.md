@@ -257,7 +257,18 @@ whose turn waits for room under the cap, and one that is winding down are
 held by more than the park. A wind-down the
 command's own transition began holds the run as well, so an answer that
 schedules a compensation closes none. An exchange delivered to the run
-closes none. When a command closes `run-resume` for a run it found parked on
+closes none. A command whose pass fails with the run still live and a step
+of its loop still to take closes none either (issue #297): the run stands
+where the pass stopped, and a clean pass may have taken it on to its next
+wait. Nor does the command that resumes the pass, which finds the run on no
+wait, so where a clean pass would have closed one, none is closed. A pass
+that fails with no step left to take is decided on where it left the run: a
+run that ended or stands on its proposal closes one, also where the task has
+refused that proposal and the write that takes the refusal was the one lost.
+A command
+the run answers from a record it read again, because its cached one was
+behind another writer, is decided on the record it read, not on the cached
+one. When a command closes `run-resume` for a run it found parked on
 its children, the segment also carries the two links of that wait's
 resolution, `parked-wait` and `resume-request`; a request the checkpoint
 resolution already linked is not linked twice.

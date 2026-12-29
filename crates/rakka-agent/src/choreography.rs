@@ -2133,6 +2133,12 @@ where
             })
     }
 
+    /// The revision of the currently recovered record, if there is one. It
+    /// moves with every write this host makes.
+    pub(crate) fn revision(&self) -> Option<Revision> {
+        self.record.as_ref().map(|record| record.revision)
+    }
+
     /// Every exchange this entity still owes, from durable state.
     pub fn outstanding(&self) -> AgentChoreographyResult<Vec<AgentExchangeEnvelope>> {
         Ok(self

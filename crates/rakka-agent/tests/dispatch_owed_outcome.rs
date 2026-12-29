@@ -1765,3 +1765,97 @@ async fn a_healthy_due_ticket_costs_the_per_run_half_no_more_reads() {
         (2, 1)
     );
 }
+
+/// A delivery that lets another worker sweep the run, whole, before it takes
+/// this worker's first word to it.
+struct SweepBeside {
+    inner: rakka_agent::testkit::InProcessRunResultDelivery<RunStore, WorkflowSink>,
+    other: tokio::sync::Mutex<Option<Pipeline>>,
+    other_parked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl rakka_agent::AgentRunResultDelivery for SweepBeside {
+    fn deliver<'a>(
+        &'a self,
+        scope: &'a rakka_agent::AgentRunScope,
+        command: rakka_agent::AgentRunEntityCommand,
+    ) -> rakka_agent::AgentDispatchFuture<'a, rakka_agent::AgentRunEntityReply> {
+        Box::pin(async move {
+            if let Some(mut other) = self.other.lock().await.take() {
+                let pass = other
+                    .register_run(scope)
+                    .await
+                    .expect("the other sweep runs");
+                self.other_parked.store(
+                    pass.parked_indeterminate,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            self.inner.deliver(scope, command).await
+        })
+    }
+}
+
+/// Two sweeps that find one finished ticket without its row tell the run the
+/// same word, and one park is counted (issue #297). A sweep holds no claim:
+/// it passes the fencing token of the ticket's finished entry, and so does
+/// every other sweep, so the token does not say whose word the run took.
+#[tokio::test]
+async fn two_sweeps_that_meet_one_lost_row_count_one_park() {
+    let (mut fx, _effect) = a_finished_ticket_that_lost_its_row().await;
+    let segments = Arc::new(rakka_agent::InMemoryAgentSegmentSink::new());
+    fx = fx.with_dispatch_segments(segments.clone());
+    let other_parked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delivery = SweepBeside {
+        inner: rakka_agent::testkit::InProcessRunResultDelivery::new(
+            fx.fx.runs.clone(),
+            fx.fx.effects.clone(),
+            fx.fx.router.clone(),
+            fx.fx.clock.clone(),
+        )
+        .with_effect_policies(fx.fx.policies.clone()),
+        other: tokio::sync::Mutex::new(Some(fx.worker("worker-b", fx.tools.clone(), None))),
+        other_parked: other_parked.clone(),
+    };
+    let mut worker = rakka_agent::AgentRunEffectDispatcher::new(
+        AgentDispatcherWorkerId::new("worker-a"),
+        fx.workflow_store.clone(),
+        fx.fleet_store.clone(),
+        fx.fx.runs.clone(),
+        fx.wf_clock.clone(),
+        Arc::new(fx.adapter.clone()),
+        Arc::new(fx.tools.clone()),
+        Arc::new(rakka_agent::AgentEntityAuthority::new(
+            fx.fx.agents.clone(),
+            fx.authority.clone(),
+        )),
+        Arc::new(delivery),
+    )
+    .with_fleet_settings(AgentDispatcherFleetSettings::new(16, LEASE_MS))
+    .with_segments(segments.clone());
+
+    let pass = worker
+        .register_run(&run_scope())
+        .await
+        .expect("the sweep runs");
+
+    let parks = segments
+        .segments()
+        .iter()
+        .filter(|segment| {
+            segment
+                .attributes
+                .get("rakka.agent.effect.status")
+                .is_some_and(|status| status == "indeterminate")
+        })
+        .count();
+    assert_eq!(
+        (
+            other_parked.load(std::sync::atomic::Ordering::SeqCst),
+            pass.parked_indeterminate,
+            parks
+        ),
+        (1, 0, 1),
+        "the sweep whose word the run took counts it, and the other does not"
+    );
+}

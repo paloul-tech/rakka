@@ -72,7 +72,7 @@ use rakka_core::{
     actor_future, Actor, ActorAction, ActorContext, ActorFuture, ActorOptions, MetricsRecorder,
     NoopMetricsRecorder, ReplyTo,
 };
-use rakka_persistence::{DurableError, DurableStateStore, PersistenceId};
+use rakka_persistence::{DurableError, DurableStateStore, PersistenceId, Revision};
 use rakka_sharding::{
     ClusterNodeRuntime, ClusterNodeRuntimeResult, ClusterSharding, ClusterShardingResult, Entity,
     EntityContext, EntityId, EntityTypeKey, EntityTypeRegistration, ShardBufferConfig,
@@ -2528,6 +2528,55 @@ impl AgentRunState {
     #[must_use]
     pub const fn updated_at(&self) -> AgentTimestampMillis {
         self.updated_at
+    }
+
+    /// Whether the settle pass's loop has a step to take from this record:
+    /// one of the loop's own, or a repair of what an older binary left. A
+    /// pass that ends without one has taken the run as far as it goes.
+    pub(crate) fn has_a_loop_step(&self) -> bool {
+        self.run().is_some_and(AgentRun::can_advance) || self.needs_a_repair_step()
+    }
+
+    /// Whether the loop's next step repairs the record rather than running
+    /// the turn. A record an older binary left can stand where the loop takes
+    /// no step of its own, and one repair step sets it right:
+    ///
+    /// - a turn a binary before gap slice 3 never rested
+    ///   ([`AgentRun::needs_turn_rest`]);
+    /// - a park a binary before issue #106 left unresolvable, and an ended
+    ///   run's outside-the-turn park (#120)
+    ///   ([`AgentRun::needs_park_repair`]);
+    /// - a park a binary before issue #131 left standing after its answer
+    ///   ([`AgentRun::needs_unpark`]);
+    /// - an approval wait a binary before issue #166 left standing after its
+    ///   gate closed ([`AgentRun::needs_gate_wait_release`]);
+    /// - a gate a binary before issue #133 left waiting with nothing to gate
+    ///   ([`AgentRun::needs_gate_close`]);
+    /// - a decided end that waits for nothing, which an older binary or a
+    ///   workflow that supports no cancel left
+    ///   ([`AgentRun::needs_decided_end`]);
+    /// - a wind-down an older binary left waiting for a proposal its task had
+    ///   answered ([`Self::needs_answered_proposal_drop`]);
+    /// - a call an older binary committed on a run that was winding down, and
+    ///   never sent, or a status it left such a run that permits the loop a
+    ///   step ([`AgentRun::needs_wind_down_rest`]);
+    /// - a run a binary before issue #186 left going past an unknown outcome
+    ///   ([`AgentRun::needs_park`]);
+    /// - a turn a binary before issue #189 rested over a call of its own
+    ///   ([`AgentRun::needs_turn_reopen`]).
+    pub(crate) fn needs_a_repair_step(&self) -> bool {
+        self.needs_answered_proposal_drop()
+            || self.run().is_some_and(|run| {
+                run.needs_turn_rest()
+                    || run.needs_park_repair()
+                    || run.needs_unpark()
+                    || run.needs_gate_wait_release()
+                    || run.needs_decided_end()
+                    || run.needs_wind_down_rest()
+                    || run.needs_park()
+                    || run.needs_turn_reopen()
+                    || run.needs_gate_close()
+            })
     }
 
     /// The outcome an already-applied operation produced: from the window,
@@ -10352,69 +10401,12 @@ where
         now: AgentTimestampMillis,
     ) -> AgentRunResult<AgentRunEntityReply> {
         self.ensure_recovered(now).await?;
-        // Counted across the whole operation, not at one resolving site: a
-        // command resolves a group from three different places — the deadline
-        // timer, a member send that failed definitively, and an await that
-        // closed over members which had all already settled — and the
-        // transition functions that reach them hold no metrics handle. The
-        // reply is carried through unchanged, including an error: the
-        // transition commits before the settle pass, so a resolution can be
-        // durable even when the call fails.
-        let resolution_before = self.fan_in_resolution();
-        // A resume is a durable wait being discharged, which is exactly a
-        // command arriving at a run whose phase does not advance on its own
-        // ([specification 17.11]: the resume segment links the parked
-        // operation to the request that triggered it, and no span object was
-        // held across the wait in between).
-        //
-        // A reconciliation park that alone holds the run is such a wait at a
-        // phase that is none ([`AgentRun::held_by_its_park_alone`]). The
-        // timer starts on it too, and closes only for the command that
-        // answered a park, which is asked below.
-        let from_a_park = self
-            .state()
-            .ok()
-            .and_then(AgentRunState::run)
-            .is_some_and(AgentRun::held_by_its_park_alone);
-        let resume_timer = self
-            .state()
-            .ok()
-            .and_then(AgentRunState::run)
-            .filter(|run| from_a_park || run.loop_state.phase().is_waiting())
-            .map(|_| AgentSegmentTimer::start(now));
-        // Whether the command finds the run winding down, which
-        // [`AgentRun::has_resumed`] asks. It is read again below, where the
-        // command is answered again against a re-read record: the cache may
-        // be behind a cancellation the other writer committed.
-        let mut found_winding_down = self.shows_winding_down();
-        // A resolution's segment: read before the transition drops the
-        // checkpoint record, closed only once the transition committed.
-        let resolving = self.resolving_checkpoint(&command);
-        let resolve_timer = resolving.as_ref().map(|_| AgentSegmentTimer::start(now));
-        // Whether the checkpoint the command names is a park's. A gate
-        // granted or denied on a parked run resolves a checkpoint too, and
-        // answers no park.
-        let names_a_park = resolving.as_ref().is_some_and(|resolving| {
-            resolving.kind == AgentCheckpointKind::IndeterminateEffectReconciliation
-        });
-        // Read now, for a segment that may close after the cached record is
-        // gone.
-        let context_before = self.loop_telemetry();
-        // A child wait the command finds the run parked on: the links its
-        // `run-resume` carries if this command closes one (issue #70), read
-        // before the transition, as the checkpoint's are.
-        let park_links = self
-            .state()
-            .ok()
-            .and_then(AgentRunState::loop_state)
-            .and_then(|loop_state| {
-                parked_group(loop_state).map(|group| {
-                    parked_wait_links(self.scope(), loop_state, group, command.trigger_telemetry())
-                })
-            });
-        self.resolving = resolving
-            .as_ref()
-            .map(|resolving| resolving.checkpoint_id.clone());
+        // One timer for each segment the command may close, started before
+        // the command whatever it is about to find.
+        let resume_timer = AgentSegmentTimer::start(now);
+        let resolve_timer = AgentSegmentTimer::start(now);
+        let mut found = self.found_by(&command);
+        self.resolving = found.resolving_checkpoint_id();
         self.committed = None;
         let reverify = command.clone();
         let reply = match self.apply_command(command, router, now).await {
@@ -10433,33 +10425,36 @@ where
             // extra pass, whose verdict is authoritative whatever it says.
             // The happy path pays nothing, which is the point of a resident
             // entity at all.
-            //
-            // A re-read that fails answers the call but does not end it: the
-            // first pass may have committed a resolution before its settle
-            // pass failed, and the segments below are decided on what
-            // committed, not on how the call ended.
-            Err(error) if run_refusal_may_be_stale(&error) => match self.rematerialize(now).await {
-                Ok(()) => {
-                    found_winding_down |= self.shows_winding_down();
-                    self.apply_command(reverify, router, now).await
-                }
-                Err(reread) => Err(reread),
-            },
+            Err(error) if run_refusal_may_be_stale(&error) => {
+                self.apply_again(reverify, &mut found, router, now).await
+            }
             // A timer that found nothing due writes nothing either, so it is
             // re-answered the same way: a cache the other writer moved past
             // may be missing the very checkpoint or fan-in group now due, and
             // an `Unchanged` from it would hold for the whole residency.
-            Ok(AgentRunEntityReply::Unchanged { .. }) => match self.rematerialize(now).await {
-                Ok(()) => {
-                    found_winding_down |= self.shows_winding_down();
-                    self.apply_command(reverify, router, now).await
-                }
-                Err(reread) => Err(reread),
-            },
+            Ok(AgentRunEntityReply::Unchanged { .. }) => {
+                self.apply_again(reverify, &mut found, router, now).await
+            }
             other => other,
         };
         let committed = self.committed.take().unwrap_or_default();
         self.resolving = None;
+        let FoundRun {
+            revision: _,
+            on_a_wait,
+            from_a_park,
+            winding_down: found_winding_down,
+            resolving,
+            context: context_before,
+            park_links,
+            fan_in: resolution_before,
+        } = found;
+        // Whether the checkpoint the command names is a park's. A gate
+        // granted or denied on a parked run resolves a checkpoint too, and
+        // answers no park.
+        let names_a_park = resolving.as_ref().is_some_and(|resolving| {
+            resolving.kind == AgentCheckpointKind::IndeterminateEffectReconciliation
+        });
         self.record_fan_in_resolution(resolution_before);
         // The resolution segment links the parked span and the incoming
         // request ([specification 17.11]), and exports under the identity the
@@ -10469,10 +10464,9 @@ where
         // whatever the settle pass after it answered. A duplicate, a refusal,
         // and an escalation resolved nothing and close nothing.
         let mut links = Vec::new();
-        if let (Some(resolving), Some(timer), true) = (resolving, resolve_timer, committed.resolved)
-        {
+        if let (Some(resolving), true) = (resolving, committed.resolved) {
             links = resolving.links();
-            let mut segment = timer
+            let mut segment = resolve_timer
                 .close(AgentSegmentOperation::CheckpointResolve)
                 .attribute(SEGMENT_ATTR_CHECKPOINT_KIND, resolving.kind.as_label());
             if let Some(identity) = AgentCheckpoint::resolve_span_identity(
@@ -10496,6 +10490,16 @@ where
         // own transition left it at the commit. A wind-down the run went on
         // to within the pass is neither. From a wait of the phase nothing
         // else about the commit enters it.
+        //
+        // A settle pass that failed can also stop with the record in place
+        // and the loop's next step still to take: a store outage lost the
+        // step's write, or the step was rejected (issue #297). The run then
+        // stands where the pass stopped, between two waits and held by
+        // nothing, and not where the command left it: a clean pass may have
+        // taken it on to its next wait, which closes nothing. So nothing
+        // closes unless the run has ended. A failure after the loop's last
+        // step is asked as a clean pass is.
+        //
         // Where the settle pass lost a write and dropped the record, the
         // segment closes only if the run was terminal once the transition
         // committed: a terminal run cannot wait again, so the commit decides
@@ -10503,12 +10507,16 @@ where
         // terminal at the commit closes nothing on that call, because what
         // its settle pass would have left is unknown here. The context is
         // the one read before the command.
-        if let Some(timer) = resume_timer {
-            let after = self
-                .state()
-                .ok()
-                .and_then(AgentRunState::run)
-                .map(|run| run.has_resumed(found_winding_down || committed.winding_down));
+        if on_a_wait {
+            let after = self.state().ok().and_then(|state| {
+                let run = state.run()?;
+                let stopped_part_way =
+                    reply.is_err() && !run.status.is_terminal() && state.has_a_loop_step();
+                Some(
+                    !stopped_part_way
+                        && run.has_resumed(found_winding_down || committed.winding_down),
+                )
+            });
             let (resumed, context) = match after {
                 Some(resumed) => (resumed, self.loop_telemetry()),
                 None => (committed.terminal, context_before),
@@ -10533,13 +10541,77 @@ where
                     }
                 }
                 self.close_segment_under(
-                    timer.close(AgentSegmentOperation::RunResume).ok(),
+                    resume_timer.close(AgentSegmentOperation::RunResume).ok(),
                     context,
                     links,
                 );
             }
         }
         reply
+    }
+
+    /// What the run's cached record shows before `command` is applied to it.
+    fn found_by(&self, command: &AgentRunEntityCommand) -> FoundRun {
+        let run = self.state().ok().and_then(AgentRunState::run);
+        // A reconciliation park that alone holds the run is a wait at a phase
+        // that is none ([`AgentRun::held_by_its_park_alone`]).
+        let from_a_park = run.is_some_and(AgentRun::held_by_its_park_alone);
+        FoundRun {
+            revision: self.host.revision(),
+            on_a_wait: from_a_park || run.is_some_and(|run| run.loop_state.phase().is_waiting()),
+            from_a_park,
+            winding_down: self.shows_winding_down(),
+            resolving: self.resolving_checkpoint(command),
+            context: self.loop_telemetry(),
+            park_links: run.and_then(|run| {
+                parked_group(&run.loop_state).map(|group| {
+                    parked_wait_links(
+                        self.scope(),
+                        &run.loop_state,
+                        group,
+                        command.trigger_telemetry(),
+                    )
+                })
+            }),
+            fan_in: self.fan_in_resolution(),
+        }
+    }
+
+    /// Answers `command` again against a re-read record, its one second pass.
+    ///
+    /// What the command `found` is read again with the record (issue #297).
+    /// The cache was behind another writer, so what it showed is not what the
+    /// command is applied to: a park it never saw, a wait the run has left, a
+    /// fan-in the other writer resolved and counted.
+    ///
+    /// Not where the first pass wrote anything: its own transition, or, for a
+    /// replay, a step of its settle pass. The command found what the first
+    /// pass read, and the record read now holds what this very command did: a
+    /// fan-in it resolved would be taken for another writer's. Only a
+    /// wind-down is still added, so that one another writer committed in
+    /// between is not taken for the command's doing. A pass that wrote was
+    /// not behind another writer, or its write would have lost.
+    ///
+    /// A re-read that fails answers the call but does not end it: the first
+    /// pass may have committed a resolution before its settle pass failed,
+    /// and the segments are decided on what committed, not on how the call
+    /// ended.
+    async fn apply_again(
+        &mut self,
+        command: AgentRunEntityCommand,
+        found: &mut FoundRun,
+        router: &AgentExchangeRouter,
+        now: AgentTimestampMillis,
+    ) -> AgentRunResult<AgentRunEntityReply> {
+        let wrote = self.host.revision() != found.revision;
+        self.rematerialize(now).await?;
+        if !wrote {
+            *found = self.found_by(&command);
+            self.resolving = found.resolving_checkpoint_id();
+        } else {
+            found.winding_down |= self.shows_winding_down();
+        }
+        self.apply_command(command, router, now).await
     }
 
     /// [`Self::apply`] without its metric bookkeeping.
@@ -11425,43 +11497,7 @@ where
             .is_some()
             .then(|| AgentSegmentTimer::start(now));
         for _step in 0..AGENT_RUN_MAX_LOOP_STEPS_PER_PASS {
-            // A record wedged by a binary before gap slice 3 cannot advance,
-            // but one step rests its turn and it can thereafter
-            // ([`AgentRun::needs_turn_rest`]). A park a binary before issue
-            // #106 left unresolvable is repaired the same way, and so is an
-            // ended run's outside-the-turn park (#120)
-            // ([`AgentRun::needs_park_repair`]), and a park a binary before
-            // issue #131 left standing after its answer
-            // ([`AgentRun::needs_unpark`]), and an approval wait a binary
-            // before issue #166 left standing after its gate closed
-            // ([`AgentRun::needs_gate_wait_release`]), and a gate a binary
-            // before issue #133 left waiting with nothing to gate
-            // ([`AgentRun::needs_gate_close`]), and a decided end that waits
-            // for nothing, which an older binary or a workflow that supports
-            // no cancel left ([`AgentRun::needs_decided_end`]), and a wind-down an older
-            // binary left waiting for a proposal its task had answered
-            // ([`AgentRunState::needs_answered_proposal_drop`]), and a call
-            // an older binary committed on a run that was winding down, and
-            // never sent, or a status it left such a run that permits the
-            // loop a step ([`AgentRun::needs_wind_down_rest`]), and a run a
-            // binary before issue #186 left going past an unknown outcome
-            // ([`AgentRun::needs_park`]), and a turn a binary before issue
-            // #189 rested over a call of its own
-            // ([`AgentRun::needs_turn_reopen`]).
-            let can_advance = self.state()?.needs_answered_proposal_drop()
-                || self.state()?.run().is_some_and(|run| {
-                    run.can_advance()
-                        || run.needs_turn_rest()
-                        || run.needs_park_repair()
-                        || run.needs_unpark()
-                        || run.needs_gate_wait_release()
-                        || run.needs_decided_end()
-                        || run.needs_wind_down_rest()
-                        || run.needs_park()
-                        || run.needs_turn_reopen()
-                        || run.needs_gate_close()
-                });
-            if !can_advance {
+            if !self.state()?.has_a_loop_step() {
                 break;
             }
 
@@ -11482,18 +11518,7 @@ where
             // A repair step commits without folding the turn, so it is not
             // the step to measure: the fold that follows it is. Measuring
             // both counted a record healed at `RecordingTurn` twice.
-            let repairs = self.state()?.needs_answered_proposal_drop()
-                || self.state()?.run().is_some_and(|run| {
-                    run.needs_park_repair()
-                        || run.needs_unpark()
-                        || run.needs_gate_wait_release()
-                        || run.needs_decided_end()
-                        || run.needs_wind_down_rest()
-                        || run.needs_park()
-                        || run.needs_turn_reopen()
-                        || run.needs_gate_close()
-                        || run.needs_turn_rest()
-                });
+            let repairs = self.state()?.needs_a_repair_step();
             let turn_measurements = (!repairs && phase == AgentLoopPhase::RecordingTurn.as_label())
                 .then(|| {
                     self.state().ok().and_then(|state| {
@@ -13724,6 +13749,52 @@ struct CommittedTransition {
     /// pass has not run, so a wind-down the run goes on to within the pass
     /// is not in this.
     winding_down: bool,
+}
+
+/// What a command found: the facts its segments and the fan-in count are
+/// decided on, read from the run's record before the command is applied to
+/// it, and read again where the record is ([`AgentRunEntityStore::apply_again`]).
+#[derive(Debug)]
+struct FoundRun {
+    /// The revision of the record the facts were read from.
+    revision: Option<Revision>,
+    /// The run stood on a wait the command can resume it from: a wait of its
+    /// phase, or a park that alone held it. A resume is a durable wait being
+    /// discharged
+    /// ([specification 17.11](../../../docs/plans/rakka-agent/spec.md): the
+    /// resume segment links the parked operation to the request that triggered
+    /// it, and no span object was held across the wait in between).
+    on_a_wait: bool,
+    /// That wait was a park that alone held the run
+    /// ([`AgentRun::held_by_its_park_alone`]). It ends only for the command
+    /// that answered a park.
+    from_a_park: bool,
+    /// The run was winding down, which [`AgentRun::has_resumed`] asks.
+    winding_down: bool,
+    /// The open checkpoint the command names, read before the transition
+    /// drops its record.
+    resolving: Option<ResolvingCheckpoint>,
+    /// The run's trace context, for a segment that may close after the cached
+    /// record is gone.
+    context: AgentTelemetryContext,
+    /// The links of the child wait the run was parked on: what its
+    /// `run-resume` carries if this command closes one (issue #70).
+    park_links: Option<Vec<AgentSpanLink>>,
+    /// The fan-in resolution the run held. Compared across the whole
+    /// operation, not at one resolving site: a command resolves a group from
+    /// three different places (the deadline timer, a member send that failed
+    /// definitively, and an await that closed over members which had all
+    /// already settled), and the transition functions that reach them hold no
+    /// metrics handle.
+    fan_in: Option<(u64, AgentTimestampMillis, String)>,
+}
+
+impl FoundRun {
+    fn resolving_checkpoint_id(&self) -> Option<HumanCheckpointId> {
+        self.resolving
+            .as_ref()
+            .map(|resolving| resolving.checkpoint_id.clone())
+    }
 }
 
 /// The checkpoint a resolution command names, read before the transition that

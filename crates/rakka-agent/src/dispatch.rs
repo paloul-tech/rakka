@@ -2374,7 +2374,18 @@ pub struct AgentDispatchPass {
     pub delivered: usize,
     /// Tickets settled as cancelled without invocation.
     pub cancelled: usize,
-    /// Generations parked as indeterminate.
+    /// Generations this pass parked as indeterminate: the ones the run's
+    /// record holds so on this pass's word. A generation the run settled
+    /// another way first, or that another worker parked, is not counted
+    /// (issue #297).
+    ///
+    /// It is never more than the parks this pass made, and can be fewer. Not
+    /// counted: a park answered before the pass read the record back; one
+    /// whose delivery failed after the run took it, or was answered as a
+    /// duplicate for a ticket the pass held no claim on; one made for a
+    /// finding that established nothing about a row another worker had
+    /// finished; and a handoff send whose attempts ran out, which the run
+    /// parks on.
     pub parked_indeterminate: usize,
     /// Attempts recorded as failed (retry scheduled or exhausted).
     pub failed_attempts: usize,
@@ -2457,7 +2468,10 @@ pub struct AgentDispatchPass {
     /// late grant or a late transient refusal; it ends here now, and the
     /// pass returns its report. A value that stays above zero can say the
     /// authority answers slower than the lease: its answers are then never
-    /// acted on, grants included, and the run waits, spending nothing.
+    /// acted on, grants included, and the run waits, spending nothing. Each
+    /// late answer, finding and policy conflict also leaves a warning that
+    /// names its effect and generation, which this count does not (issue
+    /// #297).
     ///
     /// Nothing is written to the ticket of any of these as its claim ends:
     /// once the lease is over any worker can take it. A pass that ends in an
@@ -3534,7 +3548,7 @@ where
                         scope,
                         intent,
                         attempt,
-                        fence,
+                        ToldUnder::EndedTicket(fence),
                         code,
                         INDETERMINATE_OUTCOME_MESSAGE,
                         None,
@@ -3552,7 +3566,8 @@ where
             },
         };
         self.deliver_outcome(scope, intent, attempt, fence, outcome, pass)
-            .await
+            .await?;
+        Ok(())
     }
 
     /// Finishes the fleet entry of a claim whose outbox row is gone, and
@@ -4309,6 +4324,26 @@ where
         );
         let decision = authorized?;
         if !self.fleet.is_current_claim_for(claim, 0)? {
+            // The answer is thrown away, and the pass's `lapsed` count does
+            // not say whose it was. The refusal's message is the
+            // application's text and stays out of the log.
+            let (answer, code) = match &decision {
+                AgentDispatchDecision::Granted(_) => ("granted", None),
+                AgentDispatchDecision::Refused(refusal) => {
+                    ("refused", Some(bounded_failure_code(&refusal.code)))
+                }
+            };
+            tracing::warn!(
+                effect_id = intent.effect_id.as_str(),
+                generation = %intent.generation,
+                attempt,
+                worker = self.worker_id.as_str(),
+                fence = claim.fencing_token,
+                answer,
+                code = code.as_deref(),
+                "the dispatch authority answered after the claim's lease lapsed; the answer is \
+                 not acted on, and the next claim asks again"
+            );
             return Ok(Authorized::OutOfLease);
         }
         Ok(Authorized::Answered {
@@ -5263,6 +5298,23 @@ where
         // the reconciler's answer: a reconciler that always answers slower
         // than the lease is asked once by each claim, and the call waits.
         if !self.fleet.is_current_claim_for(&claim, 0)? {
+            // As a late authority answer: named here, because the pass only
+            // counts it. An executed finding's outcome is content, and stays
+            // out of the log.
+            tracing::warn!(
+                effect_id = intent.effect_id.as_str(),
+                generation = %intent.generation,
+                attempt,
+                worker = self.worker_id.as_str(),
+                fence = claim.fencing_token,
+                answer = match &finding {
+                    AgentReconciliationFinding::Executed { .. } => "executed",
+                    AgentReconciliationFinding::NotExecuted => "not-executed",
+                    AgentReconciliationFinding::Unknown => "unknown",
+                },
+                "the reconciler answered after the claim's lease lapsed; the finding is not \
+                 acted on, and the next claim asks again"
+            );
             return Ok(ClaimStep::Concluded(ClaimConclusion::OutOfLease));
         }
         match finding {
@@ -5577,7 +5629,7 @@ where
             scope,
             intent,
             attempt,
-            claim.fencing_token,
+            ToldUnder::HeldClaim(claim.fencing_token),
             code,
             message,
             reason,
@@ -5602,8 +5654,16 @@ where
     /// Tells the run one generation is indeterminate: the delivery, the
     /// park's segment and its count, and no ticket.
     ///
-    /// Every park goes through here, so each one is the same outcome on the
-    /// run, the same segment and the same count. A park under a claim ends
+    /// The segment and the count are of a park the run took on this tell, and
+    /// no other ([`Self::run_took_the_park`], issue #297). The run may hold
+    /// another word for the generation by now, and the tell then changed
+    /// nothing. The caller ends the ticket either way.
+    ///
+    /// Every park a pass decides goes through here, so each one is the same
+    /// outcome on the run, the same segment and the same count. (Two more
+    /// words the run takes as a park do not: an unknown finding whose row
+    /// another worker had finished ([`Self::conclude_on_finished_row`]), and
+    /// a handoff send's exhausted budget.) A park under a claim ends
     /// the claim's ticket afterwards ([`Self::park_indeterminate_with`]).
     /// The wind-down fence parks without a claim, for a ticket no claim
     /// will come for ([`Self::settle_waited_effects`]), and has no ticket to end.
@@ -5613,7 +5673,7 @@ where
         scope: &AgentRunScope,
         intent: &AgentRunEffect,
         attempt: u32,
-        fence: u64,
+        under: ToldUnder,
         code: &str,
         message: &str,
         reason: Option<crate::failure::AgentFailureReason>,
@@ -5621,23 +5681,27 @@ where
         pass: &mut AgentDispatchPass,
     ) -> AgentDispatchResult<()> {
         let timer = AgentSegmentTimer::start(self.now());
-        self.deliver_outcome(
-            scope,
-            intent,
-            attempt,
-            fence,
-            // Bounded here rather than at the callers: one of them composes
-            // this message from an application refusal, and a bound that
-            // depends on every caller remembering it is not a bound.
-            AgentRunEffectOutcome::indeterminate(
-                bounded_failure_code(code),
-                bounded_failure_detail(message),
+        let applied = self
+            .deliver_outcome(
+                scope,
+                intent,
+                attempt,
+                under.fence(),
+                // Bounded here rather than at the callers: one of them composes
+                // this message from an application refusal, and a bound that
+                // depends on every caller remembering it is not a bound.
+                AgentRunEffectOutcome::indeterminate(
+                    bounded_failure_code(code),
+                    bounded_failure_detail(message),
+                )
+                .with_reason(reason)
+                .with_evidence(evidence),
+                pass,
             )
-            .with_reason(reason)
-            .with_evidence(evidence),
-            pass,
-        )
-        .await?;
+            .await?;
+        if !self.run_took_the_park(scope, intent, under, applied).await {
+            return Ok(());
+        }
         // An indeterminate outcome is an error event a retention policy must
         // be able to keep ([specification 17.9]) — and it is the one outcome
         // the dispatch attempt's own segment cannot describe, because the
@@ -5681,6 +5745,53 @@ where
         );
         pass.parked_indeterminate += 1;
         Ok(())
+    }
+
+    /// Whether the run's record holds the generation parked on the word this
+    /// dispatcher just told it.
+    ///
+    /// The reply alone does not say. Every worker's word for a generation
+    /// carries one operation id, so a duplicate can be another worker's
+    /// result or park; it can also be this very park, applied by a delivery
+    /// that lost its first answer and applied the command again. And an
+    /// applied word is not always a park: a handoff send whose transfer the
+    /// task already answered is recorded as executed, whatever it is told. So
+    /// the record is read: the generation, its status, and the fencing token
+    /// of the claim that last spoke for it.
+    ///
+    /// That token says whose word it was only while the teller holds the
+    /// claim. Told for an ended ticket, it is the ticket's last one, which
+    /// every worker that sweeps the run passes too, so there only a word the
+    /// run `applied` on this delivery is this dispatcher's.
+    ///
+    /// The answer decides a segment and a count and nothing else. A read that
+    /// fails is therefore no failure of the pass, and the reply stands in for
+    /// it: a word the run `applied` on this delivery is taken for a park, and
+    /// one it answered as a duplicate or refused is not.
+    async fn run_took_the_park(
+        &self,
+        scope: &AgentRunScope,
+        intent: &AgentRunEffect,
+        under: ToldUnder,
+        applied: bool,
+    ) -> bool {
+        if !applied && matches!(under, ToldUnder::EndedTicket(_)) {
+            return false;
+        }
+        match self.run_state(scope).await {
+            Ok(state) => state
+                .as_ref()
+                .and_then(AgentRunState::loop_state)
+                .is_some_and(|held| {
+                    held.effects().iter().any(|effect| {
+                        effect.effect_id == intent.effect_id
+                            && effect.generation == intent.generation
+                            && effect.status == AgentRunEffectStatus::Indeterminate
+                            && effect.last_fence == Some(under.fence())
+                    })
+                }),
+            Err(_) => applied,
+        }
     }
 
     /// Routes one authority refusal to its truthful settlement: a transient
@@ -5751,6 +5862,16 @@ where
         pass: &mut AgentDispatchPass,
     ) -> AgentDispatchResult<ClaimConclusion> {
         if !self.fleet.is_current_claim_for(claim, 0)? {
+            tracing::warn!(
+                effect_id = intent.effect_id.as_str(),
+                generation = %intent.generation,
+                attempt,
+                worker = self.worker_id.as_str(),
+                fence = claim.fencing_token,
+                code = bounded_failure_code(&refusal.code).as_str(),
+                "the attempt was refused after the claim's lease lapsed; the refusal is not \
+                 delivered, and the next claim decides again"
+            );
             return Ok(ClaimConclusion::OutOfLease);
         }
         self.settle_undispatchable(
@@ -6526,7 +6647,9 @@ where
     /// Delivery is idempotent end to end: the operation id derives from the
     /// effect and its generation, and the run's own fence refuses what the
     /// log has forgotten. A refusal for an effect the run has already
-    /// resolved is convergence, not an error.
+    /// resolved is convergence, not an error. The answer is whether the run
+    /// recorded the outcome on this delivery, for the one caller that reports
+    /// on it.
     async fn deliver_outcome(
         &mut self,
         scope: &AgentRunScope,
@@ -6535,7 +6658,7 @@ where
         fence: u64,
         outcome: AgentRunEffectOutcome,
         pass: &mut AgentDispatchPass,
-    ) -> AgentDispatchResult<()> {
+    ) -> AgentDispatchResult<bool> {
         let command = AgentRunEntityCommand::RecordEffectResult {
             operation_id: intent.result_operation_id(scope)?,
             effect_id: intent.effect_id.clone(),
@@ -6545,9 +6668,9 @@ where
             outcome: Box::new(outcome),
         };
         match self.delivery.deliver(scope, command).await {
-            Ok(_reply) => {
+            Ok(reply) => {
                 pass.delivered += 1;
-                Ok(())
+                Ok(matches!(reply, AgentRunEntityReply::Applied { .. }))
             }
             Err(AgentDispatchError::Run(error))
                 if matches!(
@@ -6560,7 +6683,7 @@ where
             {
                 // The run already holds this generation's word — or has moved
                 // past it. That is the fence doing its job.
-                Ok(())
+                Ok(false)
             }
             Err(error) => Err(error),
         }
@@ -6829,7 +6952,7 @@ where
                         scope,
                         &intent,
                         attempt,
-                        last_fence,
+                        ToldUnder::EndedTicket(last_fence),
                         TICKET_ROW_MISSING,
                         TICKET_ROW_MISSING_MESSAGE,
                         None,
@@ -6876,7 +6999,7 @@ where
                             scope,
                             &intent,
                             attempt,
-                            fence,
+                            ToldUnder::EndedTicket(fence),
                             TICKET_ROW_MISSING,
                             TICKET_ROW_MISSING_MESSAGE,
                             None,
@@ -6896,7 +7019,7 @@ where
                         scope,
                         &intent,
                         attempt,
-                        entry.last_fence,
+                        ToldUnder::EndedTicket(entry.last_fence),
                         TICKET_ROW_MISSING,
                         TICKET_ROW_MISSING_MESSAGE,
                         None,
@@ -7021,7 +7144,7 @@ where
                     scope,
                     intent,
                     attempt,
-                    entry.last_fence,
+                    ToldUnder::EndedTicket(entry.last_fence),
                     TICKET_ROW_MISSING,
                     TICKET_ROW_MISSING_MESSAGE,
                     None,
@@ -7036,6 +7159,27 @@ where
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// Under what a worker tells the run that a generation's outcome is unknown
+/// ([`AgentRunEffectDispatcher::tell_indeterminate`]), with the fencing token
+/// it passes.
+#[derive(Clone, Copy)]
+enum ToldUnder {
+    /// The claim the worker holds. No other worker's word carries its token.
+    HeldClaim(u64),
+    /// A ticket already ended, by the worker itself or by another. The token
+    /// is the ticket's last, or 0, and every worker that finds the ticket so
+    /// passes the same one.
+    EndedTicket(u64),
+}
+
+impl ToldUnder {
+    const fn fence(self) -> u64 {
+        match self {
+            Self::HeldClaim(fence) | Self::EndedTicket(fence) => fence,
+        }
     }
 }
 

@@ -3906,6 +3906,78 @@ async fn the_resume_an_answer_closes_links_the_park_and_the_request() {
     );
 }
 
+/// The same resume, answered through a facade whose cache is behind the park
+/// (issue #297). The resident facade read the run on its model call. Its cache
+/// refuses the answer, it reads the record again, and the answer applies. The
+/// resume used to carry neither link, and no `checkpoint-resolve` closed: the
+/// park was looked for in the cache.
+#[tokio::test]
+async fn the_resume_an_answer_closes_from_a_cache_behind_the_park_carries_its_links() {
+    let segments = Arc::new(rakka_agent::InMemoryAgentSegmentSink::new());
+    let (fx, _sink) = goal_world_traced(
+        "resolved",
+        task_definition(),
+        goal_spec_with_evaluator(),
+        Some(segments.clone()),
+    )
+    .await;
+    let nowhere = rakka_agent::AgentExchangeRouter::new();
+    let mut resident = fx.run();
+    resident
+        .recover(fx.now())
+        .await
+        .expect("the resident facade recovers");
+    let evaluation = send_an_evaluation(&fx).await;
+    apply(&fx, unknown(&evaluation))
+        .await
+        .expect("the unknown outcome records");
+    let model = model_call_of(&fx).await;
+    let turn = fx.dispatcher.answer(&model).await;
+    record(&fx, &model, turn).await;
+    let parked = parked_spans(
+        &segments,
+        AgentCheckpointKind::IndeterminateEffectReconciliation,
+    );
+    assert_eq!((parked.len(), resumes(&segments)), (1, 0));
+
+    resident
+        .apply(
+            AgentRunEntityCommand::ResolveIndeterminateEffect {
+                operation_id: decision_key("answer"),
+                effect_id: evaluation.effect_id.clone(),
+                generation: evaluation.generation,
+                resolution: Box::new(rakka_agent::AgentEffectResolution::ConfirmedNotExecuted),
+                telemetry: traced_request(),
+            },
+            &nowhere,
+            fx.now(),
+        )
+        .await
+        .expect("the answer is answered again against the record and applies");
+
+    assert_eq!(
+        resume_links(&segments),
+        vec![vec![
+            ("parked-checkpoint".to_string(), parked[0].clone()),
+            ("resume-request".to_string(), request_span()),
+        ]],
+        "one resume, linked to the span that parked the run and to the request: {:?}",
+        segments.operations()
+    );
+    assert_eq!(
+        segments
+            .segments()
+            .iter()
+            .filter(|segment| matches!(
+                segment.operation,
+                rakka_agent::AgentSegmentOperation::CheckpointResolve
+            ))
+            .count(),
+        1,
+        "and the park's resolution closed its own segment"
+    );
+}
+
 /// The trace context of a traced request.
 fn traced_request() -> rakka_agent_workflow::AgentTelemetryContext {
     rakka_agent_workflow::AgentTelemetryContext {
