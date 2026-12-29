@@ -1,5 +1,5 @@
-//! A run that ends out of budget cancels the children it leaves behind
-//! (issue #337).
+//! A run that ends out of budget, or whose result was rejected for good,
+//! cancels the children it leaves behind (issue #337).
 //!
 //! A run ended `BudgetExhausted` used to end alone. The tasks it had
 //! delegated and the workflows it had started worked on under limits of
@@ -639,6 +639,11 @@ async fn requests_to_stop(fx: &Fixture, skill: &str) -> usize {
 /// Asserts the child of `skill` ended cancelled, task and run, because its
 /// coordinator's budget was spent, and that it recorded one request to stop.
 async fn assert_stopped(fx: &Fixture, skill: &str, context: &str) {
+    assert_stopped_for(fx, skill, REASON, context).await;
+}
+
+/// [`assert_stopped`], for a coordinator that ended for `expected`.
+async fn assert_stopped_for(fx: &Fixture, skill: &str, expected: &str, context: &str) {
     let task = task_state(fx, &child_scope(skill)).await;
     let task = task.task().expect("the child exists");
     assert_eq!(
@@ -648,7 +653,7 @@ async fn assert_stopped(fx: &Fixture, skill: &str, context: &str) {
     );
     match &task.terminal_reason {
         Some(AgentTaskTerminalReason::CancellationRequested { reason }) => {
-            assert_eq!(reason, REASON, "{context}: {skill}");
+            assert_eq!(reason, expected, "{context}: {skill}");
         }
         other => panic!("{context}: {skill} was cancelled, not {other:?}"),
     }
@@ -885,11 +890,12 @@ async fn a_coordinator_whose_result_is_accepted_leaves_its_children_working() {
     assert_left_working(&fx, &workflows).await;
 }
 
-/// The other ends decided for a run leave its children working too, as they
-/// did (issue #337 asked for a spent budget alone). Here the coordinator's
-/// task turned its result down as often as it allows.
+/// A coordinator whose task turned its result down as often as it allows has
+/// failed, and nothing will read its children's work either. They are
+/// cancelled as a spent budget's are, under the reason the run ended for.
 #[tokio::test]
-async fn a_coordinator_whose_result_is_refused_for_good_leaves_its_children_working() {
+async fn a_coordinator_whose_result_is_rejected_for_good_cancels_its_children() {
+    const REJECTED: &str = "result-rejections-exhausted";
     let unusable = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION).with_proposal(
         AgentTaskContent::inline(json!({ "answer": 7 })).expect("the proposal is inline-bounded"),
     );
@@ -902,13 +908,22 @@ async fn a_coordinator_whose_result_is_refused_for_good_leaves_its_children_work
     ))
     .await;
     Box::pin(fx.pump()).await.expect("the run ends");
-    let state = run_state(&fx, &run_scope()).await;
-    assert_eq!(state.status(), Some(AgentRunStatus::Failed));
+    for at in ["when the run ends", "at rest"] {
+        let state = run_state(&fx, &run_scope()).await;
+        assert_eq!(state.status(), Some(AgentRunStatus::Failed), "{at}");
+        assert_eq!(
+            state.run().expect("the run accepted").terminal_reason,
+            Some(AgentRunTerminalReason::ResultRejectionsExhausted),
+            "{at}"
+        );
+        assert!(Box::pin(sweep(&fx, &[SKILL])).await, "it comes to rest");
+    }
+    assert_stopped_for(&fx, SKILL, REJECTED, "at rest").await;
+    let invocation = workflow_cells(&fx).await[0].record.invocation.clone();
     assert_eq!(
-        state.run().expect("the run accepted").terminal_reason,
-        Some(AgentRunTerminalReason::ResultRejectionsExhausted)
+        workflows.cancels(),
+        vec![(invocation.as_str().to_string(), REJECTED.to_string())]
     );
-    assert_left_working(&fx, &workflows).await;
 }
 
 /// Sweeps the tree to rest, and asserts the ended coordinator asked neither

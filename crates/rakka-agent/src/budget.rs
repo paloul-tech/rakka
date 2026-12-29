@@ -63,8 +63,8 @@
 //! up to the task exactly like any other conserved spend, leaving its
 //! replacement generation escrowed only the remainder. That is about the
 //! count alone. Whether the children go on working is decided by how the run
-//! ended: one out of budget cancels them (issue #337), and an accepted one
-//! does not.
+//! ended: one out of budget cancels them (issue #337), and one whose result
+//! was accepted does not.
 //!
 //! [`AgentBudgetGrant`] is the pair: exactly what a creation command carries.
 //!

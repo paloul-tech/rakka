@@ -1511,15 +1511,17 @@ its own lag, and is a projection, never a second state machine.
   stopped: a child with an ambiguous consequential effect stays nonterminal in
   reconciliation, and the root finalizes only after its ledger closed.
   - **What a run's end does to its children.** A cancelled run, a run that
-    fails on a call and a run whose budget is spent, in any dimension, each
-    cancel every child task and started workflow they have not seen settle. A
-    child gets its parent's reason, and passes it on to children of its own. A
-    run whose result was accepted leaves them working, and so does one whose
-    result was refused for good.
+    fails on a call, a run whose budget is spent, in any dimension, and a run
+    whose result its task rejected as often as it allows
+    (`max_result_rejections`) each cancel every child task and started
+    workflow they have not seen settle. A child gets its parent's reason, and
+    passes it on to children of its own. A run whose result was accepted
+    leaves them working.
   - **What waits for what.** A cancelled or failing run ends after its
-    children have. One out of budget does not wait for them (issue #337): it
-    ends as soon as the calls it sent are known, `Failed` and
-    `budget-exhausted`, and its children end cancelled after it. A workflow's
+    children have. One out of budget or out of rejections does not wait for
+    them (issue #337): it ends `Failed` as soon as the calls it sent are
+    known, as `budget-exhausted` or `result-rejections-exhausted`, and its
+    children end cancelled after it. A workflow's
     cancel is a call the run sends, so with a workflow still working the run
     first shows `Cancelling`, and ends once that cancel is answered or has
     failed. If the cancel's outcome is unknown, the run waits in
@@ -1860,7 +1862,8 @@ incorrectly.
   holds any other call it sent. When its end is decided for it (its result
   accepted, its proposal refused or its rejections spent, a budget spent
   that cannot be topped up) it records that reason and waits, for the cancels
-  a spent budget sends its workflows as well (issue #337): `Cancelling`,
+  that spent rejections or a spent budget send its workflows as well (issue
+  #337): `Cancelling`,
   or `WaitingForReconciliation` while one of those calls has an unknown
   outcome. It takes their results and answers their parks as any live run
   does, and ends under the recorded reason when the last is known, so an

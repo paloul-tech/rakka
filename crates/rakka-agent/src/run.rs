@@ -634,22 +634,25 @@ impl AgentRunTerminalReason {
     /// cancel to every child and started workflow it has not seen settle,
     /// whatever its status (`chase_context`).
     ///
-    /// Two reasons say so: a cancellation, and a spent budget (issue #337).
-    /// A run out of budget leaves work no one will read, as a cancelled run
-    /// does. No later run takes its children over: the run a top-up starts
-    /// on a goal that waited for budget does the work from the beginning,
-    /// with delegations of its own (issue #254).
+    /// Three reasons say so: a cancellation, a spent budget, and a result
+    /// its task rejected as often as it allows (issue #337). Each leaves work
+    /// no one will read. No later run takes the children over: the run a
+    /// top-up starts on a goal that waited for budget does the work from the
+    /// beginning, with delegations of its own (issue #254), and spent
+    /// rejections end the task.
     ///
     /// The other wind-downs (a failed or compensated effect, a handoff)
     /// cancel their children too, which is read from the run's status while
-    /// it winds down. The other decided ends
-    /// ([`Self::is_decided_end`]) leave them working. An accepted result
+    /// it winds down. The other decided ends ([`Self::is_decided_end`]) leave
+    /// them working. An accepted result
     /// does by design: its children finish, and none is stopped because its
     /// coordinator was done first.
     pub(crate) const fn cancels_children(&self) -> bool {
         matches!(
             self,
-            Self::CancellationRequested { .. } | Self::BudgetExhausted { .. }
+            Self::CancellationRequested { .. }
+                | Self::BudgetExhausted { .. }
+                | Self::ResultRejectionsExhausted
         )
     }
 
@@ -3035,7 +3038,8 @@ fn terminate(
 ///
 /// This is not the wind-down's wait: neither the proposal, whose answer
 /// decided this end, nor the run's children hold it. An end that cancels the
-/// children (a spent budget, issue #337) owes each delegated one an exchange,
+/// children (a spent budget or spent rejections, issue #337) owes each
+/// delegated one an exchange,
 /// which this same write puts in the journal and an ended run still sends.
 /// It waits only until each started workflow's cancel is decided and
 /// answered. The pass this write is part of, or the one that follows it,
@@ -3981,14 +3985,15 @@ fn chase_reason(run: &AgentRun) -> String {
 /// *before* resolving the group, so the unresolved set is empty by the time
 /// the chase reads it and the deadline branch would chase nobody.
 ///
-/// The run's reason says so first: a cancellation and a spent budget each
-/// cancel every child, from the write that records the reason on and past the
-/// run's end ([`AgentRunTerminalReason::cancels_children`], issue #337).
+/// The run's reason says so first: a cancellation, a spent budget and spent
+/// rejections each cancel every child, from the write that records the reason
+/// on and past the run's end ([`AgentRunTerminalReason::cancels_children`],
+/// issue #337).
 ///
 /// The run's status says so for the other wind-downs. A run that waits for a
 /// call it sent before a decided end is `Cancelling` too, and its scope is
-/// not cancelled by that: its result was accepted, or its proposal refused,
-/// and it does to its children what it did when it ended on the spot. It
+/// not cancelled by that: its result was accepted, say, and it does to its
+/// children what it did when it ended on the spot. It
 /// still chases a straggler, as any run that has not ended does. So
 /// `Cancelling` is read as a cancelled scope only where the recorded reason
 /// is not a decided end ([`AgentRunTerminalReason::is_decided_end`]; issues
@@ -4058,12 +4063,12 @@ fn chased_workflow_invocations(run: &AgentRun) -> Vec<AgentWorkflowInvocationId>
 /// condition over durable state.
 ///
 /// A created, unsettled child is chased when the run is winding down under a
-/// cancellation or its budget is spent — every child is then in the
-/// cancelled scope — or when the fan-in group has resolved without it: a
-/// deadline marked it timed out, or an early `Any`/`Quorum` satisfaction left
-/// it behind, and either way the group no longer waits for work the parent no
-/// longer wants. An ended run owes these as a live one does, so the end of a
-/// run out of budget waits for none of them (issue #337). The cell's
+/// cancellation, or its budget or its rejections are spent — every child is
+/// then in the cancelled scope — or when the fan-in group has resolved
+/// without it: a deadline marked it timed out, or an early `Any`/`Quorum`
+/// satisfaction left it behind, and either way the group no longer waits for
+/// work the parent no longer wants. An ended run owes these as a live one does, so an end that
+/// cancels the children waits for none of them (issue #337). The cell's
 /// settled cancel outcome is the durable once-guard past the journal's
 /// bounded window; owed cancels never touch the run's own terminal reason,
 /// so a chase can never wind the parent down.
@@ -12006,8 +12011,8 @@ where
     /// compensation it parallels, never refused for the run's (issue #257) —
     /// or a durable `Unsupported` disposition: the request's observable
     /// outcome when no effect may exist, leaving a wind-down to wait for the
-    /// child's natural terminal result, and an end out of budget with nothing
-    /// to wait for. This build never records
+    /// child's natural terminal result, and a decided end with nothing to wait
+    /// for. This build never records
     /// `Unaffordable`, and reads a cell an earlier build recorded it on as
     /// undecided: this pass records that cell's decision, the cancel or
     /// `Unsupported`, and the decision replaces the mark. A cell past the
@@ -12023,8 +12028,8 @@ where
     /// nobody could answer (issue #123). For a cancelled scope that costs
     /// nothing, because the run does not end before this step has decided:
     /// `awaits_children` holds a wind-down open until every child settles,
-    /// and `AgentRun::holds_decided_end` holds an end out of budget until
-    /// every cancel is decided and answered. Where no cancel is left to send,
+    /// and `AgentRun::holds_decided_end` holds an end that cancels the
+    /// children until every cancel is decided and answered. Where no cancel is left to send,
     /// the next round's advance step ends that run
     /// ([`AgentRun::needs_decided_end`]). For a *normally completing* parent
     /// the straggler chase is therefore best-effort by construction: fan-in
@@ -21164,31 +21169,42 @@ mod tests {
     /// differently: a decided end for the calls the run sent, a wind-down
     /// for its proposal and its children as well. And `Cancelling` is read
     /// as a cancelled scope, whose every child is chased, only under a
-    /// reason that is not a decided end.
+    /// reason that is not a decided end. Two of the six cancel the run's
+    /// children by themselves, whatever its status (issue #337).
     #[test]
     fn the_decided_ends_are_the_six_the_run_does_not_enter_itself() {
         let effect_id = parked().effect_id;
         let decided = [
-            AgentRunTerminalReason::ResultAccepted,
-            AgentRunTerminalReason::Superseded,
-            AgentRunTerminalReason::TaskRefusedProposal {
-                code: "task-terminal".to_string(),
-                status: AgentTaskStatus::Completed,
-            },
-            AgentRunTerminalReason::ResultRejectionsExhausted,
-            AgentRunTerminalReason::BudgetExhausted {
-                exhaustion: AgentBudgetExhaustion::new(
-                    crate::budget::AgentBudgetDimension::WallClock,
-                    1,
-                    2,
-                ),
-            },
-            AgentRunTerminalReason::UndecodableDecision {
-                code: "payload-undecodable".to_string(),
-            },
+            (AgentRunTerminalReason::ResultAccepted, false),
+            (AgentRunTerminalReason::Superseded, false),
+            (
+                AgentRunTerminalReason::TaskRefusedProposal {
+                    code: "task-terminal".to_string(),
+                    status: AgentTaskStatus::Completed,
+                },
+                false,
+            ),
+            (AgentRunTerminalReason::ResultRejectionsExhausted, true),
+            (
+                AgentRunTerminalReason::BudgetExhausted {
+                    exhaustion: AgentBudgetExhaustion::new(
+                        crate::budget::AgentBudgetDimension::WallClock,
+                        1,
+                        2,
+                    ),
+                },
+                true,
+            ),
+            (
+                AgentRunTerminalReason::UndecodableDecision {
+                    code: "payload-undecodable".to_string(),
+                },
+                false,
+            ),
         ];
-        for reason in decided {
+        for (reason, cancels) in decided {
             assert!(reason.is_decided_end(), "{}", reason.code());
+            assert_eq!(reason.cancels_children(), cancels, "{}", reason.code());
         }
         let entered = [
             AgentRunTerminalReason::CancellationRequested {

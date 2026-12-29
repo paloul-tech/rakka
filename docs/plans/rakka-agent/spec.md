@@ -673,9 +673,10 @@ propagated durably to active child runs and workflows. Propagation is a request
 with an observable outcome; it is not proof that an already-started external
 effect was cancelled.
 
-A run that ends out of budget, in any dimension, MUST propagate a cancel to
-every child task and started workflow it has not seen settle, as a cancelled
-run does (issue #337). Its end MUST NOT wait for them to stop. A child task's
+A run that ends out of budget, in any dimension, or because its task rejected
+its result as often as it allows, MUST propagate a cancel to every child task
+and started workflow it has not seen settle, as a cancelled run does (issue
+#337). Its end MUST NOT wait for them to stop. A child task's
 cancel MUST be owed in the same transition that decides the end, so that
 recovery alone sends it. A workflow's cancel is an effect of the run, which the
 run waits for as for any effect it started. A run whose result was accepted
