@@ -1,5 +1,6 @@
 //! Repository hygiene checks for v1 release-candidate packaging.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -182,6 +183,54 @@ fn local_scripts_are_documented_and_executable() {
         release_docs.contains("package-list checked offline"),
         "release docs should explain unpublished internal dependency handling"
     );
+}
+
+/// The publishable set is written in three places, and a crate outside it
+/// carries a guard, so none is published by accident (issue #298).
+#[test]
+fn the_publishable_set_is_the_same_everywhere() {
+    let expected: BTreeSet<String> = PUBLISHABLE_CRATES.iter().map(ToString::to_string).collect();
+
+    let doc = read("docs/rakka-v1-release-packaging.md");
+    let documented: BTreeSet<String> = section_between(
+        &doc,
+        "The publishable crate set is:",
+        "Every other crate under `crates/`",
+    )
+    .lines()
+    .filter_map(|line| line.strip_prefix("- `")?.strip_suffix('`'))
+    .map(str::to_string)
+    .collect();
+    assert_eq!(documented, expected, "docs/rakka-v1-release-packaging.md");
+
+    let script = read("scripts/package-check.sh");
+    let checked: BTreeSet<String> = section_between(&script, "PUBLISHABLE_CRATES=\"", "\"\n\n")
+        .lines()
+        .filter(|line| line.starts_with("rakka"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(checked, expected, "scripts/package-check.sh");
+
+    // Cargo publishes a crate unless its manifest says otherwise.
+    for entry in fs::read_dir(repo_root().join("crates")).expect("crates/ is readable") {
+        let name = entry
+            .expect("a directory entry is readable")
+            .file_name()
+            .into_string()
+            .expect("a crate directory is UTF-8");
+        let manifest = format!("crates/{name}/Cargo.toml");
+        if !repo_root().join(&manifest).is_file() {
+            continue;
+        }
+        let guarded = read(&manifest)
+            .lines()
+            .any(|line| line == "publish = false");
+        assert_ne!(
+            guarded,
+            expected.contains(&name),
+            "{manifest}: a crate is in the publishable set or sets publish = false, never both"
+        );
+    }
 }
 
 #[test]
@@ -589,7 +638,7 @@ fn every_decision_in_the_register_carries_a_disposition() {
     let spec = read("docs/plans/rakka-agent/spec.md");
     let section = section_between(
         &spec,
-        "### 21.3 Open Decisions",
+        "### 21.3 Decisions",
         "## 22. Initial Acceptance Statement",
     );
     let mut decisions: Vec<(u32, String)> = Vec::new();

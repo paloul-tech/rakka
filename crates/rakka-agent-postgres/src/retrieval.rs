@@ -294,7 +294,9 @@ pub struct ReindexPage {
     /// embedder that is unavailable or misconfigured from memories it
     /// refuses: both are a page of failures. To learn why one memory fails,
     /// call [`PgvectorPrivateMemoryRetriever::index_memory`] for it, which
-    /// returns the error.
+    /// returns the error. That needs an [`AgentPrivateMemoryId`], so it cannot
+    /// name a row whose id this binary refuses: find one by reading
+    /// `memory_id` in `rakka_agent_private_memory`.
     pub failed: u64,
     /// The cursor for the next page, `None` when the scan completed.
     pub next: Option<AgentPrivateMemoryId>,

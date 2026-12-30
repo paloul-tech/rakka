@@ -551,10 +551,12 @@ mod tests {
     /// A store failure surfaced through the choreography host is the
     /// post-commit half of the entity's commit-before-settle ordering: the
     /// child's creation may already be durable when the settle pass's write
-    /// fails, so the classification must stay a retryable attempt — a
-    /// definitive refusal would strand the created child while the parent
-    /// records the delegation as refused, and the deduplicated re-send's
-    /// `AlreadyCreated` echo-disambiguation would never run.
+    /// fails. The send reads the child before it settles such an error, and
+    /// adopts one it finds (issue #277). This classification decides the rest:
+    /// with no child to read, the write that failed may still land, so it must
+    /// stay a retryable attempt. A definitive refusal would record the
+    /// delegation as refused beside a child that then appears, and nothing
+    /// would send again to find it.
     #[test]
     fn a_choreography_persistence_failure_stays_retryable() {
         let error = RakkaAgentA2AError::Task(AgentTaskError::Choreography(Box::new(

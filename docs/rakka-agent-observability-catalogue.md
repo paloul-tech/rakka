@@ -117,6 +117,10 @@ correct.
 | Mailbox and stream pressure | `rakka.agent_workflow.runtime.mailbox_depth`, `rakka.agent_workflow.stream.pressure`, `rakka.actor.mailbox.depth`, `rakka.stream.pressure` |
 | Human checkpoint wait latency and waiting runs | `rakka.agent_workflow.human.wait.latency_ms`, `rakka.agent_workflow.human.waiting_runs` |
 
+Timer lateness carries an `outcome` label: `fired` for a timer the scan fired
+and marked, `failed` for one it could not. A timer that keeps failing stays due
+and reports a growing lateness under `failed`, so read the two apart.
+
 ### The fleet's own series, from the dispatcher
 
 `AgentRunEffectDispatcher::with_metrics` hands its recorder to its fleet

@@ -40,10 +40,9 @@
 //! alongside the immediate-safety settings of the current revision. What a
 //! stopped agent may still send is the dispatch authority's rule, not the
 //! status's: the default authority
-//! ([`crate::tools::AgentToolAuthority::authorize`]) passes a workflow cancel
-//! for a suspended or a terminated agent and a compensation for a terminated
-//! one (issue #231), and a custom [`crate::dispatch::AgentDispatchAuthority`]
-//! decides for itself.
+//! ([`crate::tools::AgentToolAuthority::authorize`], which lists the
+//! exemptions) still passes what a wind-down sends (issue #231), and a custom
+//! [`crate::dispatch::AgentDispatchAuthority`] decides for itself.
 //!
 //! Because suspension is a safety control, lifecycle transitions are fenced on
 //! a monotonic lifecycle revision, exactly as settings updates are fenced on
@@ -160,11 +159,10 @@ impl AgentLifecycleStatus {
     /// Whether the status permits dispatching further effects of every kind.
     ///
     /// When it does not, the default dispatch authority
-    /// ([`crate::tools::AgentToolAuthority::authorize`]) still passes the two
-    /// kinds a wind-down sends: a workflow cancel for a suspended or a
-    /// terminated agent, and a compensation for a terminated one (issue
-    /// #231). A custom [`crate::dispatch::AgentDispatchAuthority`] decides for
-    /// itself what a stopped agent may send.
+    /// ([`crate::tools::AgentToolAuthority::authorize`], which lists the
+    /// exemptions) still passes what a wind-down sends (issue #231). A custom
+    /// [`crate::dispatch::AgentDispatchAuthority`] decides for itself what a
+    /// stopped agent may send.
     #[must_use]
     pub const fn permits_dispatch(self) -> bool {
         matches!(self, Self::Active)

@@ -6,6 +6,10 @@
 //! `events_by_tag` and `persistence_ids` names are aliases of the current-only
 //! helpers, not live queries: they never see an event written after they
 //! return.
+//!
+//! A source starts full, because it is exactly as large as its result: its
+//! `status().pressure()` begins at 1.0 and falls as items are read. That is
+//! not back-pressure; nothing is waiting to write.
 
 use rakka_stream::{bounded_channel, StreamError, StreamSource};
 
@@ -24,6 +28,8 @@ use crate::store::{
 pub const DEFAULT_PERSISTENCE_QUERY_BUFFER_CAPACITY: usize = 1024;
 
 /// Streams current events for one persistence id.
+///
+/// Reads the whole result into memory before it returns.
 pub async fn current_events_by_persistence_id<E, Journal>(
     journal: Journal,
     persistence_id: &PersistenceId,
@@ -38,7 +44,10 @@ where
     stream_items(records)
 }
 
-/// Alias for current event-by-persistence-id query.
+/// Alias for [`current_events_by_persistence_id`].
+///
+/// Not a live query: it reads the whole current result into memory before it
+/// returns, and never sees an event written later.
 pub async fn events_by_persistence_id<E, Journal>(
     journal: Journal,
     persistence_id: &PersistenceId,
@@ -53,6 +62,8 @@ where
 }
 
 /// Streams current events carrying a tag.
+///
+/// Reads the whole result into memory before it returns.
 pub async fn current_events_by_tag<E, Journal>(
     journal: Journal,
     tag: &str,
@@ -65,7 +76,10 @@ where
     stream_items(records)
 }
 
-/// Alias for current event-by-tag query.
+/// Alias for [`current_events_by_tag`].
+///
+/// Not a live query: it reads the whole current result into memory before it
+/// returns, and never sees an event written later.
 pub async fn events_by_tag<E, Journal>(
     journal: Journal,
     tag: &str,
@@ -78,6 +92,8 @@ where
 }
 
 /// Streams current event-sourced persistence ids.
+///
+/// Reads the whole result into memory before it returns.
 pub async fn current_persistence_ids<E, Journal>(
     journal: Journal,
 ) -> DurableResult<StreamSource<PersistenceId>>
@@ -89,7 +105,10 @@ where
     stream_items(ids)
 }
 
-/// Alias for current event-sourced persistence id query.
+/// Alias for [`current_persistence_ids`].
+///
+/// Not a live query: it reads the whole current result into memory before it
+/// returns, and never sees an id first written later.
 pub async fn persistence_ids<E, Journal>(
     journal: Journal,
 ) -> DurableResult<StreamSource<PersistenceId>>
@@ -101,6 +120,8 @@ where
 }
 
 /// Streams current durable-state persistence ids.
+///
+/// Reads the whole result into memory before it returns.
 pub async fn current_durable_state_ids<S, Store>(
     store: Store,
 ) -> DurableResult<StreamSource<PersistenceId>>
@@ -131,7 +152,8 @@ where
 /// Future returned by query store callbacks.
 pub type QueryFuture<'a, T> = StoreFuture<'a, T>;
 
-/// Hands a whole result over as a completed source.
+/// Hands a whole result over as a draining source, which completes when its
+/// last item is read.
 ///
 /// The channel holds every item, so filling it never waits for a reader that
 /// cannot exist until this returns. An empty result gets capacity 1, since a

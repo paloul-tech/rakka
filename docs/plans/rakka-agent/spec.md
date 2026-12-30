@@ -2819,14 +2819,15 @@ A follow-up design review (2026-07-10) resolved four additional defaults:
     Rig is the default implementation behind the `rig` feature and never
     appears in the core public API or persisted state.
 
-### 21.3 Open Decisions
+### 21.3 Decisions
 
-These decisions remain open until accepted by maintainers and product owners.
-The current recommended default is shown after each question. A decision
+These decisions were left open for maintainers and product owners, and every
+one now has a disposition. The recommended default is shown after each
+question. A decision
 confirmed or exercised during a phase carries an inline *Disposition (Mn)*
 note, for that phase's milestone, naming the implementation-plan slice that
 recorded the resolution. A decision can carry one note per phase that changed
-its answer. Items without one remain open.
+its answer. One added later stays open until it has a disposition.
 
 1. **Can an `AgentId` have concurrent active runs?** Recommended: yes, with
    independent run entities and idempotent/CAS private-memory writes.
