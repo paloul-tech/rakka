@@ -14,6 +14,7 @@ use rakka_agent_workflow::{
     AgentGraphNodeStatus, AgentGraphRunState, AgentGraphScheduler, AgentGraphSchedulerError,
     AgentGraphWaitReason, AgentTimestampMillis, AgentWorkflowId, ArtifactKind, ArtifactRef,
     RedactionStatus, WorkflowDefinitionVersion, CURRENT_AGENT_COMPILED_PLAN_SCHEMA_VERSION,
+    CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION,
 };
 
 #[test]
@@ -21,9 +22,16 @@ fn inputs_are_recorded_on_a_declared_input_port() {
     let scheduler = AgentGraphScheduler::new();
     let plan = inputs_plan();
     let state = running_transform(&scheduler, &plan);
-    let before = node_state(&state, "transform").clone();
-    let revision = state.scheduler_revision;
-    let others = other_nodes(&state, "transform");
+    // Below the version this build writes, so a restamp would show.
+    assert!(state.graph_schema_version < CURRENT_AGENT_GRAPH_STATE_SCHEMA_VERSION);
+    let mut expected = state.clone();
+    expected.scheduler_revision += 1;
+    let transform = expected
+        .node_states
+        .get_mut(&AgentCompiledNodeId::new("transform"))
+        .expect("the node state exists");
+    transform.input_refs = inputs(&[("payload", "a")]);
+    transform.updated_at = ts(200);
 
     let transition = scheduler
         .record_node_inputs(
@@ -35,21 +43,15 @@ fn inputs_are_recorded_on_a_declared_input_port() {
         )
         .expect("a declared input port records");
 
-    let after = node_state(&transition.state, "transform");
-    assert_eq!(after.input_refs, inputs(&[("payload", "a")]));
-    assert_eq!(after.status, AgentGraphNodeStatus::Running);
-    assert_eq!(after.attempt, before.attempt);
-    assert_eq!(after.effect_generation, before.effect_generation);
-    assert_eq!(after.dependencies_ready, before.dependencies_ready);
-    assert_eq!(after.wait_reason, before.wait_reason);
-    assert_eq!(after.updated_at, ts(200));
+    assert_eq!(
+        transition.state, expected,
+        "the node's inputs, its time and the revision change, and nothing else"
+    );
     assert_eq!(
         transition.changed_node_ids,
         vec![AgentCompiledNodeId::new("transform")]
     );
     assert!(transition.runnable_node_ids.is_empty());
-    assert_eq!(other_nodes(&transition.state, "transform"), others);
-    assert_eq!(transition.state.scheduler_revision, revision + 1);
 }
 
 #[test]
@@ -141,30 +143,43 @@ fn an_undeclared_or_output_port_is_refused() {
 fn an_ended_node_is_refused() {
     let scheduler = AgentGraphScheduler::new();
     let plan = inputs_plan();
-    let state = running_transform(&scheduler, &plan);
-    let state = scheduler
-        .complete_node(&plan, state, "transform", ts(190))
-        .expect("transform completes")
-        .state;
+    let running = running_transform(&scheduler, &plan);
 
-    let error = scheduler
-        .record_node_inputs(
-            &plan,
-            state,
-            "transform",
-            inputs(&[("payload", "a")]),
-            ts(200),
-        )
-        .expect_err("an ended node records no inputs");
+    // Set directly: the check reads only the node's own status, and a graph
+    // that is still open can hold a node in any of these.
+    for ended in [
+        AgentGraphNodeStatus::Completed,
+        AgentGraphNodeStatus::Failed,
+        AgentGraphNodeStatus::Cancelled,
+        AgentGraphNodeStatus::Skipped,
+        AgentGraphNodeStatus::Terminal,
+    ] {
+        let mut state = running.clone();
+        state
+            .node_states
+            .get_mut(&AgentCompiledNodeId::new("transform"))
+            .expect("the node state exists")
+            .status = ended;
 
-    assert!(
-        matches!(
-            &error,
-            AgentGraphSchedulerError::InvalidNodeInputs { reason, .. }
-                if reason == "the node has already ended"
-        ),
-        "{error:?}"
-    );
+        let error = scheduler
+            .record_node_inputs(
+                &plan,
+                state,
+                "transform",
+                inputs(&[("payload", "a")]),
+                ts(200),
+            )
+            .expect_err("an ended node records no inputs");
+
+        assert!(
+            matches!(
+                &error,
+                AgentGraphSchedulerError::InvalidNodeInputs { reason, .. }
+                    if reason == "the node has already ended"
+            ),
+            "{ended:?}: {error:?}"
+        );
+    }
 }
 
 /// A waiting node's inputs are locked: what it is waiting on (a person's

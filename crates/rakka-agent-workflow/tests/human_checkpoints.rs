@@ -6,16 +6,16 @@ use std::sync::Arc;
 
 use rakka_agent_workflow::{
     agent_run_persistence_id, compact_agent_run_state, human_decision_command, AgentCausationId,
-    AgentCommandId, AgentCommandMetadata, AgentCorrelationId, AgentDeduplicationKey,
-    AgentDurabilityMetadata, AgentEffectId, AgentEffectKind, AgentEffectTarget,
-    AgentHumanApprovalRequest, AgentHumanCheckpointError, AgentHumanCheckpointRuntime,
-    AgentHumanDecisionSubmission, AgentIdempotencyKey, AgentInboxDuplicateReason,
-    AgentRetentionPolicy, AgentRunActorSnapshot, AgentRunId, AgentRunInbox, AgentRunState,
-    AgentRunStatus, AgentRunTransitionKind, AgentStatePayload, AgentStep, AgentStepId,
-    AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis, AgentWorkflow,
-    AgentWorkflowId, AgentWorkflowSnapshotRegistry, ArtifactKind, ArtifactRef, HumanCheckpoint,
-    HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, PrincipalRef, RedactionStatus,
-    StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_HUMAN_CHECKPOINTS,
+    AgentCommand, AgentCommandId, AgentCommandKind, AgentCommandMetadata, AgentCorrelationId,
+    AgentDeduplicationKey, AgentDurabilityMetadata, AgentEffectId, AgentEffectKind,
+    AgentEffectTarget, AgentHumanApprovalRequest, AgentHumanCheckpointError,
+    AgentHumanCheckpointRuntime, AgentHumanDecisionSubmission, AgentIdempotencyKey,
+    AgentInboxDuplicateReason, AgentRetentionPolicy, AgentRunActorSnapshot, AgentRunId,
+    AgentRunInbox, AgentRunState, AgentRunStatus, AgentRunTransitionKind, AgentStatePayload,
+    AgentStep, AgentStepId, AgentStepKind, AgentStepRunner, AgentTenantId, AgentTimestampMillis,
+    AgentWorkflow, AgentWorkflowId, AgentWorkflowSnapshotRegistry, ArtifactKind, ArtifactRef,
+    HumanCheckpoint, HumanCheckpointId, HumanCheckpointStatus, HumanDecisionOption, PrincipalRef,
+    RedactionStatus, StateSchemaVersion, WorkflowDefinitionVersion, METRIC_AGENT_HUMAN_CHECKPOINTS,
     METRIC_AGENT_HUMAN_WAIT_LATENCY_MS,
 };
 use rakka_core::InMemoryMetricsRecorder;
@@ -24,8 +24,8 @@ use rakka_persistence::{
     Revision, StateRecord, StoreFuture,
 };
 use rakka_workflow::{
-    InboxEntry, InboxStatus, ManualWorkflowClock, OutboxStatus, WorkflowMessageId, WorkflowState,
-    WorkflowTimestamp,
+    InboxCommand, InboxEntry, InboxStatus, ManualWorkflowClock, OutboxStatus, WorkflowMessageId,
+    WorkflowState, WorkflowTimestamp,
 };
 
 type RunStore = InMemoryDurableStateStore<AgentRunState>;
@@ -697,6 +697,93 @@ async fn key_reused_for_another_checkpoint_is_refused() {
     let run = f.run().await;
     assert_eq!(run.status, AgentRunStatus::WaitingForHuman);
     assert_eq!(run.checkpoints[1].status, HumanCheckpointStatus::Open);
+}
+
+/// A decision's command id or deduplication key can already belong to
+/// something that is no decision: another command of the run, or a payload
+/// this build cannot decode. Answering that as a duplicate would tell the
+/// sender their decision was taken, so it is refused, and nothing changes.
+#[tokio::test]
+async fn key_of_a_command_that_is_no_decision_is_refused() {
+    let timer_fired = serde_json::to_vec(
+        &AgentCommand::new(
+            AgentCommandKind::TimerFired {
+                timer_id: "timer-stored".to_string(),
+            },
+            decision_submission(
+                &workflow(),
+                &AgentRunId::new("run-human-fixture"),
+                "stored",
+                "checkpoint-approval",
+                "approve",
+                HumanCheckpointStatus::Approved,
+                600,
+            )
+            .metadata,
+        )
+        .expect("the command builds"),
+    )
+    .expect("the command encodes");
+    for (case, payload) in [
+        ("another command", timer_fired),
+        ("undecodable", b"not json".to_vec()),
+    ] {
+        for (reused, stored_id) in [("the command id", "decision-1"), ("the key", "stored")] {
+            let mut f = opened(
+                RunStore::new(),
+                WorkflowStore::new(),
+                checkpoint("checkpoint-approval", 500),
+            )
+            .await;
+            let submission = f.submission(
+                "decision-1",
+                "checkpoint-approval",
+                "approve",
+                HumanCheckpointStatus::Approved,
+            );
+            let key = if stored_id == "stored" {
+                submission.metadata.deduplication_key.as_str().to_string()
+            } else {
+                "another-key".to_string()
+            };
+            let mut inbox = AgentRunInbox::with_clock(
+                f.run_id.clone(),
+                f.workflow_store.clone(),
+                f.clock.clone(),
+            );
+            inbox.recover().await.expect("inbox should recover");
+            inbox
+                .inner_mut()
+                .accept(
+                    InboxCommand::new(stored_id, "rakka.test.Stored", payload.clone())
+                        .deduplication_key(key),
+                )
+                .await
+                .expect("the stored command is accepted");
+            let before = f.inbox_entry(stored_id).await;
+
+            let error = f
+                .runtime
+                .submit_decision(submission)
+                .await
+                .expect_err("the key belongs to something that is no decision");
+
+            assert!(
+                matches!(
+                    &error,
+                    AgentHumanCheckpointError::InvalidDecision {
+                        field: "checkpoint_id",
+                        ..
+                    }
+                ),
+                "{case}, {reused}: {error:?}"
+            );
+            assert_eq!(f.inbox_entry(stored_id).await, before, "{case}, {reused}");
+            let run = f.run().await;
+            assert_eq!(run.status, AgentRunStatus::WaitingForHuman);
+            assert_eq!(run.checkpoints[0].status, HumanCheckpointStatus::Open);
+        }
+    }
 }
 
 #[tokio::test]

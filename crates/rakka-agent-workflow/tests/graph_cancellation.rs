@@ -469,6 +469,55 @@ async fn a_cancelled_graph_run_sends_none_of_its_queued_effects() {
     );
 }
 
+/// An effect whose first attempt failed waits in the outbox to be sent again.
+/// The cancel settles it as a queued one: nothing is in flight, and the retry
+/// it was waiting for is not sent.
+#[tokio::test]
+async fn a_cancelled_graph_run_sends_none_of_its_retrying_effects() {
+    let fixture = CoreFixture::new();
+    let run_id = AgentRunId::new("run-core-cancel-retrying");
+    let (mut core, effect_id) = core_with_effect_scheduled(&fixture, &run_id).await;
+    let inner = core.parts_mut().inbox.inner_mut();
+    inner
+        .mark_outbox_dispatching(&message_id(&effect_id))
+        .await
+        .expect("the attempt starts");
+    inner
+        .record_outbox_failure(&message_id(&effect_id), "boom", false)
+        .await
+        .expect("the attempt fails with a retry");
+    assert_eq!(
+        entry(core.parts_mut().inbox, &effect_id).status(),
+        OutboxStatus::Failed
+    );
+    request_cancellation(&mut core).await;
+
+    let cancellation = core.cancel(ts(500)).await.expect("the run cancels");
+
+    assert_eq!(
+        settled_pairs(&cancellation.settled_entries),
+        vec![(effect_id.clone(), AgentOutboxSettlement::Cancelled)]
+    );
+    // Long past any retry delay.
+    fixture.clock.set(WorkflowTimestamp::from_millis(3_600_000));
+    let mut dispatcher = CountingDispatcher::default();
+    let parts = core.parts_mut();
+    parts
+        .inbox
+        .inner_mut()
+        .dispatch_due_outbox(&mut dispatcher)
+        .await
+        .expect("the dispatch pass runs");
+    assert_eq!(dispatcher.dispatched, 0, "the retry is not sent");
+    let settled = entry(parts.inbox, &effect_id);
+    assert_eq!(settled.status(), OutboxStatus::Cancelled);
+    assert_eq!(
+        settled.attempts().attempts(),
+        1,
+        "the attempt that failed is still counted, and no other"
+    );
+}
+
 /// A node waiting on a human checkpoint has its approval request settled by
 /// the cancel too, beside its sibling's effect.
 #[tokio::test]

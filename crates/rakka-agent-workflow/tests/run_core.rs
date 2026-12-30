@@ -1250,8 +1250,11 @@ async fn a_composed_write_lost_to_another_writer_is_refreshed_by_the_next_operat
 async fn refresh_if_stale_recovers_only_a_stale_core() {
     let fixture = RuntimeFixture::new(workflow());
     let run_id = AgentRunId::new("run-core-refresh");
+    let registry = AgentWorkflowSnapshotRegistry::new();
     let (mut run_core, _plan, _effect) =
-        a_core_with_its_effect_scheduled(&fixture, &run_id, None).await;
+        a_core_with_its_effect_scheduled(&fixture, &run_id, Some(registry.clone())).await;
+    // Forgotten, so whatever the registry holds below was recorded since.
+    registry.remove_run(&run_id);
     let mut runner = AgentStepRunner::new(
         fixture.workflow.clone(),
         run_id.clone(),
@@ -1277,19 +1280,33 @@ async fn refresh_if_stale_recovers_only_a_stale_core() {
         mine,
         "a core that lost nothing does not re-read"
     );
+    assert_eq!(
+        registry.runtime_snapshot().sampled_runs(),
+        [],
+        "and records nothing"
+    );
 
     let graph = graph_of(run_core.runner());
-    run_core
+    let lost = run_core
         .parts_mut()
         .runner
         .update_graph_state(graph, at(301))
         .await
         .expect_err("the composed write loses");
+    // An error an earlier recovery recorded, which a successful one clears.
+    registry.record_run_runtime_error(run_id.clone(), "recover", &AgentRunRuntimeError::from(lost));
     run_core
         .refresh_if_stale()
         .await
         .expect("a stale core refreshes");
     assert!(!run_core.runner().is_stale());
+    assert_eq!(registry.recovery_snapshot().sampled_errors(), []);
+    let runtime = registry.runtime_snapshot();
+    let recorded = serde_json::to_value(runtime.sampled_runs()).expect("the runs serialize");
+    assert_eq!(
+        recorded[0]["updated_at_millis"], 300,
+        "the refresh's recovery is recorded, as the run now stands: {recorded}"
+    );
     assert_eq!(
         run_core.runner().state().expect("reads").cloned(),
         Some(theirs.state)
