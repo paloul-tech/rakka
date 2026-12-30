@@ -362,6 +362,35 @@ leaves behind is the same either way.
    released in the transition that cancels it; a compensation is reserved
    after the calls its decision cancels are released.
 
+   **A workflow's model usage is charged to the run that called it** (issue
+   #308). Rakka does not see a workflow's model calls, so the host sends what
+   they used with the workflow's outcome:
+   `AgentRunEntityCommand::RecordWorkflowResult`'s `usage`, set with
+   `with_usage`. It is the total for the workflow and everything it ran in
+   turn. The run is charged its tokens and its cost, as it is for a model turn,
+   in the transition that records the outcome, and the task gets them with the
+   run's settlement. A workflow is not one of the run's own model calls, so
+   `max_model_calls` does not count it.
+   - **Any recorded outcome is charged:** completed, failed or cancelled, and
+     on a run that is winding down too.
+   - **A refused report charges and records nothing.** A workflow can run
+     although its start settled failed, when the reply to every attempt was
+     lost. The run then holds no workflow under that call, so the host's report
+     is refused `workflow-result-not-owned`, and the usage is in no record of
+     Rakka's. A report that arrived before the start settled stays recorded and
+     charged, whatever the start then answers.
+   - **Once.** Only the first report of an outcome is recorded, so a re-send
+     charges nothing, even one that adds a usage the first left out.
+   - **Past a limit, the next model call is refused.** The run asks its task
+     for more, and ends `budget-exhausted` if there is none. The limit does not
+     stop a workflow part-way, so one costly workflow can take a run past it.
+   - **After the run has ended, the usage is recorded and not charged.** Some
+     ends leave a workflow working, such as an accepted result or a spent
+     budget. The run has then reported its spend, which its task takes once.
+     The workflow's record, which the goal view shows, holds the usage with
+     `usage_charged` false, and neither the run's totals nor the task's ledger
+     includes it.
+
    **Calls that are not the agent's own work do not count against its
    attempts** (issue #257). `max_effect_attempts` bounds the attempts of the
    agent's own calls: its model calls, tool calls, A2A sends, workflow starts
@@ -1550,7 +1579,9 @@ that is still out is among the snapshot's pending effects.
   root resumes its model deterministically from the resolved group.
 - **Workflow tools** invoke a compiled workflow as a child by a derived
   invocation id that is also the child run id and the deduplication key, so a
-  replay adopts the same child and its internal effects run once.
+  replay adopts the same child and its internal effects run once. The host
+  reports the child's end, and what its model calls used is charged to the run
+  that called it (under Budgets).
 - **Cancellation, deadlines, and revocation** propagate durably down the tree
   through cancel exchanges and effects, never claiming a started effect
   stopped: a child with an ambiguous consequential effect stays nonterminal in

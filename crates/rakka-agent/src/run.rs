@@ -185,8 +185,8 @@ pub const AGENT_RUN_OPERATION_LOG_CAPACITY: usize = 64;
 /// each of its children. (An escalation on a memory write's or a goal
 /// evaluation's checkpoint is the exception: a full record refuses it
 /// `run-state-no-room`.) The largest that the test
-/// `what_a_full_run_still_takes_is_bounded` reaches is 1,729,691 bytes
-/// (measured on 2026-12-22). That is the run's materialized record, which
+/// `what_a_full_run_still_takes_is_bounded` reaches is 1,733,206 bytes
+/// (measured on 2026-12-29). That is the run's materialized record, which
 /// `materialized_size_bytes` measures, and not everything stored for the run:
 /// the operation window (`AGENT_RUN_OPERATION_LOG_CAPACITY`), the decision
 /// ledger (`AGENT_DECISION_LEDGER_CAPACITY`) and the exchange journal kept
@@ -9339,6 +9339,15 @@ fn fire_fan_in_deadline(
 /// and the delivery accepts idempotently with no second transition. A
 /// superseded effect generation needs no extra fence: the invocation id is
 /// generation-free, and the cell's status decides.
+///
+/// What the child's model calls used is charged here, as a turn's is when it
+/// is recorded ([`record_turn`], issue #308), and the cell's one result is
+/// what makes it once. It never refuses: a run it takes past a limit is
+/// refused its next model call. Whether the run has ended is read before the
+/// disposition below is settled, so a run this outcome ends is charged, and
+/// reports it with the rest of its spend. A run that had already ended has
+/// reported that spend, which its task takes once, so there the usage is
+/// recorded and charged to nothing.
 #[allow(clippy::too_many_arguments)]
 fn record_workflow_result(
     state: &mut AgentRunState,
@@ -9348,6 +9357,7 @@ fn record_workflow_result(
     terminal_reason: Option<String>,
     result_ref: Option<ArtifactRef>,
     result_digest: Option<crate::task::AgentContentDigest>,
+    usage: Option<crate::model::AgentModelUsage>,
     now: AgentTimestampMillis,
 ) -> AgentRunResult<()> {
     use crate::workflow_tool::{AgentWorkflowChildResult, AgentWorkflowInvocationStatus};
@@ -9410,6 +9420,10 @@ fn record_workflow_result(
                 ),
             });
         }
+        let charged = usage.filter(|_| !run.status.is_terminal());
+        if let Some(usage) = charged {
+            run.loop_state.budget_mut().record_usage(usage);
+        }
         let result = AgentWorkflowChildResult {
             status,
             terminal_reason: terminal_reason.map(bounded_detail),
@@ -9417,6 +9431,8 @@ fn record_workflow_result(
             result_digest,
             descendants_created: 0,
             recorded_at: now,
+            usage,
+            usage_charged: charged.is_some(),
         };
         if let Some(cell) = run.loop_state.workflow_invocation_mut(invocation) {
             cell.record_child_result(result);
@@ -10838,6 +10854,7 @@ where
                 terminal_reason,
                 result_ref,
                 result_digest,
+                usage,
                 ..
             } => {
                 let reply = self
@@ -10850,6 +10867,7 @@ where
                             terminal_reason,
                             result_ref.map(|reference| *reference),
                             result_digest,
+                            usage,
                             now,
                         )?;
                         Ok(operation_id)
@@ -12717,6 +12735,22 @@ pub enum AgentRunEntityCommand {
         /// send none rather than a digest you cannot form.
         #[serde(default)]
         result_digest: Option<crate::task::AgentContentDigest>,
+        /// What the child's model calls used, when the host knows it: the
+        /// total for the child and everything it ran in turn (issue #308).
+        /// The run is charged its tokens and its cost in the transition that
+        /// records the outcome, whatever the child's status, and never a
+        /// model call. A refused report charges nothing. Set it with
+        /// [`Self::with_usage`].
+        ///
+        /// Send it with the first report of the outcome, because only the
+        /// first is recorded. A run that has already ended records it and is
+        /// not charged
+        /// ([`crate::workflow_tool::AgentWorkflowChildResult::usage_charged`]).
+        /// A build before this field takes the command, ignores the usage and
+        /// charges nothing, so send one only once every replica runs a build
+        /// that has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<crate::model::AgentModelUsage>,
         /// The trace context of the host's span that sent this command, for
         /// the `resume-request` link of the `wait-resolve` segment the command
         /// closes when it ends the run's child wait (issue #70,
@@ -12834,6 +12868,17 @@ impl AgentRunEntityCommand {
         self
     }
 
+    /// This command with `usage` as what the child workflow's model calls
+    /// used, when it is [`Self::RecordWorkflowResult`], replacing any it
+    /// carried (issue #308). Every other command is returned unchanged.
+    #[must_use]
+    pub fn with_usage(mut self, usage: crate::model::AgentModelUsage) -> Self {
+        if let Self::RecordWorkflowResult { usage: carried, .. } = &mut self {
+            *carried = Some(usage);
+        }
+        self
+    }
+
     /// The trace context of the request that sent this command, for the
     /// `resume-request` link of a resolution it causes: the two child-wait
     /// commands' and the two checkpoint resolutions' own field. `None` for a
@@ -12850,8 +12895,8 @@ impl AgentRunEntityCommand {
 
     /// Builds one child workflow run's result command with its derived
     /// operation id, so the relay cannot mis-derive the identity every
-    /// re-drive must share. It carries no trace context; set one with
-    /// [`Self::with_telemetry`].
+    /// re-drive must share. It carries no trace context and no usage; set them
+    /// with [`Self::with_telemetry`] and [`Self::with_usage`].
     ///
     /// A `result_digest` that is not well formed makes the run refuse the
     /// command with `workflow-result-digest-invalid`, and nothing is
@@ -12876,6 +12921,7 @@ impl AgentRunEntityCommand {
             terminal_reason,
             result_ref: result_ref.map(Box::new),
             result_digest,
+            usage: None,
             telemetry: AgentTelemetryContext::default(),
         })
     }
@@ -18689,6 +18735,13 @@ mod tests {
                     Some(crate::task::AgentContentDigest::sha256_of_json(
                         &serde_json::Value::Null,
                     )),
+                    Some(crate::model::AgentModelUsage {
+                        input_tokens: u64::MAX,
+                        output_tokens: u64::MAX,
+                        cost_micros: u64::MAX,
+                        cached_input_tokens: Some(u64::MAX),
+                        reasoning_tokens: Some(u64::MAX),
+                    }),
                     now,
                 )
                 .expect("a child's end records on a full run");
@@ -18698,7 +18751,7 @@ mod tests {
 
     /// The largest record this build can be shown to write: what still lands
     /// on a run that is full and may start nothing (issue #266). It reaches
-    /// 1,729,691 bytes, the run's materialized record (what
+    /// 1,733,206 bytes, the run's materialized record (what
     /// `materialized_size_bytes` measures). The operation window, the decision
     /// ledger and the exchange journal stored beside it have limits of their
     /// own and are not in that figure.
@@ -18755,7 +18808,6 @@ mod tests {
         for turn in [FullTurn::Gated, FullTurn::Ungated, FullTurn::Awaiting] {
             let mut full = FullRun::fullest(turn);
             assert_eq!(full.size(), AGENT_RUN_MATERIALIZED_MAX_BYTES);
-            let figures = widest_budget_growth(full.run().loop_state.budget());
 
             full.approve_the_gates();
             if turn == FullTurn::Awaiting {
@@ -18782,6 +18834,9 @@ mod tests {
                 .collect();
             assert!(!full.run().status.is_terminal(), "{turn:?}");
             let landed = full.size();
+            // Read here and not at the start: the children's usage has already
+            // widened the figures it is charged to (issue #308).
+            let figures = widest_budget_growth(full.run().loop_state.budget());
 
             full.compensate(&compensated[0]);
             let further = full.size() - landed;

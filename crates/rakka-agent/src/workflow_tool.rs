@@ -753,6 +753,20 @@ pub struct AgentWorkflowChildResult {
     pub descendants_created: u64,
     /// When the parent recorded the result.
     pub recorded_at: AgentTimestampMillis,
+    /// What the child's model calls used, as the host reported it with the
+    /// outcome (issue #308), or `None` when it reported none. Left out of the
+    /// encoding when unset, so a record without one keeps its bytes. An
+    /// earlier build that rewrites the run's record drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::model::AgentModelUsage>,
+    /// Whether the parent run was charged for [`Self::usage`] (issue #308).
+    ///
+    /// `false` beside a usage means the outcome arrived after the run had
+    /// ended. The run had already reported its spend to its task, so neither
+    /// the run's totals nor the task's ledger holds this usage: add it to
+    /// either to know what the work cost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_charged: bool,
 }
 
 /// The wind-down disposition of one invocation's workflow-cancel request
@@ -1354,6 +1368,8 @@ mod tests {
             result_digest: Some(AgentContentDigest::sha256_of_bytes(b"result")),
             descendants_created: 0,
             recorded_at: AgentTimestampMillis::new(4),
+            usage: None,
+            usage_charged: false,
         });
         cell.record_child_result(AgentWorkflowChildResult {
             status: AgentWorkflowTerminalStatus::Failed,
@@ -1362,6 +1378,8 @@ mod tests {
             result_digest: None,
             descendants_created: 0,
             recorded_at: AgentTimestampMillis::new(5),
+            usage: None,
+            usage_charged: false,
         });
         let result = cell.result.as_ref().expect("first result stands");
         assert_eq!(result.status, AgentWorkflowTerminalStatus::Completed);

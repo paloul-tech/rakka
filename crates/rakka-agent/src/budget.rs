@@ -1912,12 +1912,13 @@ impl AgentRunBudget {
         self.uncounted_attempts = self.uncounted_attempts.saturating_add(u64::from(made));
     }
 
-    /// Records what a completed model turn billed.
+    /// Records what a completed model turn billed, or what the model calls of
+    /// a workflow the run called did (issue #308).
     ///
-    /// Tokens and cost are only knowable from the turn itself, so recording them
-    /// never refuses: the work is already done and already billed. The next
-    /// charge is what refuses, which is why [`Self::charge_model_call`] checks
-    /// both before it admits another call.
+    /// Tokens and cost are only knowable from the work itself, so recording them
+    /// never refuses: it is already done and already billed. The next charge is
+    /// what refuses, which is why [`Self::charge_model_call`] checks both before
+    /// it admits another call.
     pub fn record_usage(&mut self, usage: AgentModelUsage) {
         self.consumed
             .add(AgentBudgetDimension::Tokens, usage.total_tokens());
