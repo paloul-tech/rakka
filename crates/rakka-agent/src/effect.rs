@@ -2734,6 +2734,11 @@ pub enum AgentRunEffectOutcome {
         /// only; see [`AgentFailureReason`](crate::failure::AgentFailureReason).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<crate::failure::AgentFailureReason>,
+        /// What the provider billed for the model answer this failure refused,
+        /// when it said. The run is charged it, once, as it records the
+        /// failure (issue #358). Only a model call's failure is charged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<crate::model::AgentModelUsage>,
     },
     /// The generation's retry budget was spent without a result.
     Exhausted {
@@ -2745,6 +2750,11 @@ pub enum AgentRunEffectOutcome {
         /// Observability only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<crate::failure::AgentFailureReason>,
+        /// What the provider billed for the model answer refused by the
+        /// attempt that reports this, when it said, charged as
+        /// [`Self::Failed`]'s is. No other attempt's is counted here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<crate::model::AgentModelUsage>,
     },
     /// An attempt may have invoked the target and its outcome cannot be
     /// established mechanically. The run must park for reconciliation
@@ -2814,6 +2824,7 @@ impl AgentRunEffectOutcome {
             code: code.into(),
             message: message.into(),
             reason: None,
+            usage: None,
         }
     }
 
@@ -2824,6 +2835,7 @@ impl AgentRunEffectOutcome {
             code: code.into(),
             message: message.into(),
             reason: None,
+            usage: None,
         }
     }
 
@@ -2852,6 +2864,17 @@ impl AgentRunEffectOutcome {
         self
     }
 
+    /// Sets what the provider billed for the model answer a `Failed` or
+    /// `Exhausted` outcome refused. Every other outcome is returned unchanged:
+    /// a completed model call carries its usage on its turn.
+    #[must_use]
+    pub fn with_usage(mut self, billed: Option<crate::model::AgentModelUsage>) -> Self {
+        if let Self::Failed { usage, .. } | Self::Exhausted { usage, .. } = &mut self {
+            *usage = billed;
+        }
+        self
+    }
+
     /// Sets what is known about an `Indeterminate` outcome's attempt. Every
     /// other outcome is returned unchanged.
     #[must_use]
@@ -2870,6 +2893,17 @@ impl AgentRunEffectOutcome {
             Self::Failed { reason, .. }
             | Self::Exhausted { reason, .. }
             | Self::Indeterminate { reason, .. } => reason.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// What the provider billed for the model answer a failure refused, when
+    /// the outcome says. `None` for a completed model call, whose usage is its
+    /// turn's.
+    #[must_use]
+    pub const fn failure_usage(&self) -> Option<crate::model::AgentModelUsage> {
+        match self {
+            Self::Failed { usage, .. } | Self::Exhausted { usage, .. } => *usage,
             _ => None,
         }
     }
@@ -3391,6 +3425,46 @@ impl From<AgentTaskError> for AgentEffectError {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A failure that names no usage is written as it was before the field
+    /// existed, and a record without the field reads as one that names none
+    /// (issue #358).
+    #[test]
+    fn a_failure_encodes_its_usage_only_when_it_has_one() {
+        let billed = crate::model::AgentModelUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_micros: 3,
+            cached_input_tokens: None,
+            reasoning_tokens: None,
+        };
+        for (outcome, kind) in [
+            (AgentRunEffectOutcome::failed("c", "m"), "failed"),
+            (AgentRunEffectOutcome::exhausted("c", "m"), "exhausted"),
+        ] {
+            let before = format!(r#"{{"{kind}":{{"code":"c","message":"m"}}}}"#);
+            assert_eq!(
+                serde_json::to_string(&outcome).expect("the outcome encodes"),
+                before
+            );
+            let read: AgentRunEffectOutcome =
+                serde_json::from_str(&before).expect("an older record reads");
+            assert_eq!(read.failure_usage(), None);
+
+            let outcome = outcome.with_usage(Some(billed));
+            let written = serde_json::to_string(&outcome).expect("the outcome encodes");
+            let read: AgentRunEffectOutcome =
+                serde_json::from_str(&written).expect("the outcome reads back");
+            assert_eq!(read, outcome);
+            assert_eq!(read.failure_usage(), Some(billed));
+        }
+        // Only a failure takes one: a fenced call was never made.
+        let fenced = AgentRunEffectOutcome::Cancelled {
+            reason: "fenced".to_string(),
+        };
+        assert_eq!(fenced.clone().with_usage(Some(billed)), fenced);
+        assert_eq!(fenced.failure_usage(), None);
+    }
+
     /// Exactly four kinds of call are not the agent's own work, and so do not
     /// count against the run's attempts (issue #257). A goal evaluation
     /// counts.

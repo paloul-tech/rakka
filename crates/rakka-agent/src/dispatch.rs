@@ -145,7 +145,7 @@ use crate::memory::{
 };
 use crate::model::{
     AgentModelAdapter, AgentModelRequest, AgentModelResponseMetadata, AgentModelTurn,
-    AgentToolCallId, AgentToolCallRequest,
+    AgentModelUsage, AgentToolCallId, AgentToolCallRequest,
 };
 use crate::observability::{
     agent_linked_telemetry_context, agent_span_link, record_agent_domain_counter,
@@ -4758,6 +4758,7 @@ where
                                 CREDENTIAL_RESOLUTION_FAILED,
                                 &detail,
                                 reason,
+                                None,
                                 definitive,
                                 pass,
                             )
@@ -4790,8 +4791,16 @@ where
         // recorded send time earlier by however long the resolver took.
         let invoked_at = self.now();
         let attempt_timer = AgentSegmentTimer::start(invoked_at);
+        // What the provider billed for a model answer, whatever became of it.
+        let mut billed = None;
         let invoked = self
-            .invoke(scope, attempt_intent, &granted, credential.as_ref())
+            .invoke(
+                scope,
+                attempt_intent,
+                &granted,
+                credential.as_ref(),
+                &mut billed,
+            )
             .await;
         drop(credential);
         // The three attributes a retention policy selects on, and the reason
@@ -4825,14 +4834,20 @@ where
             Err(error) => attempt_segment.failed("rakka.agent.dispatch", error.code()),
         };
         // Provider-reported usage rides the attempt that produced it, so a
-        // token count and the latency that produced it are one record.
+        // token count and the latency that produced it are one record. A
+        // refused answer's does too: it is the only trace of the tokens an
+        // attempt used when the run hears of another one (issue #358).
+        let attempt_segment = match billed {
+            Some(usage) => attempt_segment.usage(usage),
+            None => attempt_segment,
+        };
         let attempt_segment = match &invoked {
-            Ok(AgentRunEffectOutcome::Model { turn }) => attempt_segment
-                .usage(turn.usage)
-                .model_response(AgentModelResponseMetadata {
+            Ok(AgentRunEffectOutcome::Model { turn }) => {
+                attempt_segment.model_response(AgentModelResponseMetadata {
                     model: turn.response_model.clone(),
                     finish_reason: turn.finish_reason.clone(),
-                }),
+                })
+            }
             _ => attempt_segment,
         };
         self.close_segment(scope, &intent.telemetry, attempt_segment);
@@ -4842,10 +4857,14 @@ where
         }
 
         let outcome = match invoked {
-            Ok(outcome) => outcome,
+            // A failure is told what its refused answer billed. A completed
+            // call carries it on its turn, and is returned unchanged.
+            Ok(outcome) => outcome.with_usage(billed),
             Err(error @ AgentDispatchError::OutcomeUnknown { .. }) => {
                 return self
-                    .settle_unknown_outcome(scope, claim, intent, attempt, invoked_at, &error, pass)
+                    .settle_unknown_outcome(
+                        scope, claim, intent, attempt, invoked_at, &error, billed, pass,
+                    )
                     .await;
             }
             Err(error) => {
@@ -4858,6 +4877,7 @@ where
                         error.code(),
                         &error.to_string(),
                         collaborator_reason(&error),
+                        billed,
                         matches!(error, AgentDispatchError::Definitive { .. }),
                         pass,
                     )
@@ -4996,6 +5016,10 @@ where
     /// This runs only from a fresh attempt, which the wind-down fence has
     /// already admitted, so the worker-loss path's wind-down arm does not
     /// apply.
+    ///
+    /// `billed` is set only for a model call whose *review* ended unknown: the
+    /// adapter's own errors are never unknown outcomes, so the answer was read
+    /// before.
     #[allow(clippy::too_many_arguments)]
     async fn settle_unknown_outcome(
         &mut self,
@@ -5005,6 +5029,7 @@ where
         attempt: u32,
         invoked_at: AgentTimestampMillis,
         error: &AgentDispatchError,
+        billed: Option<AgentModelUsage>,
         pass: &mut AgentDispatchPass,
     ) -> AgentDispatchResult<ClaimStep> {
         let AgentDispatchError::OutcomeUnknown {
@@ -5025,6 +5050,7 @@ where
                     code,
                     &error.to_string(),
                     None,
+                    billed,
                     false,
                     pass,
                 )
@@ -5972,6 +5998,11 @@ where
     /// attempt; it rides the `Exhausted` word to the run's record and is
     /// written nowhere else.
     ///
+    /// `billed` is what the provider billed for the model answer this attempt
+    /// refused, when it said. It rides the same word, so the run is charged for
+    /// the attempt that tells it and for no other: a failed attempt that
+    /// leaves tries over tells the run nothing (issue #358).
+    ///
     /// A `definitive` failure exhausts the entry on this attempt, whatever
     /// budget remains; it then follows the exhausted branch below exactly as
     /// a spent budget does.
@@ -5985,6 +6016,7 @@ where
         code: &str,
         message: &str,
         reason: Option<crate::failure::AgentFailureReason>,
+        billed: Option<AgentModelUsage>,
         definitive: bool,
         pass: &mut AgentDispatchPass,
     ) -> AgentDispatchResult<ClaimConclusion> {
@@ -6012,7 +6044,8 @@ where
                     intent,
                     attempt,
                     outcome: AgentRunEffectOutcome::exhausted(code.to_string(), detail)
-                        .with_reason(reason),
+                        .with_reason(reason)
+                        .with_usage(billed),
                 };
                 return self
                     .conclude_on_finished_row(claim, &row, Some(owed), pass)
@@ -6031,7 +6064,9 @@ where
                 intent,
                 attempt,
                 claim.fencing_token,
-                AgentRunEffectOutcome::exhausted(code.to_string(), detail).with_reason(reason),
+                AgentRunEffectOutcome::exhausted(code.to_string(), detail)
+                    .with_reason(reason)
+                    .with_usage(billed),
                 pass,
             )
             .await?;
@@ -6201,6 +6236,7 @@ where
         intent: &AgentRunEffect,
         granted: &AgentGrantedDispatch,
         credential: Option<&AgentEphemeralCredential>,
+        billed: &mut Option<AgentModelUsage>,
     ) -> AgentDispatchResult<AgentRunEffectOutcome> {
         match &intent.request {
             AgentRunEffectRequest::Model { context, profile } => {
@@ -6232,6 +6268,13 @@ where
                         Err(error) => segment.failed("rakka.agent.model", error.code()),
                     },
                 );
+                // Read before anything can refuse the turn. A stage of the
+                // review never writes the usage (a transform that does is
+                // refused), so this stays what the provider reported.
+                *billed = match &called {
+                    Ok(turn) => Some(turn.usage),
+                    Err(error) => error.usage(),
+                };
                 let turn = called.map_err(|error| AgentDispatchError::Invocation {
                     code: error.code(),
                     message: error.to_string(),

@@ -6303,6 +6303,29 @@ fn charge_held_turn(run: &mut AgentRun) {
     }
 }
 
+/// Charges the run what the provider billed for a model answer that was
+/// refused (issue #358): the run holds no turn to be charged for it.
+///
+/// It is asked once for each failure the run takes, whichever arm of
+/// [`apply_effect_outcome`] took it, and a generation takes one. It comes
+/// before anything can end the run, because the end is what the run's task is
+/// told.
+fn charge_refused_answer(
+    run: &mut AgentRun,
+    effect_id: &AgentEffectId,
+    outcome: &AgentRunEffectOutcome,
+) {
+    let Some(usage) = outcome.failure_usage() else {
+        return;
+    };
+    let is_model_call = run.loop_state.effects().iter().any(|effect| {
+        effect.effect_id == *effect_id && effect.kind() == AgentRunEffectKind::ModelCall
+    });
+    if is_model_call {
+        run.loop_state.budget_mut().record_usage(usage);
+    }
+}
+
 /// Records the turn.
 ///
 /// The usage the provider billed is charged here, because it is only knowable
@@ -7308,6 +7331,7 @@ fn apply_effect_outcome(
     if first_resolution {
         settle_reservation(state.run_mut()?, effect_id);
     }
+    charge_refused_answer(state.run_mut()?, effect_id, outcome);
 
     // The run's own lifecycle refusal winds it down through `cancel`, after
     // the reservation above is settled: the cancel may end the run in this

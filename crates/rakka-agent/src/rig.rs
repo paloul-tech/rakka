@@ -586,7 +586,10 @@ where
                 .completion(rig_request)
                 .await
                 .map_err(completion_error)?;
+            // The provider has billed the answer, whether or not it maps.
+            let usage = model_usage(&response.usage);
             self.turn_from_response(response, request, &names)
+                .map_err(|error| error.billed(usage))
         })
     }
 }
@@ -1491,6 +1494,75 @@ mod tests {
             .await
             .expect_err("a turn with nothing durable is refused, not billed");
         assert_eq!(error.code(), "model-provider-failed");
+    }
+
+    /// The provider bills an answer the adapter cannot map, so each refusal the
+    /// adapter makes of one says what it billed (issue #358). An answer rig
+    /// refuses first never gets here: `rig_provider_fake_endpoint.rs` has one.
+    #[tokio::test]
+    async fn a_refused_answer_says_what_it_billed() {
+        let scripted = || ScriptedCompletionModel::new().with_usage(10, 5);
+        let too_big =
+            serde_json::json!({ "text": "x".repeat(crate::model::AGENT_MODEL_TURN_MAX_BYTES) });
+        let mut reasoning_only = scripted();
+        reasoning_only
+            .choice
+            .push(AssistantContent::reasoning("thinking..."));
+        let refused = [
+            (
+                "two proposals",
+                scripted()
+                    .returning_result(serde_json::json!({ "answer": "draft" }))
+                    .returning_result(serde_json::json!({ "answer": "final" })),
+                "model-proposal-not-bounded",
+            ),
+            (
+                "an over-large proposal",
+                scripted().returning_result(too_big.clone()),
+                "model-proposal-not-bounded",
+            ),
+            (
+                "a tool name that is no tool id",
+                scripted().requesting_tool("call-1", "", serde_json::json!({})),
+                "model-provider-failed",
+            ),
+            (
+                "over-large tool arguments",
+                scripted().requesting_tool("call-1", "search", too_big),
+                "model-tool-arguments-too-large",
+            ),
+            (
+                "nothing the turn records",
+                reasoning_only,
+                "model-provider-failed",
+            ),
+            (
+                "text over its bound",
+                scripted().returning_text("x".repeat(crate::model::AGENT_MODEL_TURN_MAX_BYTES)),
+                "model-text-too-long",
+            ),
+        ];
+        for (what, provider, code) in refused {
+            let error = RigModelAdapter::new(provider)
+                .call(&request())
+                .await
+                .expect_err(what);
+            assert_eq!(error.code(), code, "{what}");
+            let usage = error.usage().unwrap_or_else(|| panic!("{what}: no usage"));
+            assert_eq!((usage.input_tokens, usage.output_tokens), (10, 5), "{what}");
+        }
+    }
+
+    /// A call refused before a provider is asked bills nothing.
+    #[tokio::test]
+    async fn a_call_refused_before_the_provider_is_asked_says_no_bill() {
+        let adapter = RigModelAdapter::new(ScriptedCompletionModel::new().with_usage(10, 5));
+        let error = adapter
+            .call(&request().with_tools(vec![descriptor(AGENT_RESULT_TOOL_DEFAULT)]))
+            .await
+            .expect_err("the collision is refused");
+        assert_eq!(error.code(), "model-result-tool-collision");
+        assert_eq!(error.usage(), None);
     }
 
     #[test]

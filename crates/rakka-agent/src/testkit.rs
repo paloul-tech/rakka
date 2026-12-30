@@ -2244,8 +2244,13 @@ fn memo_key(effect: &AgentRunEffect) -> String {
 /// exactly as a real dispatcher surfaces one: the turn is validated here, where
 /// the outcome is formed, so an out-of-bounds turn becomes a `Failed` outcome
 /// the run records and winds down on — never a result command the entity
-/// refuses, which would leave the effect outstanding forever.
+/// refuses, which would leave the effect outstanding forever. It carries what
+/// the provider billed for the refused answer, as a real dispatcher's does.
 fn model_outcome(produced: AgentModelResult<AgentModelTurn>) -> AgentRunEffectOutcome {
+    let billed = match &produced {
+        Ok(turn) => Some(turn.usage),
+        Err(error) => error.usage(),
+    };
     let validated = produced.and_then(|turn| {
         turn.validate()?;
         Ok(turn)
@@ -2254,7 +2259,8 @@ fn model_outcome(produced: AgentModelResult<AgentModelTurn>) -> AgentRunEffectOu
         Ok(turn) => AgentRunEffectOutcome::Model {
             turn: Box::new(turn),
         },
-        Err(error) => AgentRunEffectOutcome::failed(error.code().to_string(), error.to_string()),
+        Err(error) => AgentRunEffectOutcome::failed(error.code().to_string(), error.to_string())
+            .with_usage(billed),
     }
 }
 

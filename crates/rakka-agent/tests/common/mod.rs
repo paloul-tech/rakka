@@ -2996,6 +2996,50 @@ impl<Inner: AgentDispatchAuthority> AgentDispatchAuthority for ExpiredGrantAutho
     }
 }
 
+/// What a test's own review of a model answer decides.
+pub type AnswerReview = Arc<
+    dyn Fn() -> Result<rakka_agent::AgentModelResponseDecision, rakka_agent::AgentDispatchError>
+        + Send
+        + Sync,
+>;
+
+/// An [`AgentDispatchAuthority`] decorator that decides every model answer by
+/// the test's own [`AnswerReview`], as a deployment's authority may.
+pub struct ReviewingAuthority<Inner>(Inner, AnswerReview);
+
+impl<Inner: AgentDispatchAuthority> AgentDispatchAuthority for ReviewingAuthority<Inner> {
+    fn authorize<'a>(
+        &'a self,
+        scope: &'a AgentRunScope,
+        run: &'a AgentRunState,
+        intent: &'a AgentRunEffect,
+        attempt: u32,
+        now: AgentTimestampMillis,
+    ) -> AgentDispatchFuture<'a, AgentDispatchDecision> {
+        self.0.authorize(scope, run, intent, attempt, now)
+    }
+
+    fn review_tool_response<'a>(
+        &'a self,
+        scope: &'a AgentRunScope,
+        intent: &'a AgentRunEffect,
+        tool: Option<&'a rakka_agent::AgentToolId>,
+        content: AgentTaskContent,
+    ) -> AgentDispatchFuture<'a, rakka_agent::AgentToolResponseDecision> {
+        self.0.review_tool_response(scope, intent, tool, content)
+    }
+
+    fn review_model_response<'a>(
+        &'a self,
+        _scope: &'a AgentRunScope,
+        _intent: &'a AgentRunEffect,
+        _turn: rakka_agent::AgentModelTurn,
+    ) -> AgentDispatchFuture<'a, rakka_agent::AgentModelResponseDecision> {
+        let decided = (self.1)();
+        Box::pin(async move { decided })
+    }
+}
+
 /// An [`AgentDispatchAuthority`] decorator that grants a tool intent's call
 /// under another call id: on a `Granted` decision for a tool intent, the
 /// granted call is a copy of the intent's call with the id `relabelled-call`.
@@ -3140,6 +3184,9 @@ pub struct AuthorityFixture {
     pub model_adapter: Option<Arc<dyn AgentModelAdapter>>,
     pub expire_grants: bool,
     pub fixed_refusal: Option<AgentAuthorityRefusal>,
+    /// Decides every model answer in the authority's place, when a test sets
+    /// it — see [`AuthorityFixture::with_answer_review`].
+    pub answer_review: Option<AnswerReview>,
     /// The segment sink the dispatch pipeline's *own* segments go to — the
     /// authorize and attempt segments — when a test wires one; see
     /// [`AuthorityFixture::with_dispatch_segments`].
@@ -3207,6 +3254,7 @@ impl AuthorityFixture {
             model_adapter: None,
             expire_grants: false,
             fixed_refusal: None,
+            answer_review: None,
             dispatch_segments: None,
             reconciler: None,
             compensation_executor: None,
@@ -3333,6 +3381,12 @@ impl AuthorityFixture {
     /// application-authored code and message the settlement paths persist.
     pub fn with_fixed_refusal(mut self, refusal: AgentAuthorityRefusal) -> Self {
         self.fixed_refusal = Some(refusal);
+        self
+    }
+
+    /// Decides every model answer by `review`, in the authority's place.
+    pub fn with_answer_review(mut self, review: AnswerReview) -> Self {
+        self.answer_review = Some(review);
         self
     }
 
@@ -3491,6 +3545,10 @@ impl AuthorityFixture {
         let gate: Arc<dyn AgentDispatchAuthority> = match &self.fixed_refusal {
             Some(refusal) => Arc::new(FixedRefusalAuthority(refusal.clone())),
             None if self.expire_grants => Arc::new(ExpiredGrantAuthority(gate)),
+            None if self.answer_review.is_some() => Arc::new(ReviewingAuthority(
+                gate,
+                self.answer_review.clone().expect("the review is set"),
+            )),
             None => Arc::new(gate),
         };
         let mut delivery = InProcessRunResultDelivery::new(

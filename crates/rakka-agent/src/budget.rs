@@ -1912,8 +1912,9 @@ impl AgentRunBudget {
         self.uncounted_attempts = self.uncounted_attempts.saturating_add(u64::from(made));
     }
 
-    /// Records what a completed model turn billed, or what the model calls of
-    /// a workflow the run called did (issue #308).
+    /// Records what a completed model turn billed, what a model answer that
+    /// was refused did (issue #358), or what the model calls of a workflow the
+    /// run called did (issue #308).
     ///
     /// Tokens and cost are only knowable from the work itself, so recording them
     /// never refuses: it is already done and already billed. The next charge is

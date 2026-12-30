@@ -223,6 +223,23 @@ async fn refusing_chat_completions(State(seen): State<Seen>) -> (StatusCode, Jso
     )
 }
 
+/// A provider whose model spent its whole output limit before it wrote
+/// anything: a billed answer with no text and no tool call.
+async fn empty_chat_completions(State(seen): State<Seen>) -> (StatusCode, Json<Value>) {
+    seen.hits.fetch_add(1, Ordering::SeqCst);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-fake-1",
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": "" }, "finish_reason": "length" }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 4000, "total_tokens": 4010 }
+        })),
+    )
+}
+
 async fn serve(seen: Seen) -> SocketAddr {
     let app = Router::new()
         .route("/v1/messages", post(anthropic_messages))
@@ -235,6 +252,7 @@ async fn serve(seen: Seen) -> SocketAddr {
             "/refuse/v1/chat/completions",
             post(refusing_chat_completions),
         )
+        .route("/empty/v1/chat/completions", post(empty_chat_completions))
         .with_state(seen);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -623,6 +641,36 @@ async fn a_providers_refusal_body_never_reaches_the_durable_error() {
     );
     assert_eq!(error.code(), "model-provider-failed");
     assert_eq!(seen.hits.load(Ordering::SeqCst), 1, "the fake did refuse");
+}
+
+/// A limit, not a goal (issue #358). Rig refuses this answer itself, and its
+/// error has no place for a usage, so what the answer billed never reaches the
+/// adapter. When this fails, rig has begun to say it: attach it.
+#[tokio::test]
+async fn an_answer_rig_itself_refuses_says_no_bill() {
+    let seen = Seen::default();
+    let addr = serve(seen.clone()).await;
+    let adapter = RigProviderAdapter::new(
+        profile(
+            AgentModelProviderKind::OpenAiCompletions,
+            "gpt-fake-1",
+            Some(format!("http://{addr}/empty/v1")),
+        ),
+        ReqwestClient::new(),
+    )
+    .expect("valid");
+
+    let error = adapter
+        .call_with(
+            &request("say-hello"),
+            Some(&AgentEphemeralCredential::bearer_token("t")),
+        )
+        .await
+        .expect_err("the answer is empty");
+
+    assert_eq!(seen.hits.load(Ordering::SeqCst), 1, "the provider answered");
+    assert_eq!(error.code(), "model-provider-failed");
+    assert_eq!(error.usage(), None);
 }
 
 #[tokio::test]
