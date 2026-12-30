@@ -4,6 +4,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Mutex;
 
@@ -824,6 +825,10 @@ where
     }
 
     /// Drops every stashed command, oldest first, each with a dead letter.
+    ///
+    /// Dropping a command runs its own code, which can panic. Each panic is
+    /// caught, so it neither keeps the rest from being discarded nor ends an
+    /// actor that is restarting.
     fn discard_stash(&mut self) {
         let Some((system, path)) = self.dead_letters.as_ref() else {
             return;
@@ -834,7 +839,7 @@ where
                 path,
                 DeadLetterReason::StashDiscarded,
             );
-            drop(command);
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(command)));
         }
     }
 
@@ -1137,21 +1142,21 @@ where
         _reason: &'a rakka_core::TerminationReason,
     ) -> ActorFuture<'a> {
         actor_future(async move {
-            let signalled = self.actor.on_signal(PersistenceSignal::PostStop {
-                persistence_id: self.persistence_id.clone(),
-            });
             // Here rather than on the drop, which comes after the actor is
-            // reported terminated.
+            // reported terminated, and before the hook, which may panic.
             self.discard_stash();
-            signalled.map_err(|error| error.into_rakka_error())?;
+            self.actor
+                .on_signal(PersistenceSignal::PostStop {
+                    persistence_id: self.persistence_id.clone(),
+                })
+                .map_err(|error| error.into_rakka_error())?;
             Ok(ActorAction::Continue)
         })
     }
 }
 
 /// Discards the stash of a runtime that a restart replaces, which the run loop
-/// drops with no hook of its own, and what `stopped` left when a panic cut it
-/// short. A stop discards the stash in `stopped`.
+/// drops with no hook of its own. A stop has discarded it in `stopped`.
 impl<A, Journal, Snapshots> Drop for EventSourcedActorRuntime<A, Journal, Snapshots>
 where
     A: EventSourcedActor,

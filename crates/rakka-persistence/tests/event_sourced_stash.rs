@@ -17,7 +17,7 @@ use rakka_persistence::{
     spawn_event_sourced_actor_with_options, DurableError, DurableResult, EventJournal,
     EventSourcedActor, EventSourcedActorContext, EventSourcedActorFuture, EventSourcedBehavior,
     EventSourcedEffect, InMemoryEventJournal, InMemorySnapshotStore, PersistenceId,
-    RecoveryOptions, SequenceNr, SnapshotSelection, SnapshotStore,
+    PersistenceSignal, RecoveryOptions, SequenceNr, SnapshotSelection, SnapshotStore,
     DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
 };
 use tokio::sync::{broadcast, oneshot};
@@ -100,11 +100,14 @@ enum GateCommand {
 struct DropProbe {
     gate: ActorRef<GateCommand>,
     terminated_first: Arc<Mutex<Option<bool>>>,
+    /// Whether dropping it panics, as a message's own code may.
+    panics: bool,
 }
 
 impl Drop for DropProbe {
     fn drop(&mut self) {
         *self.terminated_first.lock().expect("probe mutex") = Some(self.gate.is_terminated());
+        assert!(!self.panics, "the probe panics as it is dropped");
     }
 }
 
@@ -112,6 +115,8 @@ struct Gate {
     persistence_id: PersistenceId,
     log: Log,
     stash_capacity: usize,
+    /// Whether the gate's `PostStop` hook panics.
+    post_stop_panics: bool,
 }
 
 impl Gate {
@@ -228,6 +233,12 @@ impl EventSourcedActor for Gate {
         self.stash_capacity
     }
 
+    fn on_signal(&mut self, signal: PersistenceSignal) -> DurableResult<()> {
+        let stopping = matches!(signal, PersistenceSignal::PostStop { .. });
+        assert!(!(stopping && self.post_stop_panics), "the hook panics");
+        Ok(())
+    }
+
     fn apply_event(&mut self, state: &Self::State, event: &Self::Event) -> Self::State {
         match event {
             GateEvent::Locked => GateState { locked: true },
@@ -257,6 +268,24 @@ impl Fixture {
     }
 
     fn spawn(name: &str, stash_capacity: usize, options: ActorOptions) -> Self {
+        Self::spawn_gate(name, stash_capacity, false, options)
+    }
+
+    fn with_a_panicking_stop_hook(name: &str) -> Self {
+        Self::spawn_gate(
+            name,
+            DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
+            true,
+            ActorOptions::default(),
+        )
+    }
+
+    fn spawn_gate(
+        name: &str,
+        stash_capacity: usize,
+        post_stop_panics: bool,
+        options: ActorOptions,
+    ) -> Self {
         let system = ActorSystem::new(name);
         let dead_letters = system.subscribe_dead_letters();
         let journal = InMemoryEventJournal::new();
@@ -269,6 +298,7 @@ impl Fixture {
                 persistence_id: persistence_id.clone(),
                 log: Log::default(),
                 stash_capacity,
+                post_stop_panics,
             },
             journal.clone(),
             snapshots.clone(),
@@ -303,6 +333,7 @@ impl Fixture {
                 persistence_id: factory_id.clone(),
                 log: log.clone(),
                 stash_capacity: DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
+                post_stop_panics: false,
             },
             journal.clone(),
             snapshots.clone(),
@@ -402,6 +433,7 @@ impl Fixture {
         self.tell(GateCommand::Hold(DropProbe {
             gate: self.gate.clone(),
             terminated_first: terminated_first.clone(),
+            panics: false,
         }));
         self.tell(stop);
         tokio::time::timeout(WAIT, async {
@@ -863,6 +895,54 @@ async fn the_stash_is_discarded_before_the_actor_is_reported_terminated() {
             !fixture.terminated_before_its_stash_was_dropped(stop).await,
             "{name}: the stash outlived the actor's end"
         );
+        fixture.system.shutdown();
+    }
+}
+
+/// The hook a stop runs cannot keep the stash from being discarded in time.
+#[tokio::test]
+async fn a_stop_hook_that_panics_does_not_delay_the_discard() {
+    let fixture = Fixture::with_a_panicking_stop_hook("panicking-hook");
+    assert!(
+        !fixture
+            .terminated_before_its_stash_was_dropped(GateCommand::StopNow)
+            .await,
+        "the stash outlived the actor's end"
+    );
+    fixture.system.shutdown();
+}
+
+/// Dropping a command runs its own code, which can panic. The rest of the
+/// stash is discarded all the same, in time and with its dead letters, and a
+/// restart still restarts the actor.
+#[tokio::test]
+async fn commands_that_panic_as_they_are_dropped_do_not_stop_the_discard() {
+    for (name, end, restarts) in [
+        ("panicking-drops-stop", GateCommand::StopNow, false),
+        ("panicking-drops-restart", GateCommand::FailNow, true),
+    ] {
+        let mut fixture = Fixture::restartable(
+            name,
+            ActorOptions::default().with_supervision(SupervisionStrategy::Restart),
+        );
+        for _ in 0..2 {
+            fixture.tell(GateCommand::Hold(DropProbe {
+                gate: fixture.gate.clone(),
+                terminated_first: Arc::default(),
+                panics: true,
+            }));
+        }
+        assert!(
+            !fixture.terminated_before_its_stash_was_dropped(end).await,
+            "{name}: the last command outlived the actor's end"
+        );
+        for _ in 0..3 {
+            let letter = fixture.next_dead_letter().await;
+            fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+        }
+        if restarts {
+            assert_eq!(answer(fixture.send_work(1)).await, Some(1), "{name}");
+        }
         fixture.system.shutdown();
     }
 }
