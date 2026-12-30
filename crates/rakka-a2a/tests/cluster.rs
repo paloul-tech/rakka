@@ -557,6 +557,49 @@ async fn owner_shutdown_recovers_run_on_new_owner() {
     survivor.terminate().await;
 }
 
+/// Another tenant found a message id that gives the task id of this tenant's
+/// next message, and sent it first. The message still starts a task, and a
+/// retry through the other node finds the same one.
+#[tokio::test]
+async fn a_task_id_taken_by_another_tenant_does_not_refuse_a_new_message() {
+    let stores = SharedStores::new();
+    let Some(mut node_a) = build_node("taken-a", stores.clone()).await else {
+        return;
+    };
+    let Some(mut node_b) = build_node("taken-b", stores.clone()).await else {
+        node_a.terminate().await;
+        return;
+    };
+    let members = member_nodes(&[&mut node_a, &mut node_b]);
+    apply_membership(&mut [&mut node_a, &mut node_b], members, 1);
+
+    let mut colliding = send_request(
+        "x3-\u{8}\u{19}\u{1f}\u{1d}48\u{3}s\u{1f}\t\u{1e}\u{15}",
+        None,
+        true,
+    );
+    colliding.tenant = Some("tenant-b".to_string());
+    let taken = task_of(
+        node_a
+            .service
+            .handler()
+            .send_message(&params("tenant-b"), colliding)
+            .await
+            .expect("send"),
+    );
+    // The id the message "order-1001" of tenant-a derives.
+    assert_eq!(taken.id, "task-3ee13db7ebaf04dd");
+
+    let first = send(&node_a, send_request("order-1001", None, true)).await;
+    let retried = send(&node_b, send_request("order-1001", None, true)).await;
+    assert_ne!(first.id, taken.id);
+    assert_eq!(first.id, retried.id);
+    assert_eq!(first.status.state, a2a::TaskState::Submitted);
+
+    node_a.terminate().await;
+    node_b.terminate().await;
+}
+
 #[tokio::test]
 async fn duplicate_send_retry_after_owner_movement_is_deduplicated() {
     let stores = SharedStores::new();

@@ -37,9 +37,10 @@ use crate::auth::{
 use crate::catalog::A2AWorkflowCatalog;
 use crate::error::RakkaA2AHandlerError;
 use crate::mapping::{
-    build_cancel_task_command_draft, build_send_message_command_draft, now_agent_timestamp,
-    A2ACommandDraft, A2AHeaderTenantResolver, A2AMappingError, A2APayloadPolicy, A2ATenantResolver,
-    A2AWorkflowSelection, DEFAULT_TENANT, META_WORKFLOW_ID,
+    build_cancel_task_command_draft_for, build_send_message_command_draft_for, cancel_task_subject,
+    now_agent_timestamp, send_message_subject, unshared_task_id, A2ACommandDraft,
+    A2ACommandSubject, A2AHeaderTenantResolver, A2AMappingError, A2APayloadPolicy,
+    A2ATenantResolver, A2AWorkflowSelection, DEFAULT_TENANT, META_WORKFLOW_ID,
 };
 use crate::projection::{
     A2ATaskEventSignal, A2ATaskEventSignalOutcome, A2ATaskEventWatcher, A2ATaskProjectionStore,
@@ -480,6 +481,14 @@ impl RakkaA2AService {
     }
 }
 
+/// A send that was accepted durably, with the task it went to.
+struct AcceptedSend<Admission> {
+    response: SendMessageResponse,
+    tenant: String,
+    task_id: String,
+    admission: Admission,
+}
+
 /// A2A SDK `RequestHandler` backed by durable Rakka stores and optional
 /// sharded owner routing.
 pub struct RakkaA2ARequestHandler {
@@ -588,9 +597,15 @@ impl RakkaA2ARequestHandler {
         }
     }
 
-    /// Resolves the workflow of record for an existing run, when it exists.
+    /// Resolves the workflow of record for an existing run, when it exists
+    /// and belongs to the tenant the request is for.
+    ///
+    /// Another tenant's run answers `None`, as a missing one does: a refusal
+    /// made from its workflow would tell the caller that the task exists and
+    /// what it runs.
     async fn workflow_of_record(
         &self,
+        tenant: &str,
         task_id: &str,
     ) -> Result<Option<AgentWorkflow>, RakkaA2AHandlerError> {
         let persistence_id = agent_run_persistence_id(&AgentRunId::new(task_id.to_string()));
@@ -598,6 +613,9 @@ impl RakkaA2ARequestHandler {
             return Ok(None);
         };
         let state = record.state;
+        if run_tenant(&state) != tenant {
+            return Ok(None);
+        }
         // The run pins its workflow; prefer the exact definition version,
         // fall back to the id alone, then to the default so read paths keep
         // working when a definition version was retired from the catalog.
@@ -616,6 +634,7 @@ impl RakkaA2ARequestHandler {
     /// Resolves the workflow for a send request per the catalog policy.
     async fn workflow_for_send(
         &self,
+        tenant: &str,
         req: &SendMessageRequest,
     ) -> Result<AgentWorkflow, RakkaA2AHandlerError> {
         if let Some(task_id) = req
@@ -624,7 +643,7 @@ impl RakkaA2ARequestHandler {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            if let Some(workflow) = self.workflow_of_record(task_id).await? {
+            if let Some(workflow) = self.workflow_of_record(tenant, task_id).await? {
                 return Ok(workflow);
             }
         }
@@ -639,9 +658,10 @@ impl RakkaA2ARequestHandler {
     /// Resolves the workflow for a cancel request (workflow of record wins).
     async fn workflow_for_cancel(
         &self,
-        req: &CancelTaskRequest,
+        tenant: &str,
+        task_id: &str,
     ) -> Result<AgentWorkflow, RakkaA2AHandlerError> {
-        if let Some(workflow) = self.workflow_of_record(&req.id).await? {
+        if let Some(workflow) = self.workflow_of_record(tenant, task_id).await? {
             return Ok(workflow);
         }
         Ok(self.catalog.default_workflow().clone())
@@ -666,13 +686,42 @@ impl RakkaA2ARequestHandler {
         Ok(projection)
     }
 
+    /// Authorizes a push-config operation on a task and looks the task up.
+    ///
+    /// The authorizer answers first: looking the task up asks its owner, which
+    /// starts an entity for whatever id the caller names. Where a read may go
+    /// without a tenant ([`Self::read_scope`]), a request that names none is
+    /// authorized without one, and again with the tenant the task turns out to
+    /// have.
     async fn authorized_task_projection(
         &self,
+        operation: A2AOperation,
         params: &ServiceParams,
         task_id: &str,
         request_tenant: Option<&str>,
     ) -> Result<A2ATaskProjection, RakkaA2AHandlerError> {
         let tenant = self.read_scope(params, request_tenant)?;
+        self.authorize(operation, tenant.as_deref(), Some(task_id), None)
+            .await?;
+        let named_tenant = tenant.is_some();
+        let projection = self.push_config_task(task_id, tenant).await?;
+        if !named_tenant {
+            self.authorize(
+                operation,
+                Some(&projection.tenant),
+                Some(&projection.task_id),
+                None,
+            )
+            .await?;
+        }
+        Ok(projection)
+    }
+
+    async fn push_config_task(
+        &self,
+        task_id: &str,
+        tenant: Option<String>,
+    ) -> Result<A2ATaskProjection, RakkaA2AHandlerError> {
         if let Some(router) = &self.router {
             let request = A2ARunRequest::new(
                 task_id.to_string(),
@@ -728,35 +777,142 @@ impl RakkaA2ARequestHandler {
         params: &ServiceParams,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, RakkaA2AHandlerError> {
+        let accepted = self
+            .accept_send(params, &req, |_tenant, _task_id| Ok(()))
+            .await?;
+        Ok(accepted.response)
+    }
+
+    /// Accepts a send. `admit` is asked for the task, by tenant and id, before
+    /// anything is accepted durably, and what it answers is held from then on.
+    ///
+    /// A message that starts a task gets an id that is quick to find another
+    /// message for, and a run is stored under its task's id alone. So another
+    /// tenant's task can have the id, by chance or because that tenant wanted
+    /// to be in the way, and the message is then answered as one for a missing
+    /// task. It is sent again under an id no other tenant can take. A retry of
+    /// the message goes the same way and finds the same task, for as long as
+    /// the other tenant's run is stored.
+    async fn accept_send<Admission>(
+        &self,
+        params: &ServiceParams,
+        req: &SendMessageRequest,
+        admit: impl Fn(&str, &str) -> Result<Admission, RakkaA2AHandlerError>,
+    ) -> Result<AcceptedSend<Admission>, RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let received_at = now_agent_timestamp();
-        let workflow = self.workflow_for_send(&req).await?;
-        let draft = build_send_message_command_draft(
+        let mut subject = send_message_subject(
             self.tenant_resolver.as_ref(),
             self.default_tenant(),
             params,
-            &req,
+            req,
+        )
+        .map_err(RakkaA2AHandlerError::Mapping)?;
+        let answered = self
+            .accept_send_for(subject.clone(), params, req, received_at, &admit)
+            .await;
+        if !matches!(answered, Err(RakkaA2AHandlerError::MissingRun { .. }))
+            || req.message.task_id.is_some()
+        {
+            return answered;
+        }
+        // Only a run of another tenant shows that this message started nothing
+        // under the id. A task that is missing for any other reason may have
+        // been accepted, and must not be started a second time.
+        if !self
+            .held_by_another_tenant(subject.tenant.as_str(), &subject.task_id)
+            .await?
+        {
+            return answered;
+        }
+        tracing::warn!(
+            task_id = subject.task_id.as_str(),
+            "generated a2a task id belongs to another tenant's task; using one that cannot"
+        );
+        subject.task_id = unshared_task_id(subject.tenant.as_str(), &req.message.message_id);
+        self.accept_send_for(subject, params, req, received_at, &admit)
+            .await
+    }
+
+    async fn accept_send_for<Admission>(
+        &self,
+        subject: A2ACommandSubject,
+        params: &ServiceParams,
+        req: &SendMessageRequest,
+        received_at: AgentTimestampMillis,
+        admit: impl Fn(&str, &str) -> Result<Admission, RakkaA2AHandlerError>,
+    ) -> Result<AcceptedSend<Admission>, RakkaA2AHandlerError> {
+        // Authorized before anything is read: what is stored under the id, the
+        // workflow a task runs included, is not this caller's to learn yet.
+        self.authorize_command(A2AOperation::SendMessage, &subject)
+            .await?;
+        let tenant = subject.tenant.as_str().to_string();
+        let task_id = subject.task_id.clone();
+        let workflow = self.workflow_for_send(&tenant, req).await?;
+        let draft = build_send_message_command_draft_for(
+            subject,
+            params,
+            req,
             &workflow,
             self.settings.payload_policy,
             received_at,
         )?;
+        let admission = admit(&tenant, &task_id)?;
+        let response = self
+            .send_message_with_draft(req, &workflow, draft, received_at)
+            .await?;
+        Ok(AcceptedSend {
+            response,
+            tenant,
+            task_id,
+            admission,
+        })
+    }
+
+    async fn authorize_command(
+        &self,
+        operation: A2AOperation,
+        subject: &A2ACommandSubject,
+    ) -> Result<(), RakkaA2AHandlerError> {
         self.authorize(
-            A2AOperation::SendMessage,
-            Some(draft.normalized.tenant.as_str()),
-            Some(&draft.normalized.task_id),
-            draft.normalized.principal.as_ref(),
+            operation,
+            Some(subject.tenant.as_str()),
+            Some(&subject.task_id),
+            subject.principal.as_ref(),
         )
-        .await?;
-        self.send_message_with_draft(req, workflow, draft, received_at)
-            .await
+        .await
+    }
+
+    /// True when the run stored under a task id belongs to another tenant.
+    async fn held_by_another_tenant(
+        &self,
+        tenant: &str,
+        task_id: &str,
+    ) -> Result<bool, RakkaA2AHandlerError> {
+        let persistence_id = agent_run_persistence_id(&AgentRunId::new(task_id.to_string()));
+        let record = self.run_store.load(&persistence_id).await?;
+        Ok(record.is_some_and(|record| run_tenant(&record.state) != tenant))
+    }
+
+    /// Takes one of a task's stream slots on this node, held until dropped.
+    fn admit_stream(
+        &self,
+        tenant: &str,
+        task_id: &str,
+    ) -> Result<A2AStreamLease, RakkaA2AHandlerError> {
+        self.stream_limits
+            .acquire(tenant, task_id)
+            .map_err(|error| RakkaA2AHandlerError::StreamLimit {
+                message: error.message().to_string(),
+            })
     }
 
     /// Accepts a send whose command draft the caller already built, so the
     /// streaming path normalizes the request exactly once.
     async fn send_message_with_draft(
         &self,
-        req: SendMessageRequest,
-        workflow: AgentWorkflow,
+        req: &SendMessageRequest,
+        workflow: &AgentWorkflow,
         draft: A2ACommandDraft,
         received_at: AgentTimestampMillis,
     ) -> Result<SendMessageResponse, RakkaA2AHandlerError> {
@@ -775,8 +931,8 @@ impl RakkaA2ARequestHandler {
                 A2ARunRequestKind::AcceptMessage {
                     projected_message: Box::new(projected_message(&req.message, &draft)),
                     artifacts: artifact_refs(&draft.payload),
-                    request_push_config: request_push_config(&draft, &req),
-                    return_immediately: return_immediately(&req),
+                    request_push_config: request_push_config(&draft, req),
+                    return_immediately: return_immediately(req),
                     received_at,
                     draft: Box::new(draft),
                 },
@@ -794,7 +950,7 @@ impl RakkaA2ARequestHandler {
         // and every run transition below reuse this runner instead of
         // re-loading run state per step.
         let mut runner = self
-            .recovered_runner(&workflow, draft.normalized.run_id())
+            .recovered_runner(workflow, draft.normalized.run_id())
             .await?;
         let existing_state = runner.state()?.cloned();
         validate_send_lifecycle(&draft, existing_state.as_ref())?;
@@ -803,7 +959,7 @@ impl RakkaA2ARequestHandler {
             Some(state) => state,
             None => {
                 let (state, adopted) = self
-                    .start_run(&mut runner, &workflow, &draft, received_at)
+                    .start_run(&mut runner, workflow, &draft, received_at)
                     .await?;
                 if adopted {
                     validate_adopted_run(&state, &draft)?;
@@ -817,12 +973,12 @@ impl RakkaA2ARequestHandler {
         // The first transition is driven by recovered run state rather than
         // fresh acceptance so a retried command can complete a partially
         // applied start instead of leaving the run stuck in `Accepted`.
-        if !return_immediately(&req) && run_state.status == AgentRunStatus::Accepted {
+        if !return_immediately(req) && run_state.status == AgentRunStatus::Accepted {
             run_state = self
                 .begin_first_transition(&mut runner, received_at)
                 .await?;
         }
-        self.save_request_push_config(&draft, &req).await?;
+        self.save_request_push_config(&draft, req).await?;
         let events = project_send_result(
             self.task_store.as_ref(),
             &draft,
@@ -861,22 +1017,20 @@ impl RakkaA2ARequestHandler {
     ) -> Result<Task, RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let received_at = now_agent_timestamp();
-        let workflow = self.workflow_for_cancel(&req).await?;
-        let draft = build_cancel_task_command_draft(
+        let subject = cancel_task_subject(
             self.tenant_resolver.as_ref(),
             self.default_tenant(),
             params,
             &req,
-            &workflow,
-            received_at,
-        )?;
-        self.authorize(
-            A2AOperation::CancelTask,
-            Some(draft.normalized.tenant.as_str()),
-            Some(&draft.normalized.task_id),
-            draft.normalized.principal.as_ref(),
         )
-        .await?;
+        .map_err(RakkaA2AHandlerError::Mapping)?;
+        self.authorize_command(A2AOperation::CancelTask, &subject)
+            .await?;
+        let workflow = self
+            .workflow_for_cancel(subject.tenant.as_str(), &subject.task_id)
+            .await?;
+        let draft =
+            build_cancel_task_command_draft_for(subject, params, &req, &workflow, received_at)?;
         if let Some(router) = &self.router {
             let tenant = draft.normalized.tenant.as_str().to_string();
             let request = A2ARunRequest::new(
@@ -968,37 +1122,19 @@ impl RakkaA2ARequestHandler {
         params: &ServiceParams,
         req: SendMessageRequest,
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, RakkaA2AHandlerError> {
-        self.ensure_accepting_public_commands()?;
-        let received_at = now_agent_timestamp();
-        let workflow = self.workflow_for_send(&req).await?;
-        let draft = build_send_message_command_draft(
-            self.tenant_resolver.as_ref(),
-            self.default_tenant(),
-            params,
-            &req,
-            &workflow,
-            self.settings.payload_policy,
-            received_at,
-        )?;
-        self.authorize(
-            A2AOperation::SendMessage,
-            Some(draft.normalized.tenant.as_str()),
-            Some(&draft.normalized.task_id),
-            draft.normalized.principal.as_ref(),
-        )
-        .await?;
-        let tenant = draft.normalized.tenant.as_str().to_string();
-        let task_id = draft.normalized.task_id.clone();
-        // Admission runs before the durable accept: a stream-limit rejection
-        // must not leave the client told "retry" for a send that actually
-        // committed. The lease is dropped (released) on any later error.
-        let lease = self.stream_limits.acquire(&task_id).map_err(|error| {
-            RakkaA2AHandlerError::StreamLimit {
-                message: error.message().to_string(),
-            }
-        })?;
-        let _response = self
-            .send_message_with_draft(req, workflow, draft, received_at)
+        let AcceptedSend {
+            response: _,
+            tenant,
+            task_id,
+            admission: lease,
+        } = self
+            .accept_send(params, &req, |tenant, task_id| {
+                // Admission runs before the durable accept: a stream-limit
+                // rejection must not leave the client told "retry" for a send
+                // that actually committed. The lease is dropped (released) on
+                // any later error.
+                self.admit_stream(tenant, task_id)
+            })
             .await?;
         let projection = self.task_store.projection(Some(&tenant), &task_id).await?;
         self.stream_task(tenant, task_id, None, true, projection, lease)
@@ -1021,11 +1157,11 @@ impl RakkaA2ARequestHandler {
         .await?;
         // Admit before the owner round-trip so over-limit subscribes fail
         // fast; the lease is dropped (released) on any later error.
-        let lease = self.stream_limits.acquire(&req.id).map_err(|error| {
-            RakkaA2AHandlerError::StreamLimit {
-                message: error.message().to_string(),
-            }
-        })?;
+        // One that names no tenant is admitted once the task's is known.
+        let early_lease = requested_tenant
+            .as_deref()
+            .map(|tenant| self.admit_stream(tenant, &req.id))
+            .transpose()?;
         let projection = if let Some(router) = &self.router {
             let request = A2ARunRequest::new(
                 req.id.clone(),
@@ -1043,6 +1179,10 @@ impl RakkaA2ARequestHandler {
         };
         let tenant = projection.tenant.clone();
         let task_id = projection.task_id.clone();
+        let lease = match early_lease {
+            Some(lease) => lease,
+            None => self.admit_stream(&tenant, &task_id)?,
+        };
         self.stream_task(
             tenant,
             task_id,
@@ -1061,15 +1201,13 @@ impl RakkaA2ARequestHandler {
     ) -> Result<TaskPushNotificationConfig, RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigWrite,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigWrite,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         if let Some(router) = &self.router {
             let request = A2ARunRequest::new(
                 projection.task_id.clone(),
@@ -1094,15 +1232,13 @@ impl RakkaA2ARequestHandler {
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, RakkaA2AHandlerError> {
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigRead,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigRead,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         self.push_configs
             .get(&projection.tenant, &req.task_id, &req.id)
             .await
@@ -1115,15 +1251,13 @@ impl RakkaA2ARequestHandler {
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, RakkaA2AHandlerError> {
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigRead,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigRead,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         self.push_configs
             .list(&projection.tenant, &req)
             .await
@@ -1137,15 +1271,13 @@ impl RakkaA2ARequestHandler {
     ) -> Result<(), RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigWrite,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigWrite,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         if let Some(router) = &self.router {
             let request = A2ARunRequest::new(
                 projection.task_id.clone(),
@@ -1189,7 +1321,7 @@ impl RakkaA2ARequestHandler {
             {
                 continue;
             }
-            let context_id = recover_context_id(&self.workflow_store, &run_id)
+            let context_id = recover_context_id(&self.workflow_store, &run_id, &tenant)
                 .await?
                 .unwrap_or_else(|| state.run_id.as_str().to_string());
             // Boot recovery rebuilds caches for already-durable state; it is
@@ -2760,6 +2892,148 @@ mod tests {
         assert!(format!("{error:?}").contains("invalid-workflow-selection"));
     }
 
+    /// An application's resolver can change its answer while a request runs. A
+    /// command is accepted for the tenant the authorizer allowed, and for no
+    /// other, also where the message has to be sent under a second id.
+    #[tokio::test]
+    async fn a_command_is_accepted_for_the_tenant_that_was_authorized() {
+        struct ChangingResolver(std::sync::atomic::AtomicUsize);
+        impl A2ATenantResolver for ChangingResolver {
+            fn resolve_command_tenant(
+                &self,
+                _params: &ServiceParams,
+                _request_tenant: Option<&str>,
+            ) -> crate::mapping::A2AMappingResult<Option<(String, crate::mapping::A2ATenantSource)>>
+            {
+                let asked = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let tenant = if asked == 0 { "tenant-a" } else { "tenant-b" };
+                Ok(Some((
+                    tenant.to_string(),
+                    crate::mapping::A2ATenantSource::Resolver,
+                )))
+            }
+        }
+        struct AllowTenantA;
+        #[async_trait]
+        impl A2AAuthorizer for AllowTenantA {
+            async fn authorize(
+                &self,
+                request: &A2AAuthorizationRequest<'_>,
+            ) -> A2AAuthorizationDecision {
+                if request.tenant == Some("tenant-a") {
+                    A2AAuthorizationDecision::Allow
+                } else {
+                    A2AAuthorizationDecision::Deny
+                }
+            }
+        }
+
+        let ctx = test_context();
+        let mut request = send_request(COLLIDING_MESSAGE_ID, true);
+        request.tenant = Some("tenant-b".to_string());
+        let theirs = task_of(
+            ctx.service
+                .handler()
+                .send_message(&params("tenant-b"), request)
+                .await
+                .expect("the other tenant's task"),
+        );
+        // Asked anew by each request.
+        let service = || {
+            builder_with(&ctx)
+                .tenant_resolver(ChangingResolver(std::sync::atomic::AtomicUsize::new(0)))
+                .authorizer(AllowTenantA)
+                .build()
+                .expect("service")
+        };
+
+        let refused = service()
+            .handler()
+            .cancel_task(
+                &ServiceParams::new(),
+                CancelTaskRequest {
+                    id: theirs.id.clone(),
+                    metadata: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .expect_err("a task of a tenant the authorizer did not allow");
+        assert!(
+            refused.message.contains("task not found"),
+            "{}",
+            refused.message
+        );
+
+        // The first derives a free id. The second derives the id of the other
+        // tenant's task, so its owner is looked up and it is sent again.
+        for (message_id, task_id) in [
+            ("new", crate::mapping::generated_task_id("tenant-a", "new")),
+            (
+                "order-1001",
+                crate::mapping::unshared_task_id("tenant-a", "order-1001"),
+            ),
+        ] {
+            let mut request = send_request(message_id, true);
+            request.tenant = None;
+            let task = task_of(
+                service()
+                    .handler()
+                    .send_message(&ServiceParams::new(), request)
+                    .await
+                    .expect("send"),
+            );
+            assert_eq!(task.id, task_id, "message {message_id}");
+        }
+    }
+
+    /// Two tenants' messages can race for one task id. The one that loses may
+    /// leave its command in the winner's inbox, and its context id is not the
+    /// winner's.
+    #[tokio::test]
+    async fn recovery_never_restores_another_tenants_context_id() {
+        let ctx = test_context();
+        let mut request = send_request("order-1001", true);
+        request.message.context_id = Some("ctx-tenant-a".to_string());
+        let task = task_of(
+            ctx.service
+                .handler()
+                .send_message(&params("tenant-a"), request)
+                .await
+                .expect("send"),
+        );
+        // The command another tenant's colliding message leaves behind sorts
+        // before this one in the inbox.
+        let mut foreign = send_request("a-colliding-message", true);
+        foreign.message.context_id = Some("ctx-tenant-b".to_string());
+        foreign.tenant = Some("tenant-b".to_string());
+        let mut draft = crate::mapping::build_send_message_command_draft(
+            &A2AHeaderTenantResolver,
+            None,
+            &params("tenant-b"),
+            &foreign,
+            &fixture_workflow(),
+            A2APayloadPolicy::default(),
+            AgentTimestampMillis::new(1),
+        )
+        .expect("draft");
+        let run_id = AgentRunId::new(task.id.clone());
+        draft.command.metadata.run_id = run_id.clone();
+        let mut inbox = AgentRunInbox::new(run_id.clone(), ctx.workflow_store.clone());
+        inbox.recover().await.expect("inbox");
+        inbox
+            .accept_command(draft.command)
+            .await
+            .expect("the losing command is accepted");
+
+        for (tenant, context_id) in [("tenant-a", "ctx-tenant-a"), ("tenant-b", "ctx-tenant-b")] {
+            let recovered = recover_context_id(&ctx.workflow_store, &run_id, tenant)
+                .await
+                .expect("recover");
+            assert_eq!(recovered.as_deref(), Some(context_id));
+        }
+    }
+
     #[tokio::test]
     async fn recovery_restores_original_context_id() {
         let ctx = test_context();
@@ -2847,6 +3121,487 @@ mod tests {
             denied.message.contains("task not found"),
             "unexpected: {denied:?}"
         );
+    }
+
+    /// From tenant-b, this message id gives the task id that "order-1001"
+    /// gives from tenant-a.
+    const COLLIDING_MESSAGE_ID: &str = "x3-\u{8}\u{19}\u{1f}\u{1d}48\u{3}s\u{1f}\t\u{1e}\u{15}";
+
+    /// Task ids are derived from the tenant and the message id. Another tenant
+    /// can find a message id that gives this one's task id, and send it first.
+    #[tokio::test]
+    async fn a_task_id_taken_by_another_tenant_does_not_refuse_a_new_message() {
+        let ctx = test_context();
+        let handler = ctx.service.handler();
+        let mut taken = send_request(COLLIDING_MESSAGE_ID, true);
+        taken.tenant = Some("tenant-b".to_string());
+        let taken = task_of(
+            handler
+                .send_message(&params("tenant-b"), taken)
+                .await
+                .expect("send"),
+        );
+        assert_eq!(
+            taken.id,
+            crate::mapping::generated_task_id("tenant-a", "order-1001")
+        );
+
+        let first = task_of(
+            handler
+                .send_message(&params("tenant-a"), send_request("order-1001", true))
+                .await
+                .expect("the message starts a task"),
+        );
+        let retried = task_of(
+            handler
+                .send_message(&params("tenant-a"), send_request("order-1001", true))
+                .await
+                .expect("a retry finds the same task"),
+        );
+        assert_ne!(first.id, taken.id);
+        assert_eq!(first.id, retried.id);
+
+        // A streamed send of the message reaches the same task too.
+        let mut stream = handler
+            .send_streaming_message(&params("tenant-a"), send_request("order-1001", true))
+            .await
+            .expect("stream");
+        let snapshot = stream.next().await.expect("snapshot").expect("snapshot");
+        let StreamResponse::Task(streamed) = snapshot else {
+            panic!("expected the task's snapshot, got {snapshot:?}");
+        };
+        assert_eq!(streamed.id, first.id);
+
+        // The other tenant still has its own task, and sees one task only.
+        for (tenant, task_id) in [("tenant-a", &first.id), ("tenant-b", &taken.id)] {
+            let listed = handler
+                .list_tasks(
+                    &params(tenant),
+                    serde_json::from_value(serde_json::json!({ "tenant": tenant })).expect("list"),
+                )
+                .await
+                .expect("list");
+            let ids: Vec<_> = listed.tasks.iter().map(|task| &task.id).collect();
+            assert_eq!(ids, [task_id]);
+        }
+    }
+
+    /// The run under the id decides, not the answer: a task that is missing for
+    /// any other reason may have been accepted, and must not be started twice.
+    #[tokio::test]
+    async fn a_new_message_answered_as_missing_is_sent_again_only_when_the_id_is_taken() {
+        struct MissingRoute(Arc<std::sync::Mutex<Vec<String>>>);
+        #[async_trait]
+        impl crate::routing::A2ARunRoute for MissingRoute {
+            async fn route(
+                &self,
+                request: A2ARunRequest,
+            ) -> Result<A2ARunResponse, RakkaA2AHandlerError> {
+                self.0.lock().expect("asked").push(request.task_id.clone());
+                Err(missing_run(&request.task_id))
+            }
+
+            fn local_node_owns(&self, _task_id: &str) -> bool {
+                false
+            }
+        }
+
+        let ctx = test_context();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = builder_with(&ctx)
+            .router(MissingRoute(Arc::clone(&asked)))
+            .build()
+            .expect("service");
+        let error = service
+            .handler()
+            .send_message(&params("tenant-a"), send_request("order-1001", true))
+            .await
+            .expect_err("the owner answers missing");
+        assert!(error.message.contains("task not found"), "{error:?}");
+        let derived = crate::mapping::generated_task_id("tenant-a", "order-1001");
+        assert_eq!(
+            *asked.lock().expect("asked"),
+            std::slice::from_ref(&derived)
+        );
+
+        // The same with the caller's own run under the id: this message was
+        // accepted, whatever the owner answers now.
+        let task = task_of(
+            ctx.service
+                .handler()
+                .send_message(&params("tenant-a"), send_request("order-1001", true))
+                .await
+                .expect("send"),
+        );
+        assert_eq!(task.id, derived);
+        asked.lock().expect("asked").clear();
+        service
+            .handler()
+            .send_message(&params("tenant-a"), send_request("order-1001", true))
+            .await
+            .expect_err("the owner answers missing");
+        assert_eq!(*asked.lock().expect("asked"), [derived]);
+    }
+
+    /// Two tenants' messages can give one task id, and each has its own slots:
+    /// a tenant that fills the slots of its task must not keep the other's
+    /// message from being streamed.
+    #[tokio::test]
+    async fn stream_slots_belong_to_one_tenants_task() {
+        let ctx = test_context();
+        let service = builder_with(&ctx)
+            .settings(RakkaA2ASettings {
+                stream_limits: A2AStreamLimitSettings {
+                    max_node_streams: 16,
+                    max_task_streams: 1,
+                },
+                ..RakkaA2ASettings::default()
+            })
+            .build()
+            .expect("service");
+        let handler = service.handler();
+        let mut colliding = send_request(COLLIDING_MESSAGE_ID, true);
+        colliding.tenant = Some("tenant-b".to_string());
+        let _held = handler
+            .send_streaming_message(&params("tenant-b"), colliding)
+            .await
+            .expect("the other tenant's stream");
+
+        let mut stream = handler
+            .send_streaming_message(&params("tenant-a"), send_request("order-1001", true))
+            .await
+            .map_err(|error| error.message)
+            .expect("this tenant's stream");
+        let snapshot = stream.next().await.expect("snapshot").expect("snapshot");
+        let StreamResponse::Task(task) = snapshot else {
+            panic!("expected the task's snapshot, got {snapshot:?}");
+        };
+
+        // The limit still counts the streams of one task, also for a caller
+        // that names no tenant.
+        let mut refusals = Vec::new();
+        for (params, tenant) in [
+            (params("tenant-a"), Some("tenant-a".to_string())),
+            (ServiceParams::new(), None),
+        ] {
+            let refused = handler
+                .subscribe_to_task(
+                    &params,
+                    SubscribeToTaskRequest {
+                        id: task.id.clone(),
+                        tenant,
+                    },
+                )
+                .await
+                .err()
+                .expect("the task's only slot is taken");
+            refusals.push(refused.message.contains("a2a-stream-limit"));
+        }
+        assert_eq!(refusals, [true, true]);
+    }
+
+    /// A caller the authorizer refuses learns nothing from the request it
+    /// makes: a task it may not touch answers as a missing one does, whatever
+    /// workflow the request selects.
+    #[tokio::test]
+    async fn a_refused_command_does_not_reveal_the_tasks_workflow() {
+        struct DenyCommands;
+        #[async_trait]
+        impl A2AAuthorizer for DenyCommands {
+            async fn authorize(
+                &self,
+                _request: &A2AAuthorizationRequest<'_>,
+            ) -> A2AAuthorizationDecision {
+                A2AAuthorizationDecision::Deny
+            }
+        }
+
+        let ctx = test_context();
+        let mut private_workflow = fixture_workflow();
+        private_workflow.workflow_id = AgentWorkflowId::new("workflow-private");
+        private_workflow.workflow_type = "private-agent".to_string();
+        let catalog = || {
+            A2AStaticWorkflowCatalog::new(vec![fixture_workflow(), private_workflow.clone()])
+                .expect("catalog")
+        };
+        let selection = |workflow_id: &str| {
+            Some(HashMap::from([(
+                META_WORKFLOW_ID.to_string(),
+                serde_json::json!(workflow_id),
+            )]))
+        };
+        let open = builder_with(&ctx)
+            .workflow_catalog(catalog())
+            .build()
+            .expect("service");
+        let mut request = send_request("private-task", true);
+        request.metadata = selection("workflow-private");
+        let task = task_of(
+            open.handler()
+                .send_message(&params("tenant-a"), request)
+                .await
+                .expect("send"),
+        );
+
+        let refusing = builder_with(&ctx)
+            .workflow_catalog(catalog())
+            .authorizer(DenyCommands)
+            .build()
+            .expect("service");
+        let handler = refusing.handler();
+        let default_id = fixture_workflow().workflow_id.as_str().to_string();
+        for task_id in [task.id.as_str(), "task-missing"] {
+            for selected in [default_id.as_str(), "workflow-private", "workflow-unknown"] {
+                let canceled = handler
+                    .cancel_task(
+                        &params("tenant-a"),
+                        CancelTaskRequest {
+                            id: task_id.to_string(),
+                            metadata: selection(selected),
+                            tenant: Some("tenant-a".to_string()),
+                        },
+                    )
+                    .await
+                    .expect_err("refused");
+                let mut request = continuation_request("probe", task_id, true);
+                request.metadata = selection(selected);
+                let sent = handler
+                    .send_message(&params("tenant-a"), request)
+                    .await
+                    .expect_err("refused");
+                for error in [canceled, sent] {
+                    assert_eq!(
+                        error.message,
+                        format!("task not found: {task_id}"),
+                        "selected {selected}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Refuses the push-config operations, for one tenant or for all.
+    struct DenyPushConfigs {
+        only_tenant: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl A2AAuthorizer for DenyPushConfigs {
+        async fn authorize(
+            &self,
+            request: &A2AAuthorizationRequest<'_>,
+        ) -> A2AAuthorizationDecision {
+            let push_config = matches!(
+                request.operation,
+                A2AOperation::PushConfigRead | A2AOperation::PushConfigWrite
+            );
+            if push_config && (self.only_tenant.is_none() || self.only_tenant == request.tenant) {
+                A2AAuthorizationDecision::Deny
+            } else {
+                A2AAuthorizationDecision::Allow
+            }
+        }
+    }
+
+    /// Asks each push-config operation about a task and returns its errors.
+    async fn push_config_errors(
+        handler: &impl RequestHandler,
+        params: &ServiceParams,
+        task_id: &str,
+        tenant: Option<&str>,
+    ) -> Vec<(&'static str, A2AError)> {
+        let tenant = tenant.map(str::to_string);
+        let task_id = task_id.to_string();
+        let config: TaskPushNotificationConfig = serde_json::from_value(serde_json::json!({
+            "taskId": task_id,
+            "id": "cfg-1",
+            "url": "https://example.com/a2a-push",
+            "tenant": tenant,
+        }))
+        .expect("push config");
+        let create = handler.create_push_config(params, config).await.err();
+        let get = handler
+            .get_push_config(
+                params,
+                GetTaskPushNotificationConfigRequest {
+                    task_id: task_id.clone(),
+                    id: "cfg-1".to_string(),
+                    tenant: tenant.clone(),
+                },
+            )
+            .await
+            .err();
+        let list = handler
+            .list_push_configs(
+                params,
+                serde_json::from_value(serde_json::json!({
+                    "taskId": task_id,
+                    "tenant": tenant,
+                }))
+                .expect("list request"),
+            )
+            .await
+            .err();
+        let delete = handler
+            .delete_push_config(
+                params,
+                DeleteTaskPushNotificationConfigRequest {
+                    task_id,
+                    id: "cfg-1".to_string(),
+                    tenant,
+                },
+            )
+            .await
+            .err();
+        [
+            ("create", create),
+            ("get", get),
+            ("list", list),
+            ("delete", delete),
+        ]
+        .into_iter()
+        .filter_map(|(operation, error)| Some((operation, error?)))
+        .collect()
+    }
+
+    /// A refused caller must not reach the task's owner: asking it starts the
+    /// task's entity there, whatever id the caller names.
+    #[tokio::test]
+    async fn a_refused_push_config_request_never_reaches_the_owner() {
+        struct CountingRoute(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait]
+        impl crate::routing::A2ARunRoute for CountingRoute {
+            async fn route(
+                &self,
+                request: A2ARunRequest,
+            ) -> Result<A2ARunResponse, RakkaA2AHandlerError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(missing_run(&request.task_id))
+            }
+
+            fn local_node_owns(&self, _task_id: &str) -> bool {
+                false
+            }
+        }
+
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = test_context();
+        let service = builder_with(&ctx)
+            .authorizer(DenyPushConfigs { only_tenant: None })
+            .router(CountingRoute(Arc::clone(&asked)))
+            .build()
+            .expect("service");
+
+        let errors = push_config_errors(
+            service.handler().as_ref(),
+            &params("tenant-a"),
+            "task-any",
+            Some("tenant-a"),
+        )
+        .await;
+        assert_eq!(errors.len(), 4, "every operation is refused: {errors:?}");
+        for (operation, error) in errors {
+            assert!(
+                error.message.contains("task not found"),
+                "{operation}: {error:?}"
+            );
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A read that names no tenant is asked about before the task is looked
+    /// up, and again with the tenant the task turns out to have.
+    #[tokio::test]
+    async fn a_push_config_request_without_a_tenant_is_checked_for_the_tasks_tenant() {
+        let ctx = test_context();
+        let task = task_of(
+            ctx.service
+                .handler()
+                .send_message(&params("tenant-a"), send_request("push-authz", true))
+                .await
+                .expect("send"),
+        );
+        let service = builder_with(&ctx)
+            .authorizer(DenyPushConfigs {
+                only_tenant: Some("tenant-a"),
+            })
+            .build()
+            .expect("service");
+
+        let errors = push_config_errors(
+            service.handler().as_ref(),
+            &ServiceParams::new(),
+            &task.id,
+            None,
+        )
+        .await;
+        assert_eq!(errors.len(), 4, "every operation is refused: {errors:?}");
+        for (operation, error) in errors {
+            assert!(
+                error.message.contains("task not found"),
+                "{operation}: {error:?}"
+            );
+        }
+    }
+
+    /// Another tenant's task answers exactly as a missing one does, also to a
+    /// caller that selects a workflow: the refusal must not name the workflow
+    /// the task runs.
+    #[tokio::test]
+    async fn a_workflow_selection_does_not_reveal_another_tenants_task() {
+        let ctx = test_context();
+        let mut private_workflow = fixture_workflow();
+        private_workflow.workflow_id = AgentWorkflowId::new("workflow-private");
+        private_workflow.workflow_type = "private-agent".to_string();
+        let service = builder_with(&ctx)
+            .workflow_catalog(
+                A2AStaticWorkflowCatalog::new(vec![fixture_workflow(), private_workflow])
+                    .expect("catalog"),
+            )
+            .build()
+            .expect("service");
+        let handler = service.handler();
+        let selection = |workflow_id: &str| {
+            Some(HashMap::from([(
+                META_WORKFLOW_ID.to_string(),
+                serde_json::json!(workflow_id),
+            )]))
+        };
+        let mut request = send_request("private-task", true);
+        request.metadata = selection("workflow-private");
+        let task = task_of(
+            handler
+                .send_message(&params("tenant-a"), request)
+                .await
+                .expect("send"),
+        );
+
+        let default_id = fixture_workflow().workflow_id.as_str().to_string();
+        let mut answers = Vec::new();
+        for task_id in [task.id.as_str(), "task-missing"] {
+            let canceled = handler
+                .cancel_task(
+                    &params("tenant-b"),
+                    CancelTaskRequest {
+                        id: task_id.to_string(),
+                        metadata: selection(&default_id),
+                        tenant: Some("tenant-b".to_string()),
+                    },
+                )
+                .await
+                .expect_err("not this tenant's task");
+            let mut request = continuation_request("probe", task_id, true);
+            request.tenant = Some("tenant-b".to_string());
+            request.metadata = selection(&default_id);
+            let sent = handler
+                .send_message(&params("tenant-b"), request)
+                .await
+                .expect_err("not this tenant's task");
+            answers.push(
+                [canceled, sent].map(|error| (error.code, error.message.replace(task_id, "<id>"))),
+            );
+        }
+        assert_eq!(answers[0], answers[1]);
     }
 
     #[tokio::test]

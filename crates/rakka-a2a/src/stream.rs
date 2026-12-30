@@ -70,7 +70,9 @@ impl A2AStreamLimitError {
 #[derive(Debug, Default)]
 struct A2AStreamLimitState {
     open_streams: usize,
-    task_streams: BTreeMap<String, usize>,
+    /// Open streams by tenant and task id. Two tenants' messages can give one
+    /// task id.
+    task_streams: BTreeMap<(String, String), usize>,
     metrics: A2AStreamMetricsSnapshot,
 }
 
@@ -88,7 +90,12 @@ impl A2AStreamLimits {
         }
     }
 
-    pub(crate) fn acquire(&self, task_id: &str) -> Result<A2AStreamLease, A2AStreamLimitError> {
+    pub(crate) fn acquire(
+        &self,
+        tenant: &str,
+        task_id: &str,
+    ) -> Result<A2AStreamLease, A2AStreamLimitError> {
+        let task = (tenant.to_string(), task_id.to_string());
         let mut state = self.inner.lock().expect("stream limit mutex");
         if state.open_streams >= self.settings.max_node_streams {
             state.metrics.over_limit_streams = state.metrics.over_limit_streams.saturating_add(1);
@@ -96,7 +103,7 @@ impl A2AStreamLimits {
                 limit: self.settings.max_node_streams,
             });
         }
-        let task_streams = state.task_streams.get(task_id).copied().unwrap_or(0);
+        let task_streams = state.task_streams.get(&task).copied().unwrap_or(0);
         if task_streams >= self.settings.max_task_streams {
             state.metrics.over_limit_streams = state.metrics.over_limit_streams.saturating_add(1);
             return Err(A2AStreamLimitError::TaskLimit {
@@ -107,11 +114,11 @@ impl A2AStreamLimits {
         state.open_streams = state.open_streams.saturating_add(1);
         state
             .task_streams
-            .insert(task_id.to_string(), task_streams.saturating_add(1));
+            .insert(task.clone(), task_streams.saturating_add(1));
         state.metrics.open_streams = state.open_streams;
         state.metrics.opened_streams = state.metrics.opened_streams.saturating_add(1);
         Ok(A2AStreamLease {
-            task_id: task_id.to_string(),
+            task,
             limits: Arc::downgrade(&self.inner),
         })
     }
@@ -152,7 +159,8 @@ impl Default for A2AStreamLimits {
 
 #[derive(Debug)]
 pub(crate) struct A2AStreamLease {
-    task_id: String,
+    /// Tenant and task id.
+    task: (String, String),
     limits: Weak<Mutex<A2AStreamLimitState>>,
 }
 
@@ -163,10 +171,10 @@ impl Drop for A2AStreamLease {
         };
         let mut state = inner.lock().expect("stream limit mutex");
         state.open_streams = state.open_streams.saturating_sub(1);
-        if let Some(count) = state.task_streams.get_mut(&self.task_id) {
+        if let Some(count) = state.task_streams.get_mut(&self.task) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                state.task_streams.remove(&self.task_id);
+                state.task_streams.remove(&self.task);
             }
         }
         state.metrics.open_streams = state.open_streams;
@@ -185,18 +193,18 @@ mod tests {
             max_task_streams: 1,
         });
 
-        let task_a = limits.acquire("task-a").expect("task-a stream");
+        let task_a = limits.acquire("tenant-a", "task-a").expect("task-a stream");
         let task_limit = limits
-            .acquire("task-a")
+            .acquire("tenant-a", "task-a")
             .expect_err("same task should hit per-task limit");
         assert!(matches!(
             task_limit,
             A2AStreamLimitError::TaskLimit { limit: 1, .. }
         ));
 
-        let task_b = limits.acquire("task-b").expect("task-b stream");
+        let task_b = limits.acquire("tenant-a", "task-b").expect("task-b stream");
         let node_limit = limits
-            .acquire("task-c")
+            .acquire("tenant-a", "task-c")
             .expect_err("third stream should hit node limit");
         assert!(matches!(
             node_limit,

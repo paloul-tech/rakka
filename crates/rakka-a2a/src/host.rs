@@ -558,9 +558,10 @@ async fn query_task_projection(
         .into_iter()
         .collect(),
         Err(TaskProjectionError::TaskNotFound { .. }) => {
-            let context_id = recover_context_id(&host.workflow_store, run_id)
-                .await?
-                .unwrap_or_else(|| run_id.as_str().to_string());
+            let context_id =
+                recover_context_id(&host.workflow_store, run_id, &run_tenant(&run_state))
+                    .await?
+                    .unwrap_or_else(|| run_id.as_str().to_string());
             vec![
                 snapshot_projection(
                     host.task_store.as_ref(),
