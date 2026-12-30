@@ -1920,8 +1920,8 @@ async fn postgres_the_indexing_pass_reads_past_a_claim_id_this_build_refuses_whe
         ]
     );
 
-    // A page of three reads on for exactly what the refused rows left it
-    // short of: three rows whose id it reads, and no fourth.
+    // A page of three reads on for what the refused rows left it short of,
+    // and takes no fourth row whose id it reads.
     let wide = ConformanceScopes::unique("pg-index-refused-wide").primary;
     let mut ids: Vec<ClaimId> = earlier_claims(&raw, &wide, 5)
         .await

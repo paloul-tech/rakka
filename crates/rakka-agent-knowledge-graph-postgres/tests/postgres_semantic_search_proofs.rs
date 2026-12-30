@@ -1185,8 +1185,8 @@ async fn postgres_the_embedding_pass_reads_past_a_claim_id_this_build_refuses_wh
         ]
     );
 
-    // A page of three reads on for exactly what the refused rows left it
-    // short of: three rows whose id it reads, and no fourth.
+    // A page of three reads on for what the refused rows left it short of,
+    // and takes no fourth row whose id it reads.
     let wide = &scopes.foreign;
     let mut ids = Vec::new();
     for index in 0..5 {

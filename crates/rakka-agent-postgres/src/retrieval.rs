@@ -652,7 +652,7 @@ impl PgvectorPrivateMemoryRetriever {
     /// revision is outside the storable range: every retry would meet the
     /// same refusal, so it is counted into [`ReindexPage::failed`] and paged
     /// past (issue #199). [`Self::index_memory`] for that memory returns the
-    /// database's error. Any other refusal is returned, whatever its
+    /// error. Any other refusal is returned, whatever its
     /// SQLSTATE class, because it may refuse every write: a deployment's own
     /// constraint or trigger, or the HNSW index below, which refuses an
     /// embedder of another dimension count.

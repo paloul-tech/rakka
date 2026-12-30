@@ -465,7 +465,7 @@ struct Session {
 /// only locks in it are the proof's own.
 struct LockWorld {
     dsn: String,
-    schema: String,
+    schema: PrivateSchema,
     /// The session whose writer queues first.
     first: Session,
     /// The session whose writer queues second.
@@ -473,18 +473,6 @@ struct LockWorld {
     /// The session that holds the lock the writers queue on.
     holder: Session,
     observer: Client,
-}
-
-impl Drop for LockWorld {
-    /// A proof that fails leaves its schema behind, so it names it.
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!(
-                "the proof failed; its private schema is left as it was: {}",
-                self.schema
-            );
-        }
-    }
 }
 
 async fn session_in(dsn: &str, schema: &str) -> Session {
@@ -498,16 +486,49 @@ async fn session_in(dsn: &str, schema: &str) -> Session {
     Session { client, store, pid }
 }
 
+/// The name of a schema one proof created for itself. The proof drops the
+/// schema when it passes. One that fails leaves it behind, so this names it.
+struct PrivateSchema(String);
+
+impl PrivateSchema {
+    /// Creates a fresh schema through `client`.
+    async fn create(client: &Client, label: &str) -> Self {
+        let name = unique_schema(label);
+        client
+            .batch_execute(&format!("CREATE SCHEMA {name}"))
+            .await
+            .expect("the private schema is created");
+        Self(name)
+    }
+}
+
+impl std::ops::Deref for PrivateSchema {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PrivateSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Drop for PrivateSchema {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("the proof failed; its private schema is left behind: {self}");
+        }
+    }
+}
+
 /// A fresh private schema with the three sessions, migrated; `None` without a
 /// test database.
 async fn lock_world(label: &str) -> Option<LockWorld> {
     let dsn = dsn()?;
-    let schema = unique_schema(label);
-    connect(&dsn)
-        .await
-        .batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .expect("the private schema is created");
+    let schema = PrivateSchema::create(&connect(&dsn).await, label).await;
     let first = session_in(&dsn, &schema).await;
     first.store.migrate().await.expect("the schema applies");
     let second = session_in(&dsn, &schema).await;
@@ -524,7 +545,7 @@ async fn lock_world(label: &str) -> Option<LockWorld> {
 }
 
 /// Drops the world's schema. A proof that panics never reaches this, and
-/// leaves its schema behind, named by [`LockWorld`]'s own drop.
+/// leaves its schema behind, named by [`PrivateSchema`]'s drop.
 async fn drop_world(world: LockWorld) {
     connect(&world.dsn)
         .await
@@ -536,14 +557,14 @@ async fn drop_world(world: LockWorld) {
 /// Waits until `task`, which runs on session `waiter`, is blocked by session
 /// `blocker`, as the database itself reports it. A proof goes on only from
 /// there, so it depends on no timing; the interval only paces the polls. A
-/// task that has ended can no longer be blocked, so that fails at once.
-async fn until_blocked_by<T>(
+/// task that has ended can no longer be blocked, so that fails at once, with
+/// what the task answered.
+async fn until_blocked_by<T: std::fmt::Debug>(
     observer: &Client,
-    task: &tokio::task::JoinHandle<T>,
+    task: &mut tokio::task::JoinHandle<T>,
     waiter: i32,
     blocker: i32,
 ) {
-    let mut ended = false;
     for _ in 0..1_000 {
         let blocked: bool = observer
             .query_one(
@@ -556,9 +577,12 @@ async fn until_blocked_by<T>(
         if blocked {
             return;
         }
-        ended = task.is_finished();
-        if ended {
-            break;
+        if task.is_finished() {
+            let answer = task.await;
+            panic!(
+                "session {waiter} was never blocked by session {blocker}: its task ended first, \
+                 with {answer:?}"
+            );
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -573,17 +597,12 @@ async fn until_blocked_by<T>(
         .await
         .map(|row| row.get::<_, String>(0))
         .unwrap_or_else(|error| format!("the activity view did not read: {error}"));
-    let ended = if ended {
-        "its caller ended first; "
-    } else {
-        ""
-    };
-    panic!("session {waiter} was never blocked by session {blocker} ({ended}{seen})");
+    panic!("session {waiter} was never blocked by session {blocker} ({seen})");
 }
 
 /// Checks that the blocked session `waiter` waits in an erasure's second read,
-/// the claim's history, and not in the write that follows it: both touch the
-/// transition table.
+/// the claim's history, and not in the write that follows it: a delete's write
+/// touches the transition table too.
 async fn assert_waits_in_its_history_read(observer: &Client, waiter: i32) {
     let running: String = observer
         .query_one(
@@ -641,14 +660,26 @@ async fn queued_in_order<A, B>(
     second: impl Future<Output = B> + Send + 'static,
 ) -> (A, B)
 where
-    A: Send + 'static,
-    B: Send + 'static,
+    A: std::fmt::Debug + Send + 'static,
+    B: std::fmt::Debug + Send + 'static,
 {
     hold_claim_row(&world.holder.client, scope, claim_id).await;
-    let first = tokio::spawn(first);
-    until_blocked_by(&world.observer, &first, world.first.pid, world.holder.pid).await;
-    let second = tokio::spawn(second);
-    until_blocked_by(&world.observer, &second, world.second.pid, world.first.pid).await;
+    let mut first = tokio::spawn(first);
+    until_blocked_by(
+        &world.observer,
+        &mut first,
+        world.first.pid,
+        world.holder.pid,
+    )
+    .await;
+    let mut second = tokio::spawn(second);
+    until_blocked_by(
+        &world.observer,
+        &mut second,
+        world.second.pid,
+        world.first.pid,
+    )
+    .await;
     world
         .holder
         .client
@@ -783,11 +814,7 @@ async fn postgres_migrates_the_earlier_schema_with_rows_when_dsn_is_set() {
     // rewrites nothing.
     let Some(dsn) = dsn() else { return };
     let setup = connect(&dsn).await;
-    let schema = unique_schema("earlier_schema");
-    setup
-        .batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .expect("the private schema is created");
+    let schema = PrivateSchema::create(&setup, "earlier_schema").await;
 
     let raw = client_in(&dsn, &schema).await;
     raw.batch_execute(MIGRATION_SQL_D12B0F8)
@@ -2013,8 +2040,14 @@ async fn postgres_a_same_operation_racer_stopped_between_its_two_reads_answers_t
         .batch_execute(lock_transitions)
         .await
         .expect("the transition table is locked");
-    let waiting = tokio::spawn(tombstone_on(&world.first.store, &scope, &tombstone));
-    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
+    let mut waiting = tokio::spawn(tombstone_on(&world.first.store, &scope, &tombstone));
+    until_blocked_by(
+        &world.observer,
+        &mut waiting,
+        world.first.pid,
+        world.holder.pid,
+    )
+    .await;
     assert_waits_in_its_history_read(&world.observer, world.first.pid).await;
     let winner = world
         .holder
@@ -2049,8 +2082,14 @@ async fn postgres_a_same_operation_racer_stopped_between_its_two_reads_answers_t
         .batch_execute(lock_transitions)
         .await
         .expect("the transition table is locked");
-    let waiting = tokio::spawn(delete_on(&world.first.store, &scope, &delete));
-    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
+    let mut waiting = tokio::spawn(delete_on(&world.first.store, &scope, &delete));
+    until_blocked_by(
+        &world.observer,
+        &mut waiting,
+        world.first.pid,
+        world.holder.pid,
+    )
+    .await;
     assert_waits_in_its_history_read(&world.observer, world.first.pid).await;
     world
         .holder
@@ -2117,8 +2156,14 @@ async fn postgres_a_same_operation_racer_stopped_at_its_first_read_answers_the_w
         .batch_execute(lock_claims)
         .await
         .expect("the claim table is locked");
-    let waiting = tokio::spawn(transition_on(&world.first.store, &scope, &dispute));
-    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
+    let mut waiting = tokio::spawn(transition_on(&world.first.store, &scope, &dispute));
+    until_blocked_by(
+        &world.observer,
+        &mut waiting,
+        world.first.pid,
+        world.holder.pid,
+    )
+    .await;
     let winner = world
         .holder
         .store
@@ -2153,8 +2198,14 @@ async fn postgres_a_same_operation_racer_stopped_at_its_first_read_answers_the_w
         .batch_execute(lock_claims)
         .await
         .expect("the claim table is locked");
-    let waiting = tokio::spawn(tombstone_on(&world.first.store, &scope, &tombstone));
-    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
+    let mut waiting = tokio::spawn(tombstone_on(&world.first.store, &scope, &tombstone));
+    until_blocked_by(
+        &world.observer,
+        &mut waiting,
+        world.first.pid,
+        world.holder.pid,
+    )
+    .await;
     let winner = world
         .holder
         .store
@@ -2186,8 +2237,14 @@ async fn postgres_a_same_operation_racer_stopped_at_its_first_read_answers_the_w
         .batch_execute(lock_claims)
         .await
         .expect("the claim table is locked");
-    let waiting = tokio::spawn(delete_on(&world.first.store, &scope, &delete));
-    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
+    let mut waiting = tokio::spawn(delete_on(&world.first.store, &scope, &delete));
+    until_blocked_by(
+        &world.observer,
+        &mut waiting,
+        world.first.pid,
+        world.holder.pid,
+    )
+    .await;
     world
         .holder
         .store
@@ -2259,13 +2316,13 @@ async fn postgres_a_duplicate_append_cannot_restore_a_claim_deleted_while_it_wai
     assert!(row.get::<_, bool>("applied"));
 
     // The duplicate: same operation, same claim, through the real store.
-    let duplicate = {
+    let mut duplicate = {
         let store = store.clone();
         let scope = scope.clone();
         let claim = claim.clone();
         tokio::spawn(async move { store.append(&scope, &claim).await })
     };
-    until_blocked_by(observer, &duplicate, world.first.pid, world.holder.pid).await;
+    until_blocked_by(observer, &mut duplicate, world.first.pid, world.holder.pid).await;
 
     // The delete's effect: the claim row gone, its append erased.
     let key: [&(dyn ToSql + Sync); 3] = [
@@ -2370,7 +2427,7 @@ async fn postgres_an_operation_id_in_flight_for_another_claim_is_a_conflict_when
         .await
         .expect("the other claim's ledger row is written, uncommitted");
 
-        let second = {
+        let mut second = {
             let store = store.clone();
             let scope = scope.clone();
             let claim_id = claim.claim_id.clone();
@@ -2387,7 +2444,7 @@ async fn postgres_an_operation_id_in_flight_for_another_claim_is_a_conflict_when
                 }
             })
         };
-        until_blocked_by(observer, &second, world.first.pid, world.holder.pid).await;
+        until_blocked_by(observer, &mut second, world.first.pid, world.holder.pid).await;
         raw.batch_execute("COMMIT")
             .await
             .expect("the transaction commits");
@@ -2434,11 +2491,7 @@ async fn postgres_the_migration_validates_its_wider_check_without_blocking_write
     // of a large ledger never stalls the graph.
     let Some(dsn) = dsn() else { return };
     let setup = connect(&dsn).await;
-    let schema = unique_schema("validate_step");
-    setup
-        .batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .expect("the private schema is created");
+    let schema = PrivateSchema::create(&setup, "validate_step").await;
     let migrator = client_in(&dsn, &schema).await;
     let writer = client_in(&dsn, &schema).await;
     migrator
@@ -2520,11 +2573,7 @@ async fn postgres_concurrent_migrators_upgrade_the_earlier_schema_when_dsn_is_se
     // losers would find the column and the check already there mid-statement.
     let Some(dsn) = dsn() else { return };
     let setup = connect(&dsn).await;
-    let schema = unique_schema("upgrade_race");
-    setup
-        .batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .expect("the private schema is created");
+    let schema = PrivateSchema::create(&setup, "upgrade_race").await;
     let raw = client_in(&dsn, &schema).await;
     raw.batch_execute(MIGRATION_SQL_D12B0F8)
         .await
@@ -2538,7 +2587,7 @@ async fn postgres_concurrent_migrators_upgrade_the_earlier_schema_when_dsn_is_se
     let mut migrators = Vec::new();
     for _ in 0..6_u32 {
         let dsn = dsn.clone();
-        let schema = schema.clone();
+        let schema = schema.to_string();
         migrators.push(tokio::spawn(async move {
             PostgresKnowledgeGraphStore::new(client_in(&dsn, &schema).await)
                 .migrate()
