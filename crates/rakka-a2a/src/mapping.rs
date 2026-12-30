@@ -11,6 +11,7 @@ use std::fmt::{self, Display, Formatter};
 
 use a2a::{CancelTaskRequest, Message, Part, PartContent, SendMessageRequest};
 use a2a_server::ServiceParams;
+#[cfg(feature = "server")]
 use rakka_agent_workflow::digest::sha256_hex;
 use rakka_agent_workflow::{
     extract_agent_trace_context, parse_agent_trace_context, validate_command, AgentAttributes,
@@ -594,10 +595,14 @@ pub fn build_cancel_task_command_draft(
     workflow: &AgentWorkflow,
     received_at: AgentTimestampMillis,
 ) -> A2AMappingResult<A2ACommandDraft> {
-    require_non_blank(&request.id, "id")?;
-    let (tenant, tenant_source) =
-        canonical_tenant(resolver, default_tenant, params, request.tenant.as_deref())?;
-    let context_id = request.id.clone();
+    let A2ACommandSubject {
+        tenant,
+        tenant_source,
+        task_id,
+        intent,
+        principal,
+    } = cancel_task_subject(resolver, default_tenant, params, request)?;
+    let context_id = task_id.clone();
     let metadata = request.metadata.clone().unwrap_or_default();
     validate_workflow_selection(&metadata, workflow)?;
     let command_id = metadata_string(&metadata, META_COMMAND_ID)?
@@ -609,9 +614,9 @@ pub fn build_cancel_task_command_draft(
             derived_deduplication_key(tenant.as_str(), &request.id, command_id.as_str())
         });
     let normalized = NormalizedA2ACommand {
-        task_id: request.id.clone(),
+        task_id,
         context_id,
-        intent: A2ATaskIntent::ContinueTask,
+        intent,
         workflow_id: workflow.workflow_id.clone(),
         workflow_type: workflow.workflow_type.clone(),
         definition_version: workflow.definition_version.to_string(),
@@ -627,10 +632,7 @@ pub fn build_cancel_task_command_draft(
         tenant,
         tenant_source,
         telemetry_context,
-        principal: metadata
-            .get(META_PRINCIPAL_REF)
-            .map(principal_ref_from_value)
-            .transpose()?,
+        principal,
         command_kind_hint: Some("cancel-run".to_string()),
         signal_type: None,
         bounded_metadata: bounded_metadata_from_values(&metadata),
@@ -644,8 +646,38 @@ pub fn build_cancel_task_command_draft(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn normalize_message(
+/// Whom a command is for, which task it names and who sends it: all that the
+/// authorizer is asked about, taken from the request alone.
+pub(crate) struct A2ACommandSubject {
+    pub(crate) tenant: AgentTenantId,
+    tenant_source: A2ATenantSource,
+    pub(crate) task_id: String,
+    intent: A2ATaskIntent,
+    pub(crate) principal: Option<PrincipalRef>,
+}
+
+/// Reads the subject of a send-message request.
+#[cfg(feature = "server")]
+pub(crate) fn send_message_subject(
+    new_task_id: NewTaskId,
+    resolver: &dyn A2ATenantResolver,
+    default_tenant: Option<&str>,
+    params: &ServiceParams,
+    request: &SendMessageRequest,
+) -> A2AMappingResult<A2ACommandSubject> {
+    let merged = merged_metadata(request.metadata.as_ref(), request.message.metadata.as_ref())?;
+    message_subject(
+        new_task_id,
+        resolver,
+        default_tenant,
+        params,
+        &request.message,
+        request.tenant.as_deref(),
+        &merged,
+    )
+}
+
+fn message_subject(
     new_task_id: NewTaskId,
     resolver: &dyn A2ATenantResolver,
     default_tenant: Option<&str>,
@@ -653,11 +685,8 @@ fn normalize_message(
     message: &Message,
     request_tenant: Option<&str>,
     metadata: &HashMap<String, Value>,
-    workflow: &AgentWorkflow,
-) -> A2AMappingResult<NormalizedA2ACommand> {
+) -> A2AMappingResult<A2ACommandSubject> {
     require_non_blank(&message.message_id, "message.message_id")?;
-    validate_workflow_selection(metadata, workflow)?;
-
     let (tenant, tenant_source) =
         canonical_tenant(resolver, default_tenant, params, request_tenant)?;
     let (task_id, intent) = match message.task_id.as_deref() {
@@ -674,6 +703,68 @@ fn normalize_message(
             A2ATaskIntent::NewTask,
         ),
     };
+    Ok(A2ACommandSubject {
+        tenant,
+        tenant_source,
+        task_id,
+        intent,
+        principal: principal_of(metadata)?,
+    })
+}
+
+/// Reads the subject of a cancel request.
+pub(crate) fn cancel_task_subject(
+    resolver: &dyn A2ATenantResolver,
+    default_tenant: Option<&str>,
+    params: &ServiceParams,
+    request: &CancelTaskRequest,
+) -> A2AMappingResult<A2ACommandSubject> {
+    require_non_blank(&request.id, "id")?;
+    let (tenant, tenant_source) =
+        canonical_tenant(resolver, default_tenant, params, request.tenant.as_deref())?;
+    Ok(A2ACommandSubject {
+        tenant,
+        tenant_source,
+        task_id: request.id.clone(),
+        intent: A2ATaskIntent::ContinueTask,
+        principal: request.metadata.as_ref().map_or(Ok(None), principal_of)?,
+    })
+}
+
+fn principal_of(metadata: &HashMap<String, Value>) -> A2AMappingResult<Option<PrincipalRef>> {
+    metadata
+        .get(META_PRINCIPAL_REF)
+        .map(principal_ref_from_value)
+        .transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_message(
+    new_task_id: NewTaskId,
+    resolver: &dyn A2ATenantResolver,
+    default_tenant: Option<&str>,
+    params: &ServiceParams,
+    message: &Message,
+    request_tenant: Option<&str>,
+    metadata: &HashMap<String, Value>,
+    workflow: &AgentWorkflow,
+) -> A2AMappingResult<NormalizedA2ACommand> {
+    let A2ACommandSubject {
+        tenant,
+        tenant_source,
+        task_id,
+        intent,
+        principal,
+    } = message_subject(
+        new_task_id,
+        resolver,
+        default_tenant,
+        params,
+        message,
+        request_tenant,
+        metadata,
+    )?;
+    validate_workflow_selection(metadata, workflow)?;
     let context_id = message
         .context_id
         .as_deref()
@@ -715,10 +806,7 @@ fn normalize_message(
         tenant,
         tenant_source,
         telemetry_context: telemetry_context(params, metadata)?,
-        principal: metadata
-            .get(META_PRINCIPAL_REF)
-            .map(principal_ref_from_value)
-            .transpose()?,
+        principal,
         command_kind_hint: metadata_string(metadata, META_COMMAND_KIND)?,
         signal_type: metadata_string(metadata, META_SIGNAL_TYPE)?,
         bounded_metadata: bounded_metadata_from_values(metadata),
@@ -1226,6 +1314,7 @@ pub(crate) fn generated_task_id(tenant: &str, message_id: &str) -> String {
 /// The id of a task whose [`generated_task_id`] another tenant's task has.
 ///
 /// As stable as that one, but no other pair with this id can be found.
+#[cfg(feature = "server")]
 pub(crate) fn unshared_task_id(tenant: &str, message_id: &str) -> String {
     // No UTF-8 text holds 0xff, so different pairs never join to one input.
     let input = [tenant.as_bytes(), &[0xff], message_id.as_bytes()].concat();
@@ -1342,10 +1431,10 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "agents")]
     /// Clients hold these ids and a retry must derive them again, so neither
     /// may change.
     #[test]
+    #[cfg(feature = "server")]
     fn task_ids_derive_from_the_tenant_and_the_message_id() {
         assert_eq!(
             generated_task_id("tenant-a", "order-1001"),
@@ -1359,6 +1448,7 @@ mod tests {
         assert_ne!(unshared_task_id("ab", "c"), unshared_task_id("a", "bc"));
     }
 
+    #[cfg(feature = "agents")]
     #[test]
     fn principal_refs_round_trip_colon_bearing_ids_unbroken() {
         // Colon-free principals keep the compact string byte-identical to

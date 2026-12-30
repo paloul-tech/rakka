@@ -289,9 +289,13 @@ pub(crate) fn known_command(state: &WorkflowState, draft: &A2ACommandDraft) -> b
 }
 
 /// Recovers the original A2A context id from the run's durable inbox.
+///
+/// Reads only the commands of the run's tenant. One of another tenant can be
+/// there: its message gave the same task id and lost the race to start it.
 pub(crate) async fn recover_context_id<WorkflowStoreT>(
     workflow_store: &WorkflowStoreT,
     run_id: &AgentRunId,
+    tenant: &str,
 ) -> Result<Option<String>, RakkaA2AHandlerError>
 where
     WorkflowStoreT: DurableStateStore<WorkflowState>,
@@ -314,6 +318,9 @@ where
                 continue;
             }
         };
+        if command.metadata.tenant.as_str() != tenant {
+            continue;
+        }
         let context_id = command.attributes.get(ATTR_CONTEXT_ID).cloned();
         if context_id.is_none() {
             continue;
