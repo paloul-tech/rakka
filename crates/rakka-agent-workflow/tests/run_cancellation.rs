@@ -18,8 +18,9 @@ use rakka_agent_workflow::{
     AgentEffectTarget, AgentIdempotencyKey, AgentOutboxSettlement, AgentRunCore,
     AgentRunEngineError, AgentRunId, AgentRunRuntimeError, AgentRunState, AgentRunStatus,
     AgentSettledOutboxEntry, AgentStatePayload, AgentStep, AgentStepId, AgentStepKind,
-    AgentTenantId, AgentTimestampMillis, AgentWorkflow, AgentWorkflowId, StateSchemaVersion,
-    WorkflowDefinitionVersion, ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL,
+    AgentTenantId, AgentTimestampMillis, AgentWorkflow, AgentWorkflowId,
+    AgentWorkflowSnapshotRegistry, StateSchemaVersion, WorkflowDefinitionVersion,
+    ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL,
 };
 use rakka_persistence::{
     DurableError, DurableState, DurableStateStore, InMemoryDurableStateStore, PersistenceId,
@@ -203,12 +204,16 @@ async fn a_crash_between_the_settle_and_the_step_runs_write_converges() {
 }
 
 /// A cancelled run refuses a new effect and writes no entry for it, so
-/// nothing scheduled after the cancel can be sent.
+/// nothing scheduled after the cancel can be sent. The snapshot registry
+/// records the refusal under `schedule-effect`.
 #[tokio::test]
 async fn a_cancelled_run_refuses_a_new_effect() {
     let fixture = CoreFixture::new();
     let run_id = AgentRunId::new("run-step-cancel-late-effect");
-    let mut core = running_step_run(&fixture, &run_id).await;
+    let registry = AgentWorkflowSnapshotRegistry::new();
+    let mut core = running_step_run(&fixture, &run_id)
+        .await
+        .with_snapshot_registry(registry.clone());
     request_cancellation(&mut core).await;
     core.cancel(ts(500)).await.expect("the run cancels");
 
@@ -227,6 +232,16 @@ async fn a_cancelled_run_refuses_a_new_effect() {
         "{refused:?}"
     );
     assert_eq!(refused.code(), "invalid-run-state");
+    let recovery = registry.recovery_snapshot();
+    let recorded: Vec<_> = recovery
+        .sampled_errors()
+        .iter()
+        .map(|error| (error.run_id(), error.phase(), error.error_code()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [(run_id.as_str(), "schedule-effect", "invalid-run-state")]
+    );
     assert_eq!(
         outbox_entry(&mut core, &AgentEffectId::new("effect-late")),
         None,

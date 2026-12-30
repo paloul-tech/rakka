@@ -1,6 +1,6 @@
 //! Durable timer model tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -595,6 +595,46 @@ async fn twice_lost_mark_is_a_failure_and_the_pass_goes_on() {
     );
 }
 
+/// The write that takes a timer's second mark can move the rest of the pass
+/// too. The scanner reloads once more after it, so a timer another handle has
+/// marked by then is not delivered from the record read before.
+#[tokio::test]
+async fn after_a_twice_lost_mark_the_pass_reads_a_fresh_record() {
+    let workflow = workflow();
+    let run_store = RunStore::new();
+    let workflow_store = WorkflowStore::new();
+    let timer_store = FailingCasStore::new();
+    let clock = ManualWorkflowClock::new(WorkflowTimestamp::from_millis(900));
+    put_two_waiting_timers(&workflow, &run_store, &timer_store).await;
+    let mut scanner = scanner_over(&workflow, &timer_store, &workflow_store, &run_store, &clock);
+
+    // timer-a's first mark loses to a timer due much later, and its second
+    // to another handle marking timer-b.
+    timer_store.schedule_before_next_cas(timer(
+        &workflow,
+        &AgentRunId::new("run-b"),
+        &AgentTimerId::new("timer-later"),
+        90_000,
+    ));
+    timer_store.mark_fired_before_next_cas(AgentTimerId::new("timer-b"));
+    let scan = scanner.scan_due().await.expect("pass should complete");
+
+    let failed: Vec<_> = scan
+        .failed
+        .iter()
+        .map(|failure| failure.timer.timer_id.as_str())
+        .collect();
+    assert_eq!(failed, ["timer-a"]);
+    assert!(scan.fired.is_empty(), "{:?}", scan.fired);
+    assert_eq!(
+        recover_run(&workflow, &run_store, &AgentRunId::new("run-b"))
+            .await
+            .status,
+        AgentRunStatus::WaitingForTimer,
+        "the handle that marked timer-b delivers it, not this pass"
+    );
+}
+
 #[tokio::test]
 async fn timer_marked_by_another_writer_is_not_a_failure() {
     let workflow = workflow();
@@ -1093,7 +1133,8 @@ async fn a_store_that_cannot_be_reread_does_not_answer_timer_not_found() {
 
 /// Timer store for tests: delegates to an in-memory store, and can fail
 /// upcoming compare-and-sets, take one and lose or hold its answer, fail a
-/// load, or let another writer write just before the next compare-and-set.
+/// load, or let another writer write just before each of the next
+/// compare-and-sets.
 #[derive(Clone)]
 struct FailingCasStore {
     inner: TimerStoreBackend,
@@ -1102,10 +1143,10 @@ struct FailingCasStore {
     lost_answers: Arc<AtomicUsize>,
     held_answers: Arc<AtomicUsize>,
     failed_loads: Arc<AtomicUsize>,
-    foreign_write: Arc<Mutex<Option<ForeignWrite>>>,
+    foreign_writes: Arc<Mutex<VecDeque<ForeignWrite>>>,
 }
 
-/// A write another handle makes just before the next compare-and-set.
+/// A write another handle makes just before a compare-and-set.
 enum ForeignWrite {
     MarkFired(AgentTimerId),
     Schedule(Box<AgentTimerEntry>),
@@ -1120,7 +1161,7 @@ impl FailingCasStore {
             lost_answers: Arc::new(AtomicUsize::new(0)),
             held_answers: Arc::new(AtomicUsize::new(0)),
             failed_loads: Arc::new(AtomicUsize::new(0)),
-            foreign_write: Arc::new(Mutex::new(None)),
+            foreign_writes: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -1145,16 +1186,23 @@ impl FailingCasStore {
         self.failed_loads.store(1, Ordering::SeqCst);
     }
 
-    /// On the next compare-and-set, another handle marks `timer_id` fired
-    /// first, so the delegated write loses its compare-and-set.
+    /// Before the next compare-and-set no other foreign write is queued for,
+    /// another handle marks `timer_id` fired, so the delegated write loses its
+    /// compare-and-set.
     fn mark_fired_before_next_cas(&self, timer_id: AgentTimerId) {
-        *self.foreign_write.lock().expect("lock") = Some(ForeignWrite::MarkFired(timer_id));
+        self.foreign_writes
+            .lock()
+            .expect("lock")
+            .push_back(ForeignWrite::MarkFired(timer_id));
     }
 
-    /// On the next compare-and-set, another handle schedules `entry` first,
-    /// so the delegated write loses its compare-and-set.
+    /// As [`Self::mark_fired_before_next_cas`], but the other handle schedules
+    /// `entry`.
     fn schedule_before_next_cas(&self, entry: AgentTimerEntry) {
-        *self.foreign_write.lock().expect("lock") = Some(ForeignWrite::Schedule(Box::new(entry)));
+        self.foreign_writes
+            .lock()
+            .expect("lock")
+            .push_back(ForeignWrite::Schedule(Box::new(entry)));
     }
 
     async fn revision(&self) -> Revision {
@@ -1192,7 +1240,7 @@ impl DurableStateStore<AgentTimerStoreState> for FailingCasStore {
         state: AgentTimerStoreState,
     ) -> StoreFuture<'a, StateRecord<AgentTimerStoreState>> {
         Box::pin(async move {
-            let foreign = self.foreign_write.lock().expect("lock").take();
+            let foreign = self.foreign_writes.lock().expect("lock").pop_front();
             if let Some(write) = foreign {
                 let mut other = AgentTimerStore::new(self.inner.clone());
                 other

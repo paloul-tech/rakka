@@ -1786,6 +1786,45 @@ async fn a_decision_on_a_dropped_generation_is_refused() {
     }
 }
 
+/// An `abandon` with a blank cause is refused for the cause even when it also
+/// names a generation ahead of the iteration's: the sender can put the cause
+/// right, and only then learns that the generation is gone.
+#[tokio::test]
+async fn a_blank_abandon_on_a_dropped_generation_is_refused_for_its_cause() {
+    let bridge = AgentGraphEffectBridge::new();
+    let plan = body_plan(AgentCompiledNodeKind::ToolCall, 3);
+    let run_id = AgentRunId::new("run-iterator-dropped-blank-abandon");
+    let mut inbox = recovered_inbox(&run_id).await;
+    let (_, gen1_id, waiting) = reoffered(&bridge, &plan, &run_id, &mut inbox).await;
+    let dropped = drop_iteration_generation(
+        park_on(&bridge, &plan, &run_id, &mut inbox, waiting, &gen1_id).await,
+        0,
+    );
+    let before = revision(&inbox);
+
+    let error = bridge
+        .accept_and_apply_reconciliation_decision(
+            &plan,
+            dropped,
+            decided(
+                &bridge,
+                &plan,
+                &run_id,
+                "cmd-ahead-blank-abandon",
+                &gen1_id,
+                AgentGraphReconciliationDecision::Abandon {
+                    error_code: "  ".to_string(),
+                },
+            ),
+            &mut inbox,
+        )
+        .await
+        .expect_err("a blank cause is refused");
+
+    assert_eq!(error.code(), "empty-reconciliation-cause", "{error:?}");
+    assert_eq!(revision(&inbox), before, "the refusal writes nothing");
+}
+
 /// A `reconcile` failure needs a finished entry before anything else is
 /// asked of it: ahead of the iteration with its entry still live, it is
 /// answered as it was before issue #234.
