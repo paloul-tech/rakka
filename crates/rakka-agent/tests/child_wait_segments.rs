@@ -323,18 +323,6 @@ async fn the_last_childs_result_resolves_the_wait_and_links_the_park_and_the_chi
     );
 }
 
-/// Delivers one exchange through a facade of its own and returns its reply.
-async fn deliver_reply(
-    fixture: &Fixture,
-    envelope: &AgentExchangeEnvelope,
-) -> rakka_agent::AgentExchangeReply {
-    let mut run = fixture.run();
-    run.recover(fixture.now()).await.expect("recover");
-    run.accept(envelope, &fixture.router, fixture.now())
-        .await
-        .expect("the delivery is answered")
-}
-
 /// A duplicate of the result that resolved the group resolves nothing more,
 /// in the journal's window, where the journal answers it, and past it, where
 /// its transition runs again and the first writer wins: either way the run
@@ -453,6 +441,91 @@ async fn the_deadline_resolves_the_wait_and_links_its_timer_when_given_one() {
             traced_timer.then(|| span_of(HOST_PARENT)),
             "traced timer {traced_timer}"
         );
+    }
+}
+
+/// A facade that read the run before it parked answers from what it reads
+/// again, and the wait that answer ends closes one `wait-resolve`, linking
+/// the park the facade had not seen. A deadline finds nothing due in the old
+/// record; a cancel is refused by it, because it holds no run at all.
+#[tokio::test]
+async fn a_facade_behind_the_store_resolves_the_wait_it_finds_on_its_second_read() {
+    for refused_first in [false, true] {
+        let sink = Arc::new(InMemoryAgentSegmentSink::new());
+        let fixture = deadline_fixture(&sink);
+        let mut behind = fixture.run();
+        if refused_first {
+            behind
+                .recover(fixture.now())
+                .await
+                .expect("there is no run yet");
+        }
+        create_fan_out_task_traced(&fixture, None, context(INGRESS_PARENT)).await;
+        if !refused_first {
+            behind.recover(fixture.now()).await.expect("recover");
+        }
+        fixture.pump().await.expect("the loop should converge");
+        assert_eq!(phase_of(&fixture).await, AgentLoopPhase::AwaitingChildren);
+        assert!(
+            behind
+                .state()
+                .expect("the old record reads")
+                .loop_state()
+                .is_none_or(|state| state.phase() != AgentLoopPhase::AwaitingChildren),
+            "the facade is behind the park"
+        );
+        fixture
+            .clock
+            .store(10_000, std::sync::atomic::Ordering::SeqCst);
+
+        let command = if refused_first {
+            AgentRunEntityCommand::Cancel {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::Cancellation,
+                    [TENANT, "parent-cancel", "1"],
+                )
+                .expect("the operation id derives"),
+                reason: "operator-cancelled".to_string(),
+            }
+        } else {
+            AgentRunEntityCommand::FireFanInDeadline {
+                operation_id: AgentOperationId::new(
+                    AgentOperationKind::Command,
+                    [TENANT, "fan-in-deadline", "due"],
+                )
+                .expect("the operation id derives"),
+                telemetry: AgentTelemetryContext::default(),
+            }
+        };
+        behind
+            .apply(command, &fixture.router, fixture.now())
+            .await
+            .expect("the second read answers");
+        fixture.pump().await.expect("the loop should converge");
+
+        let resolves = closed(&sink, "wait-resolve");
+        assert_eq!(
+            resolves.len(),
+            1,
+            "refused first {refused_first}: {:?}",
+            sink.operations()
+        );
+        let wait = &closed(&sink, "wait")[0];
+        assert!(wait.span_id.is_some(), "a traced park has an identity");
+        assert_eq!(
+            link_of(&resolves[0], LINK_KIND_PARKED_WAIT).map(|link| link.span_id.as_str()),
+            wait.span_id.as_deref(),
+            "refused first {refused_first}"
+        );
+        if refused_first {
+            let resumes = closed(&sink, "run-resume");
+            let resume = resumes.last().expect("the ended run closes run-resume");
+            assert_eq!(
+                link_of(resume, LINK_KIND_PARKED_WAIT).map(|link| link.span_id.as_str()),
+                wait.span_id.as_deref(),
+                "the cancel is taken to have found the park its second read showed"
+            );
+        }
     }
 }
 
@@ -646,11 +719,7 @@ async fn a_refused_assignment_between_the_park_and_the_resolution_keeps_the_park
             .with_telemetry(context(HOST_PARENT)),
     )
     .await;
-    assert!(
-        !refused.result().is_accepted(),
-        "another generation is refused: {:?}",
-        refused.result()
-    );
+    assert_eq!(refused_with(&refused), Some("run-generation-conflict"));
 
     let children = committed_children(&fixture).await;
     let (first, second) = results(&fixture, &children);

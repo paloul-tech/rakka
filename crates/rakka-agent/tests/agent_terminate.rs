@@ -1637,14 +1637,66 @@ async fn a_suspended_agents_unassigned_task_stays_assignable() {
 /// awaits assignment to that decision rather than reading the agent too.
 #[tokio::test]
 async fn a_settle_pass_reads_an_unassigned_tasks_agent_once() {
-    let fx = proposing_fixture();
-    refused_while_suspended(&fx).await;
+    for terminated in [false, true] {
+        let fx = proposing_fixture();
+        refused_while_suspended(&fx).await;
+        if terminated {
+            fx.terminate_agent().await;
+        }
 
-    fx.agents.reset_loads();
-    fx.settle_task_at(&task_scope())
+        fx.agents.reset_loads();
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("the task settles");
+        assert_eq!(
+            fx.agents.loads(),
+            1,
+            "the pass read the agent once; terminated: {terminated}"
+        );
+        assert_eq!(
+            fx.task_snapshot().await.status == AgentTaskStatus::Cancelled,
+            terminated,
+            "a terminated agent's task ends on that one read"
+        );
+    }
+}
+
+/// The request to cancel a terminated agent's task is recorded under one
+/// operation id derived from the task, whichever step reached the task: the
+/// settle pass of an assigned task, or the assignment decision of one that
+/// was never assigned. A retry of either is then the same request.
+#[tokio::test]
+async fn a_terminated_agents_cancellation_is_recorded_under_one_derived_operation_id() {
+    let expected = AgentOperationId::new(
+        AgentOperationKind::Command,
+        [TENANT, TASK, "agent-terminated"],
+    )
+    .expect("the operation id derives");
+    for assigned in [true, false] {
+        let fx = proposing_fixture();
+        if assigned {
+            in_progress_world(&fx).await;
+        } else {
+            refused_while_suspended(&fx).await;
+        }
+        fx.terminate_agent().await;
+        settle_world(&fx).await;
+
+        let page = rakka_agent::AgentTaskHistoryStore::read(
+            &fx.history,
+            &task_scope(),
+            AgentTaskHistoryCursor::start(),
+        )
         .await
-        .expect("the task settles");
-    assert_eq!(fx.agents.loads(), 1, "the pass read the agent once");
+        .expect("the history reads");
+        let requested: Vec<_> = page
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == AgentTaskHistoryKind::CancellationRequested)
+            .map(|entry| entry.operation_id.clone())
+            .collect();
+        assert_eq!(requested, [expected.clone()], "assigned: {assigned}");
+    }
 }
 
 // --- the run's own lifecycle refusal -----------------------------------------
@@ -1843,6 +1895,61 @@ async fn a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel() {
     let run = fx.fx.run_snapshot().await.expect("the run exists");
     assert_eq!(run.status, AgentRunStatus::Cancelled);
     assert_eq!(run.terminal_reason, Some(run_terminated()));
+}
+
+/// A run already ending for a reason of its own keeps it when its task's
+/// cancel, which carries another, reaches it.
+#[tokio::test]
+async fn a_run_already_ending_keeps_its_own_reason_over_its_tasks_cancel() {
+    let fx = proposing_fixture();
+    in_progress_world(&fx).await;
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    run.apply(
+        AgentRunEntityCommand::Cancel {
+            operation_id: AgentOperationId::new(
+                AgentOperationKind::Cancellation,
+                [TENANT, AGENT, "by-hand"],
+            )
+            .expect("the operation id derives"),
+            reason: "operator stopped the work".to_string(),
+        },
+        &fx.router,
+        fx.now(),
+    )
+    .await
+    .expect("the cancel applies");
+    let by_hand = AgentRunTerminalReason::CancellationRequested {
+        reason: "operator stopped the work".to_string(),
+    };
+    assert_eq!(
+        fx.run_snapshot()
+            .await
+            .expect("the run exists")
+            .terminal_reason,
+        Some(by_hand.clone())
+    );
+    assert_eq!(
+        fx.task_snapshot().await.status,
+        AgentTaskStatus::InProgress,
+        "the task has not heard"
+    );
+
+    fx.terminate_agent().await;
+    settle_world(&fx).await;
+
+    let task = fx.task_snapshot().await;
+    assert_eq!(
+        (task.status, task.terminal_reason),
+        (AgentTaskStatus::Cancelled, Some(terminated())),
+        "the task ends for its agent"
+    );
+    let run = fx.run_snapshot().await.expect("the run exists");
+    assert_eq!(
+        (run.status, run.terminal_reason),
+        (AgentRunStatus::Cancelled, Some(by_hand)),
+        "the run was cancelled by the operator, and still says so"
+    );
 }
 
 /// A retry refused because the run's agent is terminated, after an earlier
@@ -3931,6 +4038,11 @@ async fn an_agent_owned_root_ends_when_its_own_agent_is_terminated() {
     assert_eq!(
         (run.status, run.terminal_reason),
         (AgentRunStatus::Cancelled, Some(run_terminated()))
+    );
+    assert_eq!(
+        fx.dispatcher.model_calls(),
+        1,
+        "the one call the run had out when its task was cancelled"
     );
     let mut epoch_agent = AgentEntityStore::new(worker, fx.agents.clone());
     epoch_agent

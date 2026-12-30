@@ -613,6 +613,27 @@ pub fn continuous_control_creation_command(goal_mode: AgentGoalMode) -> AgentTas
     }
 }
 
+/// Delivers one exchange to the fixture's run through a facade of its own and
+/// returns its reply.
+pub async fn deliver_reply(
+    fixture: &Fixture,
+    envelope: &rakka_agent::AgentExchangeEnvelope,
+) -> rakka_agent::AgentExchangeReply {
+    let mut run = fixture.run();
+    run.recover(fixture.now()).await.expect("recover");
+    run.accept(envelope, &fixture.router, fixture.now())
+        .await
+        .expect("the delivery is answered")
+}
+
+/// The code an exchange was rejected under, or `None` when it was not.
+pub fn refused_with(reply: &rakka_agent::AgentExchangeReply) -> Option<&str> {
+    match reply.result().status() {
+        rakka_agent::AgentExchangeStatus::Rejected { code, .. } => Some(code.as_str()),
+        _ => None,
+    }
+}
+
 /// `command`, a task creation, carrying `telemetry` as the creating request's
 /// trace context (issue #225: a root's wake-wait segments are children of the
 /// context its creation recorded). Any other command is returned unchanged.
