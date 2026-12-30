@@ -18552,8 +18552,10 @@ mod epoch_result_decode_tests {
     /// to the other does not compile here.
     #[test]
     fn a_result_read_without_its_verdict_keeps_every_other_field() {
-        let mut consumed = AgentBudgetConsumption::default();
-        consumed.model_calls = 3;
+        let consumed = AgentBudgetConsumption {
+            model_calls: 3,
+            ..Default::default()
+        };
         let sent = AgentEpochResult {
             wake: AgentWakeId::new("wake-0f3a9c27b1d4").expect("a valid wake id"),
             task: AgentTaskId::new("epoch-0f3a9c27b1d4").expect("a valid task id"),
