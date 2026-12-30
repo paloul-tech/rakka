@@ -268,6 +268,52 @@ async fn a_decided_goal_ends_a_root_whose_own_run_failed() {
     }
 }
 
+/// The human-owned twin. Such a root never has a run, and a person can still
+/// complete it, so its decided goal does not end it.
+#[tokio::test]
+async fn a_decided_goal_leaves_a_human_owned_root_to_its_person() {
+    for (reason, goal) in [
+        (
+            AgentGoalTerminalReason::CriteriaSatisfied,
+            AgentGoalStatus::Satisfied,
+        ),
+        (
+            AgentGoalTerminalReason::CriteriaNotMet,
+            AgentGoalStatus::Unsatisfied,
+        ),
+    ] {
+        let fx = fixture();
+        fx.instantiate_agent().await;
+        fx.apply_task_command(continuous_goal_control_creation_command(
+            continuous_goal_mode(wake_policy()),
+            goal_spec_draft(goal_spec(), true),
+        ))
+        .await
+        .expect("the root creates");
+        let before = fx.task_snapshot().await;
+        assert_eq!(before.outstanding_escrow, 0, "nothing is out on the ledger");
+
+        decide(&fx, reason).await;
+        settle_root(&fx, 3).await;
+
+        let root = fx.task_snapshot().await;
+        assert_eq!(root.goal_state.as_ref().map(|view| view.status), Some(goal));
+        assert_eq!(root.status, before.status, "the root waits for its person");
+        assert!(root.cancellation.is_none(), "{:?}", root.cancellation);
+        assert_eq!(
+            history_count(&fx, AgentTaskHistoryKind::Terminated).await,
+            0
+        );
+
+        fx.apply_task_command(a_persons_result())
+            .await
+            .expect("the person's result applies");
+        let root = fx.task_snapshot().await;
+        assert_eq!(root.status, AgentTaskStatus::Completed);
+        assert_eq!(root.goal_state.as_ref().map(|view| view.status), Some(goal));
+    }
+}
+
 /// The goal is decided while the root's own run is live: the root is left to
 /// that run, and is neither ended nor sends the run a cancel. When the run
 /// fails, the budget it returns is what ends the root, before any settle pass
@@ -532,6 +578,43 @@ async fn a_dependent_of_the_decided_root_hears_its_end() {
             .get(task_scope().task())
             .and_then(|edge| edge.outcome),
         Some(AgentTaskDependencyOutcome::Cancelled)
+    );
+}
+
+/// A delivery can end the decided root too, and a delivery sends nothing. The
+/// dependent hears the end on the root's next settle pass.
+#[tokio::test]
+async fn a_dependent_hears_an_end_that_landed_in_a_delivery() {
+    let fx = fixture();
+    create_root(&fx).await;
+    create_dependent(
+        &fx,
+        "follow-up",
+        AgentDependencyFailurePolicy::CancelDependents,
+    )
+    .await;
+    decide(&fx, AgentGoalTerminalReason::CriteriaSatisfied).await;
+    settle_root(&fx, 2).await;
+    assert_still_open(&fx.task_snapshot().await);
+
+    // The failed run's budget return ends the root, and no pass follows it.
+    fail_own_run(&fx).await;
+    assert_ended_for(
+        &fx.task_snapshot().await,
+        AgentGoalTerminalReason::CriteriaSatisfied,
+        AgentGoalStatus::Satisfied,
+    );
+    assert_eq!(
+        status_at(&fx, &scope_of("follow-up")).await,
+        Some(AgentTaskStatus::Blocked),
+        "a delivery sends nothing"
+    );
+
+    settle_root(&fx, 1).await;
+
+    assert_eq!(
+        status_at(&fx, &scope_of("follow-up")).await,
+        Some(AgentTaskStatus::Cancelled)
     );
 }
 

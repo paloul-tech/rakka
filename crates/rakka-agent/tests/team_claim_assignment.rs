@@ -839,6 +839,59 @@ async fn a_late_board_decision_defers_to_the_assignment_fence() {
     );
 }
 
+/// A reply the pass's own drive settles can record a row, after the pass
+/// published what it had. The pass publishes once more, and counts that row
+/// too (issue #278).
+#[tokio::test]
+async fn a_settle_pass_counts_the_row_its_own_drive_recorded() {
+    let fx = fixture();
+    claimable_world(&fx).await;
+    for command in [
+        AgentTeamEntityCommand::Claim {
+            operation_id: op("claim-a"),
+            task: task_scope().task().clone(),
+            member: member(MEMBER_A),
+            expected_epoch: 0,
+        },
+        // The release races the claim's own delivery, so the task refuses it.
+        AgentTeamEntityCommand::Release {
+            operation_id: op("release-a"),
+            task: task_scope().task().clone(),
+            member: member(MEMBER_A),
+            expected_epoch: 1,
+        },
+    ] {
+        fx.apply_team_command_at(&team_scope(), command)
+            .await
+            .expect("the board decision applies");
+    }
+    // The first pass sends both decisions but loses them, so it leaves the
+    // drive as the only thing the next one has to do.
+    for _decision in 0..2 {
+        fx.task_transport
+            .inject(rakka_agent::testkit::ExchangeFault::LoseEnvelope);
+    }
+    let lost = fx
+        .settle_team_at(&team_scope())
+        .await
+        .expect("the team settles");
+    assert_eq!((lost.failed, lost.outstanding), (2, 2));
+    let published = common::team_history_rows(&fx, &team_scope()).await;
+
+    let progress = fx
+        .settle_team_at(&team_scope())
+        .await
+        .expect("the team settles");
+
+    assert_eq!(progress.settled, 2, "the drive settled both replies");
+    assert_eq!(
+        common::team_history_rows(&fx, &team_scope()).await - published,
+        1,
+        "the refused release is on the audit trail"
+    );
+    assert_eq!(progress.history_flushed, 1);
+}
+
 #[tokio::test]
 async fn a_release_racing_the_offer_restores_and_the_acceptance_stands() {
     let fx = fixture();

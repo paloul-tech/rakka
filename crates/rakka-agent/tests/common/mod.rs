@@ -613,6 +613,29 @@ pub fn continuous_control_creation_command(goal_mode: AgentGoalMode) -> AgentTas
     }
 }
 
+/// A person's result for the fixture's human-owned task, which completes it.
+pub fn a_persons_result() -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::SubmitHumanResult {
+        operation_id: rakka_agent::human_result_operation_id(
+            &tenant(),
+            task_scope().task(),
+            "done",
+        )
+        .expect("the operation id derives"),
+        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
+            principal: "user:operator".to_string(),
+            definition_id: task_definition_id(),
+            definition_version: AgentRevisionNumber::INITIAL,
+            result_schema: schema("ticket-result"),
+            content: AgentTaskContent::inline(serde_json::json!({ "answer": "closed by hand" }))
+                .expect("the content is inline-bounded"),
+            evidence: Vec::new(),
+            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
+            submitted_at: AgentTimestampMillis::new(0),
+        }),
+    }
+}
+
 /// Delivers one exchange to the fixture's run through a facade of its own and
 /// returns its reply.
 pub async fn deliver_reply(
@@ -4382,6 +4405,20 @@ where
 /// [`forget_exchanges_in`] for the fixture run.
 pub async fn forget_exchanges(fixture: &Fixture) {
     forget_exchanges_in(&fixture.runs, &run_scope().persistence_id()).await;
+}
+
+/// How many rows the fixture's team history holds for the team at `scope`.
+pub async fn team_history_rows(fx: &Fixture, scope: &rakka_agent::AgentTeamScope) -> usize {
+    let mut rows = 0;
+    let mut cursor = Some(rakka_agent::AgentTeamHistoryCursor::start());
+    while let Some(position) = cursor {
+        let page = rakka_agent::AgentTeamHistoryStore::read(&fx.team_history, scope, position)
+            .await
+            .expect("the history reads");
+        rows += page.entries.len();
+        cursor = page.next;
+    }
+    rows
 }
 
 /// The team board world several suites share: a team, its one member, and a

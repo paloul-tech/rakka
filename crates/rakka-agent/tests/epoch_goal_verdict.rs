@@ -797,28 +797,6 @@ fn assert_ended_for(
 }
 
 /// A person's result for the root, submitted as an operator.
-fn a_persons_result() -> AgentTaskEntityCommand {
-    AgentTaskEntityCommand::SubmitHumanResult {
-        operation_id: rakka_agent::human_result_operation_id(
-            &tenant(),
-            task_scope().task(),
-            "done",
-        )
-        .expect("the operation id derives"),
-        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
-            principal: "user:operator".to_string(),
-            definition_id: task_definition_id(),
-            definition_version: AgentRevisionNumber::INITIAL,
-            result_schema: schema("ticket-result"),
-            content: AgentTaskContent::inline(json!({ "answer": "closed by hand" }))
-                .expect("the content is inline-bounded"),
-            evidence: Vec::new(),
-            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
-            submitted_at: AgentTimestampMillis::new(0),
-        }),
-    }
-}
-
 /// The reply the epoch holds to the result it sent its root, as its journal
 /// records it.
 async fn epoch_results_reply(fx: &Fixture, epoch: &AgentTaskScope) -> Option<String> {
