@@ -29,7 +29,9 @@ use rakka_agent::{
     AgentRunScope, AgentRunStatus, AgentTaskContent, AgentToolAuthority, AgentToolCallId,
     AgentToolCallRequest, AgentToolId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
-use rakka_agent_workflow::substrate::{OutboxMessageId, OutboxStatus, WorkflowTelemetryEvent};
+use rakka_agent_workflow::substrate::{
+    OutboxMessageId, OutboxStatus, WorkflowClock, WorkflowTelemetryEvent,
+};
 use rakka_agent_workflow::{
     AgentDispatchEntry, AgentDispatchStatus, AgentDispatcherFleet, AgentDispatcherFleetSettings,
     AgentDispatcherWorkerId, AgentEphemeralCredential,
@@ -1072,11 +1074,21 @@ async fn a_worker_lost_after_the_fleet_write_is_repaired_after_a_lease() {
 
 /// A worker that has just finished the entry is about to tell the run
 /// itself, with the collaborator's reason the row does not keep. Until the
-/// entry has been finished for a lease, the sweep leaves the run to it.
+/// entry has been finished for a lease, the sweep leaves the run to it; from
+/// the instant a whole lease has passed, the sweep tells the run.
 #[tokio::test]
 async fn a_finished_entry_is_not_swept_before_a_lease_has_passed() {
-    let (fx, _effect, _tool) = lose_the_worker_after_its_fleet_write(&idempotent(3)).await;
-    fx.wf_clock.advance(LEASE_MS / 2);
+    let (fx, effect, _tool) = lose_the_worker_after_its_fleet_write(&idempotent(3)).await;
+    // From the entry: the entities share this clock's counter, and have moved
+    // it since.
+    let finished = fleet_entry(&fx, &effect)
+        .await
+        .expect("the entry is kept")
+        .updated_at
+        .as_millis();
+    let whole_lease = finished + LEASE_MS;
+    fx.wf_clock
+        .advance(whole_lease - 1 - fx.wf_clock.now().as_millis());
 
     let early = fx
         .pipeline()
@@ -1087,7 +1099,7 @@ async fn a_finished_entry_is_not_swept_before_a_lease_has_passed() {
     assert_eq!(early.delivered, 0);
     assert_eq!(fx.effect_status(1).await, Some(AgentRunEffectStatus::Ready));
 
-    fx.wf_clock.advance(LEASE_MS);
+    fx.wf_clock.advance(1);
     let late = fx
         .pipeline()
         .register_run(&run_scope())
@@ -1237,17 +1249,7 @@ async fn a_finished_ticket_that_lost_its_row() -> (AuthorityFixture, AgentRunEff
         )
         .await
         .expect("the entry is exhausted");
-    let id = workflow_persistence_id(&run_scope());
-    let record = fx
-        .workflow_store
-        .load(&id)
-        .await
-        .expect("the workflow store loads")
-        .expect("the run has a workflow record");
-    fx.workflow_store
-        .delete(&id, record.revision)
-        .await
-        .expect("the workflow record is deleted");
+    fx.lose_the_workflow_record().await;
     (fx, effect)
 }
 

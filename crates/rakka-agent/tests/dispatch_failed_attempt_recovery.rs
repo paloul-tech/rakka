@@ -26,6 +26,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rakka_agent::testkit::{
     DeterministicModelAdapter, InProcessRunResultDelivery, RecordingToolExecutor,
@@ -33,9 +34,9 @@ use rakka_agent::testkit::{
 };
 use rakka_agent::{
     AgentAuthorityRefusal, AgentDispatchAuthority, AgentDispatchDecision, AgentDispatchError,
-    AgentDispatchFuture, AgentDispatchPass, AgentDispatchToolExecutor, AgentDispatchWindow,
-    AgentEffectReconciler, AgentEffectSpec, AgentEntityAuthority, AgentModelTurn,
-    AgentReconciliationFinding, AgentReconciliationProtocolRef, AgentRunEffect,
+    AgentDispatchFuture, AgentDispatchPass, AgentDispatchProbe, AgentDispatchToolExecutor,
+    AgentDispatchWindow, AgentEffectReconciler, AgentEffectSpec, AgentEntityAuthority,
+    AgentModelTurn, AgentReconciliationFinding, AgentReconciliationProtocolRef, AgentRunEffect,
     AgentRunEffectDispatcher, AgentRunEffectOutcome, AgentRunEffectStatus, AgentRunScope,
     AgentRunState, AgentRunStatus, AgentRunTerminalReason, AgentSegmentOperation, AgentTaskContent,
     AgentToolCallId, AgentToolCallRequest, AgentToolId, InMemoryAgentSegmentSink,
@@ -254,16 +255,6 @@ enum BeforeTheAnswer {
         clock: SharedAtomicWorkflowClock,
         fails: bool,
     },
-    /// A worker on a lapsed lease of its own makes the attempt and it
-    /// succeeds: it marks the row `Dispatching`, tells the run the call's
-    /// result, and finishes the row as `Dispatched`, the order a worker
-    /// keeps. Since issue #207 a worker can be there only by stalling between
-    /// its lease check after the authority's answer and its `Started`.
-    AStaleWorkerSucceeds {
-        store: WorkflowStore,
-        clock: SharedAtomicWorkflowClock,
-        delivery: Arc<dyn rakka_agent::AgentRunResultDelivery>,
-    },
 }
 
 /// A reconciler whose first answer comes after [`BeforeTheAnswer`].
@@ -333,55 +324,6 @@ impl AgentEffectReconciler for HookedReconciler {
                             .await
                             .expect("the stale worker records its failure");
                     }
-                }
-                Some(BeforeTheAnswer::AStaleWorkerSucceeds {
-                    store,
-                    clock,
-                    delivery,
-                }) => {
-                    let row = OutboxMessageId::new(effect.dispatch_ticket_id().as_str());
-                    let mut inbox = rakka_agent_workflow::AgentRunInbox::with_clock(
-                        rakka_agent::workflow_run_id(scope),
-                        store,
-                        clock,
-                    );
-                    inbox.recover().await.expect("the inbox recovers");
-                    inbox
-                        .inner_mut()
-                        .mark_outbox_dispatching(&row)
-                        .await
-                        .expect("the stale worker marks the row");
-                    let rakka_agent::AgentRunEffectRequest::Tool { call } = &effect.request else {
-                        panic!("the ticket is a tool call");
-                    };
-                    delivery
-                        .deliver(
-                            scope,
-                            rakka_agent::AgentRunEntityCommand::RecordEffectResult {
-                                operation_id: effect
-                                    .result_operation_id(scope)
-                                    .expect("the operation id derives"),
-                                effect_id: effect.effect_id.clone(),
-                                generation: effect.generation,
-                                attempt: 2,
-                                fence: 0,
-                                outcome: Box::new(AgentRunEffectOutcome::Tool {
-                                    call_id: call.call_id.clone(),
-                                    content: AgentTaskContent::inline(
-                                        serde_json::json!({ "charged": true }),
-                                    )
-                                    .expect("the result is inline-bounded"),
-                                }),
-                            },
-                        )
-                        .await
-                        .expect("the stale worker tells the run");
-                    inbox.recover().await.expect("the inbox recovers");
-                    inbox
-                        .inner_mut()
-                        .record_outbox_success(&row)
-                        .await
-                        .expect("the stale worker finishes the row");
                 }
             }
             self.answers.reconcile(protocol, scope, effect).await
@@ -1306,67 +1248,124 @@ async fn a_late_grant_leaves_the_retry_to_the_worker_that_holds_the_ticket() {
     );
 }
 
+/// A probe that stalls its worker at `BeforeStarted`: past the lease check
+/// that follows the authority's answer, before the durable `Started`. It says
+/// the worker has stalled, and holds the worker's thread until told to go on.
+struct StallBeforeStarted {
+    stalled: Mutex<Option<oneshot::Sender<()>>>,
+    go_on: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl AgentDispatchProbe for StallBeforeStarted {
+    fn survives(&self, window: AgentDispatchWindow) -> bool {
+        if window == AgentDispatchWindow::BeforeStarted {
+            let stalled = self
+                .stalled
+                .lock()
+                .expect("the lock is not poisoned")
+                .take()
+                .expect("the worker stalls once");
+            stalled.send(()).expect("the test waits for the stall");
+            self.go_on
+                .lock()
+                .expect("the lock is not poisoned")
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the test lets the worker go on");
+        }
+        true
+    }
+}
+
 /// A row another worker finished, after it had told the run, is not parked
-/// by a claim that read it again. A failed call's next claim asks the
-/// reconciler; meanwhile a worker on a lapsed lease of its own makes the
-/// attempt, which succeeds: it tells the run, then finishes the row. Told
-/// "not executed" under a current lease, the claim reads the row again and
-/// the run with it, finds the call resolved, and settles its ticket. It
-/// used to read the finished row against the run as it read it before the
-/// question, and parked the call as unknown (issue #195).
+/// by a claim that read it again. Worker one is granted a failed call's retry
+/// under a current lease, and stalls before its `Started` until the lease has
+/// lapsed. Worker two claims the ticket and asks its reconciler; meanwhile
+/// worker one goes on and makes the attempt, which succeeds: it tells the
+/// run, then finishes the row. Told "not executed" under a current lease,
+/// worker two reads the row again and the run with it, finds the call
+/// resolved, and settles its ticket. It used to read the finished row
+/// against the run as it read it before the question, and parked the call as
+/// unknown (issue #195).
 ///
-/// The other worker was worker one of the race above, making the retry on
-/// a grant that came after its lease, until issue #207 ended such a claim
-/// at the grant. A worker can still be there by stalling between its lease
-/// check and its `Started`, which the reconciler's hook stands in for.
+/// Worker one was once a worker acting on a grant that came after its lease,
+/// until issue #207 ended such a claim at the grant. The stall is what still
+/// leaves a worker there.
 #[tokio::test]
 async fn a_row_another_worker_finished_with_a_success_it_delivered_is_not_parked() {
-    let fx = failing_reconcileable_call(6);
+    let fx = a_reconcileable_call_out().await;
+    let tool = FlakyTool::failing_first(1);
     let segments = Arc::new(InMemoryAgentSegmentSink::new());
-    let reconciler = HookedReconciler::new(&fx, &not_executed());
-    let fx = fx
-        .with_reconciler(reconciler.clone())
-        .with_segments(segments.clone())
-        .with_dispatch_segments(segments.clone());
-    let delivery = InProcessRunResultDelivery::new(
-        fx.fx.runs.clone(),
-        fx.fx.effects.clone(),
-        fx.fx.router.clone(),
-        fx.fx.clock.clone(),
-    )
-    .with_effect_policies(fx.fx.policies.clone());
-    reconciler.arm(BeforeTheAnswer::AStaleWorkerSucceeds {
-        store: fx.workflow_store.clone(),
-        clock: fx.wf_clock.clone(),
-        delivery: Arc::new(delivery),
-    });
-    fx.start().await;
-    fx.pump_until_tool_ticket().await;
-    claim_round(&fx).await;
+    let worker_over = |id: &str, reconciler: Arc<dyn AgentEffectReconciler>| {
+        worker(
+            &fx,
+            id,
+            Arc::new(ScriptedAuthority::new(&fx, Vec::new())),
+            Arc::new(tool.clone()),
+            reconciler,
+            Some(segments.clone()),
+        )
+    };
+    claim_with(&fx, &mut worker_over("worker-0", Arc::new(not_executed())))
+        .await
+        .expect("the first claim's pass runs");
     assert_eq!(tool_row(&fx).await, (Failed, 1));
-    // Read before the claim: a resolved call leaves the run once its turn
-    // is recorded.
+    // Read before the retry: a resolved call leaves the run once its turn is
+    // recorded.
     let effect = fx.effect_at(1).await.expect("the run holds the tool call");
 
-    let two = claim_round(&fx).await;
+    let (stalled_tx, stalled) = oneshot::channel();
+    let (go_on, go_on_rx) = std::sync::mpsc::channel();
+    let mut one = worker_over("worker-1", Arc::new(not_executed())).with_probe(Arc::new(
+        StallBeforeStarted {
+            stalled: Mutex::new(Some(stalled_tx)),
+            go_on: Mutex::new(go_on_rx),
+        },
+    ));
+    fx.expire_lease();
+    fx.settle().await;
+    // Its own thread, which the stall holds.
+    let (one_done_tx, one_done) = oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the worker's runtime builds");
+        let _ = one_done_tx.send(runtime.block_on(one.pump_run(&run_scope())));
+    });
+    stalled.await.expect("worker one reaches its stall");
+    assert_eq!(tool_row(&fx).await, (Failed, 1), "nothing is started yet");
 
+    let (two_reconciler, two_asked, two_answer) =
+        HandingOffReconciler::handing_off(&not_executed());
+    let mut two = worker_over("worker-2", Arc::new(two_reconciler));
+    fx.expire_lease();
+    let run = run_scope();
+    let (two, one) = tokio::join!(two.pump_run(&run), async {
+        two_asked.await.expect("worker two asks its reconciler");
+        go_on.send(()).expect("worker one is still there");
+        let one = one_done.await.expect("worker one's thread answers");
+        let _ = two_answer.send(());
+        one
+    });
+
+    assert!(
+        matches!(&one, Err(error) if error.code() == "claim-fenced"),
+        "worker one's last write, to the fleet, is fenced off: {one:?}"
+    );
+    let two = two.expect("worker two's pass runs");
     assert_eq!(
         (two.invoked, two.parked_indeterminate),
         (0, 0),
-        "the claim made no attempt and parked nothing"
+        "worker two made no attempt and parked nothing"
     );
+    assert_eq!(tool.calls(), 2, "the failed call, then worker one's retry");
     assert_eq!(
         fx.outbox_row(&effect)
             .await
             .expect("the ticket's row exists")
             .status(),
         OutboxStatus::Dispatched,
-        "the other worker finished the row"
-    );
-    assert_eq!(
-        fx.tools.invocation_count(TOOL),
-        1,
-        "the claim invoked nothing; only the failed call ran here"
+        "worker one finished the row"
     );
     let parked: Vec<_> = segments
         .segments()
@@ -1385,10 +1384,79 @@ async fn a_row_another_worker_finished_with_a_success_it_delivered_is_not_parked
         Vec::<&str>::new(),
         "no segment says the call is unknown"
     );
-    assert_ne!(
+    fx.pump().await;
+    assert_eq!(
         fx.fx.run_snapshot().await.expect("the run exists").status,
-        AgentRunStatus::WaitingForReconciliation
+        AgentRunStatus::Completed,
+        "the run completes on worker one's retry"
     );
+}
+
+/// A row that is lost while the reconciler answers is not attempted on the
+/// finding, whether it is still gone or the run has put it back by then. The
+/// call is parked for a decision under `ticket-row-missing`, as a claim that
+/// read the row first parks it: a row put back counts no attempt, so going on
+/// would make the first attempt over again.
+#[tokio::test]
+async fn a_row_lost_while_the_reconciler_answers_parks_the_call() {
+    for put_back in [false, true] {
+        let fx = a_reconcileable_call_out().await;
+        let tool = FlakyTool::failing_first(1);
+        let (reconciler, asked, answer) = HandingOffReconciler::handing_off(&not_executed());
+        let mut two = worker(
+            &fx,
+            "worker-2",
+            Arc::new(ScriptedAuthority::new(&fx, Vec::new())),
+            Arc::new(tool.clone()),
+            Arc::new(reconciler),
+            None,
+        );
+        let mut one = worker(
+            &fx,
+            "worker-1",
+            Arc::new(ScriptedAuthority::new(&fx, Vec::new())),
+            Arc::new(tool.clone()),
+            Arc::new(not_executed()),
+            None,
+        );
+        claim_with(&fx, &mut one)
+            .await
+            .expect("the first claim's pass runs");
+        assert_eq!(tool_row(&fx).await, (Failed, 1));
+
+        let (pass, ()) = tokio::join!(claim_with(&fx, &mut two), async {
+            asked.await.expect("the claim asks its reconciler");
+            fx.lose_the_workflow_record().await;
+            if put_back {
+                fx.wf_clock.advance(1_000);
+                fx.settle().await;
+                assert_eq!(tool_row(&fx).await, (OutboxStatus::Pending, 0));
+            }
+            let _ = answer.send(());
+        });
+
+        let pass = pass.expect("the claim's pass runs");
+        assert_eq!(
+            (pass.invoked, pass.parked_indeterminate, pass.lapsed),
+            (0, 1, 0),
+            "put back: {put_back}"
+        );
+        assert_eq!(tool.calls(), 1, "put back: {put_back}");
+        let effect = fx.effect_at(1).await.expect("the run holds the tool call");
+        assert_eq!(
+            (effect.status, effect.last_error_code.as_deref()),
+            (
+                AgentRunEffectStatus::Indeterminate,
+                Some("ticket-row-missing")
+            ),
+            "put back: {put_back}"
+        );
+        assert_eq!(
+            fx.outbox_row(&effect).await.map(|row| row.status()),
+            put_back.then_some(OutboxStatus::Cancelled),
+            "put back: {put_back}"
+        );
+    }
 }
 
 /// A refusal on a lapsed lease leaves the retry to the worker that holds the

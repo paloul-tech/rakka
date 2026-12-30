@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rakka_agent::testkit::{
-    DeterministicModelAdapter, RecordingToolExecutor, SharedAtomicWorkflowClock, StoreLoadHook,
+    CrashPoint, DeterministicModelAdapter, RecordingToolExecutor, SharedAtomicWorkflowClock,
+    StoreLoadHook,
 };
 use rakka_agent::{
     AgentDispatchError, AgentDispatchFuture, AgentDispatchToolExecutor, AgentDispatchWindow,
@@ -29,13 +30,14 @@ use rakka_agent::{
     AgentReconciliationProtocolRef, AgentRunEffect, AgentRunEffectKind, AgentRunEffectStatus,
     AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentTaskContent, AgentToolCallId,
     AgentToolCallRequest, AgentToolId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    METRIC_AGENT_DISPATCH_WRITE_RETRIES,
 };
 use rakka_agent_workflow::substrate::{OutboxMessageId, OutboxStatus};
 use rakka_agent_workflow::{
     AgentDispatchStatus, AgentDispatcherFleet, AgentDispatcherFleetSettings, AgentDispatcherWorker,
     AgentDispatcherWorkerId, AgentEphemeralCredential, DISPATCH_CANCELLED_IN_FLIGHT_LINE,
 };
-use rakka_persistence::DurableStateStore;
+use rakka_core::InMemoryMetricsRecorder;
 use serde_json::json;
 use tokio::sync::oneshot;
 
@@ -537,6 +539,44 @@ async fn a_failed_idempotent_call_fenced_at_the_fleet_parks_on_the_agent_tier_al
     assert_parked(&fx, "idempotent").await;
 }
 
+/// The settlement of a fenced row that loses its compare-and-set is read
+/// again and applied inside the pass, and counted under its own label.
+#[tokio::test]
+async fn a_fenced_settlement_that_loses_its_compare_and_set_is_reapplied_inside_the_pass() {
+    let metrics = InMemoryMetricsRecorder::new();
+    let fx = a_failed_attempt_fenced_in_flight(&idempotent())
+        .await
+        .with_metrics(Arc::new(metrics.clone()));
+    cancel_the_run(&fx).await;
+    fx.expire_lease();
+    fx.settle().await;
+    // The pass's first workflow write is the fenced row's settlement.
+    fx.workflow_store
+        .crash_at(1, CrashPoint::ConflictBeforeWrite);
+
+    fx.pipeline()
+        .pump_run(&run_scope())
+        .await
+        .expect("the lost settlement is re-applied inside the pass");
+    fx.workflow_store
+        .assert_crash_fired(1, CrashPoint::ConflictBeforeWrite);
+    fx.workflow_store.survive();
+
+    assert_parked(&fx, "after the lost write").await;
+    let retries: Vec<_> = metrics
+        .snapshot()
+        .observations_named(METRIC_AGENT_DISPATCH_WRITE_RETRIES)
+        .iter()
+        .map(|observation| {
+            (
+                observation.attribute("operation").map(str::to_string),
+                observation.value(),
+            )
+        })
+        .collect();
+    assert_eq!(retries, [(Some("cancelled-fenced".to_string()), 1.0)]);
+}
+
 /// The same for a read-only call: cancelled, charged one, and the run ends.
 #[tokio::test]
 async fn a_failed_read_only_call_fenced_at_the_fleet_is_cancelled_on_the_agent_tier_alone() {
@@ -625,17 +665,7 @@ async fn a_row_the_run_put_back_under_a_fenced_entry_parks_ticket_row_missing() 
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    let id = workflow_persistence_id(&run_scope());
-    let record = fx
-        .workflow_store
-        .load(&id)
-        .await
-        .expect("the workflow store loads")
-        .expect("the run has a workflow record");
-    fx.workflow_store
-        .delete(&id, record.revision)
-        .await
-        .expect("the workflow record is deleted");
+    fx.lose_the_workflow_record().await;
     fx.wf_clock.advance(1_000);
     fx.settle().await;
     assert_eq!(tool_row(&fx).await, (OutboxStatus::Pending, 0, None));
@@ -975,17 +1005,7 @@ async fn a_put_back_row_under_a_fenced_entry_on_a_cancelled_run() -> AuthorityFi
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    let id = workflow_persistence_id(&run_scope());
-    let record = fx
-        .workflow_store
-        .load(&id)
-        .await
-        .expect("the workflow store loads")
-        .expect("the run has a workflow record");
-    fx.workflow_store
-        .delete(&id, record.revision)
-        .await
-        .expect("the workflow record is deleted");
+    fx.lose_the_workflow_record().await;
     fx.wf_clock.advance(1_000);
     fx.settle().await;
     assert_eq!(tool_row(&fx).await, (OutboxStatus::Pending, 0, None));
@@ -1019,7 +1039,6 @@ async fn assert_parked_as_missing(fx: &AuthorityFixture, label: &str) {
 /// nothing.
 #[tokio::test]
 async fn a_put_back_row_whose_settlement_was_interrupted_still_parks_ticket_row_missing() {
-    use rakka_agent::testkit::CrashPoint;
     for point in [
         CrashPoint::BeforeWrite,
         CrashPoint::ConflictBeforeWrite,

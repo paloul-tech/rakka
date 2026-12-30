@@ -3626,6 +3626,22 @@ impl AuthorityFixture {
         self.wf_clock.advance(LEASE_MS + 1);
     }
 
+    /// Deletes the run's whole workflow record: its inbox and every outbox row.
+    pub async fn lose_the_workflow_record(&self) {
+        use rakka_persistence::DurableStateStore;
+        let id = workflow_persistence_id(&run_scope());
+        let record = self
+            .workflow_store
+            .load(&id)
+            .await
+            .expect("the workflow store loads")
+            .expect("the run has a workflow record");
+        self.workflow_store
+            .delete(&id, record.revision)
+            .await
+            .expect("the workflow record is deleted");
+    }
+
     /// The durable status of the effect at one slot of the run's loop state.
     pub async fn effect_status(&self, slot: usize) -> Option<AgentRunEffectStatus> {
         self.effect_at(slot).await.map(|effect| effect.status)
