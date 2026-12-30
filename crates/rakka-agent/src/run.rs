@@ -12739,7 +12739,8 @@ pub enum AgentRunEntityCommand {
         /// total for the child and everything it ran in turn (issue #308).
         /// The run is charged its tokens and its cost in the transition that
         /// records the outcome, whatever the child's status, and never a
-        /// model call. Set it with [`Self::with_usage`].
+        /// model call. A refused report charges nothing. Set it with
+        /// [`Self::with_usage`].
         ///
         /// Send it with the first report of the outcome, because only the
         /// first is recorded. A run that has already ended records it and is

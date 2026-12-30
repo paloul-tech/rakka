@@ -61,6 +61,9 @@ the rest of its spend.
   it either way.
 - **A run that is winding down is charged.** It has not reported its spend.
 - **An ended run is not.** The usage is recorded with `usage_charged` false.
+- **A refused report charges and records nothing.** A workflow can run although
+  its start settled failed, its reply lost on every attempt. The run already
+  refuses a report under that call (`workflow-result-not-owned`), and that stays.
 - **Past the limit,** the next model call is refused, as after a costly turn: the
   run asks its task for more, and ends `budget-exhausted` if there is none.
 
@@ -96,3 +99,6 @@ never a metric label or value.
 5. A run that is winding down is charged, and its settlement carries it.
 6. A command and a record from an earlier build decode, and one with no usage
    keeps its bytes.
+7. A usage past the limit is granted for when the task has more to give.
+8. A report after a failed start is refused and charges nothing. One that came
+   before it keeps its charge.

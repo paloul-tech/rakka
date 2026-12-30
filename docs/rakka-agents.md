@@ -371,19 +371,25 @@ leaves behind is the same either way.
    in the transition that records the outcome, and the task gets them with the
    run's settlement. A workflow is not one of the run's own model calls, so
    `max_model_calls` does not count it.
-   - **Any outcome is charged:** completed, failed or cancelled, and on a run
-     that is winding down too.
+   - **Any recorded outcome is charged:** completed, failed or cancelled, and
+     on a run that is winding down too.
+   - **A refused report charges and records nothing.** A workflow can run
+     although its start settled failed, when the reply to every attempt was
+     lost. The run then holds no workflow under that call, so the host's report
+     is refused `workflow-result-not-owned`, and the usage is in no record of
+     Rakka's. A report that arrived before the start settled stays recorded and
+     charged, whatever the start then answers.
    - **Once.** Only the first report of an outcome is recorded, so a re-send
      charges nothing, even one that adds a usage the first left out.
    - **Past a limit, the next model call is refused.** The run asks its task
      for more, and ends `budget-exhausted` if there is none. The limit does not
      stop a workflow part-way, so one costly workflow can take a run past it.
-   - **After the run has ended, the usage is recorded and not charged.** A run
-     whose result was accepted, or that ran out of budget, can end with a
-     workflow still working. It has then reported its spend, which its task
-     takes once. The workflow's record, which the goal view shows, holds the
-     usage with `usage_charged` false, and neither the run's totals nor the
-     task's ledger includes it.
+   - **After the run has ended, the usage is recorded and not charged.** Some
+     ends leave a workflow working, such as an accepted result or a spent
+     budget. The run has then reported its spend, which its task takes once.
+     The workflow's record, which the goal view shows, holds the usage with
+     `usage_charged` false, and neither the run's totals nor the task's ledger
+     includes it.
 
    **Calls that are not the agent's own work do not count against its
    attempts** (issue #257). `max_effect_attempts` bounds the attempts of the

@@ -11,6 +11,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::{
@@ -20,15 +21,16 @@ use common::{
 };
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    child_workflow_run_id, load_agent_run_state, load_agent_task_state, AgentBudgetCeilings,
-    AgentBudgetConsumption, AgentBudgetDimension, AgentDispatchFuture, AgentFanInPolicy,
-    AgentModelTurn, AgentModelUsage, AgentOperationId, AgentOperationKind, AgentRun,
-    AgentRunEffect, AgentRunEntityCommand, AgentRunEntityReply, AgentRunScope, AgentRunStatus,
-    AgentRunTerminalReason, AgentRunWorkflowConfig, AgentSchemaPolicy, AgentTaskContent,
-    AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    assemble_agent_goal_view, child_workflow_run_id, load_agent_run_state, load_agent_task_state,
+    AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetConsumption, AgentBudgetDimension,
+    AgentDispatchFuture, AgentFanInPolicy, AgentGoalId, AgentModelTurn, AgentModelUsage,
+    AgentOperationId, AgentOperationKind, AgentRun, AgentRunEffect, AgentRunEffectKind,
+    AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunEntityReply, AgentRunScope,
+    AgentRunStatus, AgentRunTerminalReason, AgentRunWorkflowConfig, AgentSchemaPolicy,
+    AgentTaskContent, AgentTaskDefinition, AgentToolCallId, AgentToolCallRequest, AgentToolId,
     AgentWorkflowChildResult, AgentWorkflowInvocationId, AgentWorkflowInvocationRecord,
-    AgentWorkflowStartExecutor, AgentWorkflowStartFinding, AgentWorkflowTerminalStatus, TenantId,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION,
+    AgentWorkflowInvocationStatus, AgentWorkflowStartExecutor, AgentWorkflowStartFinding,
+    AgentWorkflowTerminalStatus, TenantId, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::{AgentEphemeralCredential, AgentTimestampMillis};
 use serde_json::json;
@@ -84,6 +86,17 @@ async fn calling(
     awaited: Option<AgentFanInPolicy>,
     definition: AgentTaskDefinition,
 ) -> Fixture {
+    let fx = created(workflows, awaited, definition).await;
+    fx.pump().await.expect("the loop comes to rest");
+    fx
+}
+
+/// [`calling`], with nothing driven yet but the task's own creation.
+async fn created(
+    workflows: usize,
+    awaited: Option<AgentFanInPolicy>,
+    definition: AgentTaskDefinition,
+) -> Fixture {
     let mut first = AgentModelTurn::new(CURRENT_AGENT_LOOP_ADAPTER_VERSION)
         .with_text("Starting the refund.")
         .with_usage(TURN);
@@ -125,8 +138,35 @@ async fn calling(
     ))
     .await
     .expect("the goal task creates");
-    fx.pump().await.expect("the loop comes to rest");
     fx
+}
+
+/// Answers the run's one call of `kind`, and no other: with `outcome`, or as
+/// the dispatcher would when there is none.
+async fn answer(fx: &Fixture, kind: AgentRunEffectKind, outcome: Option<AgentRunEffectOutcome>) {
+    let effect = run_of(fx)
+        .await
+        .loop_state
+        .effects()
+        .iter()
+        .find(|effect| effect.kind() == kind)
+        .cloned()
+        .expect("the run holds the call");
+    let outcome = match outcome {
+        Some(outcome) => outcome,
+        None => Box::pin(fx.dispatcher.answer(&effect)).await,
+    };
+    let command = AgentRunEntityCommand::RecordEffectResult {
+        operation_id: effect
+            .result_operation_id(&run_scope())
+            .expect("the operation id derives"),
+        effect_id: effect.effect_id.clone(),
+        generation: effect.generation,
+        attempt: effect.attempts.saturating_add(1),
+        fence: 0,
+        outcome: Box::new(outcome),
+    };
+    assert_applied(&apply(fx, command).await);
 }
 
 /// The fixture's task, with a cost limit alone.
@@ -330,6 +370,81 @@ async fn a_usage_past_the_limit_refuses_the_next_model_call() {
     }
 }
 
+/// Proof 2, where the task has more to give. The run asks for it as it would
+/// after a costly turn, and goes on.
+#[tokio::test]
+async fn a_usage_past_the_limit_asks_the_task_for_more() {
+    // The task holds 2,000 and gives each run 400 at a time.
+    let definition = capped_at(2_000).with_run_allocation(AgentBudgetAllocation {
+        cost_micros: Some(400),
+        ..AgentBudgetAllocation::unbounded()
+    });
+    let fx = calling(1, Some(AgentFanInPolicy::All), definition).await;
+    let held = |run: &AgentRun| run.loop_state.budget().allocation().cost_micros;
+    assert_eq!(held(&run_of(&fx).await), Some(400));
+
+    let invocation = invocations(&fx).await.remove(0);
+    let report = outcome(&invocation, AgentWorkflowTerminalStatus::Completed).with_usage(WORKFLOW);
+    assert_applied(&apply(&fx, report).await);
+    fx.pump().await.expect("the loop comes to rest");
+
+    let run = run_of(&fx).await;
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    assert_eq!(run.loop_state.budget().top_ups(), 1, "it asked once");
+    assert_eq!(held(&run), Some(800));
+    assert_eq!(spent(&fx).await.1, 506);
+}
+
+/// A workflow can run although its start came back failed, its reply lost on
+/// every attempt. The run then holds no workflow under that call, so a report
+/// that arrives after is refused, and its usage is neither recorded nor
+/// charged. A report that arrived before the start failed keeps its charge:
+/// the workflow did run.
+#[tokio::test]
+async fn a_failed_start_refuses_a_later_usage_and_keeps_an_earlier_one() {
+    for reported_first in [false, true] {
+        let fx = created(1, Some(AgentFanInPolicy::All), task_definition()).await;
+        answer(&fx, AgentRunEffectKind::ModelCall, None).await;
+        let invocation = invocations(&fx).await.remove(0);
+        let report =
+            outcome(&invocation, AgentWorkflowTerminalStatus::Completed).with_usage(WORKFLOW);
+        let lost = AgentRunEffectOutcome::exhausted("start-reply-lost", "no attempt answered");
+
+        if reported_first {
+            assert_applied(&apply(&fx, report).await);
+            answer(&fx, AgentRunEffectKind::WorkflowStartCall, Some(lost)).await;
+            assert!(recorded(&fx, &invocation).await.usage_charged);
+        } else {
+            answer(&fx, AgentRunEffectKind::WorkflowStartCall, Some(lost)).await;
+            let mut run = fx.run();
+            run.recover(fx.now()).await.expect("the run recovers");
+            let refused = Box::pin(run.apply(report, &fx.router, fx.now()))
+                .await
+                .expect_err("the run owns no such workflow");
+            assert_eq!(refused.code(), "workflow-result-not-owned");
+        }
+        let run = run_of(&fx).await;
+        let cell = run
+            .loop_state
+            .workflow_invocation(&invocation)
+            .expect("the run holds the invocation");
+        assert!(
+            matches!(cell.status, AgentWorkflowInvocationStatus::Failed { .. }),
+            "{:?}",
+            cell.status
+        );
+        assert_eq!(cell.result.is_some(), reported_first);
+
+        fx.pump().await.expect("the loop comes to rest");
+        assert_eq!(run_of(&fx).await.status, AgentRunStatus::Completed);
+        assert_eq!(
+            spent(&fx).await.1,
+            if reported_first { 506 } else { 6 },
+            "reported first: {reported_first}"
+        );
+    }
+}
+
 /// Proof 3. The first recorded outcome charges, once. A re-send answered from
 /// the operation log charges nothing, and nor does one that reaches the
 /// recorded outcome under another id, whatever usage it carries.
@@ -409,6 +524,68 @@ async fn a_usage_that_arrives_after_the_run_ended_is_recorded_only() {
         (Some(WORKFLOW), false)
     );
     assert_eq!((spent(&fx).await, task_spent(&fx).await), before);
+}
+
+/// Proof 4, for another end that leaves a workflow working: the run is out of
+/// time while it waits. The goal view shows the usage, and that the run was not
+/// charged for it.
+#[tokio::test]
+async fn a_usage_that_arrives_after_the_run_ran_out_is_recorded_only() {
+    let definition = task_definition().with_budgets(AgentBudgetCeilings {
+        max_wall_clock_millis: Some(60_000),
+        ..AgentBudgetCeilings::unbounded()
+    });
+    let fx = calling(1, Some(AgentFanInPolicy::All), definition).await;
+    let invocation = invocations(&fx).await.remove(0);
+    let deadline = run_of(&fx)
+        .await
+        .loop_state
+        .budget()
+        .deadline()
+        .expect("the run has a deadline");
+    fx.clock.fetch_max(deadline.as_millis(), Ordering::SeqCst);
+    let fire = AgentRunEntityCommand::FireCheckpointTimers {
+        operation_id: AgentOperationId::for_agent(
+            AgentOperationKind::CheckpointResolution,
+            &common::agent_scope(),
+            "out-of-time",
+        )
+        .expect("the operation id derives"),
+    };
+    assert_applied(&apply(&fx, fire).await);
+    assert_eq!(run_of(&fx).await.status, AgentRunStatus::Failed);
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+    let before = (spent(&fx).await, task_spent(&fx).await);
+
+    let report = outcome(&invocation, AgentWorkflowTerminalStatus::Cancelled).with_usage(WORKFLOW);
+    assert_applied(&apply(&fx, report).await);
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the task settles");
+    assert_eq!((spent(&fx).await, task_spent(&fx).await), before);
+
+    let view = assemble_agent_goal_view(
+        &fx.tasks,
+        &fx.runs,
+        &TenantId::new(TENANT),
+        &AgentGoalId::for_root_task(task_scope().task()),
+        &AgentSchemaPolicy::default(),
+        None,
+        fx.now(),
+    )
+    .await
+    .expect("the view assembles")
+    .expect("the goal exists");
+    let shown = view.runs[0]
+        .collaboration
+        .workflow_invocations
+        .iter()
+        .find(|shown| shown.invocation == invocation)
+        .and_then(|shown| shown.result.as_ref())
+        .expect("the view shows the outcome");
+    assert_eq!((shown.usage, shown.usage_charged), (Some(WORKFLOW), false));
 }
 
 /// Proof 5. A cancelled run waits for its workflow, and its outcome is what
