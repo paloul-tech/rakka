@@ -509,6 +509,29 @@ impl<T> fmt::Debug for StreamSource<T> {
 }
 
 impl<T> StreamSource<T> {
+    /// Creates a source over items already in hand, in order, with no sink.
+    ///
+    /// It is what a [`bounded_channel`] of the items' number gives once it is
+    /// filled and drained, except that it takes the items as they are, with no
+    /// second buffer: it is draining until its last item is read, and complete
+    /// from the start when there are none. Its capacity is the number of items,
+    /// at least 1.
+    #[must_use]
+    pub fn from_items(items: Vec<T>) -> Self {
+        Self {
+            inner: Arc::new(Inner::with_state(State {
+                capacity: items.len().max(1),
+                lifecycle: if items.is_empty() {
+                    Lifecycle::Completed
+                } else {
+                    Lifecycle::Draining
+                },
+                queue: VecDeque::from(items),
+                dropped_items: 0,
+            })),
+        }
+    }
+
     /// Configured bounded buffer capacity.
     #[must_use]
     pub fn capacity(&self) -> usize {
@@ -579,8 +602,12 @@ struct Inner<T> {
 
 impl<T> Inner<T> {
     fn new(capacity: usize) -> Self {
+        Self::with_state(State::new(capacity))
+    }
+
+    fn with_state(state: State<T>) -> Self {
         Self {
-            state: Mutex::new(State::new(capacity)),
+            state: Mutex::new(state),
             readable: Notify::new(),
             writable: Notify::new(),
         }

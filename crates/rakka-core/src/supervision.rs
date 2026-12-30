@@ -26,7 +26,9 @@ pub enum SupervisionStrategy {
     ///
     /// The delay and the budget cover the actor's whole life: a time without failures
     /// resets neither. While the actor waits to restart it handles nothing, so
-    /// messages queue in its mailbox, and a stop takes effect after the restart.
+    /// messages queue in its mailbox, and a stop takes effect after the restart. The
+    /// failed instance is dropped after the delay, when the new one replaces it, so
+    /// whatever it holds is held until then.
     RestartWithBackoff {
         /// Delay before the first restart. Each later restart doubles it, at most 16
         /// times.

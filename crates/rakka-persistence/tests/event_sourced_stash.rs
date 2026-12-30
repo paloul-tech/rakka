@@ -6,7 +6,7 @@
 //! comes is seen as a dropped channel under a timeout, never as a hang.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rakka_core::{
     ActorFailure, ActorOptions, ActorRef, ActorSystem, AskError, DeadLetter, DeadLetterReason,
@@ -17,7 +17,8 @@ use rakka_persistence::{
     spawn_event_sourced_actor_with_options, DurableError, DurableResult, EventJournal,
     EventSourcedActor, EventSourcedActorContext, EventSourcedActorFuture, EventSourcedBehavior,
     EventSourcedEffect, InMemoryEventJournal, InMemorySnapshotStore, PersistenceId,
-    RecoveryOptions, SequenceNr, DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
+    PersistenceSignal, RecoveryOptions, SequenceNr, SnapshotSelection, SnapshotStore,
+    DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -63,9 +64,19 @@ enum GateCommand {
     FailLater {
         armed: bool,
     },
+    /// Unarmed: stashes itself armed. Armed: the handler panics.
+    PanicLater {
+        armed: bool,
+    },
     /// Unarmed: stashes itself armed. Armed: stops the actor.
     StopLater {
         armed: bool,
+    },
+    /// Stashed whatever the state, and says how it was dropped.
+    Hold(DropProbe),
+    /// Stashes itself and stops the actor in one effect.
+    StashAndStop {
+        reply_to: ReplyTo<u32>,
     },
     StopNow,
     FailNow,
@@ -83,10 +94,29 @@ enum GateCommand {
     },
 }
 
+/// Records, when it is dropped, whether its actor was already reported
+/// terminated.
+#[derive(Debug)]
+struct DropProbe {
+    gate: ActorRef<GateCommand>,
+    terminated_first: Arc<Mutex<Option<bool>>>,
+    /// Whether dropping it panics, as a message's own code may.
+    panics: bool,
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        *self.terminated_first.lock().expect("probe mutex") = Some(self.gate.is_terminated());
+        assert!(!self.panics, "the probe panics as it is dropped");
+    }
+}
+
 struct Gate {
     persistence_id: PersistenceId,
     log: Log,
     stash_capacity: usize,
+    /// Whether the gate's `PostStop` hook panics.
+    post_stop_panics: bool,
 }
 
 impl Gate {
@@ -137,6 +167,15 @@ impl Gate {
                 }
                 EventSourcedEffect::stash(GateCommand::FailLater { armed: true })
             }
+            GateCommand::PanicLater { armed } => {
+                self.record("panic-later");
+                assert!(!armed, "the armed command panics");
+                EventSourcedEffect::stash(GateCommand::PanicLater { armed: true })
+            }
+            GateCommand::Hold(probe) => EventSourcedEffect::stash(GateCommand::Hold(probe)),
+            GateCommand::StashAndStop { reply_to } => {
+                EventSourcedEffect::stash(GateCommand::StashAndStop { reply_to }).and_stop()
+            }
             GateCommand::StopLater { armed } => {
                 self.record("stop-later");
                 if armed {
@@ -149,11 +188,14 @@ impl Gate {
             GateCommand::FailNow => return Err(DurableError::store("gate", "fail-now")),
             GateCommand::Ignore => EventSourcedEffect::unhandled(),
             GateCommand::StashWrongType { reply_to } => {
-                EventSourcedEffect::stash(String::from("not a command")).then_reply(reply_to, 0)
+                EventSourcedEffect::stash(String::from("not a command"))
+                    .then_snapshot()
+                    .then_reply(reply_to, 0)
             }
             GateCommand::StashAndRelease { reply_to } => {
                 EventSourcedEffect::stash(GateCommand::Lock)
                     .then_unstash_all()
+                    .then_snapshot()
                     .then_reply(reply_to, 0)
             }
             GateCommand::Log { reply_to } => {
@@ -191,6 +233,12 @@ impl EventSourcedActor for Gate {
         self.stash_capacity
     }
 
+    fn on_signal(&mut self, signal: PersistenceSignal) -> DurableResult<()> {
+        let stopping = matches!(signal, PersistenceSignal::PostStop { .. });
+        assert!(!(stopping && self.post_stop_panics), "the hook panics");
+        Ok(())
+    }
+
     fn apply_event(&mut self, state: &Self::State, event: &Self::Event) -> Self::State {
         match event {
             GateEvent::Locked => GateState { locked: true },
@@ -204,6 +252,7 @@ struct Fixture {
     system: ActorSystem,
     gate: ActorRef<GateCommand>,
     journal: InMemoryEventJournal<GateEvent>,
+    snapshots: InMemorySnapshotStore<GateState>,
     persistence_id: PersistenceId,
     dead_letters: broadcast::Receiver<DeadLetter>,
 }
@@ -219,9 +268,28 @@ impl Fixture {
     }
 
     fn spawn(name: &str, stash_capacity: usize, options: ActorOptions) -> Self {
+        Self::spawn_gate(name, stash_capacity, false, options)
+    }
+
+    fn with_a_panicking_stop_hook(name: &str) -> Self {
+        Self::spawn_gate(
+            name,
+            DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
+            true,
+            ActorOptions::default(),
+        )
+    }
+
+    fn spawn_gate(
+        name: &str,
+        stash_capacity: usize,
+        post_stop_panics: bool,
+        options: ActorOptions,
+    ) -> Self {
         let system = ActorSystem::new(name);
         let dead_letters = system.subscribe_dead_letters();
         let journal = InMemoryEventJournal::new();
+        let snapshots = InMemorySnapshotStore::new();
         let persistence_id = PersistenceId::of("gate", name).expect("id should be valid");
         let gate = spawn_event_sourced_actor_with_options(
             &system,
@@ -230,9 +298,10 @@ impl Fixture {
                 persistence_id: persistence_id.clone(),
                 log: Log::default(),
                 stash_capacity,
+                post_stop_panics,
             },
             journal.clone(),
-            InMemorySnapshotStore::new(),
+            snapshots.clone(),
             options,
             RecoveryOptions::default(),
         )
@@ -241,6 +310,7 @@ impl Fixture {
             system,
             gate,
             journal,
+            snapshots,
             persistence_id,
             dead_letters,
         }
@@ -252,6 +322,7 @@ impl Fixture {
         let system = ActorSystem::new(name);
         let dead_letters = system.subscribe_dead_letters();
         let journal = InMemoryEventJournal::new();
+        let snapshots = InMemorySnapshotStore::new();
         let persistence_id = PersistenceId::of("gate", name).expect("id should be valid");
         let log = Log::default();
         let factory_id = persistence_id.clone();
@@ -262,9 +333,10 @@ impl Fixture {
                 persistence_id: factory_id.clone(),
                 log: log.clone(),
                 stash_capacity: DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
+                post_stop_panics: false,
             },
             journal.clone(),
-            InMemorySnapshotStore::new(),
+            snapshots.clone(),
             options,
             RecoveryOptions::default(),
         )
@@ -273,6 +345,7 @@ impl Fixture {
             system,
             gate,
             journal,
+            snapshots,
             persistence_id,
             dead_letters,
         }
@@ -340,6 +413,40 @@ impl Fixture {
             .highest_sequence_nr(&self.persistence_id)
             .await
             .expect("journal should answer")
+    }
+
+    /// Checks that the gate stored nothing: no event, and no snapshot.
+    async fn assert_nothing_persisted(&self) {
+        assert_eq!(self.highest_sequence_nr().await, SequenceNr::INITIAL);
+        let snapshot = self
+            .snapshots
+            .load(&self.persistence_id, SnapshotSelection::latest())
+            .await
+            .expect("snapshot store should answer");
+        assert!(snapshot.is_none(), "{snapshot:?}");
+    }
+
+    /// Whether the gate was already reported terminated when it dropped a
+    /// command it held in its stash.
+    async fn terminated_before_its_stash_was_dropped(&self, stop: GateCommand) -> bool {
+        let terminated_first = Arc::new(Mutex::new(None));
+        self.tell(GateCommand::Hold(DropProbe {
+            gate: self.gate.clone(),
+            terminated_first: terminated_first.clone(),
+            panics: false,
+        }));
+        self.tell(stop);
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let seen = *terminated_first.lock().expect("probe mutex");
+                if let Some(seen) = seen {
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the held command should be dropped in time")
     }
 }
 
@@ -521,7 +628,7 @@ async fn a_value_of_another_type_is_refused() {
 
     assert_eq!(answer(receiver).await, None, "the refused reply never runs");
     assert_eq!(fixture.failure_code().await, "stash-command-type");
-    assert_eq!(fixture.highest_sequence_nr().await, SequenceNr::INITIAL);
+    fixture.assert_nothing_persisted().await;
     fixture.system.shutdown();
 }
 
@@ -536,7 +643,7 @@ async fn stash_and_unstash_in_one_effect_is_refused() {
 
     assert_eq!(answer(receiver).await, None, "the refused reply never runs");
     assert_eq!(fixture.failure_code().await, "stash-conflict");
-    assert_eq!(fixture.highest_sequence_nr().await, SequenceNr::INITIAL);
+    fixture.assert_nothing_persisted().await;
     fixture.system.shutdown();
 }
 
@@ -578,6 +685,68 @@ async fn resume_keeps_the_rest_of_the_stash() {
             "work-2",
         ]
     );
+    fixture.system.shutdown();
+}
+
+/// A panic ends the pass as an error does.
+#[tokio::test]
+async fn a_redelivered_command_that_panics_ends_the_pass() {
+    let mut resumed = Fixture::spawn(
+        "resume-after-panic",
+        DEFAULT_EVENT_SOURCED_STASH_CAPACITY,
+        ActorOptions::default().with_supervision(SupervisionStrategy::Resume),
+    );
+    let mut stopped = Fixture::gate("stop-after-panic");
+    let mut held = Vec::new();
+    for fixture in [&resumed, &stopped] {
+        fixture.tell(GateCommand::Lock);
+        let work_1 = fixture.send_work(1);
+        fixture.tell(GateCommand::PanicLater { armed: false });
+        held.push(fixture.send_work(2));
+        fixture.tell(GateCommand::UnlockAndRelease);
+        assert_eq!(answer(work_1).await, Some(1));
+    }
+    let work_2_stopped = held.pop().expect("the stopped gate's Work 2");
+    let work_2_resumed = held.pop().expect("the resumed gate's Work 2");
+
+    // Resumed: Work 2 stays stashed until an effect unstashes again.
+    assert_eq!(
+        resumed.log().await,
+        ["stash-1", "panic-later", "stash-2", "work-1", "panic-later"]
+    );
+    resumed.assert_no_dead_letter().await;
+    resumed.tell(GateCommand::Release);
+    assert_eq!(answer(work_2_resumed).await, Some(2));
+
+    // Stopped: Work 2 is discarded.
+    assert_eq!(answer(work_2_stopped).await, None);
+    let letter = stopped.next_dead_letter().await;
+    stopped.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+    let terminated = tokio::time::timeout(WAIT, stopped.gate.when_terminated())
+        .await
+        .expect("gate should terminate in time");
+    assert_eq!(
+        terminated.reason,
+        TerminationReason::Failed(ActorFailure::Panic)
+    );
+    resumed.system.shutdown();
+    stopped.system.shutdown();
+}
+
+/// A command that stashes again during a pass takes the place it left, so a
+/// full stash never drops it.
+#[tokio::test]
+async fn a_restash_during_a_pass_never_meets_the_bound() {
+    let mut fixture = Fixture::spawn("restash-at-the-bound", 1, ActorOptions::default());
+
+    fixture.tell(GateCommand::Lock);
+    let work = fixture.send_work(1);
+    fixture.tell(GateCommand::Release);
+    assert_eq!(fixture.log().await, ["stash-1", "stash-1"]);
+    fixture.assert_no_dead_letter().await;
+
+    fixture.tell(GateCommand::UnlockAndRelease);
+    assert_eq!(answer(work).await, Some(1));
     fixture.system.shutdown();
 }
 
@@ -679,6 +848,106 @@ async fn an_external_stop_discards_the_stash_with_dead_letters() {
 }
 
 #[tokio::test]
+async fn a_system_shutdown_discards_the_stash_with_dead_letters() {
+    let mut fixture = Fixture::gate("shutdown-discards");
+
+    fixture.tell(GateCommand::Lock);
+    let work = fixture.send_work(1);
+    assert_eq!(fixture.log().await, ["stash-1"]);
+    fixture.system.shutdown();
+
+    assert_eq!(answer(work).await, None);
+    let letter = fixture.next_dead_letter().await;
+    fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+}
+
+/// `stash(..).and_stop()` stashes the command, then the stop discards it.
+#[tokio::test]
+async fn a_command_stashed_by_the_effect_that_stops_is_discarded() {
+    let mut fixture = Fixture::gate("stash-and-stop");
+    let (sender, receiver) = oneshot::channel();
+
+    fixture.tell(GateCommand::StashAndStop {
+        reply_to: ReplyTo::new(sender),
+    });
+
+    assert_eq!(answer(receiver).await, None);
+    let letter = fixture.next_dead_letter().await;
+    fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+    let terminated = tokio::time::timeout(WAIT, fixture.gate.when_terminated())
+        .await
+        .expect("gate should terminate in time");
+    assert_eq!(terminated.reason, TerminationReason::Stopped);
+    fixture.assert_no_dead_letter().await;
+    fixture.system.shutdown();
+}
+
+/// Whoever waits for the actor to end finds its stash already discarded, on a
+/// stop and on a failure alike.
+#[tokio::test]
+async fn the_stash_is_discarded_before_the_actor_is_reported_terminated() {
+    for (name, stop) in [
+        ("discard-before-stop", GateCommand::StopNow),
+        ("discard-before-failure", GateCommand::FailNow),
+    ] {
+        let fixture = Fixture::gate(name);
+        assert!(
+            !fixture.terminated_before_its_stash_was_dropped(stop).await,
+            "{name}: the stash outlived the actor's end"
+        );
+        fixture.system.shutdown();
+    }
+}
+
+/// The hook a stop runs cannot keep the stash from being discarded in time.
+#[tokio::test]
+async fn a_stop_hook_that_panics_does_not_delay_the_discard() {
+    let fixture = Fixture::with_a_panicking_stop_hook("panicking-hook");
+    assert!(
+        !fixture
+            .terminated_before_its_stash_was_dropped(GateCommand::StopNow)
+            .await,
+        "the stash outlived the actor's end"
+    );
+    fixture.system.shutdown();
+}
+
+/// Dropping a command runs its own code, which can panic. The rest of the
+/// stash is discarded all the same, in time and with its dead letters, and a
+/// restart still restarts the actor.
+#[tokio::test]
+async fn commands_that_panic_as_they_are_dropped_do_not_stop_the_discard() {
+    for (name, end, restarts) in [
+        ("panicking-drops-stop", GateCommand::StopNow, false),
+        ("panicking-drops-restart", GateCommand::FailNow, true),
+    ] {
+        let mut fixture = Fixture::restartable(
+            name,
+            ActorOptions::default().with_supervision(SupervisionStrategy::Restart),
+        );
+        for _ in 0..2 {
+            fixture.tell(GateCommand::Hold(DropProbe {
+                gate: fixture.gate.clone(),
+                terminated_first: Arc::default(),
+                panics: true,
+            }));
+        }
+        assert!(
+            !fixture.terminated_before_its_stash_was_dropped(end).await,
+            "{name}: the last command outlived the actor's end"
+        );
+        for _ in 0..3 {
+            let letter = fixture.next_dead_letter().await;
+            fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+        }
+        if restarts {
+            assert_eq!(answer(fixture.send_work(1)).await, Some(1), "{name}");
+        }
+        fixture.system.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn a_redelivered_command_that_stops_ends_the_pass() {
     let mut fixture = Fixture::gate("redelivered-stop");
 
@@ -721,6 +990,56 @@ async fn restart_discards_the_stash_and_starts_empty() {
     assert!(!fixture.gate.is_terminated());
     fixture.assert_no_dead_letter().await;
     fixture.system.shutdown();
+}
+
+/// A restart with a delay keeps the failed instance, and so its stash, until
+/// the delay is over.
+#[tokio::test]
+async fn a_restart_with_backoff_discards_the_stash_after_the_delay() {
+    const DELAY: Duration = Duration::from_millis(200);
+    let mut fixture = Fixture::restartable(
+        "backoff-discards",
+        ActorOptions::default().with_supervision(SupervisionStrategy::RestartWithBackoff {
+            min_backoff: DELAY,
+            max_backoff: DELAY,
+            max_restarts: 1,
+        }),
+    );
+
+    fixture.tell(GateCommand::Lock);
+    let work = fixture.send_work(1);
+    assert_eq!(fixture.log().await, ["stash-1"]);
+    let failed_after = Instant::now();
+    fixture.tell(GateCommand::FailNow);
+
+    assert_eq!(answer(work).await, None);
+    assert!(failed_after.elapsed() >= DELAY, "the asker waits it out");
+    let letter = fixture.next_dead_letter().await;
+    fixture.assert_letter(&letter, DeadLetterReason::StashDiscarded);
+    fixture.system.shutdown();
+}
+
+/// A refused effect answers the same refusal however often it is asked, and
+/// a wrong type is named beside the right one.
+#[test]
+fn a_refused_stash_is_refused_again() {
+    let mut wrong_type: EventSourcedEffect<GateEvent> =
+        EventSourcedEffect::stash(String::from("not a command"));
+    let mut conflict: EventSourcedEffect<GateEvent> =
+        EventSourcedEffect::stash(GateCommand::Lock).then_unstash_all();
+    for _ in 0..2 {
+        assert_eq!(
+            wrong_type.take_stashed_command::<GateCommand>().err(),
+            Some(DurableError::StashCommandType {
+                expected: std::any::type_name::<GateCommand>(),
+                actual: std::any::type_name::<String>(),
+            })
+        );
+        assert_eq!(
+            conflict.take_stashed_command::<GateCommand>().err(),
+            Some(DurableError::StashConflict)
+        );
+    }
 }
 
 #[tokio::test]

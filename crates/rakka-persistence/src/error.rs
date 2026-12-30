@@ -58,6 +58,8 @@ pub enum DurableError {
     StashCommandType {
         /// Type name of the command type the stash holds.
         expected: &'static str,
+        /// Type name of the value the effect stashed.
+        actual: &'static str,
     },
     /// One event-sourced effect both stashed a command and unstashed. The
     /// effect is refused: nothing in it is persisted or run.
@@ -167,10 +169,10 @@ impl Display for DurableError {
             Self::NotRecovered { persistence_id } => {
                 write!(f, "durable actor {persistence_id} has not recovered")
             }
-            Self::StashCommandType { expected } => {
+            Self::StashCommandType { expected, actual } => {
                 write!(
                     f,
-                    "a stashed value is not the actor's command type {expected}"
+                    "a stashed value is a {actual}, not the actor's command type {expected}"
                 )
             }
             Self::StashConflict => {
