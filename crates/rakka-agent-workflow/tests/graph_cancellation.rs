@@ -415,7 +415,7 @@ async fn a_settle_that_fails_part_way_converges() {
 /// The gap the issue names: a cancelled graph run's queued effect was still
 /// sent by the next dispatch pass (on the code before this change, the
 /// dispatcher counted 1). The cancel now cancels the graph, settles the
-/// cancelled nodes' entries, and ends the run in one recorded `Cancel`.
+/// cancelled nodes' entries, and ends the run in one `Cancel` transition.
 #[tokio::test]
 async fn a_cancelled_graph_run_sends_none_of_its_queued_effects() {
     let fixture = CoreFixture::new();

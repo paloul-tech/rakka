@@ -779,6 +779,13 @@ async fn key_of_a_command_that_is_no_decision_is_refused() {
                 "{case}, {reused}: {error:?}"
             );
             assert_eq!(f.inbox_entry(stored_id).await, before, "{case}, {reused}");
+            if stored_id != "decision-1" {
+                assert_eq!(
+                    f.inbox_entry("decision-1").await,
+                    None,
+                    "{case}, {reused}: the refused decision is not recorded"
+                );
+            }
             let run = f.run().await;
             assert_eq!(run.status, AgentRunStatus::WaitingForHuman);
             assert_eq!(run.checkpoints[0].status, HumanCheckpointStatus::Open);

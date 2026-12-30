@@ -145,8 +145,10 @@ fn an_ended_node_is_refused() {
     let plan = inputs_plan();
     let running = running_transform(&scheduler, &plan);
 
-    // Set directly: the check reads only the node's own status, and a graph
-    // that is still open can hold a node in any of these.
+    // Set directly: the check reads only the node's own status. The scheduler
+    // ends the graph as it fails or cancels a node, so of these only a
+    // completed or a skipped node is met in a graph that is still open; the
+    // others are refused here all the same, not by the graph's end alone.
     for ended in [
         AgentGraphNodeStatus::Completed,
         AgentGraphNodeStatus::Failed,

@@ -1245,7 +1245,8 @@ async fn a_composed_write_lost_to_another_writer_is_refreshed_by_the_next_operat
 
 /// `refresh_if_stale` recovers only a stale core. A core that has lost
 /// nothing does not re-read: another writer's change stays unseen. Once a
-/// composed write has lost its compare-and-set, the refresh re-reads.
+/// composed write has lost its compare-and-set, the refresh re-reads, and the
+/// snapshot registry records the run as it then stands.
 #[tokio::test]
 async fn refresh_if_stale_recovers_only_a_stale_core() {
     let fixture = RuntimeFixture::new(workflow());
