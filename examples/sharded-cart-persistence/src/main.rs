@@ -94,7 +94,7 @@ where
         let persistence_id =
             PersistenceId::of(context.entity_type().as_str(), context.entity_id().as_str())
                 .expect("sharded cart persistence id should be valid");
-        let actor_name = format!("{}-persistent", context.actor_name());
+        let actor_name = context.child_actor_name("persistent");
         let child = cart_behavior(persistence_id)
             .spawn(&system, actor_name, journal, snapshots)
             .expect("sharded cart persistent child should spawn");

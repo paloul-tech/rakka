@@ -195,11 +195,10 @@ impl A2ARunEntity {
         host: std::sync::Arc<A2ARunHost>,
     ) -> Self {
         let run_id = AgentRunId::new(context.entity_id().as_str());
-        let child_name = format!(
-            "{}-agent-run-{}",
-            context.actor_name(),
+        let child_name = context.child_actor_name(&format!(
+            "agent-run-{}",
             CHILD_INSTANCE.fetch_add(1, Ordering::Relaxed)
-        );
+        ));
         let child = match system.spawn(
             child_name,
             AgentRunActor::new(

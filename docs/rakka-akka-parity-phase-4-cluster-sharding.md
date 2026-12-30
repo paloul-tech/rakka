@@ -43,12 +43,22 @@ routing.
 - `shard_id()`
 - `local_node_id()`
 - `actor_name()`
+- `child_actor_name(suffix)`
 - `persistence_id()`
 
 `persistence_id()` returns the same string format used by
 `rakka_persistence::PersistenceId::of(entity_type, entity_id)`. It intentionally
 does not return `PersistenceId` directly because a direct dependency from
 `rakka-sharding` to `rakka-persistence` currently creates a crate cycle.
+
+Keep `|` and `:` out of entity type names. The persistence id is `<type>|<id>`, and
+a process-backed entity's `fencing_key()` is `<type>:<id>`, both with nothing
+escaped. Type `a` with id `b|c` and type `a|b` with id `c` would share the durable
+record `a|b|c`, and the same pair with `:` would fence each other out. Rakka does
+not refuse such a type or escape the separator, because either would move keys that
+applications have stored (issue #347). `PersistenceId::of` does refuse a `|`, in the
+type and in the id, so prefer it where the type is not a constant. An id may contain
+`:`.
 
 `actor_name()` is `shard-<type>-<shard>-<id>`, with the type and the id escaped:
 ASCII letters, digits, `-`, `_` and `.` stay as they are, and every other byte is
@@ -60,6 +70,23 @@ run at the same time (issue #334). The name is for this process's actor paths,
 its logs and the `actor` label of `rakka.actor.mailbox.depth`. Name durable data
 with `rakka_persistence::PersistenceId::of(type, id)` instead, since the format
 can change.
+
+`child_actor_name(suffix)` names an actor the entity starts beside itself in the
+`ActorSystem`, such as the durable actor behind a routing shell:
+`shard-Cart-3-a%2Fb~durable`. No entity's name contains `~`, so no entity can take
+the name. Do not join a suffix to `actor_name()` with a hyphen: `task-1` and `run`
+give the name of the entity `task-1-run` in the same shard, and whichever starts
+second is refused `actor-path-in-use` (issue #347). The name is the same each time
+the entity starts, and a child still handling a message outlives the entity that
+started it. Where the entity can start again before its last child has stopped, end
+the suffix with something that changes, such as a counter, as the A2A host does.
+
+A `LocalEntityRoute` wired by hand, or made by `process_backed_entity_route`, serves
+one entity type: that of the first message for its node, or the first start, that it
+is given. It refuses every other with
+`EntityDeliveryFailure::Rejected`, whose reason names both types. Give each type a
+route of its own, as `ClusterSharding` does: a route keeps its entities by id and
+its handoff states by shard, and neither names a type.
 
 ## Passivation And State
 
