@@ -2750,9 +2750,9 @@ pub enum AgentRunEffectOutcome {
         /// Observability only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<crate::failure::AgentFailureReason>,
-        /// What the provider billed for the model answer the **last** attempt
-        /// refused, when it said, charged as
-        /// [`Self::Failed`]'s is. An earlier attempt's is not counted here.
+        /// What the provider billed for the model answer refused by the
+        /// attempt that reports this, when it said, charged as
+        /// [`Self::Failed`]'s is. No other attempt's is counted here.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<crate::model::AgentModelUsage>,
     },
@@ -3425,9 +3425,6 @@ impl From<AgentTaskError> for AgentEffectError {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// Exactly four kinds of call are not the agent's own work, and so do not
-    /// count against the run's attempts (issue #257). A goal evaluation
-    /// counts.
     /// A failure that names no usage is written as it was before the field
     /// existed, and a record without the field reads as one that names none
     /// (issue #358).
@@ -3468,6 +3465,9 @@ pub(crate) mod tests {
         assert_eq!(fenced.failure_usage(), None);
     }
 
+    /// Exactly four kinds of call are not the agent's own work, and so do not
+    /// count against the run's attempts (issue #257). A goal evaluation
+    /// counts.
     #[test]
     fn exactly_four_kinds_do_not_count_against_the_runs_attempts() {
         use super::AgentRunEffectKind as Kind;

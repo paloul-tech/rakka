@@ -4835,8 +4835,8 @@ where
         };
         // Provider-reported usage rides the attempt that produced it, so a
         // token count and the latency that produced it are one record. A
-        // refused answer's does too: it is the only trace of what an attempt
-        // billed when a later one is what the run hears of (issue #358).
+        // refused answer's does too: it is the only trace of the tokens an
+        // attempt used when the run hears of another one (issue #358).
         let attempt_segment = match billed {
             Some(usage) => attempt_segment.usage(usage),
             None => attempt_segment,
@@ -4862,7 +4862,9 @@ where
             Ok(outcome) => outcome.with_usage(billed),
             Err(error @ AgentDispatchError::OutcomeUnknown { .. }) => {
                 return self
-                    .settle_unknown_outcome(scope, claim, intent, attempt, invoked_at, &error, pass)
+                    .settle_unknown_outcome(
+                        scope, claim, intent, attempt, invoked_at, &error, billed, pass,
+                    )
                     .await;
             }
             Err(error) => {
@@ -5014,6 +5016,10 @@ where
     /// This runs only from a fresh attempt, which the wind-down fence has
     /// already admitted, so the worker-loss path's wind-down arm does not
     /// apply.
+    ///
+    /// `billed` is set only for a model call whose *review* ended unknown: the
+    /// adapter's own errors are never unknown outcomes, so the answer was read
+    /// before.
     #[allow(clippy::too_many_arguments)]
     async fn settle_unknown_outcome(
         &mut self,
@@ -5023,6 +5029,7 @@ where
         attempt: u32,
         invoked_at: AgentTimestampMillis,
         error: &AgentDispatchError,
+        billed: Option<AgentModelUsage>,
         pass: &mut AgentDispatchPass,
     ) -> AgentDispatchResult<ClaimStep> {
         let AgentDispatchError::OutcomeUnknown {
@@ -5043,8 +5050,7 @@ where
                     code,
                     &error.to_string(),
                     None,
-                    // No answer was read, so none was billed that is known of.
-                    None,
+                    billed,
                     false,
                     pass,
                 )
@@ -5994,8 +6000,8 @@ where
     ///
     /// `billed` is what the provider billed for the model answer this attempt
     /// refused, when it said. It rides the same word, so the run is charged for
-    /// the attempt that spent the budget and for no earlier one: a failed
-    /// attempt that leaves tries over tells the run nothing (issue #358).
+    /// the attempt that tells it and for no other: a failed attempt that
+    /// leaves tries over tells the run nothing (issue #358).
     ///
     /// A `definitive` failure exhausts the entry on this attempt, whatever
     /// budget remains; it then follows the exhausted branch below exactly as

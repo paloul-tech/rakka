@@ -1496,8 +1496,9 @@ mod tests {
         assert_eq!(error.code(), "model-provider-failed");
     }
 
-    /// The provider bills an answer the adapter cannot map, so every refusal of
-    /// one says what it billed (issue #358).
+    /// The provider bills an answer the adapter cannot map, so each refusal the
+    /// adapter makes of one says what it billed (issue #358). An answer rig
+    /// refuses first never gets here: `rig_provider_fake_endpoint.rs` has one.
     #[tokio::test]
     async fn a_refused_answer_says_what_it_billed() {
         let scripted = || ScriptedCompletionModel::new().with_usage(10, 5);

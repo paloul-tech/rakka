@@ -12,17 +12,18 @@ mod common;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use common::*;
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    load_agent_run_state, load_agent_task_state, AgentDispatchWindow, AgentEffectSpec,
-    AgentGuardrail, AgentGuardrailBoundary, AgentGuardrailChain, AgentGuardrailContext,
-    AgentGuardrailOutcome, AgentGuardrailStage, AgentGuardrailStageId, AgentModelAdapter,
-    AgentModelError, AgentModelFuture, AgentModelRequest, AgentModelResult, AgentModelRetryPolicy,
-    AgentModelTurn, AgentModelUsage, AgentOperationId, AgentOperationKind, AgentRevisionNumber,
-    AgentRun, AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunStatus,
+    load_agent_run_state, load_agent_task_state, AgentAuthorityRefusal, AgentDispatchError,
+    AgentDispatchWindow, AgentEffectSpec, AgentGuardrail, AgentGuardrailBoundary,
+    AgentGuardrailChain, AgentGuardrailContext, AgentGuardrailOutcome, AgentGuardrailStage,
+    AgentGuardrailStageId, AgentModelAdapter, AgentModelError, AgentModelFuture, AgentModelRequest,
+    AgentModelResponseDecision, AgentModelResult, AgentModelRetryPolicy, AgentModelTurn,
+    AgentModelUsage, AgentOperationId, AgentOperationKind, AgentRevisionNumber, AgentRun,
+    AgentRunEffectKind, AgentRunEffectOutcome, AgentRunEntityCommand, AgentRunStatus,
     AgentSchemaPolicy, AgentSegmentOperation, AgentToolAuthority, InMemoryAgentSegmentSink,
     AGENT_MODEL_TEXT_MAX_LENGTH, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
@@ -195,6 +196,8 @@ struct InOrder {
     tries: u32,
     calls: AtomicUsize,
     answers: Mutex<VecDeque<AgentModelResult<AgentModelTurn>>>,
+    /// The dispatchers' clock, when each call is to outlast its lease.
+    outlasts: OnceLock<rakka_agent::testkit::SharedAtomicWorkflowClock>,
 }
 
 impl InOrder {
@@ -215,6 +218,9 @@ impl AgentModelAdapter for InOrder {
     fn call<'a>(&'a self, _request: &'a AgentModelRequest) -> AgentModelFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(clock) = self.outlasts.get() {
+                clock.advance(LEASE_MS + 1);
+            }
             self.answers
                 .lock()
                 .expect("the answers are not poisoned")
@@ -249,6 +255,7 @@ fn answering(
         tries,
         calls: AtomicUsize::new(0),
         answers: Mutex::new(answers.into()),
+        outlasts: OnceLock::new(),
     });
     let fx = AuthorityFixture::new(
         DeterministicModelAdapter::new(),
@@ -346,6 +353,94 @@ async fn the_span_of_each_try_carries_what_it_billed() {
     assert_eq!(tries, vec![Some(BILLED), Some(BILLED), None]);
 }
 
+/// A deployment's own review finds the run's agent terminated, and refuses the
+/// answer with that. The run winds down as a cancel, and is charged first.
+#[tokio::test]
+async fn an_answer_refused_because_the_agent_is_terminated_is_charged() {
+    let fx = AuthorityFixture::new(
+        DeterministicModelAdapter::new().with_turn(good_answer()),
+        authority(),
+        None,
+    )
+    .with_answer_review(Arc::new(|| {
+        Ok(AgentModelResponseDecision::Refused(
+            AgentAuthorityRefusal::agent_terminated("the agent is terminated"),
+        ))
+    }));
+    fx.start().await;
+    fx.pump().await;
+
+    let run = the_run(&fx).await;
+    assert_eq!(run.status, AgentRunStatus::Cancelled);
+    assert_eq!(charged(&run), answers(1), "the run's own totals");
+    assert_eq!(ledger(&fx).await, answers(1), "the task's ledger");
+}
+
+/// A deployment's own review cannot tell what became of its check. The answer
+/// was read before that, so what it billed is known.
+#[tokio::test]
+async fn an_answer_whose_review_ends_unknown_is_charged() {
+    let fx = AuthorityFixture::new(
+        DeterministicModelAdapter::new().with_turn(good_answer()),
+        authority(),
+        None,
+    )
+    .with_answer_review(Arc::new(|| {
+        Err(AgentDispatchError::outcome_unknown(
+            "review-timed-out",
+            "the review service did not answer",
+        ))
+    }));
+    fx.start().await;
+    fx.pump().await;
+
+    assert_failed_charged(&fx, 1).await;
+}
+
+/// A limit, not a goal. The only try made was refused, and the run is
+/// cancelled before the next. The run is told the call was cancelled, which
+/// says nothing of the try, so nothing is charged.
+#[tokio::test]
+async fn a_run_cancelled_between_two_tries_is_not_charged_for_the_first() {
+    let (fx, adapter) = answering(2, vec![Err(refused_by_the_adapter())]);
+    fx.start().await;
+    fx.settle().await;
+    assert_eq!(fx.one_pass().await.failed_attempts, 1);
+    cancel(&fx.fx).await;
+    fx.pump().await;
+
+    assert_eq!(adapter.calls(), 1);
+    let run = the_run(&fx).await;
+    assert_eq!(run.status, AgentRunStatus::Cancelled);
+    assert_eq!(charged(&run), answers(0));
+}
+
+/// A limit, not a goal. The call outlasts its worker's lease, so the worker
+/// may not tell the run. The next claim tells it from the ticket's own record,
+/// which keeps the failure and not the bill.
+#[tokio::test]
+async fn an_answer_that_comes_after_the_lease_is_not_charged() {
+    let (fx, adapter) = answering(1, vec![Err(refused_by_the_adapter())]);
+    adapter
+        .outlasts
+        .set(fx.wf_clock.clone())
+        .expect("the clock is set once");
+    fx.start().await;
+    fx.settle().await;
+    assert_eq!(
+        fx.pipeline()
+            .pump_run(&run_scope())
+            .await
+            .expect_err("the lease is over")
+            .code(),
+        "claim-fenced"
+    );
+    fx.pump().await;
+
+    assert_eq!(adapter.calls(), 1);
+    assert_failed_charged(&fx, 0).await;
+}
+
 /// A worker lost once the run was told leaves the ticket to another, which
 /// must not charge the run again.
 #[tokio::test]
@@ -401,20 +496,7 @@ async fn a_failure_told_twice_is_charged_once() {
 #[tokio::test]
 async fn a_cancelled_run_is_charged_for_the_answer_it_waited_for() {
     let (fx, _) = with_its_model_call_out().await;
-    let mut run = fx.run();
-    run.recover(fx.now()).await.expect("the run recovers");
-    let cancel = AgentRunEntityCommand::Cancel {
-        operation_id: AgentOperationId::for_agent(
-            AgentOperationKind::Cancellation,
-            &agent_scope(),
-            "stop",
-        )
-        .expect("the operation id derives"),
-        reason: "operator".to_string(),
-    };
-    Box::pin(run.apply(cancel, &fx.router, fx.now()))
-        .await
-        .expect("the cancel is taken");
+    cancel(&fx).await;
     assert_eq!(consumption(&fx).await, answers(0));
 
     fx.pump().await.expect("the run comes to rest");
@@ -623,4 +705,25 @@ async fn consumption(fx: &Fixture) -> (u64, u64) {
         .budget
         .consumption();
     (consumed.tokens, consumed.cost_micros)
+}
+
+/// A person cancels the run.
+async fn cancel<S>(fx: &Fixture<DeterministicModelAdapter, S>)
+where
+    S: rakka_agent::AgentRunEffectSink + Clone,
+{
+    let mut run = fx.run();
+    run.recover(fx.now()).await.expect("the run recovers");
+    let command = AgentRunEntityCommand::Cancel {
+        operation_id: AgentOperationId::for_agent(
+            AgentOperationKind::Cancellation,
+            &agent_scope(),
+            "stop",
+        )
+        .expect("the operation id derives"),
+        reason: "operator".to_string(),
+    };
+    Box::pin(run.apply(command, &fx.router, fx.now()))
+        .await
+        .expect("the cancel is taken");
 }

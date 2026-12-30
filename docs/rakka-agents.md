@@ -376,13 +376,21 @@ leaves behind is the same either way.
      blocks, one that breaks a bound, and one the provider adapter cannot map.
      It is charged as the run records the failure. An adapter that fails a call
      after a provider answered says what was billed with
-     `AgentModelError::billed`; an error without it charges nothing. The Rig
-     adapter does this itself.
-   - **Of a call tried several times, the last try is charged.** The dispatcher
-     tells the run only how the call ended, so what earlier refused tries billed
-     is on their dispatch spans and in no total. The default is one try. An
-     adapter that asks its provider again inside one try adds the bills up and
-     reports the sum, and then none is missed.
+     `AgentModelError::billed`; an error without it charges nothing.
+   - **An answer the `rig` library refuses is not charged.** The Rig adapters
+     say what an answer billed when they refuse it. Rig itself refuses some
+     first, and its error has no usage. Which ones depends on the provider: an
+     answer with no text and no tool call is one for most, as when a model
+     spends its whole output limit thinking.
+   - **Of a call tried several times, one try at most is charged:** the one the
+     run is told the result of. The default is one try. An earlier refused try
+     is in no total. Its dispatch span has its tokens, and nothing exported has
+     its cost. An adapter that asks its provider again inside one try adds the
+     bills up and reports the sum, and then none is missed.
+   - **A failure the run hears of second-hand is not charged.** A worker that is
+     lost, whose lease runs out, or whose write fails before it tells the run
+     takes the bill with it: the run is told from the ticket's own record, which
+     does not hold one.
 
    **A workflow's model usage is charged to the run that called it** (issue
    #308). Rakka does not see a workflow's model calls, so the host sends what
