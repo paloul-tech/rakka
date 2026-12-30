@@ -12,7 +12,7 @@ use rakka_persistence::{
     persistence_ids, DurableStateStore, EventJournal, EventRecord, InMemoryDurableStateStore,
     InMemoryEventJournal, PersistenceId, Revision, SequenceNr, TaggedEvent,
 };
-use rakka_stream::StreamSource;
+use rakka_stream::{StreamError, StreamSource};
 
 /// The old buffer capacity, one past it, and several times it.
 const SIZES: [usize; 3] = [1024, 1025, 5000];
@@ -23,7 +23,7 @@ const HANG: Duration = Duration::from_secs(10);
 async fn within<F: Future>(future: F) -> F::Output {
     tokio::time::timeout(HANG, future)
         .await
-        .expect("query helper did not return")
+        .expect("the helper or the read did not finish in time")
 }
 
 async fn drain_all<T>(source: StreamSource<T>) -> Vec<T> {
@@ -44,15 +44,15 @@ fn id(index: usize) -> PersistenceId {
 /// A journal holding `n` events `0..n` for one id, each tagged `big`.
 async fn journal_with_one_long_history(n: usize) -> (InMemoryEventJournal<u64>, PersistenceId) {
     let journal = InMemoryEventJournal::<u64>::new();
-    let id = id(0);
+    let persistence_id = id(0);
     let events = (0..n as u64)
         .map(|event| TaggedEvent::with_tags(event, ["big"]))
         .collect();
     journal
-        .append(&id, SequenceNr::INITIAL, events)
+        .append(&persistence_id, SequenceNr::INITIAL, events)
         .await
         .expect("append should succeed");
-    (journal, id)
+    (journal, persistence_id)
 }
 
 fn assert_whole_history(records: &[EventRecord<u64>], n: usize) {
@@ -160,6 +160,34 @@ async fn durable_state_ids_return_past_the_buffer() {
             .expect("query should build a stream");
         assert_eq!(current.capacity(), n, "{n} ids");
         assert_eq!(drain_all(current).await, ids);
+    }
+}
+
+/// A reader that wants no more of a result cancels its source: what was not
+/// read is dropped, and every later read says so.
+#[tokio::test]
+async fn a_source_still_being_read_is_cancelled() {
+    let (journal, persistence_id) = journal_with_one_long_history(3).await;
+    let source = within(current_events_by_persistence_id(
+        journal,
+        &persistence_id,
+        SequenceNr::FIRST,
+        SequenceNr::MAX,
+    ))
+    .await
+    .expect("query should build a stream");
+    let first = within(source.next()).await.expect("query stream reads");
+    assert_eq!(first.map(|record| record.event), Some(0));
+
+    assert_eq!(source.cancel("enough"), 2, "the unread items are dropped");
+
+    for _ in 0..2 {
+        assert_eq!(
+            within(source.next()).await.err(),
+            Some(StreamError::Cancelled {
+                reason: Some("enough".to_string()),
+            })
+        );
     }
 }
 

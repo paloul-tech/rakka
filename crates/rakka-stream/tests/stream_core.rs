@@ -8,7 +8,7 @@ use rakka_core::{
 };
 use rakka_stream::{
     bounded_channel, register_stream_sink_drain, register_stream_source_drain, StreamError,
-    StreamLifecycle,
+    StreamLifecycle, StreamSource,
 };
 
 #[tokio::test]
@@ -269,4 +269,29 @@ async fn coordinated_shutdown_stream_drain_treats_terminal_streams_as_completed(
         .unwrap();
 
     assert_eq!(report.outcome(), ShutdownOutcome::Complete);
+}
+
+/// A source over items already in hand is what filling a channel of their
+/// size and draining it gives: full, then draining, then complete.
+#[tokio::test]
+async fn a_source_from_items_yields_them_in_order_and_completes() {
+    let source = StreamSource::from_items(vec!["a", "b", "c"]);
+    assert_eq!(source.capacity(), 3);
+    assert_eq!(source.status().depth(), 3);
+    assert_eq!(source.status().lifecycle(), StreamLifecycle::Draining);
+
+    assert_eq!(source.next().await, Ok(Some("a")));
+    assert_eq!(source.next().await, Ok(Some("b")));
+    assert_eq!(source.status().lifecycle(), StreamLifecycle::Draining);
+    assert_eq!(source.next().await, Ok(Some("c")));
+    assert_eq!(source.status().lifecycle(), StreamLifecycle::Completed);
+    assert_eq!(source.next().await, Ok(None));
+}
+
+#[tokio::test]
+async fn a_source_from_no_items_is_complete_from_the_start() {
+    let source = StreamSource::<u8>::from_items(Vec::new());
+    assert_eq!(source.capacity(), 1, "no stream has a capacity of 0");
+    assert_eq!(source.status().lifecycle(), StreamLifecycle::Completed);
+    assert_eq!(source.next().await, Ok(None));
 }

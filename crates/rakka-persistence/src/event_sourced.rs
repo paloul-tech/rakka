@@ -246,6 +246,12 @@ where
     }
 }
 
+/// A value an effect stashes, with the name of its type for a refusal.
+struct StashedValue {
+    value: Box<dyn Any + Send>,
+    type_name: &'static str,
+}
+
 /// Command effect returned by an event-sourced actor.
 pub struct EventSourcedEffect<E>
 where
@@ -255,7 +261,7 @@ where
     snapshot: bool,
     stop: bool,
     stash: StashDirective,
-    stashed: Option<Box<dyn Any + Send>>,
+    stashed: Option<StashedValue>,
     unhandled: bool,
     side_effects: Vec<DurableSideEffect>,
 }
@@ -345,7 +351,11 @@ where
     /// full is dropped, with a `StashFull` dead letter. Stashed commands are
     /// not durable: a stop or a restart discards them, each with a
     /// `StashDiscarded` dead letter. A dropped or discarded command drops its
-    /// `ReplyTo`, so an asker gets `AskError::ReplyDropped`.
+    /// `ReplyTo`, so an asker gets `AskError::ReplyDropped`. A stop discards
+    /// them before the actor is reported terminated. A restart discards them
+    /// when it replaces the actor, so under
+    /// [`SupervisionStrategy::RestartWithBackoff`](rakka_core::SupervisionStrategy::RestartWithBackoff)
+    /// an asker waits out the delay first.
     #[must_use]
     pub fn stash<C>(command: C) -> Self
     where
@@ -353,7 +363,10 @@ where
     {
         Self {
             stash: StashDirective::Stash,
-            stashed: Some(Box::new(command)),
+            stashed: Some(StashedValue {
+                value: Box::new(command),
+                type_name: std::any::type_name::<C>(),
+            }),
             ..Self::none()
         }
     }
@@ -492,22 +505,29 @@ where
     /// Answers `Ok(None)` when the effect stashes nothing. Refuses an effect
     /// that both stashes and unstashes with [`DurableError::StashConflict`],
     /// and a held value that is not a `C` with
-    /// [`DurableError::StashCommandType`]. A refused value is dropped.
+    /// [`DurableError::StashCommandType`]. A refused value stays in the effect,
+    /// so asking again answers the same refusal, and is dropped with it.
     pub fn take_stashed_command<C>(&mut self) -> DurableResult<Option<C>>
     where
         C: Message,
     {
+        if self.stashed.is_some() && self.stash == StashDirective::UnstashAll {
+            return Err(DurableError::StashConflict);
+        }
         let Some(held) = self.stashed.take() else {
             return Ok(None);
         };
-        if self.stash == StashDirective::UnstashAll {
-            return Err(DurableError::StashConflict);
+        let StashedValue { value, type_name } = held;
+        match value.downcast::<C>() {
+            Ok(command) => Ok(Some(*command)),
+            Err(value) => {
+                self.stashed = Some(StashedValue { value, type_name });
+                Err(DurableError::StashCommandType {
+                    expected: std::any::type_name::<C>(),
+                    actual: type_name,
+                })
+            }
         }
-        held.downcast::<C>()
-            .map(|command| Some(*command))
-            .map_err(|_held| DurableError::StashCommandType {
-                expected: std::any::type_name::<C>(),
-            })
     }
 
     fn into_parts(self) -> EventSourcedEffectParts<E> {
@@ -801,6 +821,21 @@ where
             .handle_command(&mut event_ctx, &state, command)
             .await
             .map_err(|error| error.into_rakka_error())
+    }
+
+    /// Drops every stashed command, oldest first, each with a dead letter.
+    fn discard_stash(&mut self) {
+        let Some((system, path)) = self.dead_letters.as_ref() else {
+            return;
+        };
+        while let Some(command) = self.stash.pop_front() {
+            crate::dead_letters::publish::<A::Command>(
+                system,
+                path,
+                DeadLetterReason::StashDiscarded,
+            );
+            drop(command);
+        }
     }
 
     /// Re-delivers the stashed commands, oldest first, before the actor takes
@@ -1102,18 +1137,21 @@ where
         _reason: &'a rakka_core::TerminationReason,
     ) -> ActorFuture<'a> {
         actor_future(async move {
-            self.actor
-                .on_signal(PersistenceSignal::PostStop {
-                    persistence_id: self.persistence_id.clone(),
-                })
-                .map_err(|error| error.into_rakka_error())?;
+            let signalled = self.actor.on_signal(PersistenceSignal::PostStop {
+                persistence_id: self.persistence_id.clone(),
+            });
+            // Here rather than on the drop, which comes after the actor is
+            // reported terminated.
+            self.discard_stash();
+            signalled.map_err(|error| error.into_rakka_error())?;
             Ok(ActorAction::Continue)
         })
     }
 }
 
-/// A stopped or restarted actor's stash is discarded: the run loop drops the
-/// runtime, with no hook of its own, on a stop and when a restart replaces it.
+/// Discards the stash of a runtime that a restart replaces, which the run loop
+/// drops with no hook of its own, and what `stopped` left when a panic cut it
+/// short. A stop discards the stash in `stopped`.
 impl<A, Journal, Snapshots> Drop for EventSourcedActorRuntime<A, Journal, Snapshots>
 where
     A: EventSourcedActor,
@@ -1121,17 +1159,7 @@ where
     Snapshots: SnapshotStore<A::State>,
 {
     fn drop(&mut self) {
-        let Some((system, path)) = self.dead_letters.as_ref() else {
-            return;
-        };
-        while let Some(command) = self.stash.pop_front() {
-            crate::dead_letters::publish::<A::Command>(
-                system,
-                path,
-                DeadLetterReason::StashDiscarded,
-            );
-            drop(command);
-        }
+        self.discard_stash();
     }
 }
 

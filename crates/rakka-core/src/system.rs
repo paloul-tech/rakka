@@ -33,6 +33,9 @@ use crate::{RakkaError, RakkaResult};
 /// Default actor-system termination timeout.
 pub const DEFAULT_SYSTEM_TERMINATION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many of the newest dead letters a system keeps for its subscribers.
+const DEAD_LETTERS_KEPT: usize = 1024;
+
 /// Root runtime for local Rakka actors.
 #[derive(Clone)]
 pub struct ActorSystem {
@@ -385,7 +388,7 @@ impl ActorSystem {
         }
 
         validate_actor_path_segment(&builder.name)?;
-        let (dead_letters, _) = broadcast::channel(1024);
+        let (dead_letters, _) = broadcast::channel(DEAD_LETTERS_KEPT);
         let system_name = builder.name.clone();
         let metrics = builder.metrics.clone();
         let system = Self {
@@ -422,6 +425,12 @@ impl ActorSystem {
     }
 
     /// Subscribes to local dead-letter events.
+    ///
+    /// The system keeps the newest 1,024 dead letters for its subscribers. One
+    /// that falls further behind misses the oldest, and its next `recv` answers
+    /// `RecvError::Lagged` with how many. An actor that ends with a full mailbox
+    /// or a full stash publishes one for each message it held, at once, so by
+    /// default that alone can be 1,024.
     #[must_use]
     pub fn subscribe_dead_letters(&self) -> broadcast::Receiver<DeadLetter> {
         self.inner.dead_letters.subscribe()

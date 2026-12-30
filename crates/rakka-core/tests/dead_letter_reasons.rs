@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use rakka_core::{ActorPath, ActorSystem, DeadLetter, DeadLetterReason};
+use tokio::sync::broadcast::error::RecvError;
 
 fn letter(reason: DeadLetterReason) -> DeadLetter {
     DeadLetter {
@@ -57,4 +58,24 @@ fn the_new_reasons_serialize_kebab_case() {
             reason
         );
     }
+}
+
+/// A subscriber that falls more than 1,024 dead letters behind misses the
+/// oldest, and is told how many.
+#[tokio::test]
+async fn a_subscriber_too_far_behind_is_told_how_many_it_missed() {
+    let system = ActorSystem::new("dead-letter-lag");
+    let mut dead_letters = system.subscribe_dead_letters();
+    for _ in 0..1_024 + 3 {
+        system.publish_dead_letter(letter(DeadLetterReason::StashDiscarded));
+    }
+
+    assert_eq!(dead_letters.recv().await, Err(RecvError::Lagged(3)));
+    for _ in 0..1_024 {
+        assert_eq!(
+            dead_letters.recv().await,
+            Ok(letter(DeadLetterReason::StashDiscarded))
+        );
+    }
+    system.shutdown();
 }

@@ -12,9 +12,9 @@
 //! items are read. That is not back-pressure; nothing is waiting to write. An
 //! empty result's source is already complete, at a pressure of 0.0.
 
-use rakka_stream::{bounded_channel, StreamError, StreamSource};
+use rakka_stream::StreamSource;
 
-use crate::error::{DurableError, DurableResult};
+use crate::error::DurableResult;
 use crate::store::{
     DurableState, DurableStateStore, EventJournal, EventRecord, PersistenceEvent, PersistenceId,
     SequenceNr, StateRecord, StoreFuture,
@@ -42,7 +42,7 @@ where
     Journal: EventJournal<E>,
 {
     let records = journal.replay(persistence_id, from, to).await?;
-    stream_items(records)
+    Ok(StreamSource::from_items(records))
 }
 
 /// Alias for [`current_events_by_persistence_id`].
@@ -74,7 +74,7 @@ where
     Journal: EventJournal<E>,
 {
     let records = journal.events_by_tag(tag).await?;
-    stream_items(records)
+    Ok(StreamSource::from_items(records))
 }
 
 /// Alias for [`current_events_by_tag`].
@@ -103,7 +103,7 @@ where
     Journal: EventJournal<E>,
 {
     let ids = journal.persistence_ids().await?;
-    stream_items(ids)
+    Ok(StreamSource::from_items(ids))
 }
 
 /// Alias for [`current_persistence_ids`].
@@ -131,7 +131,7 @@ where
     Store: DurableStateStore<S>,
 {
     let ids = store.persistence_ids().await?;
-    stream_items(ids)
+    Ok(StreamSource::from_items(ids))
 }
 
 /// Streams the current durable-state record for one persistence id when present.
@@ -147,31 +147,8 @@ where
         .load(persistence_id)
         .await?
         .map_or_else(Vec::new, |record| vec![record]);
-    stream_items(records)
+    Ok(StreamSource::from_items(records))
 }
 
 /// Future returned by query store callbacks.
 pub type QueryFuture<'a, T> = StoreFuture<'a, T>;
-
-/// Hands a whole result over as a draining source, which completes when its
-/// last item is read, or at once when there is none.
-///
-/// The channel holds every item, so filling it never waits for a reader that
-/// cannot exist until this returns. An empty result gets capacity 1, since a
-/// channel of capacity 0 is refused.
-fn stream_items<T>(items: Vec<T>) -> DurableResult<StreamSource<T>>
-where
-    T: Send + 'static,
-{
-    let (sink, source) = bounded_channel(items.len().max(1)).map_err(query_stream_error)?;
-    for item in items {
-        sink.try_send(item)
-            .map_err(|error| query_stream_error(error.into_parts().0))?;
-    }
-    sink.drain().map_err(query_stream_error)?;
-    Ok(source)
-}
-
-fn query_stream_error(error: StreamError) -> DurableError {
-    DurableError::store("query-stream", error.to_string())
-}
