@@ -497,39 +497,18 @@ pub fn normalize_send_message_request(
     request: &SendMessageRequest,
     workflow: &AgentWorkflow,
 ) -> A2AMappingResult<NormalizedA2ACommand> {
-    normalize_send_message_request_as(
-        generated_task_id,
-        resolver,
-        default_tenant,
-        params,
-        request,
-        workflow,
-    )
+    let subject = send_message_subject(resolver, default_tenant, params, request)?;
+    normalize_send_message(subject, params, request, workflow)
 }
 
-/// How a message that starts a task gets the task's id, from its tenant and
-/// message id: [`generated_task_id`] or [`unshared_task_id`].
-pub(crate) type NewTaskId = fn(&str, &str) -> String;
-
-fn normalize_send_message_request_as(
-    new_task_id: NewTaskId,
-    resolver: &dyn A2ATenantResolver,
-    default_tenant: Option<&str>,
+fn normalize_send_message(
+    subject: A2ACommandSubject,
     params: &ServiceParams,
     request: &SendMessageRequest,
     workflow: &AgentWorkflow,
 ) -> A2AMappingResult<NormalizedA2ACommand> {
     let merged = merged_metadata(request.metadata.as_ref(), request.message.metadata.as_ref())?;
-    normalize_message(
-        new_task_id,
-        resolver,
-        default_tenant,
-        params,
-        &request.message,
-        request.tenant.as_deref(),
-        &merged,
-        workflow,
-    )
+    normalize_message(subject, params, &request.message, &merged, workflow)
 }
 
 /// Builds a complete command draft for `message:send`.
@@ -542,39 +521,21 @@ pub fn build_send_message_command_draft(
     policy: A2APayloadPolicy,
     received_at: AgentTimestampMillis,
 ) -> A2AMappingResult<A2ACommandDraft> {
-    build_send_message_command_draft_as(
-        generated_task_id,
-        resolver,
-        default_tenant,
-        params,
-        request,
-        workflow,
-        policy,
-        received_at,
-    )
+    let subject = send_message_subject(resolver, default_tenant, params, request)?;
+    build_send_message_command_draft_for(subject, params, request, workflow, policy, received_at)
 }
 
-/// [`build_send_message_command_draft`] with the id of a new task chosen by
-/// `new_task_id`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_send_message_command_draft_as(
-    new_task_id: NewTaskId,
-    resolver: &dyn A2ATenantResolver,
-    default_tenant: Option<&str>,
+/// [`build_send_message_command_draft`] for a subject read before. The command
+/// is for that tenant and task, whatever the tenant resolver would answer now.
+pub(crate) fn build_send_message_command_draft_for(
+    subject: A2ACommandSubject,
     params: &ServiceParams,
     request: &SendMessageRequest,
     workflow: &AgentWorkflow,
     policy: A2APayloadPolicy,
     received_at: AgentTimestampMillis,
 ) -> A2AMappingResult<A2ACommandDraft> {
-    let normalized = normalize_send_message_request_as(
-        new_task_id,
-        resolver,
-        default_tenant,
-        params,
-        request,
-        workflow,
-    )?;
+    let normalized = normalize_send_message(subject, params, request, workflow)?;
     let payload = convert_message_payload(&request.message, &normalized, policy, received_at)?;
     let kind = command_kind_for_message(&normalized)?;
     build_command_draft(
@@ -595,13 +556,25 @@ pub fn build_cancel_task_command_draft(
     workflow: &AgentWorkflow,
     received_at: AgentTimestampMillis,
 ) -> A2AMappingResult<A2ACommandDraft> {
+    let subject = cancel_task_subject(resolver, default_tenant, params, request)?;
+    build_cancel_task_command_draft_for(subject, params, request, workflow, received_at)
+}
+
+/// [`build_cancel_task_command_draft`] for a subject read before.
+pub(crate) fn build_cancel_task_command_draft_for(
+    subject: A2ACommandSubject,
+    params: &ServiceParams,
+    request: &CancelTaskRequest,
+    workflow: &AgentWorkflow,
+    received_at: AgentTimestampMillis,
+) -> A2AMappingResult<A2ACommandDraft> {
     let A2ACommandSubject {
         tenant,
         tenant_source,
         task_id,
         intent,
         principal,
-    } = cancel_task_subject(resolver, default_tenant, params, request)?;
+    } = subject;
     let context_id = task_id.clone();
     let metadata = request.metadata.clone().unwrap_or_default();
     validate_workflow_selection(&metadata, workflow)?;
@@ -648,6 +621,10 @@ pub fn build_cancel_task_command_draft(
 
 /// Whom a command is for, which task it names and who sends it: all that the
 /// authorizer is asked about, taken from the request alone.
+///
+/// Read once for a request. A tenant resolver may answer differently the next
+/// time, and the command must be for the tenant that was authorized.
+#[derive(Clone)]
 pub(crate) struct A2ACommandSubject {
     pub(crate) tenant: AgentTenantId,
     tenant_source: A2ATenantSource,
@@ -656,39 +633,19 @@ pub(crate) struct A2ACommandSubject {
     pub(crate) principal: Option<PrincipalRef>,
 }
 
-/// Reads the subject of a send-message request.
-#[cfg(feature = "server")]
+/// Reads the subject of a send-message request. A message that starts a task
+/// names the one with its [`generated_task_id`].
 pub(crate) fn send_message_subject(
-    new_task_id: NewTaskId,
     resolver: &dyn A2ATenantResolver,
     default_tenant: Option<&str>,
     params: &ServiceParams,
     request: &SendMessageRequest,
 ) -> A2AMappingResult<A2ACommandSubject> {
-    let merged = merged_metadata(request.metadata.as_ref(), request.message.metadata.as_ref())?;
-    message_subject(
-        new_task_id,
-        resolver,
-        default_tenant,
-        params,
-        &request.message,
-        request.tenant.as_deref(),
-        &merged,
-    )
-}
-
-fn message_subject(
-    new_task_id: NewTaskId,
-    resolver: &dyn A2ATenantResolver,
-    default_tenant: Option<&str>,
-    params: &ServiceParams,
-    message: &Message,
-    request_tenant: Option<&str>,
-    metadata: &HashMap<String, Value>,
-) -> A2AMappingResult<A2ACommandSubject> {
+    let metadata = merged_metadata(request.metadata.as_ref(), request.message.metadata.as_ref())?;
+    let message = &request.message;
     require_non_blank(&message.message_id, "message.message_id")?;
     let (tenant, tenant_source) =
-        canonical_tenant(resolver, default_tenant, params, request_tenant)?;
+        canonical_tenant(resolver, default_tenant, params, request.tenant.as_deref())?;
     let (task_id, intent) = match message.task_id.as_deref() {
         Some(task_id) if !task_id.trim().is_empty() => {
             (task_id.to_string(), A2ATaskIntent::ContinueTask)
@@ -699,7 +656,7 @@ fn message_subject(
             })
         }
         None => (
-            new_task_id(tenant.as_str(), &message.message_id),
+            generated_task_id(tenant.as_str(), &message.message_id),
             A2ATaskIntent::NewTask,
         ),
     };
@@ -708,7 +665,7 @@ fn message_subject(
         tenant_source,
         task_id,
         intent,
-        principal: principal_of(metadata)?,
+        principal: principal_of(&metadata)?,
     })
 }
 
@@ -738,14 +695,10 @@ fn principal_of(metadata: &HashMap<String, Value>) -> A2AMappingResult<Option<Pr
         .transpose()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn normalize_message(
-    new_task_id: NewTaskId,
-    resolver: &dyn A2ATenantResolver,
-    default_tenant: Option<&str>,
+    subject: A2ACommandSubject,
     params: &ServiceParams,
     message: &Message,
-    request_tenant: Option<&str>,
     metadata: &HashMap<String, Value>,
     workflow: &AgentWorkflow,
 ) -> A2AMappingResult<NormalizedA2ACommand> {
@@ -755,15 +708,7 @@ fn normalize_message(
         task_id,
         intent,
         principal,
-    } = message_subject(
-        new_task_id,
-        resolver,
-        default_tenant,
-        params,
-        message,
-        request_tenant,
-        metadata,
-    )?;
+    } = subject;
     validate_workflow_selection(metadata, workflow)?;
     let context_id = message
         .context_id

@@ -70,7 +70,8 @@ impl A2AStreamLimitError {
 #[derive(Debug, Default)]
 struct A2AStreamLimitState {
     open_streams: usize,
-    /// Open streams by tenant and task id. Two tenants' tasks can have one id.
+    /// Open streams by tenant and task id. Two tenants' messages can give one
+    /// task id.
     task_streams: BTreeMap<(String, String), usize>,
     metrics: A2AStreamMetricsSnapshot,
 }
