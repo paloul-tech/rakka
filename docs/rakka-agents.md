@@ -1247,7 +1247,9 @@ their criteria.
   for, reaches a goal already decided (common when epochs overlap), or reaches a
   root with no goal record. The goal stays as it was, the result
   settles the epoch as it would with no verdict, and the root's `epoch-settled`
-  history row ends ` verdict-refused <code>`.
+  history row ends ` verdict-refused <code>`. It is also logged as a warning
+  that carries the code and no tenant, task, goal or wake id. On a goal already
+  decided the line is at debug level, because no verdict is waited for.
 
 **Creation refuses an evaluator no run can reach** (issue #293). A human-owned
 root that names an evaluator and has no epochs, a finite one or a continuous one

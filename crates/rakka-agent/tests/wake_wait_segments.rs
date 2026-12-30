@@ -802,7 +802,8 @@ async fn a_resolving_write_that_commits_and_then_fails_loses_its_segments() {
 /// host commits in four places: `initiate_observing_wait` and `transition`,
 /// whose caller `apply_once` compares, `accept`, and the drive of owed
 /// exchanges, which `drive_owed` compares. A fifth has to go through one of
-/// them, or compare the wait itself and be counted here.
+/// them, or compare the wait itself and be counted here. What this does not
+/// see is a caller of `transition` that is not a command.
 #[test]
 fn every_commit_of_the_task_entity_compares_the_wake_wait() {
     let source: String = include_str!("../src/task.rs")
@@ -816,6 +817,14 @@ fn every_commit_of_the_task_entity_compares_the_wake_wait() {
     assert_eq!(count("self.host.accept("), 1);
     assert_eq!(count("drive_exchanges(&mutself.host"), 1);
     assert_eq!(count("&mutself.host"), 1, "nothing else is handed the host");
+    // The host's other public writes belong to that drive.
+    for write in [
+        "settle",
+        "record_unsettleable_refusal",
+        "record_delivery_failure",
+    ] {
+        assert_eq!(count(&format!("self.host.{write}(")), 0, "{write}");
+    }
 }
 
 /// An epoch whose creation its target refuses ends as a failed epoch that

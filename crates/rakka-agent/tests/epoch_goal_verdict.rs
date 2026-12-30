@@ -796,7 +796,6 @@ fn assert_ended_for(
     assert_eq!(task.goal_state.as_ref().map(|view| view.status), Some(goal));
 }
 
-/// A person's result for the root, submitted as an operator.
 /// The reply the epoch holds to the result it sent its root, as its journal
 /// records it.
 async fn epoch_results_reply(fx: &Fixture, epoch: &AgentTaskScope) -> Option<String> {
@@ -969,6 +968,36 @@ async fn an_epochs_satisfied_verdict_decides_a_root_whose_own_run_failed() {
         AgentGoalStatus::Satisfied,
     );
     assert_eq!(root.outstanding_escrow, 0);
+}
+
+/// The root's own run can report the evaluation too. The verdict decides the
+/// goal at once and leaves the root to its live run; when that run fails, the
+/// decided goal ends the root.
+#[tokio::test]
+async fn the_roots_own_runs_verdict_ends_the_root_once_that_run_fails() {
+    let fx = fixture(Root::AgentOwned, QueuedEvaluator::satisfied());
+    instantiate_and_create(&fx, Root::AgentOwned, goal_spec_with_evaluator()).await;
+    hold_own_run(&fx).await;
+
+    evaluate(&fx, &run_scope(), "1").await;
+    settle_root(&fx, 2).await;
+
+    let satisfied = (
+        AgentGoalStatus::Satisfied,
+        Some(AgentGoalTerminalReason::CriteriaSatisfied),
+    );
+    assert_eq!(root_goal(&fx).await, satisfied);
+    let root = fx.task_snapshot().await;
+    assert_eq!(root.status, AgentTaskStatus::InProgress);
+    assert_eq!(root.outstanding_escrow, 1, "its own run is still live");
+
+    fail_own_run(&fx).await;
+
+    assert_ended_for(
+        &fx.task_snapshot().await,
+        AgentGoalTerminalReason::CriteriaSatisfied,
+        AgentGoalStatus::Satisfied,
+    );
 }
 
 /// Case (b): a human-owned continuous root never has a run, so only an
@@ -1400,7 +1429,7 @@ async fn a_root_door_decision_that_does_not_fit_leaves_the_goal_undecided() {
 }
 
 /// The same refusal on a continuous root: the decision that did not fit has
-/// not retired the wake gate either, so the next occurrence is admitted.
+/// not retired the wake gate either.
 #[tokio::test]
 async fn a_root_door_decision_that_does_not_fit_leaves_the_gate_open() {
     let fx = fixture(
@@ -1505,8 +1534,8 @@ async fn a_cancelled_result_with_an_unreadable_verdict_still_shows_a_terminated_
 }
 
 /// Two epochs run at once and both judge the goal. The first result decides
-/// it; the second's verdict is turned down, its result still settles, and the
-/// log names the refusal's code and no application id.
+/// it; the second's verdict is turned down and its result still settles. That
+/// is the normal course for overlapping epochs, so it is no warning.
 #[tokio::test]
 async fn a_second_epochs_verdict_on_a_decided_goal_is_turned_down() {
     let logs = CapturingSubscriber::install_global();
@@ -1548,23 +1577,50 @@ async fn a_second_epochs_verdict_on_a_decided_goal_is_turned_down() {
         Some("accepted")
     );
     assert_eq!(fx.task_snapshot().await.outstanding_escrow, 0);
-    let warnings: Vec<String> = logs
+    // The capture is shared by every test of this binary, so each line that
+    // names this code is checked, whichever test wrote it.
+    let lines = turned_down(&logs, "goal-terminal");
+    assert!(!lines.is_empty(), "the refusal is logged");
+    for line in &lines {
+        assert!(line.contains("DEBUG"), "{line}");
+    }
+}
+
+/// The captured lines that say a root turned down a verdict under `code`.
+/// None of them may name anything of the application's.
+fn turned_down(logs: &CapturingSubscriber, code: &str) -> Vec<String> {
+    let lines: Vec<String> = logs
         .events()
         .into_iter()
-        .filter(|event| {
-            event.contains("turned down an epoch's verdict") && event.contains("goal-terminal")
-        })
+        .filter(|event| event.contains("turned down an epoch's verdict") && event.contains(code))
         .collect();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    for id in [TENANT, TASK, goal_id().as_str()] {
-        assert!(!warnings[0].contains(id), "{}", warnings[0]);
+    let (wake, epoch) = {
+        let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+        let (epoch, _run) = epoch_scopes_for(binding.wake_id());
+        (binding.wake_id().clone(), epoch)
+    };
+    for line in &lines {
+        for id in [
+            TENANT,
+            TASK,
+            goal_id().as_str(),
+            wake.as_str(),
+            epoch.task().as_str(),
+            // Every derived wake and epoch id starts with one of these.
+            "wake-",
+            "epoch-",
+        ] {
+            assert!(!line.contains(id), "{id}: {line}");
+        }
     }
+    lines
 }
 
 /// A result for an epoch the root never admitted holds no budget out on its
 /// ledger, so its verdict is turned down, whatever it says.
 #[tokio::test]
 async fn a_verdict_from_an_epoch_the_root_never_admitted_is_refused() {
+    let logs = CapturingSubscriber::install_global();
     let fx = fixture(Root::AgentOwned, QueuedEvaluator::satisfied());
     create_root(&fx, Root::AgentOwned).await;
     let (_epoch, run) = hold_epoch(&fx, 5).await;
@@ -1587,4 +1643,10 @@ async fn a_verdict_from_an_epoch_the_root_never_admitted_is_refused() {
         detail.ends_with(" verdict-refused escrow-child-unknown"),
         "{detail}"
     );
+    // The goal still waits for a verdict, so this one is a warning.
+    let lines = turned_down(&logs, "escrow-child-unknown");
+    assert!(!lines.is_empty(), "the refusal is logged");
+    for line in &lines {
+        assert!(line.contains("WARN"), "{line}");
+    }
 }

@@ -1695,7 +1695,11 @@ async fn a_terminated_agents_cancellation_is_recorded_under_one_derived_operatio
             .filter(|entry| entry.kind == AgentTaskHistoryKind::CancellationRequested)
             .map(|entry| entry.operation_id.clone())
             .collect();
-        assert_eq!(requested, [expected.clone()], "assigned: {assigned}");
+        assert_eq!(
+            requested,
+            std::slice::from_ref(&expected),
+            "assigned: {assigned}"
+        );
     }
 }
 
@@ -1898,7 +1902,9 @@ async fn a_run_whose_dispatch_is_refused_first_winds_down_as_a_cancel() {
 }
 
 /// A run already ending for a reason of its own keeps it when its task's
-/// cancel, which carries another, reaches it.
+/// cancel, which carries another, reaches it. Two checks hold this, and
+/// either would do: a run-cancel leaves a run that is winding down as it is,
+/// and a wind-down never replaces a reason already recorded.
 #[tokio::test]
 async fn a_run_already_ending_keeps_its_own_reason_over_its_tasks_cancel() {
     let fx = proposing_fixture();
@@ -1922,12 +1928,11 @@ async fn a_run_already_ending_keeps_its_own_reason_over_its_tasks_cancel() {
     let by_hand = AgentRunTerminalReason::CancellationRequested {
         reason: "operator stopped the work".to_string(),
     };
+    let run = fx.run_snapshot().await.expect("the run exists");
     assert_eq!(
-        fx.run_snapshot()
-            .await
-            .expect("the run exists")
-            .terminal_reason,
-        Some(by_hand.clone())
+        (run.status, run.terminal_reason),
+        (AgentRunStatus::Cancelling, Some(by_hand.clone())),
+        "the run is winding down, and has not ended"
     );
     assert_eq!(
         fx.task_snapshot().await.status,

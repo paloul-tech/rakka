@@ -14836,13 +14836,18 @@ where
     /// replayed delivery answers from the journal without a new transition, so
     /// it emits nothing.
     ///
-    /// The warning carries the refusal's code and no application identity, as
-    /// the crate's other warnings do. The refusal's message can name the goal,
-    /// so it stays out.
+    /// On a goal that `goal_before` shows was decided already, the line is
+    /// written at debug level: the goal waits for no verdict, and epochs that
+    /// overlap turn one down in the normal course.
+    ///
+    /// The line carries the refusal's code and no tenant, task, goal or wake
+    /// id, as the warnings for a refused creation and a stranded result do.
+    /// The refusal's message can name the goal, so it stays out.
     fn record_epoch_settlement(
         &self,
         envelope: &AgentExchangeEnvelope,
         reply: &AgentExchangeReply,
+        goal_before: Option<AgentGoalStatus>,
     ) {
         if envelope.kind() != AgentExchangeKind::EpochResult
             || reply.is_replayed()
@@ -14875,7 +14880,15 @@ where
                 .and_then(|entry| entry.detail.split_once(EPOCH_VERDICT_REFUSED))
                 .map(|(_, code)| code.to_string())
         });
-        if let Some(code) = refused {
+        let Some(code) = refused else {
+            return;
+        };
+        if goal_before.is_some_and(AgentGoalStatus::is_terminal) {
+            tracing::debug!(
+                code = code.as_str(),
+                "the root turned down an epoch's verdict on a goal already decided"
+            );
+        } else {
             tracing::warn!(
                 code = code.as_str(),
                 "the root turned down an epoch's verdict and settled the epoch without it"
@@ -15150,7 +15163,7 @@ where
         self.record_stagnation_trips(stagnation_before);
         self.record_lifecycle_transition(lifecycle_before);
         self.record_goal_status_transition(goal_before);
-        self.record_epoch_settlement(envelope, &reply);
+        self.record_epoch_settlement(envelope, &reply, goal_before);
         self.record_dependency_outcomes(resolved_before);
         // Accepting a delivered exchange makes *local* progress only: it may
         // cancel a continuous root whose cancelled epoch shows its epoch agent

@@ -263,7 +263,8 @@ async fn a_redelivered_creation_of_an_ended_epoch_is_accepted() {
 
 /// The same redelivery through the root's own settle pass: the reply to the
 /// first delivery is lost, and the epoch's journal has forgotten it. The root
-/// learns that its epoch runs, and nothing else on either record moves.
+/// learns that its epoch runs. Neither task changes, and the root's history
+/// records nothing.
 #[tokio::test]
 async fn an_adopted_epoch_leaves_the_root_as_it_was() {
     let (fx, metrics) = fixture();
