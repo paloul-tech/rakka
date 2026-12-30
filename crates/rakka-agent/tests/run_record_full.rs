@@ -762,6 +762,12 @@ async fn a_full_run_with_calls_and_an_answer_proposes_nothing() {
     let record = stored(&fx).await;
     let loop_state = record.state.loop_state().expect("the loop is started");
     assert_eq!(loop_state.proposal(), None, "nothing is proposed");
+    let consumed = loop_state.budget().consumption();
+    assert_eq!(
+        (consumed.tokens, consumed.cost_micros),
+        (12, 2),
+        "the turn it ended in is charged once (issue #357)"
+    );
     assert_task_failed_as_full(&fx).await;
 }
 

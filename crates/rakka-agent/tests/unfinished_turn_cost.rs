@@ -13,8 +13,8 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use common::*;
 use rakka_agent::testkit::{sweep_crash_points, ScriptedDispatcher};
@@ -284,7 +284,7 @@ async fn a_cancel_at_any_point_charges_each_turn_once() {
     let writes = reference.runs.writes();
     assert_ended_charged(&reference, AgentRunStatus::Completed, 2).await;
 
-    let recorded_and_held = Arc::new(AtomicUsize::new(0));
+    let recorded_and_held = Arc::new(Mutex::new(BTreeSet::new()));
     let seen = recorded_and_held.clone();
     sweep_crash_points(writes, |nth, point| {
         let seen = seen.clone();
@@ -316,7 +316,7 @@ async fn a_cancel_at_any_point_charges_each_turn_once() {
             if state.phase() == AgentLoopPhase::DecidingContinuation
                 && state.pending_turn().is_some()
             {
-                seen.fetch_add(1, Ordering::SeqCst);
+                seen.lock().expect("not poisoned").insert(state.turn());
             }
 
             if !run.status.is_terminal() {
@@ -334,8 +334,43 @@ async fn a_cancel_at_any_point_charges_each_turn_once() {
         }
     })
     .await;
-    assert!(
-        recorded_and_held.load(Ordering::SeqCst) >= 2,
+    assert_eq!(
+        *recorded_and_held.lock().expect("not poisoned"),
+        BTreeSet::from([1, 2]),
         "the sweep cancelled each turn between its charge and its clearing"
     );
+}
+
+/// The owner is lost at each write of a run whose tool call fails, which
+/// includes the write that ends the run and charges the turn. Whoever takes
+/// the run over charges it once.
+#[tokio::test]
+async fn a_crash_while_a_run_fails_charges_its_turn_once() {
+    let failing = || {
+        ScriptedDispatcher::new()
+            .with_turn(calling(TOOL, json!({ "n": 1 })).with_usage(TURN))
+            .with_tool_failure(TOOL, "tool-unavailable", "the tool is down")
+    };
+    let reference = started(failing(), task_definition()).await;
+    reference.runs.reset_writes();
+    reference.pump().await.expect("the run comes to rest");
+    let writes = reference.runs.writes();
+
+    sweep_crash_points(writes, |nth, point| async move {
+        let at = format!("{point:?} at write {nth}");
+        let fx = started(failing(), task_definition()).await;
+        fx.runs.crash_at(nth, point);
+        let _ = fx.pump().await;
+        fx.runs.assert_crash_fired(nth, point);
+        fx.runs.survive();
+
+        fx.pump()
+            .await
+            .unwrap_or_else(|error| panic!("{at}: {error}"));
+        let run = the_run(&fx).await;
+        assert_eq!(run.status, AgentRunStatus::Failed, "{at}");
+        assert_eq!(charged(&run), turns(1), "{at}: the run's own totals");
+        assert_eq!(ledger(&fx).await, turns(1), "{at}: the task's ledger");
+    })
+    .await;
 }

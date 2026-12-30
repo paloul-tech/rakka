@@ -48,8 +48,13 @@ before the run leaves that phase. A run cancelled in between holds a charged
 turn at `DecidingContinuation`, so it is not charged again. `terminate` charges
 before it moves the phase to `Complete`.
 
+A record from before issue #189 can break that rule, with a call of an earlier
+turn still out. Its result can land at `DecidingContinuation`, rest the turn
+again and have it charged twice. That is older than this change and stays.
+
 The charge comes at the end of the run and not when the end is decided, because
-a run cancelled with its model call out still takes that answer.
+a run cancelled with its model call out still takes that answer, unless the
+worker making the call is lost.
 
 ## Proofs
 
@@ -57,4 +62,7 @@ a run cancelled with its model call out still takes that answer.
 2. The owner is lost at every write of a two-turn run, on both sides of the
    write, and the run is cancelled there. It is charged for each answer it took,
    once. The sweep includes a cancel between a turn's charge and its clearing.
-3. A task limited to a cost of 5 gives its second run 2, and starts no third.
+3. The owner is lost at every write of a run whose tool call fails. The turn is
+   charged once.
+4. A run whose record is too full for its turn's calls is charged for the turn.
+5. A task limited to a cost of 5 gives its second run 2, and starts no third.

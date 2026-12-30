@@ -1466,6 +1466,11 @@ impl AgentLoopState {
     /// [`AgentLoopPhase::DecidingContinuation`] in one write, and the turn is
     /// cleared before the run leaves that phase. A run at
     /// [`AgentLoopPhase::Complete`] has ended, and its end charged the turn.
+    ///
+    /// One record breaks that rule. A binary before issue #189 could go on to
+    /// a later turn with a call of an earlier one out. That call's result can
+    /// land at `DecidingContinuation` and rest the turn a second time, which
+    /// charges it again.
     pub(crate) fn uncharged_turn_usage(&self) -> Option<crate::model::AgentModelUsage> {
         match self.phase {
             AgentLoopPhase::DecidingContinuation | AgentLoopPhase::Complete => None,
