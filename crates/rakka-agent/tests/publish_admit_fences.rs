@@ -11,11 +11,11 @@ use std::collections::BTreeSet;
 use rakka_agent::{
     load_agent_entity_state, AgentAdmissionEvaluator, AgentAdmissionRequirement,
     AgentAuthorityEnvelope, AgentDefinition, AgentDefinitionId, AgentEntityCommand,
-    AgentEntityOutcome, AgentEntityReply, AgentEntitySnapshot, AgentEntityState, AgentEntityStore,
-    AgentId, AgentModelProfileId, AgentOperationClass, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentRevisionProvenance, AgentSchemaPolicy, AgentScope, AgentSettings,
-    AgentToolDeclaration, AgentToolId, AutonomyAdmissionDecision, TenantId,
-    AGENT_ADMISSION_DETAIL_MAX_LENGTH, AGENT_TERMINATED_CODE,
+    AgentEntityError, AgentEntityOutcome, AgentEntityReply, AgentEntitySnapshot, AgentEntityState,
+    AgentEntityStore, AgentId, AgentModelProfileId, AgentOperationClass, AgentOperationId,
+    AgentOperationKind, AgentRevisionNumber, AgentRevisionProvenance, AgentSchemaPolicy,
+    AgentScope, AgentSettings, AgentSettingsChange, AgentToolDeclaration, AgentToolId,
+    AutonomyAdmissionDecision, TenantId, AGENT_ADMISSION_DETAIL_MAX_LENGTH, AGENT_TERMINATED_CODE,
 };
 use rakka_agent_workflow::{
     AgentAuditEventId, AgentCausationId, AgentTimestampMillis, PrincipalRef,
@@ -515,8 +515,13 @@ async fn a_refused_admit_changes_neither_the_admission_revision_nor_its_provenan
         assert_eq!(state.admission_provenance(), Some(&provenance(5)));
     };
 
+    let refused_with = |error: &AgentEntityError, code: &str, detail: &str| {
+        assert_eq!(error.code(), code, "{error}");
+        assert!(error.to_string().contains(detail), "{error}");
+    };
+
     // A stale expectation.
-    agent
+    let error = agent
         .apply(admit_command(
             "admit-stale-expectation",
             interactive_decision(1, 1, 6),
@@ -525,6 +530,11 @@ async fn a_refused_admit_changes_neither_the_admission_revision_nor_its_provenan
         ))
         .await
         .expect_err("a stale expectation is refused");
+    refused_with(
+        &error,
+        "stale-admission-revision",
+        "expected admission revision 1",
+    );
     unchanged(&load(&store).await);
 
     // A decision the definition fails: an unattended class against a
@@ -539,7 +549,7 @@ async fn a_refused_admit_changes_neither_the_admission_revision_nor_its_provenan
         AgentTimestampMillis::new(7),
     )
     .expect("a complete unattended decision");
-    agent
+    let error = agent
         .apply(admit_command(
             "admit-unverifiable",
             unverifiable,
@@ -548,11 +558,12 @@ async fn a_refused_admit_changes_neither_the_admission_revision_nor_its_provenan
         ))
         .await
         .expect_err("a decision the definition fails is refused");
+    refused_with(&error, "admission-requirement-unmet", "bounded-budgets");
     unchanged(&load(&store).await);
 
     // A stale decision.
     move_the_definition_on(&mut agent).await;
-    agent
+    let error = agent
         .apply(admit_command(
             "admit-stale-decision",
             interactive_decision(1, 1, 8),
@@ -561,7 +572,64 @@ async fn a_refused_admit_changes_neither_the_admission_revision_nor_its_provenan
         ))
         .await
         .expect_err("a stale decision is refused");
+    refused_with(
+        &error,
+        "stale-admission-revision",
+        "evaluated definition revision 1",
+    );
     unchanged(&load(&store).await);
+}
+
+/// The admission revision counts admissions and retractions only: a settings
+/// update, a suspension and a resume leave it, and the admission, alone.
+#[tokio::test]
+async fn settings_and_lifecycle_commands_leave_the_admission_revision_alone() {
+    let store = Store::new();
+    let mut agent = instantiated(&store).await;
+    agent
+        .apply(admit_command(
+            "admit-a",
+            interactive_decision(1, 1, 3),
+            None,
+            Some(provenance(5)),
+        ))
+        .await
+        .expect("the admission applies");
+    let admitted = load(&store).await;
+    assert_eq!(admitted.admission_revision(), AgentRevisionNumber::new(2));
+
+    let commands = [
+        AgentEntityCommand::UpdateSettings {
+            operation_id: op("settings"),
+            expected_revision: AgentRevisionNumber::INITIAL,
+            changes: vec![AgentSettingsChange::ModelProfile(
+                AgentModelProfileId::new("frontier").expect("model profile id should be valid"),
+            )],
+            provenance: Box::new(provenance(6)),
+        },
+        AgentEntityCommand::Suspend {
+            operation_id: op("suspend"),
+            expected_lifecycle_revision: AgentRevisionNumber::INITIAL,
+            provenance: Box::new(provenance(7)),
+        },
+        AgentEntityCommand::Resume {
+            operation_id: op("resume"),
+            expected_lifecycle_revision: AgentRevisionNumber::new(2),
+            provenance: Box::new(provenance(8)),
+        },
+    ];
+    for command in commands {
+        let name = format!("{command:?}");
+        let outcome = applied(agent.apply(command).await.expect("the command applies"));
+        assert_eq!(
+            outcome.admission_revision,
+            AgentRevisionNumber::new(2),
+            "{name}"
+        );
+        let state = load(&store).await;
+        assert_eq!(state.admission(), admitted.admission(), "{name}");
+        assert_eq!(state.admission_provenance(), Some(&provenance(5)), "{name}");
+    }
 }
 
 #[tokio::test]
