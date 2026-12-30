@@ -1184,6 +1184,54 @@ async fn postgres_the_embedding_pass_reads_past_a_claim_id_this_build_refuses_wh
             (0, 0, 1, None),
         ]
     );
+
+    // A page of three reads on for what the refused rows left it short of,
+    // and takes no fourth row whose id it reads.
+    let wide = &scopes.foreign;
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        ids.push(
+            append(&store, wide, &format!("claim-{index}"), "the car is here")
+                .await
+                .claim_id,
+        );
+    }
+    ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for source in [&ids[0], &ids[1], &ids[4]] {
+        let refused = format!("{}|x", source.as_str());
+        plant_refused_claim_id(&raw, wide, source, &refused).await;
+    }
+    let first = embed_claims(&store, &embedder, &unclassified(), wide, None, 3)
+        .await
+        .expect("a refused claim id never fails the pass");
+    assert_eq!(
+        (
+            first.embedded,
+            first.failed,
+            first.undecodable,
+            first.next.as_ref()
+        ),
+        (3, 0, 2, Some(&ids[2]))
+    );
+    let second = embed_claims(
+        &store,
+        &embedder,
+        &unclassified(),
+        wide,
+        first.next.as_ref(),
+        3,
+    )
+    .await
+    .expect("a refused claim id never fails the pass");
+    assert_eq!(
+        (
+            second.embedded,
+            second.failed,
+            second.undecodable,
+            second.next
+        ),
+        (2, 0, 1, None)
+    );
     schema.drop().await;
 }
 
