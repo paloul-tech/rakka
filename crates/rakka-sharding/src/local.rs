@@ -82,11 +82,16 @@ impl LocalEntityContext {
     /// `ActorSystem`: the entity's [`actor_name`](Self::actor_name), `~` and
     /// the suffix.
     ///
-    /// No entity's name contains `~`, so the name is not another entity's, and
-    /// it is this entity's alone. A suffix joined with a hyphen has neither
-    /// property: `task-1` and the suffix `run` give the name of the entity
-    /// `task-1-run` in the same shard, and one of the two cannot start (issue
-    /// #347).
+    /// No entity's name contains `~`, so the name is neither another entity's
+    /// nor that of another entity's child. A suffix joined with a hyphen has
+    /// neither property: `task-1` and the suffix `run` give the name of the
+    /// entity `task-1-run` in the same shard, and one of the two cannot start
+    /// (issue #347).
+    ///
+    /// The name is the same each time the entity starts. A child that is still
+    /// handling a message outlives the entity that started it, and the next
+    /// child of that name is refused until it stops. Where that can happen, end
+    /// the suffix with something that changes, such as a counter.
     ///
     /// The suffix is taken as it is, so spawning refuses one with a character
     /// no actor name may have, such as `/`.
@@ -98,10 +103,12 @@ impl LocalEntityContext {
 
 /// Local route that starts sharded entity actors on demand.
 ///
-/// A route serves one entity type, the first it is asked to deliver to or to
-/// start, and refuses every other as [`EntityDeliveryFailure::Rejected`]. Its
-/// lookups and its shard handoff states name no type, so a second one's
-/// entities would be taken for the first's (issue #347). Clones share the type.
+/// A route serves one entity type and refuses every other as
+/// [`EntityDeliveryFailure::Rejected`]. The type is that of the first message
+/// for its node, or the first start, that it is given, even if that one then
+/// fails; clones share it. The route's lookups name no type, so a second one's
+/// entities would be taken for the first's (issue #347). Neither do its shard
+/// handoffs, which it cannot refuse: give each type a route of its own.
 ///
 /// Each entity occupies one slot that is either active or stopping. Delivery, the
 /// decision to stop an incarnation, and the stop itself all run under the slot
@@ -118,7 +125,8 @@ where
     system: ActorSystem,
     actor_options: ActorOptions,
     factory: Arc<F>,
-    /// The type this route serves, set by the first delivery or activation.
+    /// The type this route serves, set by the first message for this node or
+    /// the first activation.
     entity_type: Arc<OnceLock<EntityType>>,
     actors: Arc<Mutex<SlotRegistry<M>>>,
     shard_states: Arc<Mutex<BTreeMap<ShardId, ShardHandoffState>>>,

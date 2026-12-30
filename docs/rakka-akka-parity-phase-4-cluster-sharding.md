@@ -76,10 +76,14 @@ can change.
 `shard-Cart-3-a%2Fb~durable`. No entity's name contains `~`, so no entity can take
 the name. Do not join a suffix to `actor_name()` with a hyphen: `task-1` and `run`
 give the name of the entity `task-1-run` in the same shard, and whichever starts
-second is refused `actor-path-in-use` (issue #347).
+second is refused `actor-path-in-use` (issue #347). The name is the same each time
+the entity starts, and a child still handling a message outlives the entity that
+started it. Where the entity can start again before its last child has stopped, end
+the suffix with something that changes, such as a counter, as the A2A host does.
 
-A `LocalEntityRoute` wired by hand serves one entity type, the first it is asked to
-deliver to or to start. It refuses every other with
+A `LocalEntityRoute` wired by hand, or made by `process_backed_entity_route`, serves
+one entity type: that of the first message for its node, or the first start, that it
+is given. It refuses every other with
 `EntityDeliveryFailure::Rejected`, whose reason names both types. Give each type a
 route of its own, as `ClusterSharding` does: a route keeps its entities by id and
 its handoff states by shard, and neither names a type.

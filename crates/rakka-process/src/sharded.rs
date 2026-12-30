@@ -440,7 +440,8 @@ where
     }
 }
 
-/// Creates a local sharding route for process-backed entity actors.
+/// Creates a local sharding route for process-backed entity actors of one
+/// entity type. The route refuses a second type; see [`LocalEntityRoute`].
 pub fn process_backed_entity_route<M, B, F>(
     local_node_id: NodeId,
     system: ActorSystem,

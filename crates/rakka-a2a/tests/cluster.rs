@@ -716,6 +716,20 @@ async fn a_task_is_served_beside_ids_named_after_its_child_actor() {
         .expect("the task is served");
     assert_eq!(canceled.status.state, a2a::TaskState::Canceled);
 
+    // The test says something only while the child's number was probed. More
+    // tests in this file can push it past the range: raise PROBES then.
+    let child = format!("{}~agent-run-", task.id);
+    let snapshot = node.system.snapshot();
+    let number: usize = snapshot
+        .actors()
+        .iter()
+        .find_map(|actor| actor.path().to_string().split_once(&child)?.1.parse().ok())
+        .expect("the task's child actor runs");
+    assert!(
+        (PROBES..2 * PROBES).contains(&number),
+        "no probe had the name of child {number}"
+    );
+
     node.terminate().await;
 }
 
