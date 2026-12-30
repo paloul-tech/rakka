@@ -1250,6 +1250,8 @@ mod tests {
                 result_digest: Some(AgentContentDigest::sha256_of_bytes(b"result")),
                 descendants_created: 0,
                 recorded_at: AgentTimestampMillis::new(3),
+                usage: None,
+                usage_charged: false,
             });
         let resolution = evaluate(&group).expect("all settled");
         assert!(resolution.satisfied);
@@ -1343,6 +1345,8 @@ mod tests {
                 result_digest: Some(digest.clone()),
                 descendants_created: 0,
                 recorded_at: AgentTimestampMillis::new(3),
+                usage: None,
+                usage_charged: false,
             });
             group
                 .cell
@@ -1537,6 +1541,8 @@ mod tests {
             result_digest: Some(AgentContentDigest::sha256_of_bytes(b"result")),
             descendants_created: 0,
             recorded_at: AgentTimestampMillis::new(3),
+            usage: None,
+            usage_charged: false,
         });
         group
             .cell
