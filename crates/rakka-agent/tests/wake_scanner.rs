@@ -13,15 +13,21 @@
 //! either side of every task-store write of the admission transition.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use rakka_agent::testkit::{sweep_crash_points, ExchangeFault, ScriptedDispatcher};
+use rakka_agent::testkit::SharedAtomicWorkflowClock;
+use rakka_agent::testkit::{
+    sweep_crash_points, ExchangeFault, InProcessWakeDelivery, ScriptedDispatcher,
+};
 use rakka_agent::{
     load_agent_task_state, AgentSchemaPolicy, AgentTaskEntityReply, AgentWakeCounters,
-    AgentWakeDisposition, AgentWakeTimerStatus, ScheduleRevision,
+    AgentWakeDisposition, AgentWakeScanOutcome, AgentWakeScanner, AgentWakeScannerSettings,
+    AgentWakeTimerStatus, AgentWakeTimerStore, ScheduleRevision,
 };
 
 mod common;
 
+use common::failing_history::FailingSink;
 use common::{task_scope, Fixture};
 
 fn fixture() -> Fixture {
@@ -226,6 +232,87 @@ async fn a_failed_delivery_holds_back_the_tasks_later_occurrences() {
     assert_eq!(counters.admitted, 1);
     assert_eq!(counters.coalesced, 1);
     assert_eq!(counters.missed, 0);
+    assert_eq!(active_wakes(&fx).await, 1);
+}
+
+/// The admission commits and its task's settle pass then fails, because the
+/// history cannot be written. The scanner is answered `Rejected` with the
+/// fault's own code: the entry stays pending and the task's later due entry is
+/// held back, scan after scan, until the fault clears. The next scan then
+/// finds the first occurrence already admitted.
+#[tokio::test]
+async fn a_task_whose_pass_fails_keeps_its_due_entries_pending() {
+    let fx = fixture();
+    fx.instantiate_agent().await;
+    fx.create_continuous_task().await;
+    fx.schedule_wake(5, ScheduleRevision::INITIAL).await;
+    fx.schedule_wake(50, ScheduleRevision::INITIAL).await;
+    fx.clock.fetch_add(1_000, Ordering::SeqCst);
+    let first = common::scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let second = common::scheduled_wake_binding(50, ScheduleRevision::INITIAL);
+
+    let sink = FailingSink::over(&fx, 1);
+    let mut scanner = AgentWakeScanner::with_clock_and_metrics(
+        AgentWakeTimerStore::new(fx.wakes.clone()),
+        InProcessWakeDelivery::new(
+            fx.tasks.clone(),
+            fx.agents.clone(),
+            sink.clone(),
+            fx.router.clone(),
+            fx.clock.clone(),
+        )
+        .with_wake_timers(fx.rewake_parker.clone()),
+        SharedAtomicWorkflowClock::new(fx.clock.clone()),
+        AgentWakeScannerSettings::default(),
+        Arc::new(rakka_core::NoopMetricsRecorder),
+    );
+    for _scan in 0..2 {
+        let scan = scanner.scan_due().await.expect("the pass runs");
+        assert_eq!(
+            scan.outcomes,
+            [
+                AgentWakeScanOutcome::Rejected {
+                    wake: first.wake_id().clone(),
+                    code: FailingSink::error().code().to_string(),
+                },
+                AgentWakeScanOutcome::HeldBack {
+                    wake: second.wake_id().clone(),
+                    blocked_by: first.wake_id().clone(),
+                },
+            ]
+        );
+        assert_eq!(
+            wake_counters(&fx).await.admitted,
+            1,
+            "the admission itself is on record, once"
+        );
+    }
+
+    sink.restore();
+    let scan = scanner.scan_due().await.expect("the pass runs");
+
+    assert!(
+        matches!(
+            scan.outcomes.as_slice(),
+            [
+                AgentWakeScanOutcome::Dispositioned {
+                    disposition: AgentWakeDisposition::Admitted { .. },
+                    redelivery: true,
+                    marked: AgentWakeTimerStatus::Fired,
+                    ..
+                },
+                AgentWakeScanOutcome::Dispositioned {
+                    disposition: AgentWakeDisposition::Coalesced { .. },
+                    redelivery: false,
+                    ..
+                },
+            ]
+        ),
+        "{:?}",
+        scan.outcomes
+    );
+    let counters = wake_counters(&fx).await;
+    assert_eq!((counters.admitted, counters.coalesced), (1, 1));
     assert_eq!(active_wakes(&fx).await, 1);
 }
 

@@ -431,6 +431,94 @@ async fn resuming_with_nothing_parked_keeps_the_wait_open() {
     );
 }
 
+/// A person who releases an epoch by hand frees its slot, so the root waits
+/// again, under the admission it already counted.
+#[tokio::test]
+async fn releasing_an_epoch_by_hand_parks_under_the_next_count() {
+    let sink = sink();
+    let fx = traced_root(&sink).await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    admit(&fx, binding.clone()).await;
+    assert_eq!(parks(&sink).len(), 1, "the epoch runs");
+
+    fx.apply_task_command(AgentTaskEntityCommand::CompleteWakeOccurrence {
+        operation_id: lifecycle_operation(AgentOperationKind::Command, "manual-release"),
+        wake: binding.wake_id().clone(),
+    })
+    .await
+    .expect("the release applies");
+
+    let parks = parks(&sink);
+    assert_eq!(parks.len(), 2, "the release parked the wait again");
+    assert_eq!(parks[1].span_id.as_deref(), Some(park_span(1).as_str()));
+    assert_eq!(resolutions(&sink).len(), 1, "only the admission's");
+}
+
+/// A goal parked by its stagnation policy closes its gate, and `ResumeGoal`
+/// opens it again: the occurrence that was held is admitted in the resume's
+/// own commit, which ends the wait.
+#[tokio::test]
+async fn resuming_a_stagnant_goal_resolves_with_the_park_only() {
+    let sink = sink();
+    let fx = fixture(&sink);
+    let mut spec = goal_spec_with_stagnation(1, rakka_agent::AgentGoalStagnationAction::Wait);
+    spec.stagnation_policy.repeated_result_epochs = None;
+    spec.stagnation_policy.no_progress_epochs = Some(1);
+    fx.instantiate_agent().await;
+    let reply = fx
+        .apply_task_command(with_creation_telemetry(
+            continuous_goal_control_creation_command(
+                continuous_goal_mode(wake_policy()),
+                goal_spec_draft(spec, true),
+            ),
+            context(ROOT_PARENT),
+        ))
+        .await
+        .expect("the root is created");
+    assert!(matches!(reply, AgentTaskEntityReply::Applied { .. }));
+    let first = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    admit(&fx, first.clone()).await;
+    accept_on_root(&fx, &epoch_result(&first, AgentTaskStatus::Completed)).await;
+    admit(
+        &fx,
+        scheduled_wake_binding(65_000, ScheduleRevision::INITIAL),
+    )
+    .await;
+    assert_eq!(
+        resolutions(&sink).len(),
+        1,
+        "the closed gate holds the second"
+    );
+    let goal = load_agent_task_state(&fx.tasks, &task_scope(), &AgentSchemaPolicy::default())
+        .await
+        .expect("the root state loads")
+        .expect("the root exists")
+        .task()
+        .expect("the root is created")
+        .goal_state
+        .clone()
+        .expect("the goal record exists");
+    assert_eq!(goal.status(), rakka_agent::AgentGoalStatus::Waiting);
+
+    fx.apply_task_command(AgentTaskEntityCommand::ResumeGoal {
+        operation_id: lifecycle_operation(AgentOperationKind::Command, "resume-goal"),
+        expected_status_revision: goal.status_revision(),
+        top_up: None,
+        provenance: Box::new(provenance(12)),
+    })
+    .await
+    .expect("the resume applies");
+
+    let resolutions = resolutions(&sink);
+    assert_eq!(resolutions.len(), 2);
+    assert_eq!(resolution(&resolutions[1]), Some("admitted"));
+    assert_eq!(
+        link(&resolutions[1], LINK_KIND_PARKED_WAIT),
+        Some(park_span(1).as_str())
+    );
+    assert_eq!(link(&resolutions[1], LINK_KIND_RESUME_REQUEST), None);
+}
+
 #[tokio::test]
 async fn activating_a_proposed_goal_resolves_with_the_park_only() {
     let sink = sink();
@@ -678,6 +766,65 @@ async fn a_resolution_whose_settle_pass_fails_closes_once() {
         .filter(|segment| segment.operation.as_label() == "wake-admit")
         .count();
     assert_eq!(admits, 1);
+}
+
+/// The accepted loss: a store that commits the resolving write and then
+/// reports an error leaves the caller's record as it was, so that call closes
+/// nothing, and the re-drive answers `Duplicate`, which made no transition.
+/// The wait's segments are lost and the admission is not.
+#[tokio::test]
+async fn a_resolving_write_that_commits_and_then_fails_loses_its_segments() {
+    let sink = sink();
+    let fx = traced_root(&sink).await;
+    let command = wake_admission_command(scheduled_wake_binding(5, ScheduleRevision::INITIAL))
+        .expect("the command derives");
+
+    fx.tasks.crash_at(1, CrashPoint::AfterWrite);
+    let failed = fx.apply_task_command(command.clone()).await;
+    assert!(failed.is_err(), "the store reported an error: {failed:?}");
+    fx.tasks.assert_crash_fired(1, CrashPoint::AfterWrite);
+    fx.tasks.survive();
+    assert_eq!(controller(&fx).await.counters().admitted, 1);
+    assert_eq!(resolutions(&sink).len(), 0);
+
+    let replay = fx
+        .apply_task_command(command)
+        .await
+        .expect("the re-drive answers");
+    assert!(matches!(replay, AgentTaskEntityReply::Duplicate { .. }));
+    assert_eq!(controller(&fx).await.counters().admitted, 1);
+    assert_eq!(resolutions(&sink).len(), 0, "a duplicate closes nothing");
+    assert_eq!(parks(&sink).len(), 1, "and the root still parked once");
+}
+
+/// A commit that can end or start the wake wait is compared around it, and
+/// the source is where a new one that is not would show. In `task.rs` the
+/// host commits in four places: `initiate_observing_wait` and `transition`,
+/// whose caller `apply_once` compares, `accept`, and the drive of owed
+/// exchanges, which `drive_owed` compares. A fifth has to go through one of
+/// them, or compare the wait itself and be counted here. What this does not
+/// see is a caller of `transition` that is not a command.
+#[test]
+fn every_commit_of_the_task_entity_compares_the_wake_wait() {
+    let source: String = include_str!("../src/task.rs")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    let count = |call: &str| source.matches(call).count();
+
+    assert_eq!(count("self.host.initiate("), 2);
+    assert_eq!(count("self.host.accept("), 1);
+    assert_eq!(count("drive_exchanges(&mutself.host"), 1);
+    assert_eq!(count("&mutself.host"), 1, "nothing else is handed the host");
+    // The host's other public writes belong to that drive.
+    for write in [
+        "settle",
+        "record_unsettleable_refusal",
+        "record_delivery_failure",
+    ] {
+        assert_eq!(count(&format!("self.host.{write}(")), 0, "{write}");
+    }
 }
 
 /// An epoch whose creation its target refuses ends as a failed epoch that

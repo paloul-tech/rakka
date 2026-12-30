@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{tenant, Fixture};
+use common::{team_history_rows, tenant, Fixture};
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
     AgentCapabilityId, AgentChoreographyError, AgentGoalId, AgentId, AgentOperationId,
@@ -622,22 +622,6 @@ impl AgentTeamHistoryStore for HealableHistory {
     }
 }
 
-/// How many rows the fixture's team history holds.
-async fn published_rows(fx: &Fixture) -> usize {
-    let mut rows = 0;
-    let mut cursor = Some(AgentTeamHistoryCursor::start());
-    while let Some(position) = cursor {
-        let page = fx
-            .team_history
-            .read(&team_scope(), position)
-            .await
-            .expect("the history reads");
-        rows += page.entries.len();
-        cursor = page.next;
-    }
-    rows
-}
-
 /// A pass that starts with a full outbox publishes it at its headroom fence,
 /// before any step of its own. Those rows count, and so does the row the pass
 /// then records itself (issue #278).
@@ -680,7 +664,7 @@ async fn a_settle_pass_counts_the_rows_its_fence_published() {
             .len(),
         FULL
     );
-    let published = published_rows(&fx).await;
+    let published = team_history_rows(&fx, &team_scope()).await;
 
     sink.down.store(false, Ordering::SeqCst);
     fx.clock.fetch_add(EXPIRY, Ordering::SeqCst);
@@ -690,7 +674,10 @@ async fn a_settle_pass_counts_the_rows_its_fence_published() {
         .expect("the team settles");
 
     assert!(progress.expiry_observed, "the pass recorded a row itself");
-    assert_eq!(published_rows(&fx).await - published, FULL + 1);
+    assert_eq!(
+        team_history_rows(&fx, &team_scope()).await - published,
+        FULL + 1
+    );
     assert_eq!(progress.history_flushed, FULL + 1);
     assert!(team
         .state()

@@ -8779,7 +8779,7 @@ fn apply_epoch_result(
         None => None,
         Some(Err(refusal)) => Some(refusal.code),
         Some(Ok(mut decided)) => match settle_epoch_end(&mut decided, end(label.clone()), now) {
-            Ok(applied) => return accept_epoch_result(state, *decided, applied),
+            Ok(applied) => return accept_epoch_result(state, decided, applied),
             // Defence: the decision fit the full bound, and a decided goal's
             // settlement only takes from the record, so this is not expected
             // to fail. Should it, the result settles undecided below rather
@@ -8788,7 +8788,7 @@ fn apply_epoch_result(
         },
     };
     let detail = match turned_down {
-        Some(code) => format!("{label} verdict-refused {code}"),
+        Some(code) => format!("{label}{EPOCH_VERDICT_REFUSED}{code}"),
         None => label,
     };
 
@@ -8800,22 +8800,26 @@ fn apply_epoch_result(
     // owes.
     let mut scratch = Box::new(state.clone());
     match settle_epoch_end(&mut scratch, end(detail), now) {
-        Ok(applied) => accept_epoch_result(state, *scratch, applied),
+        Ok(applied) => accept_epoch_result(state, scratch, applied),
         Err(error) => AgentExchangeTransition::new(refuse(state, error.code(), error.to_string())),
     }
 }
+
+/// What an epoch's settlement detail puts before the code its verdict was
+/// turned down with, after the epoch's outcome and wake.
+const EPOCH_VERDICT_REFUSED: &str = " verdict-refused ";
 
 /// Commits `settled`, the root an epoch's result settled, and answers the
 /// result with the wake's release, owing whatever the settlement owes.
 fn accept_epoch_result(
     state: &mut AgentTaskState,
-    settled: AgentTaskState,
+    settled: Box<AgentTaskState>,
     (release, owed): (
         Option<crate::wake::AgentWakeRelease>,
         Vec<AgentExchangeEnvelope>,
     ),
 ) -> AgentExchangeTransition {
-    *state = settled;
+    *state = *settled;
     let outcome = release.map(AgentWakeOutcome::Release);
     let payload = AgentExchangePayload::encode(AGENT_EPOCH_RESULT_OUTCOME_PAYLOAD_TYPE, &outcome)
         .unwrap_or_else(|_| AgentExchangePayload::empty(AGENT_EPOCH_RESULT_OUTCOME_PAYLOAD_TYPE));
@@ -8898,6 +8902,24 @@ impl From<crate::evaluation::AgentGoalEvaluationError> for VerdictRefusal {
     }
 }
 
+/// Refuses `record` unless it judges the goal the task in `state` is bound to.
+fn ensure_judges_the_tasks_goal(
+    state: &AgentTaskState,
+    record: &AgentGoalEvaluationRecord,
+) -> Result<(), VerdictRefusal> {
+    let bound = state.task.as_ref().and_then(|task| task.goal.as_ref());
+    if bound == Some(&record.goal) {
+        return Ok(());
+    }
+    Err(VerdictRefusal::new(
+        "task-goal-evaluation-forged",
+        format!(
+            "the evaluation judges goal {}, which this task does not coordinate",
+            record.goal
+        ),
+    ))
+}
+
 /// Decides the goal of the root in `state` from `record`, a completed goal
 /// evaluation. The one body behind the root's own door
 /// ([`apply_goal_evaluation`]) and an epoch's verdict ([`try_epoch_verdict`],
@@ -8913,24 +8935,12 @@ fn decide_from_evaluation(
     operation_id: &AgentOperationId,
     now: AgentTimestampMillis,
 ) -> Result<(), VerdictRefusal> {
-    let (goal_id, expected) = match state.task.as_ref() {
-        Some(task) => (
-            task.goal.clone(),
-            task.goal_state
-                .as_deref()
-                .map(AgentGoalState::status_revision),
-        ),
-        None => (None, None),
-    };
-    if goal_id.as_ref() != Some(&record.goal) {
-        return Err(VerdictRefusal::new(
-            "task-goal-evaluation-forged",
-            format!(
-                "the evaluation judges goal {}, which this task does not coordinate",
-                record.goal
-            ),
-        ));
-    }
+    ensure_judges_the_tasks_goal(state, record)?;
+    let expected = state
+        .task
+        .as_ref()
+        .and_then(|task| task.goal_state.as_deref())
+        .map(AgentGoalState::status_revision);
     let reason = match record.outcome {
         crate::evaluation::AgentGoalEvaluationOutcome::Satisfied => {
             AgentGoalTerminalReason::CriteriaSatisfied
@@ -9086,15 +9096,11 @@ fn apply_goal_evaluation(
             ))
         }
     };
-    let (assigned, goal_id) = match state.task.as_ref() {
-        Some(task) => (
-            task.assignment
-                .as_ref()
-                .map(|assignment| assignment.run.clone()),
-            task.goal.clone(),
-        ),
-        None => (None, None),
-    };
+    let assigned = state
+        .task
+        .as_ref()
+        .and_then(|task| task.assignment.as_ref())
+        .map(|assignment| assignment.run.clone());
     if assigned.as_ref() != Some(&sender) {
         return AgentExchangeTransition::new(refuse(
             state,
@@ -9102,15 +9108,9 @@ fn apply_goal_evaluation(
             format!("the evaluation was sent by run {sender}, which is not the current assignment"),
         ));
     }
-    if goal_id.as_ref() != Some(&record.goal) {
-        return AgentExchangeTransition::new(refuse(
-            state,
-            "task-goal-evaluation-forged",
-            format!(
-                "the evaluation judges goal {}, which this task does not coordinate",
-                record.goal
-            ),
-        ));
+    // Asked here for an epoch, which keeps its verdict without deciding on it.
+    if let Err(refusal) = ensure_judges_the_tasks_goal(state, &record) {
+        return AgentExchangeTransition::new(refuse(state, &refusal.code, refusal.message));
     }
     // An epoch contributes to the goal and never coordinates it: it keeps its
     // run's verdict for its result to carry to the root (issue #293).
@@ -12452,6 +12452,9 @@ fn apply_dependency_registration(
         return AgentExchangeTransition::new(receipt(state));
     }
     if task.dependents.len() >= AGENT_TASK_MAX_DEPENDENTS {
+        // Retryable by classification, and unmemoized because of it, as
+        // `task-not-created` is above: this task's end answers the next
+        // re-drive with its outcome, before the ceiling is asked.
         return AgentExchangeTransition::new(refuse(
             state,
             "task-dependents-exhausted",
@@ -14829,12 +14832,22 @@ where
     }
 
     /// Emits the settled-epoch counter for a freshly accepted epoch-result
-    /// exchange. A replayed delivery answers from the journal without a new
-    /// transition, so it emits nothing.
+    /// exchange, and a warning when the root turned its verdict down. A
+    /// replayed delivery answers from the journal without a new transition, so
+    /// it emits nothing.
+    ///
+    /// On a goal that `goal_before` shows was decided already, the line is
+    /// written at debug level: the goal waits for no verdict, and epochs that
+    /// overlap turn one down in the normal course.
+    ///
+    /// The line carries the refusal's code and no tenant, task, goal or wake
+    /// id, as the warnings for a refused creation and a stranded result do.
+    /// The refusal's message can name the goal, so it stays out.
     fn record_epoch_settlement(
         &self,
         envelope: &AgentExchangeEnvelope,
         reply: &AgentExchangeReply,
+        goal_before: Option<AgentGoalStatus>,
     ) {
         if envelope.kind() != AgentExchangeKind::EpochResult
             || reply.is_replayed()
@@ -14857,6 +14870,30 @@ where
             &[("outcome", class.as_label())],
         )
         .ok();
+        // The settlement committed just above, so its row is still owed.
+        let refused = self.state().ok().and_then(|state| {
+            state
+                .pending_history()
+                .iter()
+                .rev()
+                .find(|entry| entry.kind == AgentTaskHistoryKind::EpochSettled)
+                .and_then(|entry| entry.detail.split_once(EPOCH_VERDICT_REFUSED))
+                .map(|(_, code)| code.to_string())
+        });
+        let Some(code) = refused else {
+            return;
+        };
+        if goal_before.is_some_and(AgentGoalStatus::is_terminal) {
+            tracing::debug!(
+                code = code.as_str(),
+                "the root turned down an epoch's verdict on a goal already decided"
+            );
+        } else {
+            tracing::warn!(
+                code = code.as_str(),
+                "the root turned down an epoch's verdict and settled the epoch without it"
+            );
+        }
     }
 
     /// The controller's monotone admission count, read from the durable state.
@@ -15126,7 +15163,7 @@ where
         self.record_stagnation_trips(stagnation_before);
         self.record_lifecycle_transition(lifecycle_before);
         self.record_goal_status_transition(goal_before);
-        self.record_epoch_settlement(envelope, &reply);
+        self.record_epoch_settlement(envelope, &reply, goal_before);
         self.record_dependency_outcomes(resolved_before);
         // Accepting a delivered exchange makes *local* progress only: it may
         // cancel a continuous root whose cancelled epoch shows its epoch agent
@@ -18517,6 +18554,57 @@ impl From<AgentTaskError> for AgentChoreographyError {
                 message: other.to_string(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod epoch_result_decode_tests {
+    use super::*;
+
+    /// Both structs are taken apart in full, so a field added to one and not
+    /// to the other does not compile here.
+    #[test]
+    fn a_result_read_without_its_verdict_keeps_every_other_field() {
+        let consumed = AgentBudgetConsumption {
+            model_calls: 3,
+            ..Default::default()
+        };
+        let sent = AgentEpochResult {
+            wake: AgentWakeId::new("wake-0f3a9c27b1d4").expect("a valid wake id"),
+            task: AgentTaskId::new("epoch-0f3a9c27b1d4").expect("a valid task id"),
+            status: AgentTaskStatus::Completed,
+            consumed,
+            result_digest: Some(AgentContentDigest::sha256_of_json(
+                &serde_json::json!({ "count": 3 }),
+            )),
+            verdict: None,
+        };
+        let mut payload = serde_json::to_value(&sent).expect("the result encodes");
+        payload["verdict"] = serde_json::json!({ "not": "a verdict" });
+
+        let bare: AgentEpochResultWithoutVerdict =
+            serde_json::from_value(payload).expect("the result reads without its verdict");
+
+        let AgentEpochResultWithoutVerdict {
+            wake,
+            task,
+            status,
+            consumed,
+            result_digest,
+        } = bare;
+        let AgentEpochResult {
+            wake: sent_wake,
+            task: sent_task,
+            status: sent_status,
+            consumed: sent_consumed,
+            result_digest: sent_digest,
+            verdict: _,
+        } = sent;
+        assert_eq!(wake, sent_wake);
+        assert_eq!(task, sent_task);
+        assert_eq!(status, sent_status);
+        assert_eq!(consumed, sent_consumed);
+        assert_eq!(result_digest, sent_digest);
     }
 }
 

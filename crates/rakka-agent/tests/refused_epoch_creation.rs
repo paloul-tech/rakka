@@ -261,6 +261,43 @@ async fn a_redelivered_creation_of_an_ended_epoch_is_accepted() {
     assert_eq!(outcome.status, AgentTaskStatus::Completed);
 }
 
+/// The same redelivery through the root's own settle pass: the reply to the
+/// first delivery is lost, and the epoch's journal has forgotten it. The root
+/// learns that its epoch runs. Neither task changes, and the root's history
+/// records nothing.
+#[tokio::test]
+async fn an_adopted_epoch_leaves_the_root_as_it_was() {
+    let (fx, metrics) = fixture();
+    create_root(&fx).await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    fx.task_transport.inject(ExchangeFault::LoseReply);
+    admit(&fx, &binding).await;
+    let (epoch_scope, _run) = epoch_scopes_for(binding.wake_id());
+    assert!(
+        owes_a_creation(&fx).await,
+        "the root never heard its creation was taken"
+    );
+    forget_exchanges_in(&fx.tasks, &epoch_scope.persistence_id()).await;
+    let before = root(&fx).await;
+    let epoch_before = state_at(&fx, &epoch_scope).await.expect("the epoch exists");
+    let history = history_entries(&fx).await;
+
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the root settles and sends the creation again");
+
+    assert!(!owes_a_creation(&fx).await, "the creation is answered");
+    assert_eq!(root(&fx).await, before, "the root's task is unchanged");
+    assert_eq!(
+        history_entries(&fx).await,
+        history,
+        "the root's history records nothing"
+    );
+    let epoch = state_at(&fx, &epoch_scope).await.expect("the epoch exists");
+    assert_eq!(epoch.task(), epoch_before.task(), "the epoch is unchanged");
+    assert_eq!(refused_count(&metrics), 0);
+}
+
 #[tokio::test]
 async fn a_squatter_at_the_epoch_scope_is_still_refused() {
     let (fx, _metrics) = fixture();
@@ -471,6 +508,55 @@ async fn a_hand_release_before_the_refusal_still_returns_the_budget() {
         1
     );
     assert_eq!(refused_count(&metrics), 1);
+
+    // The refusal's backoff is in force though a hand freed the slot. Nothing
+    // waits, so no re-wake is owed until an occurrence does.
+    assert!(controller(&fx)
+        .await
+        .lifecycle()
+        .rewakes()
+        .backoff
+        .is_none());
+    let held = scheduled_wake_binding(65_000, ScheduleRevision::INITIAL);
+    admit(&fx, &held).await;
+    let state = controller(&fx).await;
+    assert!(
+        state.active().is_empty(),
+        "the backoff holds the occurrence"
+    );
+    assert_eq!(state.pending().len(), 1);
+    let until = state
+        .lifecycle()
+        .backoff_until()
+        .expect("the backoff is in force");
+    let slot = state
+        .lifecycle()
+        .rewakes()
+        .backoff
+        .expect("the backoff re-wake is owed");
+    assert_eq!(slot.due_at, until);
+    assert!(slot.parked, "the settle pass parked it durably");
+    fx.clock.store(until.as_millis() + 1, Ordering::SeqCst);
+    let scan = fx
+        .wake_scanner()
+        .scan_due()
+        .await
+        .expect("the retry pass runs");
+    assert!(
+        matches!(
+            scan.outcomes.as_slice(),
+            [AgentWakeScanOutcome::Dispositioned {
+                disposition: AgentWakeDisposition::Retried { .. },
+                marked: AgentWakeTimerStatus::Fired,
+                ..
+            }]
+        ),
+        "the re-wake was parked in the scanner's store: {:?}",
+        scan.outcomes
+    );
+    let state = controller(&fx).await;
+    assert!(state.pending().is_empty());
+    assert_eq!(state.active()[0].binding().wake_id(), held.wake_id());
 }
 
 /// The world a lost creation leaves: the root holds the slot and owes the
@@ -1029,6 +1115,78 @@ async fn two_refusals_settle_in_one_write() {
         .await
         .expect("the history flushes");
     assert_settled_once(&fx, &metrics, &[&first, &second], 2..=2, "one write").await;
+}
+
+/// One parallel epoch runs while the other's creation is refused. The refusal
+/// settles its own epoch only: the running one keeps its slot and its budget,
+/// and its result is taken as usual.
+#[tokio::test]
+async fn a_refused_parallel_epoch_leaves_the_running_one_alone() {
+    let (fx, metrics) = fixture();
+    create_root_with(&fx, parallel_policy()).await;
+    let running = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let refused = scheduled_wake_binding(6, ScheduleRevision::INITIAL);
+    admit(&fx, &running).await;
+    let before = root(&fx).await;
+    let allocated = *before
+        .escrow
+        .child(&epoch_child(running.wake_id()))
+        .expect("the running epoch's budget is out")
+        .allocated();
+
+    squat(&fx, &refused).await;
+    admit(&fx, &refused).await;
+
+    let after = root(&fx).await;
+    let state = after
+        .wake_controller
+        .clone()
+        .expect("the controller exists");
+    let active: Vec<_> = state
+        .active()
+        .iter()
+        .map(|occurrence| occurrence.binding().wake_id().clone())
+        .collect();
+    assert_eq!(active, [running.wake_id().clone()]);
+    assert_eq!(state.lifecycle().consecutive_failures(), 1);
+    assert_eq!(
+        after
+            .escrow
+            .child(&epoch_child(running.wake_id()))
+            .map(|child| *child.allocated()),
+        Some(allocated),
+        "the running epoch's budget stays out"
+    );
+    assert!(
+        after
+            .escrow
+            .child(&epoch_child(refused.wake_id()))
+            .is_none(),
+        "the refused epoch's budget is home"
+    );
+    assert_eq!(
+        after.escrow.consumed(),
+        before.escrow.consumed(),
+        "a refused epoch spends nothing"
+    );
+    assert_eq!(refusal_entries(&fx).await.len(), 1);
+    assert_eq!(refused_count(&metrics), 1);
+
+    let (epoch_scope, run_scope) = epoch_scopes_for(running.wake_id());
+    fx.pump_epoch(&epoch_scope, &run_scope)
+        .await
+        .expect("the running epoch converges");
+
+    let done = root(&fx).await;
+    let state = done.wake_controller.clone().expect("the controller exists");
+    assert!(state.active().is_empty(), "both slots are free");
+    assert_eq!(
+        state.lifecycle().consecutive_failures(),
+        0,
+        "the epoch that completed ends the streak"
+    );
+    assert_eq!(done.escrow.outstanding().count(), 0);
+    assert_eq!(refused_count(&metrics), 1, "still one refused epoch");
 }
 
 #[tokio::test]

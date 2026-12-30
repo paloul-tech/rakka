@@ -104,21 +104,6 @@ async fn ready_tool_ticket(
     (fx, effect)
 }
 
-/// Deletes the run's whole workflow record: its inbox and every outbox row.
-async fn delete_workflow_record(fx: &AuthorityFixture) {
-    let id = workflow_persistence_id(&run_scope());
-    let record = fx
-        .workflow_store
-        .load(&id)
-        .await
-        .expect("the workflow store loads")
-        .expect("the run has a workflow record");
-    fx.workflow_store
-        .delete(&id, record.revision)
-        .await
-        .expect("the workflow record is deleted");
-}
-
 /// The kinds of the checkpoints the run holds open.
 async fn open_checkpoint_kinds(fx: &AuthorityFixture) -> Vec<AgentCheckpointKind> {
     let state = rakka_agent::load_agent_run_state(
@@ -180,7 +165,7 @@ async fn a_live_run_whose_ticket_row_is_gone_is_parked_and_the_entry_settled() {
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let pass = pipeline
         .claim_and_execute()
@@ -241,7 +226,7 @@ async fn with_the_run_gone_too_the_entry_is_settled_and_nobody_is_told() {
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     let run_id = run_scope().persistence_id();
     let run = fx
         .fx
@@ -307,7 +292,7 @@ async fn a_cancelling_run_is_parked_like_a_live_one() {
         .await
         .expect("the registration runs");
     cancel_the_run(&fx).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let pass = pipeline
         .claim_and_execute()
@@ -347,7 +332,7 @@ async fn a_cancelling_run_that_is_pumped_is_parked_too() {
         .await
         .expect("the registration runs");
     cancel_the_run(&fx).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let pass = pipeline
         .pump_run(&run_scope())
@@ -383,7 +368,7 @@ async fn the_fence_alone_leaves_a_lost_row_to_the_claim() {
         .await
         .expect("the registration runs");
     cancel_the_run(&fx).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let fenced = pipeline
         .register_run(&run_scope())
@@ -419,7 +404,7 @@ async fn a_cancelling_run_whose_ticket_was_never_registered_is_still_cancelled()
     let spec = AgentEffectSpec::non_idempotent();
     let (fx, effect) = ready_tool_ticket(&spec, None).await;
     cancel_the_run(&fx).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     assert!(fleet_entry(&fx, &effect).await.is_none());
 
     let pass = fx
@@ -491,7 +476,7 @@ async fn a_cancelling_run_whose_ticket_is_finished_at_the_fleet_is_parked_by_the
         .await
         .expect("the entry is exhausted");
     cancel_the_run(&fx).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let pass = fx
         .pipeline()
@@ -545,7 +530,7 @@ async fn a_cancelling_run_whose_ticket_is_fenced_at_the_fleet_is_parked_by_the_f
         .expect("the fleet fences the run's entries");
     assert_eq!(request.awaiting_settlement.len(), 1);
     cancel_the_run(&fx).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let pass = fx
         .pipeline()
@@ -598,7 +583,7 @@ async fn a_run_that_already_ended_is_told_nothing() {
     .expect("the result applies");
     let ended = fx.fx.run_snapshot().await.expect("the run exists").status;
     assert!(ended.is_terminal(), "the run ended: {ended:?}");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let pass = pipeline
         .claim_and_execute()
@@ -627,7 +612,7 @@ async fn a_refused_fleet_write_after_the_park_is_repaired_on_the_next_lease() {
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     // The claim is the pass's first fleet write and the settle its second.
     fx.fleet_store.crash_at(2, CrashPoint::BeforeWrite);
@@ -677,7 +662,7 @@ async fn a_run_that_cannot_be_written_keeps_the_claim_for_the_next_lease() {
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     fx.fx.runs.crash_at(1, CrashPoint::BeforeWrite);
     pipeline
@@ -752,7 +737,7 @@ async fn the_park_reports_the_attempts_the_fleet_entry_counted() {
         0,
         "the run has not been told of the attempt"
     );
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     // Past any retry backoff, so the entry is due again.
     fx.wf_clock.advance(24 * 60 * 60 * 1_000);
 
@@ -889,7 +874,7 @@ async fn a_healthy_ticket_behind_the_orphan_runs_in_the_same_pass() {
 #[tokio::test]
 async fn of_two_lost_rows_of_one_run_both_are_parked() {
     let (fx, first, second) = two_registered_tool_tickets(|_fx| None).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
 
     let pass = fx
         .pipeline()
@@ -943,7 +928,7 @@ async fn a_row_the_run_put_back_before_the_claim_is_parked_not_run() {
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     the_run_puts_its_lost_rows_back(&fx).await;
     assert_put_back_unattempted(&fx, &effect).await;
 
@@ -977,7 +962,7 @@ async fn a_pumped_run_whose_row_was_put_back_keeps_the_attempts_the_fleet_counte
         .await
         .expect("the pass runs");
     assert_eq!((failed.invoked, failed.failed_attempts), (1, 1));
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     // Past any retry backoff, so the entry is due again.
     fx.wf_clock.advance(24 * 60 * 60 * 1_000);
     the_run_puts_its_lost_rows_back(&fx).await;
@@ -1007,7 +992,7 @@ async fn a_pumped_run_whose_row_was_put_back_keeps_the_attempts_the_fleet_counte
 async fn a_lost_row_that_was_never_registered_comes_back_and_runs() {
     let spec = AgentEffectSpec::non_idempotent();
     let (fx, effect) = ready_tool_ticket(&spec, None).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     the_run_puts_its_lost_rows_back(&fx).await;
 
     let pass = fx
@@ -1069,7 +1054,7 @@ async fn an_entry_registered_before_the_stamp_runs_the_row_put_back_as_before() 
         .await
         .expect("the registration runs");
     strip_the_row_stamps(&fx).await;
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     the_run_puts_its_lost_rows_back(&fx).await;
 
     let pass = fx
@@ -1098,7 +1083,7 @@ async fn a_row_put_back_before_a_cancellation_is_parked_not_cancelled() {
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     the_run_puts_its_lost_rows_back(&fx).await;
     cancel_the_run(&fx).await;
 
@@ -1130,7 +1115,7 @@ async fn a_refused_fleet_write_after_the_park_of_a_row_put_back_is_repaired() {
         .register_run(&run_scope())
         .await
         .expect("the registration runs");
-    delete_workflow_record(&fx).await;
+    fx.lose_the_workflow_record().await;
     the_run_puts_its_lost_rows_back(&fx).await;
 
     // The claim is the pass's first fleet write and the settle its second.

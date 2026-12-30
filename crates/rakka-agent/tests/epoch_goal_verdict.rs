@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use common::ended_run::*;
 use common::*;
-use rakka_agent::testkit::ScriptedDispatcher;
+use rakka_agent::testkit::{CapturingSubscriber, ScriptedDispatcher};
 use rakka_agent::{
     epoch_result_operation_id, epoch_task_id_for_wake, evaluation_operation_id,
     load_agent_run_state, load_agent_task_state, wake_admission_command, AgentBudgetConsumption,
@@ -38,8 +38,14 @@ use serde_json::json;
 
 const TOOL: &str = "lookup";
 
-/// The encodings captured before this change, at main `1fa0f7ae`. Never edit
-/// them: a difference means a record with no verdict changed shape.
+/// The encodings captured before issue #293, at main `1fa0f7ae`. A difference
+/// means a record with no verdict changed shape. When a later change alters the
+/// shape on purpose (a new field, or this file's fixture), check that nothing
+/// else differs, then capture them again on that change: run
+/// `records_with_no_verdict_keep_their_bytes` with
+/// `RAKKA_CAPTURE_EPOCH_VERDICT_BYTES=1`, write what it prints to the file, and
+/// name the change here. Never edit the file by hand, and never capture again
+/// to silence a difference you cannot name.
 const BYTES_BEFORE_ISSUE_293: &str = include_str!("epoch_verdict_bytes_before.json");
 
 fn proposing() -> AgentModelTurn {
@@ -183,6 +189,20 @@ async fn create_root(fx: &Fixture, root: Root) {
 
 /// [`create_root`], under the goal contract `spec`.
 async fn create_root_with(fx: &Fixture, root: Root, spec: rakka_agent::AgentGoalSpec) {
+    instantiate_and_create(fx, root, spec).await;
+    if root == Root::AgentOwned {
+        fail_own_run(fx).await;
+        for _pass in 0..2 {
+            fx.settle_task_at(&task_scope())
+                .await
+                .expect("the root settles");
+        }
+    }
+}
+
+/// The creation half of [`create_root_with`]: an agent-owned root's own run is
+/// not driven.
+async fn instantiate_and_create(fx: &Fixture, root: Root, spec: rakka_agent::AgentGoalSpec) {
     fx.instantiate_agent().await;
     let command = match root {
         Root::AgentOwned => AgentTaskEntityCommand::Create {
@@ -223,14 +243,6 @@ async fn create_root_with(fx: &Fixture, root: Root, spec: rakka_agent::AgentGoal
         matches!(reply, AgentTaskEntityReply::Applied { .. }),
         "{reply:?}"
     );
-    if root == Root::AgentOwned {
-        fail_own_run(fx).await;
-        for _pass in 0..2 {
-            fx.settle_task_at(&task_scope())
-                .await
-                .expect("the root settles");
-        }
-    }
 }
 
 async fn settle_run(fx: &Fixture, scope: &AgentRunScope) {
@@ -359,13 +371,12 @@ async fn current_encodings() -> serde_json::Value {
 #[tokio::test]
 async fn records_with_no_verdict_keep_their_bytes() {
     let current = current_encodings().await;
-    if std::env::var_os("RAKKA_CAPTURE_EPOCH_VERDICT_BYTES").is_some() {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&current).expect("encodes")
-        );
-        return;
-    }
+    // A capture fails, so it never passes for a check.
+    assert!(
+        std::env::var_os("RAKKA_CAPTURE_EPOCH_VERDICT_BYTES").is_none(),
+        "captured, and nothing checked:\n{}",
+        serde_json::to_string_pretty(&current).expect("encodes")
+    );
     let before: serde_json::Value =
         serde_json::from_str(BYTES_BEFORE_ISSUE_293).expect("the captured bytes parse");
     for name in ["epoch_result", "epoch_task", "root"] {
@@ -736,6 +747,19 @@ async fn root_goal(fx: &Fixture) -> (AgentGoalStatus, Option<AgentGoalTerminalRe
     )
 }
 
+/// The wakes whose epochs the root's controller holds a place for.
+async fn active_wakes(fx: &Fixture) -> Vec<rakka_agent::AgentWakeId> {
+    stored_task(fx, &task_scope())
+        .await
+        .wake_controller
+        .as_ref()
+        .expect("the controller exists")
+        .active()
+        .iter()
+        .map(|active| active.binding().wake_id().clone())
+        .collect()
+}
+
 /// The detail of the root's last `epoch-settled` history row.
 async fn last_settled_detail(fx: &Fixture) -> String {
     task_history(fx)
@@ -770,29 +794,6 @@ fn assert_ended_for(
         })
     );
     assert_eq!(task.goal_state.as_ref().map(|view| view.status), Some(goal));
-}
-
-/// A person's result for the root, submitted as an operator.
-fn a_persons_result() -> AgentTaskEntityCommand {
-    AgentTaskEntityCommand::SubmitHumanResult {
-        operation_id: rakka_agent::human_result_operation_id(
-            &tenant(),
-            task_scope().task(),
-            "done",
-        )
-        .expect("the operation id derives"),
-        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
-            principal: "user:operator".to_string(),
-            definition_id: task_definition_id(),
-            definition_version: AgentRevisionNumber::INITIAL,
-            result_schema: schema("ticket-result"),
-            content: AgentTaskContent::inline(json!({ "answer": "closed by hand" }))
-                .expect("the content is inline-bounded"),
-            evidence: Vec::new(),
-            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
-            submitted_at: AgentTimestampMillis::new(0),
-        }),
-    }
 }
 
 /// The reply the epoch holds to the result it sent its root, as its journal
@@ -855,6 +856,35 @@ fn completed_result(
         value["verdict"] = verdict;
     }
     value
+}
+
+/// [`completed_result`] for an epoch that was cancelled.
+fn cancelled_result(
+    wake: &rakka_agent::AgentWakeId,
+    verdict: serde_json::Value,
+) -> serde_json::Value {
+    let mut value = completed_result(wake, Some(verdict));
+    value["status"] = serde_json::to_value(AgentTaskStatus::Cancelled).expect("encodes");
+    value
+}
+
+/// A wake policy that lets two epochs run at once. Each may loop once: an
+/// unbounded dimension would take all the root has left for the first.
+fn parallel_policy() -> rakka_agent::AgentWakePolicy {
+    let mut budget = rakka_agent::AgentBudgetAllocation::unbounded();
+    budget.set(rakka_agent::AgentBudgetDimension::ModelCalls, Some(4));
+    budget.set(rakka_agent::AgentBudgetDimension::LoopIterations, Some(1));
+    rakka_agent::AgentWakePolicy::new(
+        [rakka_agent::AgentWakeTriggerKind::DurableTimer],
+        budget,
+        Some(60_000),
+    )
+    .expect("the wake policy is valid")
+    .with_parallel_epochs(
+        2,
+        rakka_agent::AgentPolicyRef::new("merge-results").expect("a valid policy ref"),
+    )
+    .expect("the parallel policy is valid")
 }
 
 /// Settles an agent-owned root and its own run until the run holds its first
@@ -924,6 +954,11 @@ async fn an_epochs_satisfied_verdict_decides_a_root_whose_own_run_failed() {
         )
     );
     let (never, _run) = epoch_scopes_for(parked.wake_id());
+    assert_eq!(
+        active_wakes(&fx).await,
+        [],
+        "the parked wake was not promoted"
+    );
     assert_eq!(status_at(&fx, &never).await, None, "no epoch was started");
     settle_root(&fx, 2).await;
     let root = fx.task_snapshot().await;
@@ -933,6 +968,36 @@ async fn an_epochs_satisfied_verdict_decides_a_root_whose_own_run_failed() {
         AgentGoalStatus::Satisfied,
     );
     assert_eq!(root.outstanding_escrow, 0);
+}
+
+/// The root's own run can report the evaluation too. The verdict decides the
+/// goal at once and leaves the root to its live run; when that run fails, the
+/// decided goal ends the root.
+#[tokio::test]
+async fn the_roots_own_runs_verdict_ends_the_root_once_that_run_fails() {
+    let fx = fixture(Root::AgentOwned, QueuedEvaluator::satisfied());
+    instantiate_and_create(&fx, Root::AgentOwned, goal_spec_with_evaluator()).await;
+    hold_own_run(&fx).await;
+
+    evaluate(&fx, &run_scope(), "1").await;
+    settle_root(&fx, 2).await;
+
+    let satisfied = (
+        AgentGoalStatus::Satisfied,
+        Some(AgentGoalTerminalReason::CriteriaSatisfied),
+    );
+    assert_eq!(root_goal(&fx).await, satisfied);
+    let root = fx.task_snapshot().await;
+    assert_eq!(root.status, AgentTaskStatus::InProgress);
+    assert_eq!(root.outstanding_escrow, 1, "its own run is still live");
+
+    fail_own_run(&fx).await;
+
+    assert_ended_for(
+        &fx.task_snapshot().await,
+        AgentGoalTerminalReason::CriteriaSatisfied,
+        AgentGoalStatus::Satisfied,
+    );
 }
 
 /// Case (b): a human-owned continuous root never has a run, so only an
@@ -1061,18 +1126,9 @@ async fn a_stale_epoch_verdict_is_refused_and_the_epoch_still_settles() {
         epoch_results_reply(&fx, &epoch).await.as_deref(),
         Some("accepted")
     );
-    let root = stored_task(&fx, &task_scope()).await;
-    let active: Vec<_> = root
-        .wake_controller
-        .as_ref()
-        .expect("the controller exists")
-        .active()
-        .iter()
-        .map(|active| active.binding().wake_id().clone())
-        .collect();
     assert_eq!(
-        active,
-        vec![parked.wake_id().clone()],
+        active_wakes(&fx).await,
+        [parked.wake_id().clone()],
         "the parked wake's epoch was admitted in the place the first one freed"
     );
     assert_eq!(
@@ -1179,6 +1235,18 @@ async fn a_verdict_that_crowds_out_the_result_still_decides() {
 
     assert_eq!(status_at(&fx, &epoch).await, Some(AgentTaskStatus::Failed));
     assert_eq!(root_goal(&fx).await.0, AgentGoalStatus::Satisfied);
+    // The decided goal can no longer act on a streak, but the epoch still
+    // failed, and the controller's record says so.
+    assert_eq!(
+        stored_task(&fx, &task_scope())
+            .await
+            .wake_controller
+            .as_ref()
+            .expect("the controller exists")
+            .lifecycle()
+            .consecutive_failures(),
+        1
+    );
 }
 
 /// The root has no room for the decision the verdict makes. It turns the
@@ -1346,24 +1414,213 @@ async fn a_root_door_decision_that_does_not_fit_leaves_the_goal_undecided() {
         AGENT_TASK_MATERIALIZED_MAX_BYTES - 1_024,
     )
     .await;
+    let before = stored_task(&fx, &task_scope()).await;
 
     let (reported, refusal, _) = evaluate(&fx, &run_scope(), "1").await;
 
     assert!(reported);
     assert_eq!(refusal.as_deref(), Some("task-state-too-large"));
     assert_eq!(root_goal(&fx).await.0, AgentGoalStatus::Active);
-    assert!(
-        stored_task(&fx, &task_scope())
-            .await
-            .materialized_size_bytes()
-            <= AGENT_TASK_MATERIALIZED_MAX_BYTES
+    assert_eq!(
+        stored_task(&fx, &task_scope()).await,
+        before,
+        "the refused decision leaves nothing behind"
     );
+}
+
+/// The same refusal on a continuous root: the decision that did not fit has
+/// not retired the wake gate either.
+#[tokio::test]
+async fn a_root_door_decision_that_does_not_fit_leaves_the_gate_open() {
+    let fx = fixture(
+        Root::AgentOwned,
+        QueuedEvaluator::satisfied().with_evidence(4, 2_048),
+    );
+    instantiate_and_create(&fx, Root::AgentOwned, goal_spec_with_evaluator()).await;
+    hold_own_run(&fx).await;
+    pad_to(
+        &fx,
+        &task_scope(),
+        AGENT_TASK_MATERIALIZED_MAX_BYTES - 1_024,
+    )
+    .await;
+    let before = stored_task(&fx, &task_scope()).await;
+
+    let (_, refusal, _) = evaluate(&fx, &run_scope(), "1").await;
+
+    assert_eq!(refusal.as_deref(), Some("task-state-too-large"));
+    let after = stored_task(&fx, &task_scope()).await;
+    assert_eq!(after, before, "the refused decision leaves nothing behind");
+    let gate = after
+        .wake_controller
+        .as_ref()
+        .expect("the controller exists");
+    assert!(!gate.lifecycle().status().is_terminal(), "the gate is open");
+}
+
+/// A cancelled epoch's verdict decides the goal as a completed one's does:
+/// the evaluation it carries was made before the cancel.
+#[tokio::test]
+async fn a_cancelled_epochs_verdict_decides_the_goal() {
+    let fx = fixture(Root::HumanOwned, QueuedEvaluator::satisfied());
+    create_root(&fx, Root::HumanOwned).await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let (_epoch, run) = hold_epoch(&fx, 5).await;
+    let (_, _, record) = evaluate(&fx, &run, "1").await;
+
+    let reply = hand(
+        &fx,
+        &task_scope(),
+        &epoch_result_envelope(
+            binding.wake_id(),
+            cancelled_result(
+                binding.wake_id(),
+                serde_json::to_value(&record).expect("the record encodes"),
+            ),
+        ),
+    )
+    .await;
+
+    assert!(reply.result().is_accepted(), "{reply:?}");
+    assert_eq!(
+        root_goal(&fx).await,
+        (
+            AgentGoalStatus::Satisfied,
+            Some(AgentGoalTerminalReason::CriteriaSatisfied)
+        )
+    );
+    assert_eq!(fx.task_snapshot().await.outstanding_escrow, 0);
+}
+
+/// A cancelled epoch's result shows its root that the epoch agent is
+/// terminated, and the root then cancels itself. A verdict that cannot be
+/// read does not hide that: the result is read without it.
+#[tokio::test]
+async fn a_cancelled_result_with_an_unreadable_verdict_still_shows_a_terminated_agent() {
+    let fx = fixture(Root::HumanOwned, QueuedEvaluator::satisfied());
+    create_root(&fx, Root::HumanOwned).await;
+    let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+    let (_epoch, run) = hold_epoch(&fx, 5).await;
+    let (_, _, record) = evaluate(&fx, &run, "1").await;
+    let mut verdict = serde_json::to_value(&record).expect("the record encodes");
+    verdict["reason_code"] = json!("x".repeat(AGENT_GOAL_REASON_MAX_LENGTH + 1));
+    fx.terminate_agent().await;
+
+    let reply = hand(
+        &fx,
+        &task_scope(),
+        &epoch_result_envelope(
+            binding.wake_id(),
+            cancelled_result(binding.wake_id(), verdict),
+        ),
+    )
+    .await;
+
+    assert!(reply.result().is_accepted(), "{reply:?}");
+    assert_eq!(
+        root_goal(&fx).await.1,
+        Some(AgentGoalTerminalReason::RootTaskCancelled),
+        "the goal ended with its root, not by the verdict"
+    );
+    let root = stored_task(&fx, &task_scope()).await;
+    assert_eq!(
+        root.cancellation
+            .as_ref()
+            .map(|cancellation| cancellation.reason.clone()),
+        Some(AgentTaskTerminalReason::CancellationRequested {
+            reason: "agent-terminated".to_string(),
+        })
+    );
+}
+
+/// Two epochs run at once and both judge the goal. The first result decides
+/// it; the second's verdict is turned down and its result still settles. That
+/// is the normal course for overlapping epochs, so it is no warning.
+#[tokio::test]
+async fn a_second_epochs_verdict_on_a_decided_goal_is_turned_down() {
+    let logs = CapturingSubscriber::install_global();
+    let fx = fixture(Root::HumanOwned, QueuedEvaluator::satisfied());
+    fx.instantiate_agent().await;
+    let reply = fx
+        .apply_task_command(continuous_goal_control_creation_command(
+            continuous_goal_mode(parallel_policy()),
+            goal_spec_draft(goal_spec_with_evaluator(), true),
+        ))
+        .await
+        .expect("the root creates");
+    assert!(
+        matches!(reply, AgentTaskEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
+    let (first, first_run) = hold_epoch(&fx, 5).await;
+    let (second, second_run) = hold_epoch(&fx, 65_000).await;
+    evaluate(&fx, &first_run, "1").await;
+    evaluate(&fx, &second_run, "1").await;
+
+    fx.pump_epoch(&first, &first_run)
+        .await
+        .expect("the first epoch runs to its end");
+    let decided = root_goal(&fx).await;
+    assert_eq!(decided.0, AgentGoalStatus::Satisfied);
+    fx.pump_epoch(&second, &second_run)
+        .await
+        .expect("the second epoch runs to its end");
+
+    assert_eq!(root_goal(&fx).await, decided, "the first decision stands");
+    let detail = last_settled_detail(&fx).await;
+    assert!(
+        detail.ends_with(" verdict-refused goal-terminal"),
+        "{detail}"
+    );
+    assert_eq!(
+        epoch_results_reply(&fx, &second).await.as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(fx.task_snapshot().await.outstanding_escrow, 0);
+    // The capture is shared by every test of this binary, so each line that
+    // names this code is checked, whichever test wrote it.
+    let lines = turned_down(&logs, "goal-terminal");
+    assert!(!lines.is_empty(), "the refusal is logged");
+    for line in &lines {
+        assert!(line.contains("DEBUG"), "{line}");
+    }
+}
+
+/// The captured lines that say a root turned down a verdict under `code`.
+/// None of them may name anything of the application's.
+fn turned_down(logs: &CapturingSubscriber, code: &str) -> Vec<String> {
+    let lines: Vec<String> = logs
+        .events()
+        .into_iter()
+        .filter(|event| event.contains("turned down an epoch's verdict") && event.contains(code))
+        .collect();
+    let (wake, epoch) = {
+        let binding = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+        let (epoch, _run) = epoch_scopes_for(binding.wake_id());
+        (binding.wake_id().clone(), epoch)
+    };
+    for line in &lines {
+        for id in [
+            TENANT,
+            TASK,
+            goal_id().as_str(),
+            wake.as_str(),
+            epoch.task().as_str(),
+            // Every derived wake and epoch id starts with one of these.
+            "wake-",
+            "epoch-",
+        ] {
+            assert!(!line.contains(id), "{id}: {line}");
+        }
+    }
+    lines
 }
 
 /// A result for an epoch the root never admitted holds no budget out on its
 /// ledger, so its verdict is turned down, whatever it says.
 #[tokio::test]
 async fn a_verdict_from_an_epoch_the_root_never_admitted_is_refused() {
+    let logs = CapturingSubscriber::install_global();
     let fx = fixture(Root::AgentOwned, QueuedEvaluator::satisfied());
     create_root(&fx, Root::AgentOwned).await;
     let (_epoch, run) = hold_epoch(&fx, 5).await;
@@ -1386,4 +1643,10 @@ async fn a_verdict_from_an_epoch_the_root_never_admitted_is_refused() {
         detail.ends_with(" verdict-refused escrow-child-unknown"),
         "{detail}"
     );
+    // The goal still waits for a verdict, so this one is a warning.
+    let lines = turned_down(&logs, "escrow-child-unknown");
+    assert!(!lines.is_empty(), "the refusal is logged");
+    for line in &lines {
+        assert!(line.contains("WARN"), "{line}");
+    }
 }

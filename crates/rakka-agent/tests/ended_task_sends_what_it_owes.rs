@@ -24,16 +24,18 @@ use common::{
 };
 use rakka_agent::testkit::{CrashPoint, ExchangeFault, ScriptedDispatcher};
 use rakka_agent::{
-    load_agent_task_state, AgentEntityClass, AgentExchangeDeliveryFuture, AgentExchangeEnvelope,
-    AgentExchangeKind, AgentExchangePayload, AgentExchangeReply, AgentExchangeResult,
-    AgentExchangeState, AgentExchangeTransport, AgentOperationId, AgentOperationKind,
-    AgentRunStatus, AgentSchemaPolicy, AgentTaskContent, AgentTaskCreation,
+    load_agent_task_state, AgentEntityAddress, AgentEntityClass, AgentExchangeDeliveryFuture,
+    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeReply,
+    AgentExchangeResult, AgentExchangeState, AgentExchangeTransport, AgentOperationId,
+    AgentOperationKind, AgentRunStatus, AgentSchemaPolicy, AgentTaskContent, AgentTaskCreation,
     AgentTaskDependencyDeclaration, AgentTaskDependencyOutcome, AgentTaskEntityCommand,
     AgentTaskEntityReply, AgentTaskEntityStore, AgentTaskError, AgentTaskHistoryCursor,
     AgentTaskHistoryKind, AgentTaskHistoryStore, AgentTaskId, AgentTaskOwnership,
     AgentTaskProgress, AgentTaskScope, AgentTaskState, AgentTaskStatus, AgentTaskTerminalReason,
-    AGENT_TASK_DECISION_PAYLOAD_TYPE,
+    AGENT_EXCHANGE_PENDING_CAPACITY, AGENT_TASK_DECISION_PAYLOAD_TYPE,
 };
+use rakka_agent_workflow::AgentCorrelationId;
+use rakka_persistence::DurableStateStore;
 use serde_json::json;
 
 const TOOL: &str = "lookup";
@@ -360,6 +362,120 @@ async fn an_exchange_the_pass_already_tried_is_not_sent_again() {
         AgentTaskStatus::Blocked,
         "a second try in the same pass would have reached it"
     );
+}
+
+/// The route to the tasks, which answers for the tasks the fillers name.
+struct AcceptsFillers {
+    inner: Arc<dyn AgentExchangeTransport>,
+}
+
+impl AgentExchangeTransport for AcceptsFillers {
+    fn deliver<'a>(
+        &'a self,
+        envelope: &'a AgentExchangeEnvelope,
+    ) -> AgentExchangeDeliveryFuture<'a> {
+        Box::pin(async move {
+            if !envelope.operation_id().as_str().contains(FILLER) {
+                return self.inner.deliver(envelope).await;
+            }
+            Ok(AgentExchangeReply::applied(
+                envelope,
+                AgentExchangeResult::accepted(AgentExchangePayload::empty(
+                    AGENT_TASK_DECISION_PAYLOAD_TYPE,
+                )),
+                envelope.created_at(),
+            ))
+        })
+    }
+}
+
+const FILLER: &str = "filler";
+
+/// Leaves room for `free` more exchanges on the journal of `at`: every other
+/// place holds an outcome owed to a task the registry does not name.
+async fn fill_the_journal(fx: &Fixture, at: &AgentTaskScope, free: usize) {
+    let id = at.persistence_id();
+    let record = fx
+        .tasks
+        .load(&id)
+        .await
+        .expect("the record loads")
+        .expect("the record exists");
+    let mut state = record.state.clone();
+    let places = AGENT_EXCHANGE_PENDING_CAPACITY - state.exchange_journal().outstanding_count();
+    for index in 0..places - free {
+        let name = format!("{FILLER}-{index}");
+        let operation_id = AgentOperationId::new(
+            AgentOperationKind::Command,
+            [TENANT, at.task().as_str(), &name],
+        )
+        .expect("the operation id derives");
+        let envelope = AgentExchangeEnvelope::new(
+            operation_id.clone(),
+            AgentExchangeKind::DependencyOutcome,
+            AgentEntityAddress::Task(at.clone()),
+            AgentEntityAddress::Task(scope(&name)),
+            AgentExchangePayload::empty(AGENT_TASK_DECISION_PAYLOAD_TYPE),
+            AgentCorrelationId::new(operation_id.as_str()),
+            fx.now(),
+        )
+        .expect("the envelope is bounded");
+        state
+            .exchange_journal_mut()
+            .initiate(envelope, fx.now())
+            .expect("the journal has room");
+    }
+    fx.tasks
+        .compare_and_set(&id, record.revision, state)
+        .await
+        .expect("the rewritten record persists");
+}
+
+/// A task that had already ended can come to owe more in its pass too. Its end
+/// had room on its journal for one of its two dependents' outcomes. The next
+/// pass's drive frees the room, and the same pass sends the other outcome.
+#[tokio::test]
+async fn a_pass_over_an_ended_task_sends_what_its_end_had_no_room_for() {
+    let mut fx = Fixture::new(ScriptedDispatcher::new());
+    let up = scope("up");
+    create(&fx, "up", &[]).await;
+    for dependent in ["first", "second"] {
+        create(&fx, dependent, &[&up]).await;
+    }
+    fx.router = fx.router.clone().with_route(
+        AgentEntityClass::Task,
+        Arc::new(AcceptsFillers {
+            inner: Arc::new(fx.task_transport.clone()),
+        }),
+    );
+    fill_the_journal(&fx, &up, 1).await;
+    // The cancel's pass fails at its first publish, before its drive.
+    let sink = FailingSink::over(&fx, 1);
+    over(&fx, &up, &sink)
+        .await
+        .apply(cancel("up"), &fx.router, fx.now())
+        .await
+        .expect_err("the pass fails");
+    assert_eq!(status_at(&fx, &up).await, AgentTaskStatus::Cancelled);
+    assert_eq!(
+        owed_at(&fx, &up).await,
+        AGENT_EXCHANGE_PENDING_CAPACITY,
+        "the end filled the journal, with one outcome of its two"
+    );
+
+    let progress = settle(&fx, &up).await;
+
+    assert_eq!(
+        (progress.settled, progress.failed, progress.outstanding),
+        (AGENT_EXCHANGE_PENDING_CAPACITY + 1, 0, 0)
+    );
+    for dependent in ["first", "second"] {
+        assert_eq!(
+            status_at(&fx, &scope(dependent)).await,
+            AgentTaskStatus::Cancelled,
+            "{dependent} heard the end in that pass"
+        );
+    }
 }
 
 /// Why the host rule asks for one settle after a command that ends a task:

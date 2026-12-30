@@ -13,12 +13,13 @@ use std::sync::Arc;
 use common::{task_definition, task_scope, tenant, Fixture, TASK, TENANT};
 use rakka_agent::testkit::{DeterministicModelAdapter, ScriptedDispatcher};
 use rakka_agent::{
-    dependency_outcome_operation_id, dependency_registration_operation_id,
-    human_result_operation_id, load_agent_task_state, AgentDependencyFailurePolicy,
-    AgentDependencyOutcomeNotice, AgentDependencyRegistration, AgentEntityAddress,
-    AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload, AgentExchangeState,
-    AgentHumanResultSubmission, AgentOperationId, AgentRevisionNumber, AgentSchemaPolicy,
-    AgentTaskContent, AgentTaskCreation, AgentTaskDependency, AgentTaskDependencyDeclaration,
+    agent_task_operational_snapshot, agent_task_struggle_signals, dependency_outcome_operation_id,
+    dependency_registration_operation_id, human_result_operation_id, load_agent_task_state,
+    AgentDependencyFailurePolicy, AgentDependencyOutcomeNotice, AgentDependencyRegistration,
+    AgentEntityAddress, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
+    AgentExchangeState, AgentHumanResultSubmission, AgentOperationId, AgentRevisionNumber,
+    AgentSchemaPolicy, AgentStrugglePolicy, AgentStruggleSignalKind, AgentTaskContent,
+    AgentTaskCreation, AgentTaskDependency, AgentTaskDependencyDeclaration,
     AgentTaskDependencyOutcome, AgentTaskEntityCommand, AgentTaskEntityStore, AgentTaskHistoryKind,
     AgentTaskId, AgentTaskOwnership, AgentTaskScope, AgentTaskState, AgentTaskStatus,
     AgentTaskTerminalReason, AGENT_DEPENDENCY_OUTCOME_PAYLOAD_TYPE,
@@ -687,12 +688,13 @@ async fn dependent_at(
 ) -> (AgentTaskStatus, AgentTaskDependency, AgentTaskState) {
     let state = state_at(fx, scope).await;
     let task = state.task().expect("the dependent exists");
+    let status = task.status;
     let edge = task
         .dependencies
         .get(upstream_scope().task())
         .expect("the edge stands")
         .clone();
-    (task.status, edge, state.clone())
+    (status, edge, state)
 }
 
 /// A registration refused at the dependents ceiling stays outstanding: an
@@ -700,7 +702,7 @@ async fn dependent_at(
 /// checks the ceiling, so the dependent waits `Blocked` for that answer
 /// rather than failing its edge over an outcome the upstream may never have.
 /// While the upstream is open, however often the dependent is settled, the
-/// upstream records nothing for it.
+/// upstream records nothing for it, and neither task is written again.
 #[tokio::test]
 async fn a_registration_refused_at_the_ceiling_stays_outstanding() {
     let fx = fixture();
@@ -731,6 +733,26 @@ async fn a_registration_refused_at_the_ceiling_stays_outstanding() {
         .await
         .expect("the pass settles");
     assert_eq!(progress.outstanding, 1, "the registration is still owed");
+
+    fx.tasks.reset_writes();
+    let again = fx
+        .settle_task_at(&task_scope())
+        .await
+        .expect("the pass settles");
+    assert_eq!(again.unsettleable, 1, "each pass reports the refusal");
+    assert_eq!(
+        fx.tasks.writes(),
+        0,
+        "an unchanged refusal writes nothing, at either task"
+    );
+    let dependent = state_at(&fx, &task_scope()).await;
+    let pending = dependent.exchange_journal().outstanding();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].last_failure_code(),
+        Some("task-dependents-exhausted")
+    );
+    assert_eq!(pending[0].attempts(), 1);
 
     let operation = dependency_registration_operation_id(
         &tenant(),
@@ -786,6 +808,18 @@ async fn the_thirty_third_dependent_gets_the_upstreams_completion_after_it_ends(
     assert!(edge.outcome.is_none());
 
     complete_upstream(&fx).await;
+    fx.settle_task_at(&task_scope())
+        .await
+        .expect("the 33rd settles");
+    let (status, edge, _) = dependent_at(&fx, &task_scope()).await;
+    assert_eq!(
+        (status, edge.outcome),
+        (
+            AgentTaskStatus::WaitingForInput,
+            Some(AgentTaskDependencyOutcome::Completed)
+        ),
+        "the 33rd's own first pass after the end is enough"
+    );
     settle_all(
         &fx,
         &[upstream_scope(), thirty_second.clone(), task_scope()],
@@ -820,6 +854,42 @@ async fn the_thirty_third_dependent_gets_the_upstreams_completion_after_it_ends(
         AGENT_TASK_MAX_DEPENDENTS,
         "the ended upstream answered the 33rd without registering it"
     );
+}
+
+/// A dependent waiting past the ceiling shows as a stuck dependency, the
+/// signal an operator watches for, until its upstream ends.
+#[tokio::test]
+async fn a_dependent_past_the_ceiling_is_reported_as_stuck() {
+    let fx = fixture();
+    fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
+        .await
+        .expect("the upstream creates");
+    fill_the_registry(&fx, AGENT_TASK_MAX_DEPENDENTS).await;
+    create_dependent(&fx, &task_scope(), AgentDependencyFailurePolicy::default()).await;
+    settle_all(&fx, &[task_scope()], 4).await;
+    let mut policy = AgentStrugglePolicy::new();
+    policy.dependency_stall_millis = 0;
+    let signals = || async {
+        let snapshot = agent_task_operational_snapshot(
+            &fx.tasks,
+            &task_scope(),
+            &AgentSchemaPolicy::default(),
+            fx.now(),
+        )
+        .await
+        .expect("the snapshot reads")
+        .expect("the dependent exists");
+        agent_task_struggle_signals(&snapshot, &policy)
+            .iter()
+            .map(|signal| signal.kind)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(signals().await, [AgentStruggleSignalKind::StuckDependency]);
+
+    complete_upstream(&fx).await;
+    settle_all(&fx, &[task_scope()], 1).await;
+    assert_eq!(signals().await, []);
 }
 
 /// The spec's upstream that does not complete: a human-owned upstream has no
@@ -1028,22 +1098,9 @@ async fn the_dependents_ceiling_refuses_the_thirty_third_registration() {
     fx.apply_task_command_at(&upstream_scope(), creation(UPSTREAM, true, Vec::new()))
         .await
         .expect("the upstream creates");
+    fill_the_registry(&fx, AGENT_TASK_MAX_DEPENDENTS).await;
 
-    for index in 0..AGENT_TASK_MAX_DEPENDENTS {
-        let dependent = scope_for(&format!("dependent-{index}"));
-        let registration = registration_envelope(
-            &fx,
-            &dependent,
-            AgentEntityAddress::Task(dependent.clone()),
-            upstream_scope().task(),
-        );
-        assert_eq!(
-            deliver_to_task(&fx, &upstream_scope(), &registration).await,
-            None,
-            "registration {index} records"
-        );
-    }
-    let overflowing = scope_for("dependent-32-overflow");
+    let overflowing = scope_for("overflowing");
     let refused = registration_envelope(
         &fx,
         &overflowing,
@@ -1067,7 +1124,7 @@ async fn the_dependents_ceiling_refuses_the_thirty_third_registration() {
 
     // A replayed registration for a recorded dependent still answers
     // idempotently at the ceiling.
-    let first = scope_for("dependent-0");
+    let first = scope_for("filler-0");
     let replay = registration_envelope(
         &fx,
         &first,

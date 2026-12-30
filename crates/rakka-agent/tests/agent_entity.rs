@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use rakka_agent::{
     agent_entity_ref, init_agent_entity_sharding, load_agent_entity_state, passivate_agent_entity,
-    registered_agent_entity_ref, AgentAuthorityEnvelope, AgentDefinition, AgentDefinitionId,
-    AgentEntityCommand, AgentEntityRef, AgentEntityRegistration, AgentEntityReply,
-    AgentEntityShardingSettings, AgentEntitySnapshot, AgentEntityState, AgentEntityStore, AgentId,
-    AgentLifecycleStatus, AgentModelProfileId, AgentOperationId, AgentOperationKind,
-    AgentRevisionNumber, AgentRevisionProvenance, AgentSchemaPolicy, AgentScope, AgentSettings,
-    AgentSettingsChange, AgentToolDeclaration, AgentToolId, TenantId,
-    AGENT_ENTITY_OPERATION_LOG_CAPACITY,
+    registered_agent_entity_ref, AgentAdmissionEvaluator, AgentAuthorityEnvelope, AgentDefinition,
+    AgentDefinitionId, AgentEntityCommand, AgentEntityRef, AgentEntityRegistration,
+    AgentEntityReply, AgentEntityShardingSettings, AgentEntitySnapshot, AgentEntityState,
+    AgentEntityStore, AgentId, AgentLifecycleStatus, AgentModelProfileId, AgentOperationClass,
+    AgentOperationId, AgentOperationKind, AgentRevisionNumber, AgentRevisionProvenance,
+    AgentSchemaPolicy, AgentScope, AgentSettings, AgentSettingsChange, AgentToolDeclaration,
+    AgentToolId, AutonomyAdmissionDecision, TenantId, AGENT_ENTITY_OPERATION_LOG_CAPACITY,
 };
 use rakka_agent_workflow::{
     AgentAuditEventId, AgentCausationId, AgentTimestampMillis, PrincipalRef,
@@ -816,4 +816,48 @@ async fn the_operation_log_stays_bounded() {
     assert!(!durable.is_dispatch_permitted());
 
     system.shutdown();
+}
+
+/// The two fences reach a caller through the entity's actor as the refusal's
+/// own code, not only through the store.
+#[tokio::test]
+async fn stale_publish_and_admission_revisions_are_rejected_by_code() {
+    let fixture = sharded_agent("agent-stale-fences");
+    applied(ask(&fixture.entity, instantiate_command()).await);
+    let stale = AgentRevisionNumber::new(9);
+
+    let published = ask(
+        &fixture.entity,
+        AgentEntityCommand::PublishDefinition {
+            operation_id: operation(AgentOperationKind::DefinitionUpdate, "stale"),
+            expected_revision: Some(stale),
+            definition: Box::new(definition()),
+            provenance: Box::new(provenance(2)),
+        },
+    )
+    .await;
+    assert_eq!(rejection_code(published), "stale-definition-revision");
+
+    let decision = AutonomyAdmissionDecision::new(
+        [AgentOperationClass::Interactive].into_iter().collect(),
+        AgentRevisionNumber::INITIAL,
+        AgentRevisionNumber::INITIAL,
+        definition().envelope,
+        AgentAdmissionEvaluator::Service("admission-policy".to_string()),
+        Default::default(),
+        AgentTimestampMillis::new(3),
+    )
+    .expect("an interactive admission decision should be valid");
+    let admitted = ask(
+        &fixture.entity,
+        AgentEntityCommand::Admit {
+            operation_id: operation(AgentOperationKind::Command, "stale"),
+            decision: Box::new(decision),
+            expected_admission_revision: Some(stale),
+            provenance: None,
+        },
+    )
+    .await;
+    assert_eq!(rejection_code(admitted), "stale-admission-revision");
+    fixture.system.shutdown();
 }

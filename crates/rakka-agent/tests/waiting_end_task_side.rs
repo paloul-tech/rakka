@@ -32,8 +32,8 @@ use rakka_agent_workflow::{AgentTelemetryContext, PrincipalRef};
 mod common;
 
 use common::{
-    agent_scope, continuous_goal_mode, epoch_scopes_for, goal_evaluation_request, goal_id,
-    task_scope, wake_policy, Fixture, AGENT, TASK, TENANT,
+    a_persons_result, agent_scope, continuous_goal_mode, epoch_scopes_for, goal_evaluation_request,
+    goal_id, task_scope, wake_policy, Fixture, AGENT, TASK, TENANT,
 };
 
 fn proposing_turn() -> AgentModelTurn {
@@ -677,29 +677,6 @@ async fn a_goal_cancelled_over_a_parked_accepted_epoch_ends_when_the_park_is_ans
         AgentCancellationProgress::Completed
     );
     assert_eq!(world.controller().await, (1, 1, 0, 0));
-}
-
-/// A person's result for the goal's control task, submitted as an operator.
-fn a_persons_result() -> AgentTaskEntityCommand {
-    AgentTaskEntityCommand::SubmitHumanResult {
-        operation_id: rakka_agent::human_result_operation_id(
-            &common::tenant(),
-            task_scope().task(),
-            "done",
-        )
-        .expect("the operation id derives"),
-        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
-            principal: "user:operator".to_string(),
-            definition_id: common::task_definition_id(),
-            definition_version: AgentRevisionNumber::INITIAL,
-            result_schema: common::schema("ticket-result"),
-            content: AgentTaskContent::inline(serde_json::json!({ "answer": "closed by hand" }))
-                .expect("the content is inline-bounded"),
-            evidence: Vec::new(),
-            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
-            submitted_at: rakka_agent_workflow::AgentTimestampMillis::new(0),
-        }),
-    }
 }
 
 /// The reply the epoch task holds to the result it sent its goal: the

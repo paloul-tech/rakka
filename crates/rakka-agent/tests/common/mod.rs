@@ -613,6 +613,50 @@ pub fn continuous_control_creation_command(goal_mode: AgentGoalMode) -> AgentTas
     }
 }
 
+/// A person's result for the fixture's human-owned task, which completes it.
+pub fn a_persons_result() -> AgentTaskEntityCommand {
+    AgentTaskEntityCommand::SubmitHumanResult {
+        operation_id: rakka_agent::human_result_operation_id(
+            &tenant(),
+            task_scope().task(),
+            "done",
+        )
+        .expect("the operation id derives"),
+        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
+            principal: "user:operator".to_string(),
+            definition_id: task_definition_id(),
+            definition_version: AgentRevisionNumber::INITIAL,
+            result_schema: schema("ticket-result"),
+            content: AgentTaskContent::inline(serde_json::json!({ "answer": "closed by hand" }))
+                .expect("the content is inline-bounded"),
+            evidence: Vec::new(),
+            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
+            submitted_at: AgentTimestampMillis::new(0),
+        }),
+    }
+}
+
+/// Delivers one exchange to the fixture's run through a facade of its own and
+/// returns its reply.
+pub async fn deliver_reply(
+    fixture: &Fixture,
+    envelope: &rakka_agent::AgentExchangeEnvelope,
+) -> rakka_agent::AgentExchangeReply {
+    let mut run = fixture.run();
+    run.recover(fixture.now()).await.expect("recover");
+    run.accept(envelope, &fixture.router, fixture.now())
+        .await
+        .expect("the delivery is answered")
+}
+
+/// The code an exchange was rejected under, or `None` when it was not.
+pub fn refused_with(reply: &rakka_agent::AgentExchangeReply) -> Option<&str> {
+    match reply.result().status() {
+        rakka_agent::AgentExchangeStatus::Rejected { code, .. } => Some(code.as_str()),
+        _ => None,
+    }
+}
+
 /// `command`, a task creation, carrying `telemetry` as the creating request's
 /// trace context (issue #225: a root's wake-wait segments are children of the
 /// context its creation recorded). Any other command is returned unchanged.
@@ -3626,6 +3670,22 @@ impl AuthorityFixture {
         self.wf_clock.advance(LEASE_MS + 1);
     }
 
+    /// Deletes the run's whole workflow record: its inbox and every outbox row.
+    pub async fn lose_the_workflow_record(&self) {
+        use rakka_persistence::DurableStateStore;
+        let id = workflow_persistence_id(&run_scope());
+        let record = self
+            .workflow_store
+            .load(&id)
+            .await
+            .expect("the workflow store loads")
+            .expect("the run has a workflow record");
+        self.workflow_store
+            .delete(&id, record.revision)
+            .await
+            .expect("the workflow record is deleted");
+    }
+
     /// The durable status of the effect at one slot of the run's loop state.
     pub async fn effect_status(&self, slot: usize) -> Option<AgentRunEffectStatus> {
         self.effect_at(slot).await.map(|effect| effect.status)
@@ -4345,6 +4405,20 @@ where
 /// [`forget_exchanges_in`] for the fixture run.
 pub async fn forget_exchanges(fixture: &Fixture) {
     forget_exchanges_in(&fixture.runs, &run_scope().persistence_id()).await;
+}
+
+/// How many rows the fixture's team history holds for the team at `scope`.
+pub async fn team_history_rows(fx: &Fixture, scope: &rakka_agent::AgentTeamScope) -> usize {
+    let mut rows = 0;
+    let mut cursor = Some(rakka_agent::AgentTeamHistoryCursor::start());
+    while let Some(position) = cursor {
+        let page = rakka_agent::AgentTeamHistoryStore::read(&fx.team_history, scope, position)
+            .await
+            .expect("the history reads");
+        rows += page.entries.len();
+        cursor = page.next;
+    }
+    rows
 }
 
 /// The team board world several suites share: a team, its one member, and a

@@ -1003,31 +1003,45 @@ fn parallel_policy() -> AgentWakePolicy {
     .expect("the parallel policy is valid")
 }
 
+/// A refused creation and a stranded result met in one pass settle in one
+/// write: against a pass that meets the refused creation alone, the stranded
+/// result adds none.
 #[tokio::test]
 async fn a_refused_creation_and_a_stranded_result_settle_together() {
-    let (fx, metrics) = fixture();
-    create_root_with(&fx, parallel_policy()).await;
-    let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
-    let b = scheduled_wake_binding(6, ScheduleRevision::INITIAL);
-    admit(&fx, &a).await;
-    fx.task_transport.inject(ExchangeFault::LoseEnvelope);
-    admit(&fx, &b).await;
-    squat(&fx, &b).await;
-    assert!(holds_the_child(&fx, &a).await && holds_the_child(&fx, &b).await);
-    strand_the_result(&fx, &a, refused_for_size()).await;
+    async fn pass(strand: bool) -> (Fixture, Arc<InMemoryMetricsRecorder>, usize) {
+        let (fx, metrics) = fixture();
+        create_root_with(&fx, parallel_policy()).await;
+        let a = scheduled_wake_binding(5, ScheduleRevision::INITIAL);
+        let b = scheduled_wake_binding(6, ScheduleRevision::INITIAL);
+        admit(&fx, &a).await;
+        fx.task_transport.inject(ExchangeFault::LoseEnvelope);
+        admit(&fx, &b).await;
+        squat(&fx, &b).await;
+        assert!(holds_the_child(&fx, &a).await && holds_the_child(&fx, &b).await);
+        if strand {
+            strand_the_result(&fx, &a, refused_for_size()).await;
+        }
+        fx.tasks.reset_writes();
+        fx.settle_task_at(&task_scope())
+            .await
+            .expect("one settle pass settles all there is");
+        assert_eq!(
+            holds_the_child(&fx, &a).await,
+            !strand,
+            "the stranded result is repaired, and a running epoch is not"
+        );
+        assert!(
+            !holds_the_child(&fx, &b).await,
+            "the refused creation is settled"
+        );
+        let writes = fx.tasks.writes();
+        (fx, metrics, writes)
+    }
 
-    fx.settle_task_at(&task_scope())
-        .await
-        .expect("one settle pass settles both");
+    let (_fx, _metrics, refusal_alone) = pass(false).await;
+    let (_fx, metrics, both) = pass(true).await;
 
-    assert!(
-        !holds_the_child(&fx, &a).await,
-        "the stranded result is repaired"
-    );
-    assert!(
-        !holds_the_child(&fx, &b).await,
-        "the refused creation is settled"
-    );
+    assert_eq!(both, refusal_alone, "one write settles the two ends");
     assert_eq!(refused_count(&metrics), 1);
     assert_eq!(stranded_count(&metrics), 1);
 }
@@ -1038,7 +1052,14 @@ async fn a_cancelling_root_with_a_stranded_result_finalizes() {
     let (a, _allocated) = an_epoch_out(&fx).await;
     strand_the_result(&fx, &a, refused_for_size()).await;
 
-    let _ = fx.apply_task_command(cancel_command()).await;
+    let reply = fx
+        .apply_task_command(cancel_command())
+        .await
+        .expect("the cancel is answered");
+    assert!(
+        matches!(reply, rakka_agent::AgentTaskEntityReply::Applied { .. }),
+        "{reply:?}"
+    );
     for _pass in 0..3 {
         if root(&fx).await.status.is_terminal() {
             break;

@@ -12,7 +12,7 @@ mod common;
 
 use common::*;
 use rakka_agent::testkit::ScriptedDispatcher;
-use rakka_agent::{AgentAssignmentGeneration, AgentExchangeReply, AgentExchangeStatus};
+use rakka_agent::AgentAssignmentGeneration;
 use rakka_agent_workflow::AgentTelemetryContext;
 
 const INGRESS_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -22,25 +22,6 @@ fn context(trace_parent: &str) -> AgentTelemetryContext {
     AgentTelemetryContext {
         trace_parent: Some(trace_parent.to_string()),
         ..AgentTelemetryContext::default()
-    }
-}
-
-/// Delivers one exchange through a facade of its own and returns its reply.
-async fn deliver_reply(
-    fixture: &Fixture,
-    envelope: &rakka_agent::AgentExchangeEnvelope,
-) -> AgentExchangeReply {
-    let mut run = fixture.run();
-    run.recover(fixture.now()).await.expect("recover");
-    run.accept(envelope, &fixture.router, fixture.now())
-        .await
-        .expect("the delivery is answered")
-}
-
-fn refused_with(reply: &AgentExchangeReply) -> Option<&str> {
-    match reply.result().status() {
-        AgentExchangeStatus::Rejected { code, .. } => Some(code.as_str()),
-        _ => None,
     }
 }
 

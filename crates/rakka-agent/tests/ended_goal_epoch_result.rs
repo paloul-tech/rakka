@@ -20,12 +20,11 @@ use rakka_agent::{
     epoch_result_operation_id, epoch_task_id_for_wake, load_agent_run_state, load_agent_task_state,
     wake_admission_command, AgentBudgetConsumption, AgentBudgetDimension, AgentEntityAddress,
     AgentEpochResult, AgentExchangeEnvelope, AgentExchangeKind, AgentExchangePayload,
-    AgentExchangeReply, AgentModelTurn, AgentRevisionNumber, AgentRunEffectKind,
-    AgentRunEffectStatus, AgentRunScope, AgentSchemaPolicy, AgentTaskContent,
-    AgentTaskEntityCommand, AgentTaskHistoryKind, AgentTaskScope, AgentTaskStatus,
-    AgentWakeBinding, AgentWakeDisposition, AgentWakeOutcome, AgentWakeScanOutcome,
-    ScheduleRevision, AGENT_EPOCH_RESULT_OUTCOME_PAYLOAD_TYPE, AGENT_EPOCH_RESULT_PAYLOAD_TYPE,
-    CURRENT_AGENT_LOOP_ADAPTER_VERSION, METRIC_AGENT_EPOCHS,
+    AgentExchangeReply, AgentModelTurn, AgentRunEffectKind, AgentRunEffectStatus, AgentRunScope,
+    AgentSchemaPolicy, AgentTaskContent, AgentTaskEntityCommand, AgentTaskHistoryKind,
+    AgentTaskScope, AgentTaskStatus, AgentWakeBinding, AgentWakeDisposition, AgentWakeOutcome,
+    AgentWakeScanOutcome, ScheduleRevision, AGENT_EPOCH_RESULT_OUTCOME_PAYLOAD_TYPE,
+    AGENT_EPOCH_RESULT_PAYLOAD_TYPE, CURRENT_AGENT_LOOP_ADAPTER_VERSION, METRIC_AGENT_EPOCHS,
 };
 use rakka_agent_workflow::{AgentCorrelationId, AgentTimestampMillis};
 use rakka_core::InMemoryMetricsRecorder;
@@ -33,8 +32,8 @@ use rakka_core::InMemoryMetricsRecorder;
 mod common;
 
 use common::{
-    continuous_goal_mode, epoch_scopes_for, scheduled_wake_binding, task_scope, wake_policy,
-    Fixture,
+    a_persons_result, continuous_goal_mode, epoch_scopes_for, scheduled_wake_binding, task_scope,
+    wake_policy, Fixture,
 };
 
 fn proposing_turn() -> AgentModelTurn {
@@ -109,29 +108,6 @@ async fn a_goal_with_an_epoch_running() -> (Fixture, AgentTaskScope, AgentRunSco
         }
     }
     panic!("the epoch's run never sent its model call");
-}
-
-/// A person's result for the goal's control task, submitted as an operator.
-fn a_persons_result() -> AgentTaskEntityCommand {
-    AgentTaskEntityCommand::SubmitHumanResult {
-        operation_id: rakka_agent::human_result_operation_id(
-            &common::tenant(),
-            task_scope().task(),
-            "done",
-        )
-        .expect("the operation id derives"),
-        submission: Box::new(rakka_agent::AgentHumanResultSubmission {
-            principal: "user:operator".to_string(),
-            definition_id: common::task_definition_id(),
-            definition_version: AgentRevisionNumber::INITIAL,
-            result_schema: common::schema("ticket-result"),
-            content: AgentTaskContent::inline(serde_json::json!({ "answer": "closed by hand" }))
-                .expect("the content is inline-bounded"),
-            evidence: Vec::new(),
-            causation_id: rakka_agent_workflow::AgentCausationId::new("cause-done"),
-            submitted_at: rakka_agent_workflow::AgentTimestampMillis::new(0),
-        }),
-    }
 }
 
 /// A task's status and how many children of its ledger are out.
