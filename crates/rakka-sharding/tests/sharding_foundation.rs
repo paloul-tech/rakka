@@ -2525,6 +2525,29 @@ async fn ids_that_differ_only_in_special_characters_run_side_by_side() {
     assert_eq!(route.entity_count(), ids.len());
 }
 
+/// Applications store records under the key, so its format is fixed: the type
+/// and the id as they are, joined with a bar (issue #347).
+#[test]
+fn the_persistence_id_joins_the_raw_type_and_id() {
+    for (entity_type, entity_id, persistence_id) in [
+        ("Cart.v1", "acme/cart 1", "Cart.v1|acme/cart 1"),
+        ("Cart", "a:b", "Cart|a:b"),
+        // Not recommended, and still not changed or refused.
+        ("a|b", "c%d", "a|b|c%d"),
+    ] {
+        let context = EntityContext::new(
+            EntityTypeKey::<CartCommand>::new(entity_type),
+            LocalEntityContext::new(
+                NodeId::new("rakka-0", "uid-a"),
+                EntityType::new(entity_type),
+                EntityId::new(entity_id),
+                ShardId::new(0),
+            ),
+        );
+        assert_eq!(context.persistence_id(), persistence_id);
+    }
+}
+
 /// A local route serves one entity type: it keeps its entities by id alone and
 /// its handoff states by shard alone, so a second type's entity with an equal
 /// id would be taken for the first's (issue #347).

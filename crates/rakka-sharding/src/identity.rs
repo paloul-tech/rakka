@@ -13,6 +13,12 @@ pub struct EntityType(String);
 
 impl EntityType {
     /// Creates a new entity type name.
+    ///
+    /// Any name is accepted, but keep `|` and `:` out of it. They separate the
+    /// type from the id, unescaped, in an entity's persistence id
+    /// ([`EntityContext::persistence_id`](crate::EntityContext::persistence_id))
+    /// and in the fencing key of a process-backed entity, so with one of them
+    /// in a type, two different entities can have one key (issue #347).
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())

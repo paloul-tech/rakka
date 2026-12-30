@@ -134,6 +134,12 @@ impl ProcessBackedEntityContext {
     /// handoff, new owners should acquire or compare-and-set durable state for
     /// this key before starting an external child process. That keeps two
     /// nodes from intentionally owning the same logical service identity.
+    ///
+    /// The key is `<type>:<id>`, with nothing escaped. **The entity type must not
+    /// contain `:`.** Type `a` with id `b:c` and type `a:b` with id `c` both get
+    /// `a:b:c`, and would fence each other out (issue #347). An application that
+    /// cannot keep `:` out of its types should fence on the type and the id as two
+    /// values.
     #[must_use]
     pub fn fencing_key(&self) -> &str {
         &self.fencing_key
@@ -482,14 +488,31 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Component;
 
-    fn directory_of(entity_type: &str, entity_id: &str) -> PathBuf {
+    fn context_of(entity_type: &str, entity_id: &str) -> ProcessBackedEntityContext {
         ProcessBackedEntityContext::new(LocalEntityContext::new(
             NodeId::new("rakka-0", "uid-a"),
             EntityType::new(entity_type),
             EntityId::new(entity_id),
             ShardId::new(3),
         ))
-        .working_dir_under("root")
+    }
+
+    fn directory_of(entity_type: &str, entity_id: &str) -> PathBuf {
+        context_of(entity_type, entity_id).working_dir_under("root")
+    }
+
+    /// Applications store fences under the key, so its format is fixed: the
+    /// type and the id as they are, joined with a colon (issue #347).
+    #[test]
+    fn the_fencing_key_joins_the_raw_type_and_id() {
+        for (entity_type, entity_id, key) in [
+            ("Legacy.v1", "acme/task 1", "Legacy.v1:acme/task 1"),
+            ("Legacy", "a:b", "Legacy:a:b"),
+            // Not recommended, and still not changed or refused.
+            ("urn:legacy", "a%b", "urn:legacy:a%b"),
+        ] {
+            assert_eq!(context_of(entity_type, entity_id).fencing_key(), key);
+        }
     }
 
     /// Entities that differ have different directories, each three steps

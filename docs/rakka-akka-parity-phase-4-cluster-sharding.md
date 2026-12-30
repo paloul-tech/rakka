@@ -51,6 +51,15 @@ routing.
 does not return `PersistenceId` directly because a direct dependency from
 `rakka-sharding` to `rakka-persistence` currently creates a crate cycle.
 
+Keep `|` and `:` out of entity type names. The persistence id is `<type>|<id>`, and
+a process-backed entity's `fencing_key()` is `<type>:<id>`, both with nothing
+escaped. Type `a` with id `b|c` and type `a|b` with id `c` would share the durable
+record `a|b|c`, and the same pair with `:` would fence each other out. Rakka does
+not refuse such a type or escape the separator, because either would move keys that
+applications have stored (issue #347). `PersistenceId::of` does refuse a `|`, in the
+type and in the id, so prefer it where the type is not a constant. An id may contain
+`:`.
+
 `actor_name()` is `shard-<type>-<shard>-<id>`, with the type and the id escaped:
 ASCII letters, digits, `-`, `_` and `.` stay as they are, and every other byte is
 `%` and two hexadecimal digits. Entity `a/b` of type `Cart` in shard 3 is

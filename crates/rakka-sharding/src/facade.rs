@@ -150,6 +150,12 @@ impl<M> EntityContext<M> {
     ///
     /// This matches the `rakka_persistence::PersistenceId::of(entity_type, entity_id)`
     /// convention without adding a dependency cycle from sharding to persistence.
+    ///
+    /// It is `<type>|<id>`, and nothing is checked or escaped: `PersistenceId::of`
+    /// refuses an empty part and a `|` in either, and this does not. **The entity
+    /// type must not contain `|`.** Type `a` with id `b|c` and type `a|b` with id
+    /// `c` both get `a|b|c`, and would share one durable record (issue #347).
+    /// Prefer `PersistenceId::of` where the type is not a constant.
     #[must_use]
     pub fn persistence_id(&self) -> String {
         format!(

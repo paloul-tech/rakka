@@ -33,7 +33,7 @@ Per-actor Kubernetes sidecars are future work. They are not part of v1 because t
 - Resource hints are declarative in v1. Hard enforcement belongs to deployment policy and later platform integrations.
 - On macOS a descriptor another thread is creating can reach a child spawned at that moment: the standard library marks sockets and pipes close-on-exec only after creating them, and its `posix_spawn` path sets no close-on-exec default. Rakka cannot close that window. A listener or pipe that must stay private is best created before the first child spawns; otherwise a child spawned concurrently may hold a copy until it exits, and a listener it holds keeps answering on its port.
 
-For process-backed entities, use stable working directories derived from entity type, shard id, and entity id, as `ProcessBackedEntityContext::working_dir_under(root)` does. It escapes special characters, so entities that differ get different directories. Do not share mutable working directories across two logical entities unless the child protocol has its own fencing.
+For process-backed entities, use stable working directories derived from entity type, shard id, and entity id, as `ProcessBackedEntityContext::working_dir_under(root)` does. It escapes special characters, so entities that differ get different directories. Do not share mutable working directories across two logical entities unless the child protocol has its own fencing. `fencing_key()` is `<type>:<id>` with nothing escaped, so keep `:` out of entity type names.
 
 ## Process Modes
 

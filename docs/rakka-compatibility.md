@@ -159,6 +159,14 @@ wire format, persistence id or shard assignment changes.
     created: a concern for long ids outside ASCII, at nine characters for each
     Japanese one.
 
+### Keys that join a type and an id
+
+An entity's persistence id, `<type>|<id>`, and a process-backed entity's fencing key,
+`<type>:<id>`, are stable formats that applications store. Nothing in them is escaped,
+so an entity type must not contain `|`, nor `:` where the fencing key is used: two
+entities whose types differ by such a suffix (`a` and `a:b`) can get one key. Issue
+#347 states that rule and leaves both formats as they are.
+
 ### Child actor names and routes shared by two types
 
 Issue #347 changes two things in this process alone. Nothing stored, no wire format
