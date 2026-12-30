@@ -27,6 +27,7 @@ pub mod checkpoints;
 pub mod compiled_plan;
 pub mod credentials;
 pub mod definition;
+pub mod digest;
 pub mod dispatcher;
 pub mod domain;
 pub mod effect_bridge;

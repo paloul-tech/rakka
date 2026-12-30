@@ -11,6 +11,7 @@ use std::fmt::{self, Display, Formatter};
 
 use a2a::{CancelTaskRequest, Message, Part, PartContent, SendMessageRequest};
 use a2a_server::ServiceParams;
+use rakka_agent_workflow::digest::sha256_hex;
 use rakka_agent_workflow::{
     extract_agent_trace_context, parse_agent_trace_context, validate_command, AgentAttributes,
     AgentCausationId, AgentCommand, AgentCommandId, AgentCommandKind, AgentCommandMetadata,
@@ -495,8 +496,31 @@ pub fn normalize_send_message_request(
     request: &SendMessageRequest,
     workflow: &AgentWorkflow,
 ) -> A2AMappingResult<NormalizedA2ACommand> {
+    normalize_send_message_request_as(
+        generated_task_id,
+        resolver,
+        default_tenant,
+        params,
+        request,
+        workflow,
+    )
+}
+
+/// How a message that starts a task gets the task's id, from its tenant and
+/// message id: [`generated_task_id`] or [`unshared_task_id`].
+pub(crate) type NewTaskId = fn(&str, &str) -> String;
+
+fn normalize_send_message_request_as(
+    new_task_id: NewTaskId,
+    resolver: &dyn A2ATenantResolver,
+    default_tenant: Option<&str>,
+    params: &ServiceParams,
+    request: &SendMessageRequest,
+    workflow: &AgentWorkflow,
+) -> A2AMappingResult<NormalizedA2ACommand> {
     let merged = merged_metadata(request.metadata.as_ref(), request.message.metadata.as_ref())?;
     normalize_message(
+        new_task_id,
         resolver,
         default_tenant,
         params,
@@ -517,8 +541,39 @@ pub fn build_send_message_command_draft(
     policy: A2APayloadPolicy,
     received_at: AgentTimestampMillis,
 ) -> A2AMappingResult<A2ACommandDraft> {
-    let normalized =
-        normalize_send_message_request(resolver, default_tenant, params, request, workflow)?;
+    build_send_message_command_draft_as(
+        generated_task_id,
+        resolver,
+        default_tenant,
+        params,
+        request,
+        workflow,
+        policy,
+        received_at,
+    )
+}
+
+/// [`build_send_message_command_draft`] with the id of a new task chosen by
+/// `new_task_id`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_send_message_command_draft_as(
+    new_task_id: NewTaskId,
+    resolver: &dyn A2ATenantResolver,
+    default_tenant: Option<&str>,
+    params: &ServiceParams,
+    request: &SendMessageRequest,
+    workflow: &AgentWorkflow,
+    policy: A2APayloadPolicy,
+    received_at: AgentTimestampMillis,
+) -> A2AMappingResult<A2ACommandDraft> {
+    let normalized = normalize_send_message_request_as(
+        new_task_id,
+        resolver,
+        default_tenant,
+        params,
+        request,
+        workflow,
+    )?;
     let payload = convert_message_payload(&request.message, &normalized, policy, received_at)?;
     let kind = command_kind_for_message(&normalized)?;
     build_command_draft(
@@ -591,6 +646,7 @@ pub fn build_cancel_task_command_draft(
 
 #[allow(clippy::too_many_arguments)]
 fn normalize_message(
+    new_task_id: NewTaskId,
     resolver: &dyn A2ATenantResolver,
     default_tenant: Option<&str>,
     params: &ServiceParams,
@@ -614,7 +670,7 @@ fn normalize_message(
             })
         }
         None => (
-            generated_task_id(tenant.as_str(), &message.message_id),
+            new_task_id(tenant.as_str(), &message.message_id),
             A2ATaskIntent::NewTask,
         ),
     };
@@ -1147,6 +1203,11 @@ pub(crate) fn derived_deduplication_key(tenant: &str, task_id: &str, command_id:
     format!("a2a:{tenant}:{task_id}:{command_id}")
 }
 
+/// The id of the task a message starts, so that a retry finds the same task.
+///
+/// Different pairs can have one id, and a pair with a given id is quick to
+/// find. Where one tenant's task could be in another's way, the caller falls
+/// back to [`unshared_task_id`].
 pub(crate) fn generated_task_id(tenant: &str, message_id: &str) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in tenant
@@ -1160,6 +1221,15 @@ pub(crate) fn generated_task_id(tenant: &str, message_id: &str) -> String {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     format!("task-{hash:016x}")
+}
+
+/// The id of a task whose [`generated_task_id`] another tenant's task has.
+///
+/// As stable as that one, but no other pair with this id can be found.
+pub(crate) fn unshared_task_id(tenant: &str, message_id: &str) -> String {
+    // No UTF-8 text holds 0xff, so different pairs never join to one input.
+    let input = [tenant.as_bytes(), &[0xff], message_id.as_bytes()].concat();
+    format!("task-{}", sha256_hex(&input))
 }
 
 fn reject_conflict(
@@ -1273,6 +1343,22 @@ mod tests {
     }
 
     #[cfg(feature = "agents")]
+    /// Clients hold these ids and a retry must derive them again, so neither
+    /// may change.
+    #[test]
+    fn task_ids_derive_from_the_tenant_and_the_message_id() {
+        assert_eq!(
+            generated_task_id("tenant-a", "order-1001"),
+            "task-3ee13db7ebaf04dd"
+        );
+        assert_eq!(
+            unshared_task_id("tenant-a", "order-1001"),
+            "task-7cfa2505cd0270a32b0f2baa96e2eafb1c0bfb0aa546f9531d5829015e2b6bba"
+        );
+        // The parts are kept apart: one text split in two places differs.
+        assert_ne!(unshared_task_id("ab", "c"), unshared_task_id("a", "bc"));
+    }
+
     #[test]
     fn principal_refs_round_trip_colon_bearing_ids_unbroken() {
         // Colon-free principals keep the compact string byte-identical to
