@@ -95,7 +95,7 @@ Acceptance: [spec 22 initial statement](spec.md#22-initial-acceptance-statement)
 Scenarios owed: 1-14, 17, 19, 21-26, 35, 37, 40, 44, 46, 52-61
 (all M1-tagged scenarios in [spec 18](spec.md#18-required-recovery-scenarios)).
 
-Open decisions from [spec 21.3](spec.md#213-open-decisions) to confirm or
+Decisions from [spec 21.3](spec.md#213-decisions) to confirm or
 revise during this phase: 1 (concurrent runs), 4 (model-call retry policy),
 5 (no generic retry for ambiguous non-idempotent effects), 7 (short-term
 retention), 9 (service-resolved authorization, exercised by Slice 1.10),
@@ -884,7 +884,7 @@ Guidance: [HITL and Authorization Guidance](technical-guidance.md#hitl-and-autho
   but it cannot be a commit-time park. A tool that requires *both* gates opens
   a single `SecurityAuthorization` checkpoint: its grant satisfies either gate,
   and the authority enforces the grant's **kind**, so an approval-kind grant
-  never stands in for a security authorization ([spec 12.4](spec.md#124-security-authorization)).
+  never stands in for a security authorization ([spec 12.4](spec.md#124-authorization-and-credentials)).
 - **The run holds the grant; the real authority revalidates it per attempt.**
   A resolution stores the digest-bound grant on the run's loop state, keyed by
   effect id *and generation*; `dispatch_effects` never hands a gated effect to

@@ -1443,12 +1443,14 @@ whose promotion would not fit within the reserve applies without it: the
 place frees, and the occurrence stays parked. An admission or a park that
 does not fit is still refused `task-state-too-large`, and the wake scanner
 keeps that delivery pending. A later delivery tries the parked occurrence
-first, so while the record stays that large it is refused the same way, and
-nothing in the wake path makes the record smaller. A delivery's occurrence is measured against the
-reserve where it is added, before the goal projections, because what those
-record, such as the park or termination a spent goal's exhaustion policy
-makes, is growth the reserve keeps room for; the whole delivery is then
-checked against the full bound. The goal's other commands, such as a
+first, so while the record stays that large it is refused the same way.
+While another epoch runs, its result or its hand release makes the record
+smaller and tries the parked occurrence again; once none runs, nothing in
+the wake path makes it smaller. A delivery's occurrence is measured against
+the reserve where it is added, before the goal projections, because what
+those record, such as the park or termination a spent goal's exhaustion
+policy makes, is growth the reserve keeps room for; the whole delivery is
+then checked against the full bound. The goal's other commands, such as a
 schedule update, a resume, an activation or a criteria revision, keep the
 reserve as before. Before this, a root a goal decision took past the line
 refused its running epoch's genuine result, which is never sent again, so the

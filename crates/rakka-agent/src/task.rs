@@ -13603,8 +13603,8 @@ fn holds_version_3_content(task: &AgentTask) -> bool {
 /// definition or in the epoch definition of its continuous goal (issue #254).
 ///
 /// [`AgentTask::epoch_verdict`] (issue #293) is left out on purpose. An earlier
-/// build drops it, and the goal then waits for another verdict; stamped, that
-/// build would refuse the whole epoch.
+/// build drops it, and the goal then waits for another verdict; stamped, a
+/// build that reads only version 1 would refuse the whole epoch.
 fn holds_version_2_content(task: &AgentTask) -> bool {
     let epoch_opts_in = task
         .goal_mode

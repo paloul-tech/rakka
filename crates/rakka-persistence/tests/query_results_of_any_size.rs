@@ -177,6 +177,7 @@ async fn empty_and_single_results_complete() {
         .await
         .expect("query should build a stream");
     assert_eq!(missing.capacity(), 1);
+    assert_eq!(missing.status().pressure(), 0.0, "nothing to read");
     assert!(drain_all(missing).await.is_empty());
 
     store
@@ -187,6 +188,7 @@ async fn empty_and_single_results_complete() {
         .await
         .expect("query should build a stream");
     assert_eq!(present.capacity(), 1);
+    assert_eq!(present.status().pressure(), 1.0, "as large as its result");
     let records = drain_all(present).await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].state, 7);

@@ -41,7 +41,7 @@
 //! stopped agent may still send is the dispatch authority's rule, not the
 //! status's: the default authority
 //! ([`crate::tools::AgentToolAuthority::authorize`], which lists the
-//! exemptions) still passes what a wind-down sends (issue #231), and a custom
+//! exemptions) still passes some of what a wind-down sends (issue #231), and a custom
 //! [`crate::dispatch::AgentDispatchAuthority`] decides for itself.
 //!
 //! Because suspension is a safety control, lifecycle transitions are fenced on
@@ -134,14 +134,15 @@ pub enum AgentLifecycleStatus {
     /// The agent stays addressable and recoverable, and
     /// [`Self::permits_dispatch`] answers `false` until it is resumed. The
     /// default dispatch authority then refuses its dispatches as transient,
-    /// except a workflow cancel, which asks work the agent already started to
-    /// stop (issue #231). A custom authority decides for itself.
+    /// apart from the exemptions
+    /// [`crate::tools::AgentToolAuthority::authorize`] lists. A custom
+    /// authority decides for itself.
     Suspended,
     /// The agent is permanently retired. No further transition is accepted,
     /// and [`Self::permits_dispatch`] answers `false`. The default dispatch
-    /// authority refuses its dispatches definitively, except a workflow
-    /// cancel and a compensation, the two kinds a wind-down sends (issue
-    /// #231). A custom authority decides for itself.
+    /// authority refuses its dispatches definitively, apart from the
+    /// exemptions [`crate::tools::AgentToolAuthority::authorize`] lists. A
+    /// custom authority decides for itself.
     Terminated,
 }
 
@@ -160,7 +161,7 @@ impl AgentLifecycleStatus {
     ///
     /// When it does not, the default dispatch authority
     /// ([`crate::tools::AgentToolAuthority::authorize`], which lists the
-    /// exemptions) still passes what a wind-down sends (issue #231). A custom
+    /// exemptions) still passes some of what a wind-down sends (issue #231). A custom
     /// [`crate::dispatch::AgentDispatchAuthority`] decides for itself what a
     /// stopped agent may send.
     #[must_use]
@@ -655,8 +656,9 @@ pub enum AgentEntityCommand {
     },
     /// Suspend the agent. Until it resumes,
     /// [`AgentLifecycleStatus::permits_dispatch`] answers `false`, and the
-    /// default dispatch authority refuses its dispatches as transient, except
-    /// a workflow cancel (issue #231). A custom authority decides for itself.
+    /// default dispatch authority refuses its dispatches as transient, apart
+    /// from the exemptions [`crate::tools::AgentToolAuthority::authorize`]
+    /// lists. A custom authority decides for itself.
     Suspend {
         /// Stable operation id this command deduplicates on.
         operation_id: AgentOperationId,

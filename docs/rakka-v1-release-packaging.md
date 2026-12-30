@@ -65,6 +65,8 @@ The publishable crate set is:
 
 Every other crate under `crates/` sets `publish = false` until it joins this list. `crates/rakka-testkit/tests/repository_hygiene.rs` checks that, and that this list and the one in `scripts/package-check.sh` name the same crates.
 
+`rakka` is in the set, but some of its optional features name crates outside it, such as `agent-workflow`, `a2a` and `discovery-etcd`. A registry refuses a crate whose dependencies it does not hold, optional ones included, so `rakka` itself cannot be published until those crates are, or until those features leave it.
+
 Examples are workspace packages for review and testing, but they must remain `publish = false`.
 
 Internal crate dependencies use both `path` and `version`. The version is the newest release in `CHANGELOG.md`: every crate carries it, and every internal requirement that names a version names it, which `crates/rakka-testkit/tests/repository_hygiene.rs` checks. A path-only dev-dependency, such as `rakka-agent`'s on `rakka-agent-mcp`, names none. The local package script uses offline `--list` checks for crates that depend on other unpublished Rakka crates, then verifies `rakka-core` fully because it has no internal unpublished dependency.

@@ -49,8 +49,9 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentRunCancellation {
-    /// The persisted run transition, recorded as
-    /// [`AgentRunTransitionKind::Cancel`](crate::AgentRunTransitionKind::Cancel).
+    /// The run transition that was persisted. Its kind is
+    /// [`AgentRunTransitionKind::Cancel`](crate::AgentRunTransitionKind::Cancel),
+    /// which the stored run does not keep.
     pub transition: AgentRunTransition,
     /// The graph nodes this cancel cancelled, sorted by node id. Empty for a
     /// run with no graph, or one whose graph had already ended.

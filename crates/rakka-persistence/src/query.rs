@@ -7,9 +7,10 @@
 //! helpers, not live queries: they never see an event written after they
 //! return.
 //!
-//! A source starts full, because it is exactly as large as its result: its
-//! `status().pressure()` begins at 1.0 and falls as items are read. That is
-//! not back-pressure; nothing is waiting to write.
+//! The source of a result that is not empty starts full, because it is exactly
+//! as large as its result: its `status().pressure()` begins at 1.0 and falls as
+//! items are read. That is not back-pressure; nothing is waiting to write. An
+//! empty result's source is already complete, at a pressure of 0.0.
 
 use rakka_stream::{bounded_channel, StreamError, StreamSource};
 
@@ -153,7 +154,7 @@ where
 pub type QueryFuture<'a, T> = StoreFuture<'a, T>;
 
 /// Hands a whole result over as a draining source, which completes when its
-/// last item is read.
+/// last item is read, or at once when there is none.
 ///
 /// The channel holds every item, so filling it never waits for a reader that
 /// cannot exist until this returns. An empty result gets capacity 1, since a
