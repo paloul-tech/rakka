@@ -37,9 +37,9 @@ use crate::auth::{
 use crate::catalog::A2AWorkflowCatalog;
 use crate::error::RakkaA2AHandlerError;
 use crate::mapping::{
-    build_cancel_task_command_draft, build_send_message_command_draft, now_agent_timestamp,
-    A2ACommandDraft, A2AHeaderTenantResolver, A2AMappingError, A2APayloadPolicy, A2ATenantResolver,
-    A2AWorkflowSelection, DEFAULT_TENANT, META_WORKFLOW_ID,
+    build_cancel_task_command_draft, build_send_message_command_draft, canonical_tenant,
+    now_agent_timestamp, A2ACommandDraft, A2AHeaderTenantResolver, A2AMappingError,
+    A2APayloadPolicy, A2ATenantResolver, A2AWorkflowSelection, DEFAULT_TENANT, META_WORKFLOW_ID,
 };
 use crate::projection::{
     A2ATaskEventSignal, A2ATaskEventSignalOutcome, A2ATaskEventWatcher, A2ATaskProjectionStore,
@@ -588,16 +588,35 @@ impl RakkaA2ARequestHandler {
         }
     }
 
-    /// Resolves the workflow of record for an existing run, when it exists.
+    /// Resolves the workflow of record for an existing run, when it exists
+    /// and belongs to the tenant the request is for.
+    ///
+    /// Another tenant's run answers `None`, as a missing one does: a refusal
+    /// made from its workflow would tell the caller that the task exists and
+    /// what it runs. A request with no tenant answers `None` too, and is
+    /// refused where its command is built.
     async fn workflow_of_record(
         &self,
+        params: &ServiceParams,
+        request_tenant: Option<&str>,
         task_id: &str,
     ) -> Result<Option<AgentWorkflow>, RakkaA2AHandlerError> {
+        let Ok((tenant, _source)) = canonical_tenant(
+            self.tenant_resolver.as_ref(),
+            self.default_tenant(),
+            params,
+            request_tenant,
+        ) else {
+            return Ok(None);
+        };
         let persistence_id = agent_run_persistence_id(&AgentRunId::new(task_id.to_string()));
         let Some(record) = self.run_store.load(&persistence_id).await? else {
             return Ok(None);
         };
         let state = record.state;
+        if run_tenant(&state) != tenant.as_str() {
+            return Ok(None);
+        }
         // The run pins its workflow; prefer the exact definition version,
         // fall back to the id alone, then to the default so read paths keep
         // working when a definition version was retired from the catalog.
@@ -616,6 +635,7 @@ impl RakkaA2ARequestHandler {
     /// Resolves the workflow for a send request per the catalog policy.
     async fn workflow_for_send(
         &self,
+        params: &ServiceParams,
         req: &SendMessageRequest,
     ) -> Result<AgentWorkflow, RakkaA2AHandlerError> {
         if let Some(task_id) = req
@@ -624,7 +644,10 @@ impl RakkaA2ARequestHandler {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            if let Some(workflow) = self.workflow_of_record(task_id).await? {
+            if let Some(workflow) = self
+                .workflow_of_record(params, req.tenant.as_deref(), task_id)
+                .await?
+            {
                 return Ok(workflow);
             }
         }
@@ -639,9 +662,13 @@ impl RakkaA2ARequestHandler {
     /// Resolves the workflow for a cancel request (workflow of record wins).
     async fn workflow_for_cancel(
         &self,
+        params: &ServiceParams,
         req: &CancelTaskRequest,
     ) -> Result<AgentWorkflow, RakkaA2AHandlerError> {
-        if let Some(workflow) = self.workflow_of_record(&req.id).await? {
+        if let Some(workflow) = self
+            .workflow_of_record(params, req.tenant.as_deref(), &req.id)
+            .await?
+        {
             return Ok(workflow);
         }
         Ok(self.catalog.default_workflow().clone())
@@ -666,13 +693,41 @@ impl RakkaA2ARequestHandler {
         Ok(projection)
     }
 
+    /// Authorizes a push-config operation on a task and looks the task up.
+    ///
+    /// The authorizer answers first: looking the task up asks its owner, which
+    /// starts an entity for whatever id the caller names. A request that names
+    /// no tenant is authorized without one, and again with the tenant the task
+    /// turns out to have.
     async fn authorized_task_projection(
         &self,
+        operation: A2AOperation,
         params: &ServiceParams,
         task_id: &str,
         request_tenant: Option<&str>,
     ) -> Result<A2ATaskProjection, RakkaA2AHandlerError> {
         let tenant = self.read_scope(params, request_tenant)?;
+        self.authorize(operation, tenant.as_deref(), Some(task_id), None)
+            .await?;
+        let named_tenant = tenant.is_some();
+        let projection = self.push_config_task(task_id, tenant).await?;
+        if !named_tenant {
+            self.authorize(
+                operation,
+                Some(&projection.tenant),
+                Some(&projection.task_id),
+                None,
+            )
+            .await?;
+        }
+        Ok(projection)
+    }
+
+    async fn push_config_task(
+        &self,
+        task_id: &str,
+        tenant: Option<String>,
+    ) -> Result<A2ATaskProjection, RakkaA2AHandlerError> {
         if let Some(router) = &self.router {
             let request = A2ARunRequest::new(
                 task_id.to_string(),
@@ -730,7 +785,7 @@ impl RakkaA2ARequestHandler {
     ) -> Result<SendMessageResponse, RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let received_at = now_agent_timestamp();
-        let workflow = self.workflow_for_send(&req).await?;
+        let workflow = self.workflow_for_send(params, &req).await?;
         let draft = build_send_message_command_draft(
             self.tenant_resolver.as_ref(),
             self.default_tenant(),
@@ -861,7 +916,7 @@ impl RakkaA2ARequestHandler {
     ) -> Result<Task, RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let received_at = now_agent_timestamp();
-        let workflow = self.workflow_for_cancel(&req).await?;
+        let workflow = self.workflow_for_cancel(params, &req).await?;
         let draft = build_cancel_task_command_draft(
             self.tenant_resolver.as_ref(),
             self.default_tenant(),
@@ -970,7 +1025,7 @@ impl RakkaA2ARequestHandler {
     ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let received_at = now_agent_timestamp();
-        let workflow = self.workflow_for_send(&req).await?;
+        let workflow = self.workflow_for_send(params, &req).await?;
         let draft = build_send_message_command_draft(
             self.tenant_resolver.as_ref(),
             self.default_tenant(),
@@ -1061,15 +1116,13 @@ impl RakkaA2ARequestHandler {
     ) -> Result<TaskPushNotificationConfig, RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigWrite,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigWrite,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         if let Some(router) = &self.router {
             let request = A2ARunRequest::new(
                 projection.task_id.clone(),
@@ -1094,15 +1147,13 @@ impl RakkaA2ARequestHandler {
         req: GetTaskPushNotificationConfigRequest,
     ) -> Result<TaskPushNotificationConfig, RakkaA2AHandlerError> {
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigRead,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigRead,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         self.push_configs
             .get(&projection.tenant, &req.task_id, &req.id)
             .await
@@ -1115,15 +1166,13 @@ impl RakkaA2ARequestHandler {
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, RakkaA2AHandlerError> {
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigRead,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigRead,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         self.push_configs
             .list(&projection.tenant, &req)
             .await
@@ -1137,15 +1186,13 @@ impl RakkaA2ARequestHandler {
     ) -> Result<(), RakkaA2AHandlerError> {
         self.ensure_accepting_public_commands()?;
         let projection = self
-            .authorized_task_projection(params, &req.task_id, req.tenant.as_deref())
+            .authorized_task_projection(
+                A2AOperation::PushConfigWrite,
+                params,
+                &req.task_id,
+                req.tenant.as_deref(),
+            )
             .await?;
-        self.authorize(
-            A2AOperation::PushConfigWrite,
-            Some(&projection.tenant),
-            Some(&projection.task_id),
-            None,
-        )
-        .await?;
         if let Some(router) = &self.router {
             let request = A2ARunRequest::new(
                 projection.task_id.clone(),
@@ -2847,6 +2894,230 @@ mod tests {
             denied.message.contains("task not found"),
             "unexpected: {denied:?}"
         );
+    }
+
+    /// Refuses the push-config operations, for one tenant or for all.
+    struct DenyPushConfigs {
+        only_tenant: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl A2AAuthorizer for DenyPushConfigs {
+        async fn authorize(
+            &self,
+            request: &A2AAuthorizationRequest<'_>,
+        ) -> A2AAuthorizationDecision {
+            let push_config = matches!(
+                request.operation,
+                A2AOperation::PushConfigRead | A2AOperation::PushConfigWrite
+            );
+            if push_config && (self.only_tenant.is_none() || self.only_tenant == request.tenant) {
+                A2AAuthorizationDecision::Deny
+            } else {
+                A2AAuthorizationDecision::Allow
+            }
+        }
+    }
+
+    /// Asks each push-config operation about a task and returns its errors.
+    async fn push_config_errors(
+        handler: &impl RequestHandler,
+        params: &ServiceParams,
+        task_id: &str,
+        tenant: Option<&str>,
+    ) -> Vec<(&'static str, A2AError)> {
+        let tenant = tenant.map(str::to_string);
+        let task_id = task_id.to_string();
+        let config: TaskPushNotificationConfig = serde_json::from_value(serde_json::json!({
+            "taskId": task_id,
+            "id": "cfg-1",
+            "url": "https://example.com/a2a-push",
+            "tenant": tenant,
+        }))
+        .expect("push config");
+        let create = handler.create_push_config(params, config).await.err();
+        let get = handler
+            .get_push_config(
+                params,
+                GetTaskPushNotificationConfigRequest {
+                    task_id: task_id.clone(),
+                    id: "cfg-1".to_string(),
+                    tenant: tenant.clone(),
+                },
+            )
+            .await
+            .err();
+        let list = handler
+            .list_push_configs(
+                params,
+                serde_json::from_value(serde_json::json!({
+                    "taskId": task_id,
+                    "tenant": tenant,
+                }))
+                .expect("list request"),
+            )
+            .await
+            .err();
+        let delete = handler
+            .delete_push_config(
+                params,
+                DeleteTaskPushNotificationConfigRequest {
+                    task_id,
+                    id: "cfg-1".to_string(),
+                    tenant,
+                },
+            )
+            .await
+            .err();
+        [
+            ("create", create),
+            ("get", get),
+            ("list", list),
+            ("delete", delete),
+        ]
+        .into_iter()
+        .filter_map(|(operation, error)| Some((operation, error?)))
+        .collect()
+    }
+
+    /// A refused caller must not reach the task's owner: asking it starts the
+    /// task's entity there, whatever id the caller names.
+    #[tokio::test]
+    async fn a_refused_push_config_request_never_reaches_the_owner() {
+        struct CountingRoute(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait]
+        impl crate::routing::A2ARunRoute for CountingRoute {
+            async fn route(
+                &self,
+                request: A2ARunRequest,
+            ) -> Result<A2ARunResponse, RakkaA2AHandlerError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(missing_run(&request.task_id))
+            }
+
+            fn local_node_owns(&self, _task_id: &str) -> bool {
+                false
+            }
+        }
+
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = test_context();
+        let service = builder_with(&ctx)
+            .authorizer(DenyPushConfigs { only_tenant: None })
+            .router(CountingRoute(Arc::clone(&asked)))
+            .build()
+            .expect("service");
+
+        let errors = push_config_errors(
+            service.handler().as_ref(),
+            &params("tenant-a"),
+            "task-any",
+            Some("tenant-a"),
+        )
+        .await;
+        assert_eq!(errors.len(), 4, "every operation is refused: {errors:?}");
+        for (operation, error) in errors {
+            assert!(
+                error.message.contains("task not found"),
+                "{operation}: {error:?}"
+            );
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A read that names no tenant is asked about before the task is looked
+    /// up, and again with the tenant the task turns out to have.
+    #[tokio::test]
+    async fn a_push_config_request_without_a_tenant_is_checked_for_the_tasks_tenant() {
+        let ctx = test_context();
+        let task = task_of(
+            ctx.service
+                .handler()
+                .send_message(&params("tenant-a"), send_request("push-authz", true))
+                .await
+                .expect("send"),
+        );
+        let service = builder_with(&ctx)
+            .authorizer(DenyPushConfigs {
+                only_tenant: Some("tenant-a"),
+            })
+            .build()
+            .expect("service");
+
+        let errors = push_config_errors(
+            service.handler().as_ref(),
+            &ServiceParams::new(),
+            &task.id,
+            None,
+        )
+        .await;
+        assert_eq!(errors.len(), 4, "every operation is refused: {errors:?}");
+        for (operation, error) in errors {
+            assert!(
+                error.message.contains("task not found"),
+                "{operation}: {error:?}"
+            );
+        }
+    }
+
+    /// Another tenant's task answers exactly as a missing one does, also to a
+    /// caller that selects a workflow: the refusal must not name the workflow
+    /// the task runs.
+    #[tokio::test]
+    async fn a_workflow_selection_does_not_reveal_another_tenants_task() {
+        let ctx = test_context();
+        let mut private_workflow = fixture_workflow();
+        private_workflow.workflow_id = AgentWorkflowId::new("workflow-private");
+        private_workflow.workflow_type = "private-agent".to_string();
+        let service = builder_with(&ctx)
+            .workflow_catalog(
+                A2AStaticWorkflowCatalog::new(vec![fixture_workflow(), private_workflow])
+                    .expect("catalog"),
+            )
+            .build()
+            .expect("service");
+        let handler = service.handler();
+        let selection = |workflow_id: &str| {
+            Some(HashMap::from([(
+                META_WORKFLOW_ID.to_string(),
+                serde_json::json!(workflow_id),
+            )]))
+        };
+        let mut request = send_request("private-task", true);
+        request.metadata = selection("workflow-private");
+        let task = task_of(
+            handler
+                .send_message(&params("tenant-a"), request)
+                .await
+                .expect("send"),
+        );
+
+        let default_id = fixture_workflow().workflow_id.as_str().to_string();
+        let mut answers = Vec::new();
+        for task_id in [task.id.as_str(), "task-missing"] {
+            let canceled = handler
+                .cancel_task(
+                    &params("tenant-b"),
+                    CancelTaskRequest {
+                        id: task_id.to_string(),
+                        metadata: selection(&default_id),
+                        tenant: Some("tenant-b".to_string()),
+                    },
+                )
+                .await
+                .expect_err("not this tenant's task");
+            let mut request = continuation_request("probe", task_id, true);
+            request.tenant = Some("tenant-b".to_string());
+            request.metadata = selection(&default_id);
+            let sent = handler
+                .send_message(&params("tenant-b"), request)
+                .await
+                .expect_err("not this tenant's task");
+            answers.push(
+                [canceled, sent].map(|error| (error.code, error.message.replace(task_id, "<id>"))),
+            );
+        }
+        assert_eq!(answers[0], answers[1]);
     }
 
     #[tokio::test]
