@@ -168,7 +168,7 @@ where
         let persistence_id =
             PersistenceId::of(context.entity_type().as_str(), context.entity_id().as_str())
                 .expect("counter entity ids are validated before routing");
-        let actor_name = format!("{}-durable", context.actor_name());
+        let actor_name = context.child_actor_name("durable");
         let actor_persistence_id = persistence_id.clone();
         let actor_owner_node = owner_node.clone();
         let child = spawn_durable_actor_factory(

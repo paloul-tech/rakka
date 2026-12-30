@@ -159,6 +159,34 @@ wire format, persistence id or shard assignment changes.
     created: a concern for long ids outside ASCII, at nine characters for each
     Japanese one.
 
+### Keys that join a type and an id
+
+An entity's persistence id, `<type>|<id>`, and a process-backed entity's fencing key,
+`<type>:<id>`, are stable formats that applications store. Nothing in them is escaped,
+so an entity type must not contain `|`, nor `:` where the fencing key is used: two
+entities whose types differ by such a suffix (`a` and `a:b`) can get one key. Issue
+#347 states that rule and leaves both formats as they are.
+
+### Child actor names and routes shared by two types
+
+Issue #347 changes two things in this process alone. Nothing stored, no wire format
+and no public signature changes, and builds can be mixed.
+
+- **The A2A host names a run's child actor `<entity name>~agent-run-<n>`,** where it
+  was `<entity name>-agent-run-<n>`, a name another entity could have. The child's
+  actor path changes, in logs and in the `actor` label of
+  `rakka.actor.mailbox.depth`. An application that joins a suffix to `actor_name()`
+  itself has the same weakness, and should use `child_actor_name(suffix)`.
+- **A `LocalEntityRoute` refuses a second entity type** with
+  `EntityDeliveryFailure::Rejected` (`entity-rejected`), and a start of one with
+  `ShardingError::RememberedEntityReplay`, which the replay of remembered entities
+  ignores: those of the refused type do not start. The route served both types
+  before, but took equal ids of the two for one entity. Only an application that
+  wires routes by hand and gives one route, or its clones, to regions of two types is
+  affected: give each type its own. Until then, each node serves the type of the
+  first message or start it is given, so nodes can differ, and a handoff of the
+  refused type's shard still stops the served type's shard of the same number.
+
 ### Late replies
 
 A reply nobody waits for (its request stopped being pending because the ask

@@ -63,7 +63,7 @@ impl RunEntity {
         let run_id = AgentRunId::new(context.entity_id().as_str());
         let child = system
             .spawn(
-                format!("{}-run", context.actor_name()),
+                context.child_actor_name("run"),
                 AgentRunActor::new(workflow.clone(), run_id.clone(), run_store, workflow_store),
             )
             .expect("agent run child actor should spawn");

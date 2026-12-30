@@ -14,7 +14,10 @@ use std::time::Duration;
 use a2a::{CancelTaskRequest, GetTaskRequest, SendMessageRequest, SendMessageResponse, Task};
 use a2a_server::{RequestHandler, ServiceParams};
 use rakka_a2a::codec::register_a2a_run_codecs;
-use rakka_a2a::host::{default_a2a_run_entity_key, init_a2a_run_sharding, A2ARunHost};
+use rakka_a2a::host::{
+    a2a_run_entity_key, default_a2a_run_entity_key, init_a2a_run_sharding, A2ARunEntityCommand,
+    A2ARunHost, DEFAULT_ENTITY_TYPE,
+};
 use rakka_a2a::mapping::A2AHeaderTenantResolver;
 use rakka_a2a::projection::InMemoryA2ATaskProjectionStore;
 use rakka_a2a::push::{A2APushConfigState, A2APushConfigStore, A2APushCredentialPolicy};
@@ -28,7 +31,7 @@ use rakka_cluster::{ClusterNode, DiscoverySnapshot, MembershipConfig, NodeAddres
 use rakka_core::ActorSystem;
 use rakka_persistence::InMemoryDurableStateStore;
 use rakka_remote::{SerializationRegistry, TcpRemoteTransportConfig};
-use rakka_sharding::{ClusterNodeRuntime, ClusterSharding, EntityId, EntityType};
+use rakka_sharding::{ClusterNodeRuntime, ClusterSharding, EntityId, EntityType, EntityTypeKey};
 
 /// Shared durable stores cloned into every node so both observe one truth.
 #[derive(Clone)]
@@ -645,8 +648,13 @@ async fn duplicate_send_retry_after_owner_movement_is_deduplicated() {
 async fn passivated_entity_recovers_lazily_on_next_reference() {
     let stores = SharedStores::new();
     // A short passivation window so the idle entity passivates between calls.
-    let Some(mut node) =
-        build_node_with_passivation("passiv-a", stores, Duration::from_millis(200)).await
+    let Some(mut node) = build_node_with(
+        "passiv-a",
+        stores,
+        default_key(),
+        Duration::from_millis(200),
+    )
+    .await
     else {
         return;
     };
@@ -693,9 +701,89 @@ async fn passivated_entity_recovers_lazily_on_next_reference() {
     node.terminate().await;
 }
 
-async fn build_node_with_passivation(
+/// Reading a task that does not exist starts an entity for its id, and the
+/// client picks the id, here one of another tenant. The entity must not have
+/// the name of the child actor that a real task's entity starts, or that task
+/// is not served (issue #347).
+#[tokio::test]
+async fn a_task_is_served_beside_ids_named_after_its_child_actor() {
+    const PROBES: usize = 64;
+    // One shard, so that the ids alone decide the names.
+    let key = || a2a_run_entity_key(DEFAULT_ENTITY_TYPE, 1).expect("entity key");
+    let idle = Duration::from_secs(120);
+    let stores = SharedStores::new();
+    let Some(mut first) = build_node_with("names-a", stores.clone(), key(), idle).await else {
+        return;
+    };
+    let member = first.runtime.local_node().clone();
+    apply_membership(&mut [&mut first], vec![member], 1);
+    let task = send(&first, send_request("names-message", None, true)).await;
+    first.terminate().await;
+
+    // The task's entity starts again on another node, after the probes.
+    let Some(mut node) = build_node_with("names-b", stores, key(), idle).await else {
+        return;
+    };
+    let member = node.runtime.local_node().clone();
+    apply_membership(&mut [&mut node], vec![member], 1);
+    // The number at the end of a child's name counts the children of the
+    // process, and each probe starts one. The other tests of this file start a
+    // few, so the next number is in the range probed.
+    for number in PROBES..2 * PROBES {
+        node.service
+            .handler()
+            .get_task(
+                &params("tenant-b"),
+                GetTaskRequest {
+                    id: format!("{}-agent-run-{number}", task.id),
+                    history_length: None,
+                    tenant: Some("tenant-b".to_string()),
+                },
+            )
+            .await
+            .expect_err("the task does not exist");
+    }
+
+    let canceled = node
+        .service
+        .handler()
+        .cancel_task(
+            &params("tenant-a"),
+            CancelTaskRequest {
+                id: task.id.clone(),
+                metadata: None,
+                tenant: Some("tenant-a".to_string()),
+            },
+        )
+        .await
+        .expect("the task is served");
+    assert_eq!(canceled.status.state, a2a::TaskState::Canceled);
+
+    // The test says something only while the child's number was probed. More
+    // tests in this file can push it past the range: raise PROBES then.
+    let child = format!("{}~agent-run-", task.id);
+    let snapshot = node.system.snapshot();
+    let number: usize = snapshot
+        .actors()
+        .iter()
+        .find_map(|actor| actor.path().to_string().split_once(&child)?.1.parse().ok())
+        .expect("the task's child actor runs");
+    assert!(
+        (PROBES..2 * PROBES).contains(&number),
+        "no probe had the name of child {number}"
+    );
+
+    node.terminate().await;
+}
+
+fn default_key() -> EntityTypeKey<A2ARunEntityCommand> {
+    default_a2a_run_entity_key().expect("entity key")
+}
+
+async fn build_node_with(
     logical_id: &str,
     stores: SharedStores,
+    key: EntityTypeKey<A2ARunEntityCommand>,
     idle_passivation: Duration,
 ) -> Option<TestNode> {
     let system = ActorSystem::new(format!("cluster-tests-{logical_id}"));
@@ -723,7 +811,6 @@ async fn build_node_with_passivation(
     };
     let ask_client = runtime.ask_client();
     let sharding = ClusterSharding::for_node_runtime(&system, &runtime).expect("sharding");
-    let key = default_a2a_run_entity_key().expect("entity key");
     let push_configs = A2APushConfigStore::new(stores.push.clone())
         .with_credential_policy(A2APushCredentialPolicy::RedactAndRecordPresence);
     let task_store: Arc<dyn rakka_a2a::projection::A2ATaskProjectionStore> =
