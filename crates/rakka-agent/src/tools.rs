@@ -1142,6 +1142,9 @@ pub struct AgentGrantedDispatch {
 ///
 /// The match on the status names every status, so a new one decides its own
 /// exemptions where it is added.
+///
+/// [`AgentToolAuthority::authorize`] states this rule publicly, and the
+/// agent's lifecycle docs point there. Change the two together.
 fn lifecycle_refusal(
     status: AgentLifecycleStatus,
     request: &AgentRunEffectRequest,
@@ -1979,11 +1982,10 @@ impl AgentToolAuthority {
         attempt: u32,
         now: AgentTimestampMillis,
     ) -> Result<AgentGrantedDispatch, AgentAuthorityRefusal> {
-        // Immediate safety first: a stopped agent dispatches nothing but the
-        // workflow cancels and, once terminated, the compensations a
-        // wind-down sends (`lifecycle_refusal`, issue #231). The terminated
-        // agent's refusal carries the lifecycle marker its run winds down
-        // on. Every check below still applies to the two that pass.
+        // Immediate safety first: `lifecycle_refusal` decides what a stopped
+        // agent may still dispatch (issue #231). A terminated agent's refusal
+        // carries the lifecycle marker its run winds down on. Every check
+        // below still applies to a request that passes.
         if let Some(refusal) = lifecycle_refusal(context.status, &intent.request) {
             return Err(refusal);
         }
@@ -4941,12 +4943,9 @@ mod tests {
     }
 
     /// The lifecycle check over every request kind and every status (issue
-    /// #231). An active agent's requests all pass. A suspended agent's pass
-    /// only for a workflow cancel, and the rest are refused as transient,
-    /// `agent-dispatch-suspended`. A terminated agent's pass only for a
-    /// workflow cancel and a compensation, and the rest are refused
-    /// `agent-terminated` with the lifecycle marker. A widened or narrowed
-    /// exemption fails here, whichever kind it moves.
+    /// #231): the rule [`lifecycle_refusal`] states, with the code and the
+    /// marker each refusal carries. A widened or narrowed exemption fails
+    /// here, whichever kind it moves.
     #[test]
     fn the_lifecycle_check_passes_only_a_wind_downs_sends() {
         // Written out per kind, not derived from the check, and naming every

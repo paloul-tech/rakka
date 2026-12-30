@@ -69,15 +69,16 @@ materialized on its shard owner from the store alone:
   suspending one stops it until a resume ([Stopping an
   agent](#stopping-an-agent)).
 
-  Each command that changes the agent can name the revision it read, and is
-  refused when that revision has moved, so a late command cannot replace a
-  change its sender never saw. `UpdateSettings` always names the settings
+  Every command that changes an existing agent, except `Retract`, can name the
+  revision it read, and is refused when that revision has moved, so a late
+  command cannot replace a change its sender never saw. `UpdateSettings` always names the settings
   revision, and `Suspend`, `Resume` and `Terminate` the lifecycle revision.
   `PublishDefinition` may name the definition revision (refused as
   `stale-definition-revision`). `Admit` may name the admission revision, which
-  every accepted `Admit` and `Retract` advances and which `Describe` and every
-  reply report (refused as `stale-admission-revision`), so an admission decided
-  before a retraction cannot re-admit after it. Both of those fences are
+  every accepted `Admit` and `Retract` advances (refused as
+  `stale-admission-revision`), so an admission decided before a retraction
+  cannot re-admit after it. `Describe` and every `Applied` or `Duplicate` reply
+  report it; a `Rejected` reply carries only a code and a message. Both of those fences are
   opt-in: a command that names no revision applies unchecked. `Retract` names
   none; a late one only returns the agent to the fail-closed default. An
   `Admit` may also carry provenance, which the agent records with the
@@ -1221,7 +1222,9 @@ their criteria.
   and nothing is kept, not even an earlier verdict it would have replaced, so
   the goal is never decided on a verdict the evaluator superseded. A kept
   verdict can still leave the epoch no room for a large result: the epoch then
-  fails, and its verdict still decides.
+  fails, and its verdict still decides. An epoch cannot see whether its root
+  can use the verdict, so this cost falls on the epochs of a root with a goal
+  binding and no goal record too, and that root turns every verdict down.
 - **Both outcomes are terminal.** `NotSatisfied` from an epoch ends the
   continuous goal `Unsatisfied` for good, and an agent-owned root is then
   cancelled `goal-criteria-not-met`. An epoch run that evaluates after each
@@ -1238,9 +1241,11 @@ their criteria.
   submitted its result while an epoch was out, is decided too; the root stays
   as it ended.
 - **A verdict never refuses the result it rides on.** The root turns one down
-  when it judged criteria since revised, names another goal, does not fit the
-  root, fails to decode, comes from an epoch the root holds no budget out for,
-  or reaches a root with no goal record. The goal stays as it was, the result
+  when it judged criteria since revised, names another goal, comes from another
+  evaluator than the goal's, lacks evidence the criteria require, does not fit
+  the root, fails to decode, comes from an epoch the root holds no budget out
+  for, reaches a goal already decided (common when epochs overlap), or reaches a
+  root with no goal record. The goal stays as it was, the result
   settles the epoch as it would with no verdict, and the root's `epoch-settled`
   history row ends ` verdict-refused <code>`.
 
@@ -1437,11 +1442,15 @@ gets their budget back, and a cancel waiting on them finishes. A release
 whose promotion would not fit within the reserve applies without it: the
 place frees, and the occurrence stays parked. An admission or a park that
 does not fit is still refused `task-state-too-large`, and the wake scanner
-keeps that delivery pending. A delivery's occurrence is measured against the
-reserve where it is added, before the goal projections, because what those
-record, such as the park or termination a spent goal's exhaustion policy
-makes, is growth the reserve keeps room for; the whole delivery is then
-checked against the full bound. The goal's other commands, such as a
+keeps that delivery pending. A later delivery tries the parked occurrence
+first, so while the record stays that large it is refused the same way.
+While another epoch runs, its result or its hand release makes the record
+smaller and tries the parked occurrence again; once none runs, nothing in
+the wake path makes it smaller. A delivery's occurrence is measured against
+the reserve where it is added, before the goal projections, because what
+those record, such as the park or termination a spent goal's exhaustion
+policy makes, is growth the reserve keeps room for; the whole delivery is
+then checked against the full bound. The goal's other commands, such as a
 schedule update, a resume, an activation or a criteria revision, keep the
 reserve as before. Before this, a root a goal decision took past the line
 refused its running epoch's genuine result, which is never sent again, so the

@@ -227,6 +227,10 @@ pub const AGENT_TASK_MATERIALIZED_MAX_BYTES: usize = 32 * 1024;
 /// 6 KiB to 9 KiB to hold it. A transfer record wider than the room left is
 /// refused by the handoff's own check against the full bound.
 ///
+/// An epoch's kept [`AgentTask::epoch_verdict`] (issue #293) is growth after
+/// admission too, and is left out on purpose: it is kept only if the record
+/// still has this whole reserve after it.
+///
 /// Creation and post-creation dependency declarations therefore enforce the
 /// materialized bound *minus* this reserve: a task the entity admits can
 /// never later be refused its own assignment, rejection, or terminal reason
@@ -2806,8 +2810,8 @@ pub enum AgentTaskHistoryKind {
     /// detail carries the dependent's id.
     DependentRegistered,
     /// This task's registration toward an upstream it depends on was
-    /// definitively refused; the detail carries the refusal code, and the
-    /// edge stays resolvable only through the application relay.
+    /// definitively refused; the detail carries the refusal code. The same
+    /// transition resolves the edge failed and applies the policy it declared.
     DependentRegistrationRefused,
     /// An assignment generation was decided.
     AssignmentDecided,
@@ -2868,7 +2872,9 @@ pub enum AgentTaskHistoryKind {
     WakeDispositioned,
     /// An epoch was admitted — directly, coalesced, or by promotion.
     EpochAdmitted,
-    /// An admitted epoch's terminal result settled on the controller.
+    /// An admitted epoch ended on the controller: its terminal result settled,
+    /// its target refused its creation (the detail begins `creation-refused`),
+    /// or its result was refused for the root's size (`result-refused`).
     EpochSettled,
     /// The continuous goal was suspended, by an operator or by failure
     /// escalation.
@@ -12896,7 +12902,7 @@ fn settle_dependency_registration_exchange(
     }
     settle_marker(state);
     // A refusal `check_settle` classified definitive, which only a forged
-    // registration is: no re-drive will ever be answered, so the notification
+    // registration is: no re-drive will ever be accepted, so the notification
     // the forward edge waits on can never be sent. The refusal is recorded,
     // and then the edge resolves *failed* — through the same core an upstream
     // failure takes, so the policy the edge declared decides what that means:
@@ -13595,6 +13601,10 @@ fn holds_version_3_content(task: &AgentTask) -> bool {
 /// Whether `task` holds anything an earlier build would drop or fail to read:
 /// the run-failed terminal reason, a retry count, or a retry limit in its own
 /// definition or in the epoch definition of its continuous goal (issue #254).
+///
+/// [`AgentTask::epoch_verdict`] (issue #293) is left out on purpose. An earlier
+/// build drops it, and the goal then waits for another verdict; stamped, a
+/// build that reads only version 1 would refuse the whole epoch.
 fn holds_version_2_content(task: &AgentTask) -> bool {
     let epoch_opts_in = task
         .goal_mode

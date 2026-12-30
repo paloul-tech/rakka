@@ -1,5 +1,5 @@
-//! Dead-letter telemetry for local messages their recipient did not deliver or
-//! did not handle.
+//! Dead-letter telemetry for local messages that were not delivered to, or not
+//! handled by, their recipient.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +25,8 @@ pub enum DeadLetterReason {
     StashDiscarded,
 }
 
-/// Metadata for a local message its recipient did not deliver or did not
-/// handle.
+/// Metadata for a local message that was not delivered to, or not handled by,
+/// its recipient.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadLetter {
     /// Destination actor path.

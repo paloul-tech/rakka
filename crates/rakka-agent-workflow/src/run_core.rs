@@ -49,8 +49,9 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentRunCancellation {
-    /// The persisted run transition, recorded as
-    /// [`AgentRunTransitionKind::Cancel`](crate::AgentRunTransitionKind::Cancel).
+    /// The run transition that was persisted. Its kind is
+    /// [`AgentRunTransitionKind::Cancel`](crate::AgentRunTransitionKind::Cancel),
+    /// which the stored run does not keep.
     pub transition: AgentRunTransition,
     /// The graph nodes this cancel cancelled, sorted by node id. Empty for a
     /// run with no graph, or one whose graph had already ended.
@@ -645,7 +646,8 @@ where
     /// `complete-graph-iterator`.
     ///
     /// No iteration may be active. `output_refs` are the outputs, by port,
-    /// that the iterator's successors read.
+    /// that the iterator's successors read. Only the iterator changes status:
+    /// its successors become runnable at the next [`Self::mark_graph_ready`].
     ///
     /// # Errors
     ///
@@ -895,7 +897,8 @@ where
     ///    ended still lists. An entry whose effect is marked
     ///    [`ATTR_AGENT_EFFECT_OUTLIVES_RUN_CANCEL`] stays due;
     /// 4. the cancelled graph and the run's `Cancelled` status are written in
-    ///    one transition recorded as `Cancel`.
+    ///    one transition. The returned transition names its kind, `Cancel`;
+    ///    the stored run does not.
     ///
     /// Every other cancelling run, a run with no graph among them, settles its
     /// whole outbox under [`RUN_CANCELLED_REASON`], except the marked entries,

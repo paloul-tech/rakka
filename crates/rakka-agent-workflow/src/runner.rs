@@ -902,8 +902,9 @@ where
     }
 
     /// Marks a cancelling run cancelled together with its cancelled graph, in
-    /// one write recorded as [`AgentRunTransitionKind::Cancel`] (issue #71
-    /// item 4).
+    /// one write (issue #71 item 4). The returned transition is
+    /// [`AgentRunTransitionKind::Cancel`]; the stored run does not keep the
+    /// kind.
     ///
     /// The run core's cancel computes the graph's cancel
     /// ([`AgentGraphScheduler::cancel_graph_state`](crate::AgentGraphScheduler::cancel_graph_state)),
