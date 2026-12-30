@@ -475,6 +475,18 @@ struct LockWorld {
     observer: Client,
 }
 
+impl Drop for LockWorld {
+    /// A proof that fails leaves its schema behind, so it names it.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "the proof failed; its private schema is left as it was: {}",
+                self.schema
+            );
+        }
+    }
+}
+
 async fn session_in(dsn: &str, schema: &str) -> Session {
     let client = Arc::new(client_in(dsn, schema).await);
     let pid = client
@@ -512,7 +524,7 @@ async fn lock_world(label: &str) -> Option<LockWorld> {
 }
 
 /// Drops the world's schema. A proof that panics never reaches this, and
-/// leaves its schema behind.
+/// leaves its schema behind, named by [`LockWorld`]'s own drop.
 async fn drop_world(world: LockWorld) {
     connect(&world.dsn)
         .await
@@ -521,10 +533,17 @@ async fn drop_world(world: LockWorld) {
         .expect("the private schema is dropped");
 }
 
-/// Waits until session `waiter` is blocked by session `blocker`, as the
-/// database itself reports it. A proof goes on only from there, so it depends
-/// on no timing; the interval only paces the polls.
-async fn until_blocked_by(observer: &Client, waiter: i32, blocker: i32) {
+/// Waits until `task`, which runs on session `waiter`, is blocked by session
+/// `blocker`, as the database itself reports it. A proof goes on only from
+/// there, so it depends on no timing; the interval only paces the polls. A
+/// task that has ended can no longer be blocked, so that fails at once.
+async fn until_blocked_by<T>(
+    observer: &Client,
+    task: &tokio::task::JoinHandle<T>,
+    waiter: i32,
+    blocker: i32,
+) {
+    let mut ended = false;
     for _ in 0..1_000 {
         let blocked: bool = observer
             .query_one(
@@ -536,6 +555,10 @@ async fn until_blocked_by(observer: &Client, waiter: i32, blocker: i32) {
             .get(0);
         if blocked {
             return;
+        }
+        ended = task.is_finished();
+        if ended {
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -550,7 +573,32 @@ async fn until_blocked_by(observer: &Client, waiter: i32, blocker: i32) {
         .await
         .map(|row| row.get::<_, String>(0))
         .unwrap_or_else(|error| format!("the activity view did not read: {error}"));
-    panic!("session {waiter} was never blocked by session {blocker} ({seen})");
+    let ended = if ended {
+        "its caller ended first; "
+    } else {
+        ""
+    };
+    panic!("session {waiter} was never blocked by session {blocker} ({ended}{seen})");
+}
+
+/// Checks that the blocked session `waiter` waits in an erasure's second read,
+/// the claim's history, and not in the write that follows it: both touch the
+/// transition table.
+async fn assert_waits_in_its_history_read(observer: &Client, waiter: i32) {
+    let running: String = observer
+        .query_one(
+            "SELECT query FROM pg_stat_activity WHERE pid = $1",
+            &[&waiter],
+        )
+        .await
+        .expect("the activity view reads")
+        .get(0);
+    let running = running.trim_start();
+    assert!(
+        running.starts_with("SELECT")
+            && running.contains("LEFT JOIN rakka_agent_knowledge_claim_transition"),
+        "the racer is stopped somewhere else: {running}"
+    );
 }
 
 /// Opens a transaction on `holder` that holds the claim's row, until `COMMIT`.
@@ -598,9 +646,9 @@ where
 {
     hold_claim_row(&world.holder.client, scope, claim_id).await;
     let first = tokio::spawn(first);
-    until_blocked_by(&world.observer, world.first.pid, world.holder.pid).await;
+    until_blocked_by(&world.observer, &first, world.first.pid, world.holder.pid).await;
     let second = tokio::spawn(second);
-    until_blocked_by(&world.observer, world.second.pid, world.first.pid).await;
+    until_blocked_by(&world.observer, &second, world.second.pid, world.first.pid).await;
     world
         .holder
         .client
@@ -1966,7 +2014,8 @@ async fn postgres_a_same_operation_racer_stopped_between_its_two_reads_answers_t
         .await
         .expect("the transition table is locked");
     let waiting = tokio::spawn(tombstone_on(&world.first.store, &scope, &tombstone));
-    until_blocked_by(&world.observer, world.first.pid, world.holder.pid).await;
+    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
+    assert_waits_in_its_history_read(&world.observer, world.first.pid).await;
     let winner = world
         .holder
         .store
@@ -2001,7 +2050,8 @@ async fn postgres_a_same_operation_racer_stopped_between_its_two_reads_answers_t
         .await
         .expect("the transition table is locked");
     let waiting = tokio::spawn(delete_on(&world.first.store, &scope, &delete));
-    until_blocked_by(&world.observer, world.first.pid, world.holder.pid).await;
+    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
+    assert_waits_in_its_history_read(&world.observer, world.first.pid).await;
     world
         .holder
         .store
@@ -2068,7 +2118,7 @@ async fn postgres_a_same_operation_racer_stopped_at_its_first_read_answers_the_w
         .await
         .expect("the claim table is locked");
     let waiting = tokio::spawn(transition_on(&world.first.store, &scope, &dispute));
-    until_blocked_by(&world.observer, world.first.pid, world.holder.pid).await;
+    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
     let winner = world
         .holder
         .store
@@ -2104,7 +2154,7 @@ async fn postgres_a_same_operation_racer_stopped_at_its_first_read_answers_the_w
         .await
         .expect("the claim table is locked");
     let waiting = tokio::spawn(tombstone_on(&world.first.store, &scope, &tombstone));
-    until_blocked_by(&world.observer, world.first.pid, world.holder.pid).await;
+    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
     let winner = world
         .holder
         .store
@@ -2137,7 +2187,7 @@ async fn postgres_a_same_operation_racer_stopped_at_its_first_read_answers_the_w
         .await
         .expect("the claim table is locked");
     let waiting = tokio::spawn(delete_on(&world.first.store, &scope, &delete));
-    until_blocked_by(&world.observer, world.first.pid, world.holder.pid).await;
+    until_blocked_by(&world.observer, &waiting, world.first.pid, world.holder.pid).await;
     world
         .holder
         .store
@@ -2215,7 +2265,7 @@ async fn postgres_a_duplicate_append_cannot_restore_a_claim_deleted_while_it_wai
         let claim = claim.clone();
         tokio::spawn(async move { store.append(&scope, &claim).await })
     };
-    until_blocked_by(observer, world.first.pid, world.holder.pid).await;
+    until_blocked_by(observer, &duplicate, world.first.pid, world.holder.pid).await;
 
     // The delete's effect: the claim row gone, its append erased.
     let key: [&(dyn ToSql + Sync); 3] = [
@@ -2337,7 +2387,7 @@ async fn postgres_an_operation_id_in_flight_for_another_claim_is_a_conflict_when
                 }
             })
         };
-        until_blocked_by(observer, world.first.pid, world.holder.pid).await;
+        until_blocked_by(observer, &second, world.first.pid, world.holder.pid).await;
         raw.batch_execute("COMMIT")
             .await
             .expect("the transaction commits");

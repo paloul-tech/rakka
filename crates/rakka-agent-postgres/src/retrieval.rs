@@ -2910,6 +2910,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pgvector_reindex_pages_past_a_revision_outside_the_storable_range_when_dsn_is_set() {
+        // The store cannot write such a revision, so the record's bytes are
+        // changed past it. The record decodes and embeds, and only the
+        // derived row cannot hold it: counted, and paged past.
+        let Some((store, retriever)) = vector_world().await else {
+            return;
+        };
+        let owner = scope(&unique(), "support");
+        seed(
+            &store,
+            &owner,
+            &[("a", EMBEDDABLE), ("b", EMBEDDABLE), ("c", EMBEDDABLE)],
+        )
+        .await;
+        let mut beyond = memory(&owner, "b", EMBEDDABLE);
+        beyond.revision = AgentRevisionNumber::new(i64::MAX as u64 + 1);
+        let record = serde_json::to_vec(&beyond).expect("the record encodes");
+        let updated = retriever
+            .client
+            .execute(
+                "UPDATE rakka_agent_private_memory SET record = $1 \
+                 WHERE tenant = $2 AND agent = $3 AND memory_id = $4",
+                &[
+                    &record,
+                    &owner.tenant().as_str(),
+                    &owner.agent().as_str(),
+                    &"mem-b",
+                ],
+            )
+            .await
+            .expect("rewrite the record");
+        assert_eq!(updated, 1);
+
+        assert_eq!(
+            sweep(&retriever, &owner, 1)
+                .await
+                .expect("one unstorable revision never fails the sweep"),
+            vec![
+                page(1, 0, 0, Some("mem-a")),
+                page(0, 0, 1, Some("mem-b")),
+                page(1, 0, 0, Some("mem-c")),
+                page(0, 0, 0, None),
+            ]
+        );
+        assert_eq!(embedded(&retriever, &owner).await, ["mem-a", "mem-c"]);
+
+        // Indexing that one memory says it was the revision, and not a
+        // record it could not read.
+        let error = retriever
+            .index_memory(
+                &owner,
+                &AgentPrivateMemoryId::new("mem-b").expect("id"),
+                now(300),
+            )
+            .await
+            .expect_err("one memory's unstorable revision is still an error");
+        assert_eq!(error.code(), "memory-backend-failed");
+        assert!(
+            error
+                .to_string()
+                .contains("the memory revision exceeds the storable range"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn pgvector_an_identity_the_table_cannot_store_is_refused_before_the_model_when_dsn_is_set(
     ) {
         // An embedder version of 0 and a model holding a NUL fail the

@@ -1920,6 +1920,33 @@ async fn postgres_the_indexing_pass_reads_past_a_claim_id_this_build_refuses_whe
         ]
     );
 
+    // A page of three reads on for exactly what the refused rows left it
+    // short of: three rows whose id it reads, and no fourth.
+    let wide = ConformanceScopes::unique("pg-index-refused-wide").primary;
+    let mut ids: Vec<ClaimId> = earlier_claims(&raw, &wide, 5)
+        .await
+        .into_iter()
+        .map(|claim| claim.claim_id)
+        .collect();
+    ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for source in [&ids[0], &ids[1], &ids[4]] {
+        let refused = format!("{}|x", source.as_str());
+        plant_refused_claim_id(&raw, &wide, source, &refused).await;
+    }
+    let first = store
+        .index_claims(&wide, None, 3)
+        .await
+        .expect("a refused claim id never fails the pass");
+    assert_eq!(
+        (first.indexed, first.skipped, first.next.as_ref()),
+        (3, 2, Some(&ids[2]))
+    );
+    let second = store
+        .index_claims(&wide, first.next.as_ref(), 3)
+        .await
+        .expect("a refused claim id never fails the pass");
+    assert_eq!((second.indexed, second.skipped, second.next), (2, 1, None));
+
     // A limit of zero reads one row whose id the pass reads, and reads past
     // a refused one to reach it.
     let zero = ConformanceScopes::unique("pg-index-refused-zero").primary;
