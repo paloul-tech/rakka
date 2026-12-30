@@ -372,8 +372,17 @@ leaves behind is the same either way.
    - **A failed run counts against a retry.** What its last turn spent is gone
      from the task's ledger, so the next run is given less, and there is none
      if nothing is left.
-   - **An answer Rakka refuses is not charged,** such as one a guardrail blocks
-     (issue #358). The model call is counted, and what it billed is not.
+   - **An answer Rakka refuses is charged too** (issue #358): one a guardrail
+     blocks, one that breaks a bound, and one the provider adapter cannot map.
+     It is charged as the run records the failure. An adapter that fails a call
+     after a provider answered says what was billed with
+     `AgentModelError::billed`; an error without it charges nothing. The Rig
+     adapter does this itself.
+   - **Of a call tried several times, the last try is charged.** The dispatcher
+     tells the run only how the call ended, so what earlier refused tries billed
+     is on their dispatch spans and in no total. The default is one try. An
+     adapter that asks its provider again inside one try adds the bills up and
+     reports the sum, and then none is missed.
 
    **A workflow's model usage is charged to the run that called it** (issue
    #308). Rakka does not see a workflow's model calls, so the host sends what

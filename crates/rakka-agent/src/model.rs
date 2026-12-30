@@ -771,6 +771,13 @@ pub trait AgentModelAdapter: Send + Sync {
     /// adapter must never place credential material, request content, or a
     /// provider's verbatim response body in the error it returns — a stable
     /// code and a short reason are the contract.
+    ///
+    /// # A failed call can still be billed
+    ///
+    /// A provider bills an answer whether or not the adapter can use it. An
+    /// adapter that fails a call after a provider answered attaches what was
+    /// billed ([`AgentModelError::billed`]), and the run is charged for it. An
+    /// error without a usage charges nothing.
     fn call_with<'a>(
         &'a self,
         request: &'a AgentModelRequest,
@@ -861,13 +868,60 @@ pub enum AgentModelError {
         /// Maximum accepted length, in bytes.
         maximum: usize,
     },
+    /// The provider billed the call that failed, as when it answered and the
+    /// answer was refused. Built with [`Self::billed`].
+    ///
+    /// The code and the text are the wrapped error's own, so what a failure is
+    /// recorded as does not depend on whether it was billed. To match on the
+    /// failure itself, go through [`Self::failure`].
+    #[non_exhaustive]
+    Billed {
+        /// What failed the call.
+        failure: Box<AgentModelError>,
+        /// What the provider billed for the whole call.
+        usage: AgentModelUsage,
+    },
 }
 
 impl AgentModelError {
+    /// Attaches what the provider billed for the failed call, so the run that
+    /// made it is charged (issue #358).
+    ///
+    /// `usage` is the whole call's: an adapter that asks a provider more than
+    /// once inside one call adds up what every answer billed. An error that
+    /// already carries a usage takes this one in its place.
+    #[must_use]
+    pub fn billed(self, usage: AgentModelUsage) -> Self {
+        let failure = match self {
+            Self::Billed { failure, .. } => failure,
+            failure => Box::new(failure),
+        };
+        Self::Billed { failure, usage }
+    }
+
+    /// What the provider billed for the failed call, when the adapter said.
+    #[must_use]
+    pub const fn usage(&self) -> Option<AgentModelUsage> {
+        match self {
+            Self::Billed { usage, .. } => Some(*usage),
+            _ => None,
+        }
+    }
+
+    /// The failure itself, without the usage it may carry.
+    #[must_use]
+    pub fn failure(&self) -> &Self {
+        match self {
+            Self::Billed { failure, .. } => failure,
+            failure => failure,
+        }
+    }
+
     /// Stable machine-readable error code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Billed { failure, .. } => failure.code(),
             Self::Schema(error) => error.code(),
             Self::TextTooLong { .. } => "model-text-too-long",
             Self::TooManyToolCalls { .. } => "model-too-many-tool-calls",
@@ -886,6 +940,7 @@ impl AgentModelError {
 impl Display for AgentModelError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Billed { failure, .. } => Display::fmt(failure, f),
             Self::Schema(error) => Display::fmt(error, f),
             Self::TextTooLong { bytes, maximum } => write!(
                 f,
@@ -938,6 +993,7 @@ impl Error for AgentModelError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Schema(error) => Some(error),
+            Self::Billed { failure, .. } => failure.source(),
             _ => None,
         }
     }
@@ -952,6 +1008,32 @@ impl From<AgentSchemaError> for AgentModelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A billed error is recorded as the failure it wraps, and says once what
+    /// the whole call billed (issue #358).
+    #[test]
+    fn a_billed_error_reads_as_the_failure_it_wraps() {
+        let failure = AgentModelError::Provider {
+            message: "the answer could not be mapped".to_string(),
+        };
+        let usage = |cost_micros| AgentModelUsage {
+            cost_micros,
+            ..AgentModelUsage::default()
+        };
+        assert_eq!(failure.usage(), None);
+        assert_eq!(failure.failure(), &failure);
+
+        let billed = failure.clone().billed(usage(3));
+        assert_eq!(billed.code(), failure.code());
+        assert_eq!(billed.to_string(), failure.to_string());
+        assert_eq!(billed.failure(), &failure);
+        assert_eq!(billed.usage(), Some(usage(3)));
+
+        // An adapter around another one knows the total, and says it instead.
+        let total = billed.billed(usage(8));
+        assert_eq!(total.usage(), Some(usage(8)));
+        assert_eq!(total.failure(), &failure);
+    }
 
     #[test]
     fn the_default_retry_policy_permits_one_read_only_attempt() {

@@ -6975,6 +6975,16 @@ fn apply_effect_outcome(
             let (attempts, max_attempts) = (effect.attempts, effect.max_attempts);
             let code = code.clone();
             run.loop_state.keep_failure(effect_id, now);
+            // The provider billed the answer this failure refused, and the run
+            // holds no turn to be charged for it (issue #358). A generation
+            // takes one failure, so it is charged once; and it is charged
+            // before the wind-down below can end the run, whose end is what
+            // its task is told.
+            if failed_kind == AgentRunEffectKind::ModelCall {
+                if let Some(usage) = outcome.failure_usage() {
+                    run.loop_state.budget_mut().record_usage(usage);
+                }
+            }
             // A handoff send resolves before the shared wind-down logic: the
             // run *survives* its definitive failure — the transfer was never
             // recorded, the cell settles, the fence releases, and the model
