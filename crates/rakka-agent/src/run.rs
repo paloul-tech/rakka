@@ -3028,6 +3028,11 @@ fn terminate(
     if descendants > 0 {
         run.loop_state.budget_mut().charge_descendants(descendants);
     }
+    // An ended run records no turn, so a turn it ends in the middle of is
+    // charged here (issue #357). The settlement built from this write then
+    // carries it to the task. Read before the phase below moves, which is
+    // what tells a turn already charged from this one.
+    charge_held_turn(run);
     let status = reason.status();
     let code = reason.code();
     run.status = status;
@@ -4710,8 +4715,8 @@ fn advance_once(
 /// ([`AgentRun::check_new_work`]), and trying it again would be refused the
 /// same way. So the run ends instead of staying stuck. `state` is the record
 /// from before that step, whose own transition was discarded: nothing of it
-/// is held or charged, and the tokens of a model turn it was evaluating are
-/// not charged either, as when a person cancels a run there.
+/// is held or charged. A model turn it was evaluating is charged when the run
+/// ends, as for any run that ends in the middle of a turn (issue #357).
 ///
 /// The run winds down as it does when a call fails: it cancels what it never
 /// sent, waits for what is out, and cancels its children. Its reason is
@@ -6287,10 +6292,22 @@ fn turn_rest(loop_state: &AgentLoopState) -> (AgentLoopPhase, AgentRunStatus) {
     }
 }
 
+/// Charges the run what the model call of the turn it holds billed, unless it
+/// already was ([`AgentLoopState::uncharged_turn_usage`]).
+///
+/// A turn is charged once: when it is recorded ([`record_turn`]), or when the
+/// run ends before that ([`terminate`]).
+fn charge_held_turn(run: &mut AgentRun) {
+    if let Some(usage) = run.loop_state.uncharged_turn_usage() {
+        run.loop_state.budget_mut().record_usage(usage);
+    }
+}
+
 /// Records the turn.
 ///
 /// The usage the provider billed is charged here, because it is only knowable
-/// from the turn itself. When the run entity is wired with a session-memory
+/// from the turn itself. A run that ends before it gets here is charged by its
+/// end. When the run entity is wired with a session-memory
 /// backend, the turn and its tool results are recorded into the session-memory
 /// outbox here — the one point where the loop holds the turn — and the store
 /// facade's flush appends them afterward; the loop's own record keeps no content
@@ -6306,10 +6323,7 @@ fn record_turn(
     now: AgentTimestampMillis,
 ) -> AgentRunResult<()> {
     let run = state.run_mut()?;
-    if let Some(turn) = run.loop_state.pending_turn() {
-        let usage = turn.usage;
-        run.loop_state.budget_mut().record_usage(usage);
-    }
+    charge_held_turn(run);
     if session_memory {
         run.loop_state.record_session_turn(scope, now)?;
     }
