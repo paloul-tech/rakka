@@ -1458,6 +1458,26 @@ impl AgentLoopState {
         self.pending_turn.as_deref()
     }
 
+    /// What the held turn's model call billed, while the run has not been
+    /// charged for it (issue #357).
+    ///
+    /// The phase tells the two apart, so the record needs no mark of its own.
+    /// Recording a turn charges it and moves the run to
+    /// [`AgentLoopPhase::DecidingContinuation`] in one write, and the turn is
+    /// cleared before the run leaves that phase. A run at
+    /// [`AgentLoopPhase::Complete`] has ended, and its end charged the turn.
+    ///
+    /// One record breaks that rule. A binary before issue #189 could go on to
+    /// a later turn with a call of an earlier one out. That call's result can
+    /// land at `DecidingContinuation` and rest the turn a second time, which
+    /// charges it again.
+    pub(crate) fn uncharged_turn_usage(&self) -> Option<crate::model::AgentModelUsage> {
+        match self.phase {
+            AgentLoopPhase::DecidingContinuation | AgentLoopPhase::Complete => None,
+            _ => self.pending_turn().map(|turn| turn.usage),
+        }
+    }
+
     /// The tool results the current turn has collected.
     #[must_use]
     pub fn tool_results(&self) -> &[AgentToolResult] {

@@ -362,6 +362,19 @@ leaves behind is the same either way.
    released in the transition that cancels it; a compensation is reserved
    after the calls its decision cancels are released.
 
+   **A model turn's tokens and cost are charged once** (issue #357): when the
+   turn is recorded, or when the run ends in the middle of it. A run ends
+   mid-turn when it is cancelled, when a call of the turn fails, when it runs
+   out of budget or time, and when it hands its task over. Its settlement
+   carries that turn too.
+   - **A run in progress does not show the turn it is on.** While it waits on a
+     tool, a person or a child, its totals hold the turns before it.
+   - **A failed run counts against a retry.** What its last turn spent is gone
+     from the task's ledger, so the next run is given less, and there is none
+     if nothing is left.
+   - **An answer Rakka refuses is not charged,** such as one a guardrail blocks
+     (issue #358). The model call is counted, and what it billed is not.
+
    **A workflow's model usage is charged to the run that called it** (issue
    #308). Rakka does not see a workflow's model calls, so the host sends what
    they used with the workflow's outcome:

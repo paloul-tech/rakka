@@ -22,17 +22,18 @@ use rakka_agent::testkit::{
     sweep_crash_points, DeterministicModelAdapter, InProcessRunEntityTransport, ScriptedDispatcher,
 };
 use rakka_agent::{
-    load_agent_task_state, run_id_for_assignment, wake_admission_command, AgentApprovalDecision,
-    AgentAssignmentStatus, AgentBudgetAllocation, AgentBudgetCeilings, AgentBudgetDimension,
-    AgentCheckpointDecision, AgentEffectPolicies, AgentEffectSpec, AgentEpochSpec,
-    AgentExchangeKind, AgentExchangeResult, AgentExchangeTransport, AgentFailureReason,
-    AgentGoalDecision, AgentGoalStatus, AgentGoalTerminalReason, AgentModelTurn, AgentOperationId,
-    AgentOperationKind, AgentRunCancelReceipt, AgentRunEffect, AgentRunEffectOutcome,
-    AgentRunEndReport, AgentRunEntityCommand, AgentRunScope, AgentRunStatus, AgentSchemaPolicy,
-    AgentTask, AgentTaskContent, AgentTaskDefinition, AgentTaskEntityCommand, AgentTaskHistoryKind,
-    AgentTaskLimits, AgentTaskScope, AgentTaskStatus, AgentTaskTerminalReason, AgentToolCallId,
-    AgentToolCallRequest, AgentToolId, AgentWakeControllerState, InMemoryAgentRunEffectSink,
-    ScheduleRevision, AGENT_RUN_CANCELLED_REASON, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
+    load_agent_run_state, load_agent_task_state, run_id_for_assignment, wake_admission_command,
+    AgentApprovalDecision, AgentAssignmentStatus, AgentBudgetAllocation, AgentBudgetCeilings,
+    AgentBudgetDimension, AgentCheckpointDecision, AgentEffectPolicies, AgentEffectSpec,
+    AgentEpochSpec, AgentExchangeKind, AgentExchangeResult, AgentExchangeTransport,
+    AgentFailureReason, AgentGoalDecision, AgentGoalStatus, AgentGoalTerminalReason,
+    AgentModelTurn, AgentModelUsage, AgentOperationId, AgentOperationKind, AgentRunCancelReceipt,
+    AgentRunEffect, AgentRunEffectOutcome, AgentRunEndReport, AgentRunEntityCommand, AgentRunScope,
+    AgentRunStatus, AgentSchemaPolicy, AgentTask, AgentTaskContent, AgentTaskDefinition,
+    AgentTaskEntityCommand, AgentTaskHistoryKind, AgentTaskLimits, AgentTaskScope, AgentTaskStatus,
+    AgentTaskTerminalReason, AgentToolCallId, AgentToolCallRequest, AgentToolId,
+    AgentWakeControllerState, InMemoryAgentRunEffectSink, ScheduleRevision,
+    AGENT_RUN_CANCELLED_REASON, AGENT_RUN_CANCEL_RECEIPT_PAYLOAD_TYPE,
     AGENT_RUN_END_UNREPORTED_CODE, CURRENT_AGENT_LOOP_ADAPTER_VERSION,
 };
 use rakka_agent_workflow::PrincipalRef;
@@ -1051,6 +1052,47 @@ async fn a_retry_the_ledger_cannot_pay_for_ends_the_task() {
     )
     .await;
     assert!(!stored_task(&fx).await.awaits_assignment());
+}
+
+/// A failed run's own turn counts against what the next one may spend (issue
+/// #357). Each run here spends 3 and fails in that turn, under a cap of 5. The
+/// second starts with the 2 that are left and passes the cap by its one turn,
+/// and there is no third. Uncharged, every retry started with all 5.
+#[tokio::test]
+async fn a_failed_runs_unfinished_turn_counts_against_the_next() {
+    let turn = call().with_usage(AgentModelUsage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_micros: 3,
+        ..AgentModelUsage::default()
+    });
+    let fx = world(
+        ScriptedDispatcher::with_adapter(DeterministicModelAdapter::new().with_turn_for(1, turn)),
+        AgentEffectSpec::read_only(),
+    );
+    start(
+        &fx,
+        opted_in(3, 4).with_budgets(AgentBudgetCeilings {
+            max_cost_micros: Some(5),
+            ..AgentBudgetCeilings::unbounded()
+        }),
+    )
+    .await;
+    drive_to_rest(&fx).await;
+
+    let mut held = Vec::new();
+    for number in 1..=4 {
+        let state = load_agent_run_state(&fx.runs, &run_of(number), &AgentSchemaPolicy::default())
+            .await
+            .expect("the run's record reads");
+        if let Some(run) = state.as_ref().and_then(|state| state.run()) {
+            held.push(run.loop_state.budget().allocation().cost_micros);
+        }
+    }
+    assert_eq!(held, [Some(5), Some(2)], "what each run was given");
+    let task = stored_task(&fx).await;
+    assert_eq!(task.status, AgentTaskStatus::Failed);
+    assert_eq!(task.escrow.consumed().cost_micros, 6);
 }
 
 /// The owner decides the goal `CriteriaSatisfied` through the task.

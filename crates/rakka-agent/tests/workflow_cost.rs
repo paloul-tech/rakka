@@ -558,6 +558,8 @@ async fn a_usage_that_arrives_after_the_run_ran_out_is_recorded_only() {
         .await
         .expect("the task settles");
     let before = (spent(&fx).await, task_spent(&fx).await);
+    assert_eq!(before.0, (15, 3), "the turn it ended in (issue #357)");
+    assert_eq!((before.1.tokens, before.1.cost_micros), (15, 3));
 
     let report = outcome(&invocation, AgentWorkflowTerminalStatus::Cancelled).with_usage(WORKFLOW);
     assert_applied(&apply(&fx, report).await);
@@ -590,8 +592,8 @@ async fn a_usage_that_arrives_after_the_run_ran_out_is_recorded_only() {
 
 /// Proof 5. A cancelled run waits for its workflow, and its outcome is what
 /// ends the run. The usage is charged before the run ends, so the spend the
-/// run reports carries it. It is all the run reports: the turn it was
-/// cancelled in is never recorded, so what that turn billed is not charged.
+/// run reports carries it, with what the turn it was cancelled in billed
+/// (issue #357).
 #[tokio::test]
 async fn a_run_that_is_winding_down_is_charged_before_it_ends() {
     let fx = calling(1, Some(AgentFanInPolicy::All), task_definition()).await;
@@ -624,9 +626,9 @@ async fn a_run_that_is_winding_down_is_charged_before_it_ends() {
         .await
         .expect("the task settles");
 
-    assert_eq!(spent(&fx).await, (1_200, 500));
+    assert_eq!(spent(&fx).await, (1_200 + 15, 500 + 3));
     let ledger = task_spent(&fx).await;
-    assert_eq!((ledger.tokens, ledger.cost_micros), (1_200, 500));
+    assert_eq!((ledger.tokens, ledger.cost_micros), (1_215, 503));
 }
 
 /// Proof 6, the command. One written before issue #308 decodes with no usage
