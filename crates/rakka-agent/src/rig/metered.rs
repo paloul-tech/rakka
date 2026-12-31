@@ -20,6 +20,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::quiet::Loud;
 use crate::model_profile::AgentModelProviderKind;
 
 /// A rig HTTP backend that can say what the last answer it carried billed.
@@ -73,6 +74,10 @@ use crate::model_profile::AgentModelProviderKind;
 /// a streamed or a multipart request is not held. The body is the model's own
 /// words: this type never logs it, and its `Debug` prints neither it nor the
 /// backend.
+///
+/// The backend it wraps logs as it would without rig, also in a call that
+/// [`RigModelAdapter`](super::RigModelAdapter) makes with rig's own lines turned
+/// off.
 #[derive(Clone, Default)]
 pub struct RigMeteredBackend<H> {
     inner: H,
@@ -149,14 +154,15 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
     {
         self.answer.set(None);
         let answer = self.answer.clone();
-        let sent = self.inner.send::<T, Bytes>(req);
+        let loud = Loud::here();
+        let sent = loud.run(|| self.inner.send::<T, Bytes>(req));
         async move {
-            let response = sent.await?;
+            let response = loud.clone().follow(sent).await?;
             // A provider bills an answer, not a request it rejected.
             let succeeded = response.status().is_success();
             Ok(response.map(|body| -> LazyBody<U> {
                 Box::pin(async move {
-                    let body = body.await?;
+                    let body = loud.follow(body).await?;
                     if succeeded {
                         answer.set(Some(body.clone()));
                     }
@@ -175,7 +181,12 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
         U: WasmCompatSend + 'static,
     {
         self.answer.set(None);
-        self.inner.send_multipart(req)
+        let loud = Loud::here();
+        let sent = loud.run(|| self.inner.send_multipart(req));
+        async move {
+            let response = loud.clone().follow(sent).await?;
+            Ok(response.map(|body| -> LazyBody<U> { Box::pin(loud.follow(body)) }))
+        }
     }
 
     fn send_streaming<T>(
@@ -186,7 +197,9 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
         T: Into<Bytes> + WasmCompatSend,
     {
         self.answer.set(None);
-        self.inner.send_streaming(req)
+        let loud = Loud::here();
+        let sent = loud.run(|| self.inner.send_streaming(req));
+        loud.follow(sent)
     }
 }
 

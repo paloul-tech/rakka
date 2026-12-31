@@ -69,6 +69,8 @@ tokio-postgres.workspace = true
 # signatures are, and an impl must spell the trait's own bounds.
 axum.workspace = true
 bytes.workspace = true
+# What a deployment's log shows of a call through rig (`rig_logs.rs`).
+tracing-subscriber.workspace = true
 # The MCP executor and its in-process fake server, for
 # `mcp_client_dispatch.rs`'s proofs through the real dispatch pipeline. This is
 # a dev-dependency cycle — `rakka-agent-mcp` depends on `rakka-agent` — which

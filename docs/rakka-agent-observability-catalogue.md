@@ -455,7 +455,27 @@ one: [17.13](plans/rakka-agent/spec.md) asks a structured log to carry exactly
 the identities [17.12](plans/rakka-agent/spec.md) forbids on a *metric*, so
 applying the span list to logs would strip the audit trail while claiming to
 redact it. Content, credentials, prompts, completions, tool payloads, and
-memory records are on neither list and reach neither surface.
+memory records are on neither list, so nothing Rakka writes puts them on either
+surface.
+
+### What the libraries under Rakka log
+
+The two lists hold for what Rakka writes. Two libraries it calls write lines of
+their own, with content in them:
+
+- **`rig`** logs prompts and model answers: at `ERROR` an answer from Gemini it
+  cannot read, at `DEBUG` every answer from OpenRouter, and at `TRACE`
+  everything. `RigModelAdapter` and `RigProviderAdapter` turn rig's lines and
+  spans off for each call (issue #364), so none of it reaches a `tracing`
+  subscriber. The deployment's own HTTP client still logs. Two cases need a
+  filter that drops the targets `rig::completions` and `rig_core`: a process
+  that has only a `log` logger and no `tracing` subscriber, and an application
+  that calls rig itself.
+- **`rmcp`**, the MCP library under `rakka-agent-mcp`, logs what a server sends:
+  at `ERROR` the text of a failed handshake, which can repeat the credential it
+  was sent, at `INFO` notifications and the server's instructions, and at
+  `TRACE` a tool's arguments and answers. Rakka does not stop these yet
+  (issue #367). Until it does, drop the target `rmcp` in the subscriber's filter.
 
 A class with no call site is not a silent gap in the suite:
 `tests/telemetry_segments.rs` asserts the classes above against a real run and
