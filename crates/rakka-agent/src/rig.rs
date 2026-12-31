@@ -223,15 +223,15 @@ fn completion_error(error: CompletionError) -> AgentModelError {
 ///
 /// # What a call logs
 ///
-/// Rig logs prompts and answers, some of them at `ERROR`, so everything the
-/// model logs through `tracing` during a call is dropped, and so are its spans.
-/// That includes the lines of the HTTP client under it, unless the model is
-/// built over a [`RigMeteredBackend`]: its backend logs as before, as it does
-/// under [`RigProviderAdapter`].
+/// Rig logs prompts and answers, some of them at `ERROR`, so what the model logs
+/// through `tracing` while a call runs is dropped, and so are its spans. That
+/// includes the lines of the HTTP client under it, unless the model is built over
+/// a [`RigMeteredBackend`]: its backend logs as before, as it does under
+/// [`RigProviderAdapter`].
 ///
-/// A process that never sets a `tracing` subscriber gets `tracing`'s lines
-/// through the `log` crate, when that feature is on. Nothing is dropped there:
-/// filter out the targets `rig::completions` and `rig_core`.
+/// A call that starts where no `tracing` subscriber was ever set drops nothing.
+/// `tracing` can hand its lines to the `log` crate there: filter out every target
+/// that starts with `rig`.
 #[derive(Debug, Clone)]
 pub struct RigModelAdapter<M>
 where

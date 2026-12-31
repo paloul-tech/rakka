@@ -31,22 +31,30 @@ tasks of its own that this cannot reach.
 
 ## The design
 
-- `rig/quiet.rs`: `quietly(call)` runs a future with no subscriber
-  (`Dispatch::none()`), and keeps the one that was current in a task-local.
-  `Loud` gives it back to what must still log.
+- `rig/quiet.rs`: `quietly(call)` runs a future under a subscriber that wants
+  nothing, and keeps the one that was current in a task-local. `Loud` gives it
+  back to what must still log. A call inside a call keeps the outermost one.
 - `RigModelAdapter::call` runs rig's completion under `quietly`.
   `RigProviderAdapter` goes through it, so both are covered. The future is boxed:
   the scope would otherwise keep a second copy of rig's whole future on the stack
   (the rule from issue #162).
 - `RigMeteredBackend` runs its inner client under `Loud`: building the request,
-  the response, and the body, for all three kinds of request.
+  the response, and the body, for all three kinds of request. The client's
+  futures and streams are **dropped** under it too. That is when a span in them
+  closes, and a span closes its parent through the current subscriber: under the
+  silent one the caller's span would stay open for good, and never be exported.
 - **When no subscriber was ever set, the call runs as it is.** `tracing` then
   hands its lines to the `log` crate if that feature is on, and stops for the
   whole process as soon as any subscriber is set, even for one call. Turning
-  rig's lines off would silence the application. The two targets are documented.
-- `Dispatch::none()` rather than a filter of our own: every subscriber made is
-  registered with every log statement in the process, which one per call would
-  pile up.
+  rig's lines off would silence the application. The filter is documented.
+- **One silent subscriber for the process, not `Dispatch::none()`.** A process
+  with one subscriber settles whether a log statement is on when it is first
+  reached, by asking the subscriber current there, and keeps the answer. Reached
+  first in a call under `Dispatch::none()`, a statement was off everywhere from
+  then on: the review of the first build found that. A subscriber `tracing` knows
+  about makes it ask all of them. It is made once, as each is asked about every
+  statement. The cost is that a statement that is on is asked about each time it
+  is reached.
 
 ## What still reaches a log
 
@@ -59,8 +67,12 @@ tasks of its own that this cannot reach.
 1. For every wired provider, a call that succeeds leaves no prompt, answer or
    line of rig's at `TRACE`, and a line after the calls still arrives.
 2. So does Gemini's answer that rig cannot read, the one logged at `ERROR`.
-3. An HTTP client's lines all arrive, in the caller's span, under both adapters
-   and for all three kinds of request.
-4. With no subscriber in the process, a call sets none.
+3. An HTTP client's lines all arrive, in the caller's span, under both adapters,
+   for all three kinds of request, and in a call made inside another.
+4. Every span closes, the caller's included, also when a call is dropped at any
+   point, or a request or a body is dropped unread.
+5. A line first reached during a call is logged after it, and rig called by the
+   application itself logs as before. That also shows the log would hear a leak.
+6. With no subscriber in the process, a call sets none.
 
 Each piece of the change was broken in turn, and a test failed each time.

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use rig_core::completion::Usage;
+use rig_core::http_client::sse::BoxedStream;
 use rig_core::http_client::{
     self, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
 };
@@ -75,9 +76,9 @@ use crate::model_profile::AgentModelProviderKind;
 /// words: this type never logs it, and its `Debug` prints neither it nor the
 /// backend.
 ///
-/// The backend it wraps logs as it would without rig, also in a call that
+/// The backend it wraps logs as before, also in a call that
 /// [`RigModelAdapter`](super::RigModelAdapter) makes with rig's own lines turned
-/// off.
+/// off: while it sends a request, and while the response's body is read.
 #[derive(Clone, Default)]
 pub struct RigMeteredBackend<H> {
     inner: H,
@@ -155,14 +156,15 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
         self.answer.set(None);
         let answer = self.answer.clone();
         let loud = Loud::here();
-        let sent = loud.run(|| self.inner.send::<T, Bytes>(req));
+        let sent = loud.follow(loud.run(|| Box::pin(self.inner.send::<T, Bytes>(req))));
         async move {
-            let response = loud.clone().follow(sent).await?;
+            let response = sent.await?;
             // A provider bills an answer, not a request it rejected.
             let succeeded = response.status().is_success();
             Ok(response.map(|body| -> LazyBody<U> {
+                let body = loud.follow(body);
                 Box::pin(async move {
-                    let body = loud.follow(body).await?;
+                    let body = body.await?;
                     if succeeded {
                         answer.set(Some(body.clone()));
                     }
@@ -182,9 +184,9 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
     {
         self.answer.set(None);
         let loud = Loud::here();
-        let sent = loud.run(|| self.inner.send_multipart(req));
+        let sent = loud.follow(loud.run(|| Box::pin(self.inner.send_multipart(req))));
         async move {
-            let response = loud.clone().follow(sent).await?;
+            let response = sent.await?;
             Ok(response.map(|body| -> LazyBody<U> { Box::pin(loud.follow(body)) }))
         }
     }
@@ -198,8 +200,11 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
     {
         self.answer.set(None);
         let loud = Loud::here();
-        let sent = loud.run(|| self.inner.send_streaming(req));
-        loud.follow(sent)
+        let sent = loud.follow(loud.run(|| Box::pin(self.inner.send_streaming(req))));
+        async move {
+            let response = sent.await?;
+            Ok(response.map(|body| -> BoxedStream { Box::pin(loud.follow(body)) }))
+        }
     }
 }
 

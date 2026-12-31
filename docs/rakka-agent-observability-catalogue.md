@@ -466,11 +466,11 @@ their own, with content in them:
 - **`rig`** logs prompts and model answers: at `ERROR` an answer from Gemini it
   cannot read, at `DEBUG` every answer from OpenRouter, and at `TRACE`
   everything. `RigModelAdapter` and `RigProviderAdapter` turn rig's lines and
-  spans off for each call (issue #364), so none of it reaches a `tracing`
+  spans off while a call runs (issue #364), so none of it reaches a `tracing`
   subscriber. The deployment's own HTTP client still logs. Two cases need a
-  filter that drops the targets `rig::completions` and `rig_core`: a process
-  that has only a `log` logger and no `tracing` subscriber, and an application
-  that calls rig itself.
+  filter that drops every target that starts with `rig` (`rig=off` in an
+  `EnvFilter`): a process that has only a `log` logger and no `tracing`
+  subscriber, and an application that calls rig itself.
 - **`rmcp`**, the MCP library under `rakka-agent-mcp`, logs what a server sends:
   at `ERROR` the text of a failed handshake, which can repeat the credential it
   was sent, at `INFO` notifications and the server's instructions, and at
