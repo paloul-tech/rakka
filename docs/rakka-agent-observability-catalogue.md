@@ -485,13 +485,15 @@ their own, with content in them:
   - at `INFO`, the server's name and version, without the credential, and the id
     of a session that has ended;
   - at `DEBUG`, a request the server makes, an error or a notification it sends
-    as an event before it answers the handshake, and a line a child process
-    prints that is not a message;
-  - at `TRACE`, a tool's arguments and answers, and an MCP error the server
-    answers with.
+    as an event before it answers the handshake, the id of the last event before
+    one that is not a message, and a line a child process prints that is not a
+    message;
+  - at `TRACE`, every other message of a session: its list of tools, a tool's
+    arguments and answers, the server's requests, and its MCP errors.
 
-  An MCP error can repeat the credential as a page can, so `DEBUG` and `TRACE`
-  can still show it. To drop all of these, drop the target `rmcp` in the subscriber's filter
+  Only the server's name and version have the credential taken out. A server
+  that repeats it in anything else on this list, most likely an MCP error, still
+  puts it in the log at that level. To drop all of these, drop the target `rmcp` in the subscriber's filter
   (`rmcp=off` in an `EnvFilter`).
 
 A class with no call site is not a silent gap in the suite:

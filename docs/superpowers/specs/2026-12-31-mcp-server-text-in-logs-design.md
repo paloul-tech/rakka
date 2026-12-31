@@ -12,8 +12,8 @@ repeat the request's headers, and then the bearer token is in the log.
 
 ## Goals
 
-- No error page or other answer that is not MCP, and nothing it repeats, at any
-  level.
+- Over HTTP, no error page or other answer that is not MCP, and nothing it
+  repeats, at any level. A child process is sent no credential.
 - No notification's text or instructions above `DEBUG`.
 - Every call ends as it did, with the same errors and codes.
 
@@ -65,9 +65,10 @@ too large by the error's type, and none of them has a server's text.
 ## What still reaches a log
 
 The catalogue lists it. Above `DEBUG` it is names and ids the server chose, and
-an unexpected `Content-Type`. At `DEBUG` and `TRACE` it is well-formed MCP, with
-an error that can repeat the credential, and a child's stray lines. rmcp logs
-those from what it needs, or before the wrapper is asked.
+an unexpected `Content-Type`. At `DEBUG` and `TRACE` it is well-formed MCP and a
+child's stray lines. rmcp logs those from what it needs, or before the wrapper
+is asked. A server that repeats the credential in one of them, most likely in an
+MCP error, still puts it in the log.
 
 ## Proofs
 
@@ -82,8 +83,9 @@ is rmcp too, and logs in the same process.
    not logged. A version that is none is not either.
 4. A server that is down: the host is in the log, and the key is not.
 5. Every error the wrapper changes, by unit test, with its variant kept.
-6. A child's requests after the handshake are answered, and a list that changed
-   is read again.
+6. A child's requests after the handshake are answered, a list that changed is
+   read again, and a handshake refused without an id is tried the old way at
+   once.
 
 Each piece was switched off in turn, and a test failed each time. The review
 also played 68 server behaviours against this and against main, and compared how

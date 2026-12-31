@@ -423,6 +423,29 @@ async fn a_changed_list_is_still_read_again() {
     assert_private(&logged(&log).await, "a changed list");
 }
 
+/// An error without an id is dropped once it answers no one. Before that it is
+/// the answer to the handshake, and an old server is then asked in the old way
+/// at once: without it, rmcp waits ten seconds first.
+#[tokio::test]
+async fn a_handshake_refused_without_an_id_is_still_refused() {
+    let _turn = TURN.lock().await;
+    let log = CapturingSubscriber::install_global();
+    log.clear();
+    let url = serve(|asked| {
+        let mut answer = asked.answer();
+        if asked.method == "server/discover" {
+            answer = asked.refusal();
+            answer["id"] = Value::Null;
+        }
+        sent_as("application/json", answer)
+    })
+    .await;
+    // The sync and the call each open a session.
+    let used = tokio::time::timeout(Duration::from_secs(9), used(&url)).await;
+    assert_eq!(used, Ok(Ok(())));
+    assert_private(&logged(&log).await, "a handshake refused without an id");
+}
+
 /// The key a server's address can hold is not logged when it cannot be reached.
 #[tokio::test]
 async fn a_server_that_is_down_keeps_its_address_private() {
