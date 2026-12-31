@@ -31,6 +31,8 @@ use rig_core::http_client::{
 use rig_core::providers::gemini;
 use rig_core::streaming::StreamingCompletionResponse;
 use rig_core::wasm_compat::WasmCompatSend;
+use tracing::instrument::WithSubscriber as _;
+use tracing::subscriber::NoSubscriber;
 use tracing::{Instrument as _, Span};
 use tracing_subscriber::fmt::format::FmtSpan;
 
@@ -458,6 +460,29 @@ async fn a_call_inside_a_call_logs_as_before() {
     .await;
     assert_private(&logged, "a call inside a call");
     assert_logged(&logged, &STEPS);
+}
+
+/// A model that turns its own client's lines off keeps them off.
+#[tokio::test]
+async fn a_subscriber_set_inside_a_call_is_the_clients() {
+    let _turn = TURN.lock().await;
+    let logged = logged_by(|| async {
+        let backend = RigMeteredBackend::new(Logging(Canned::then([(200, "")])));
+        let request = Request::post("http://provider.invalid/v1")
+            .body(Bytes::new())
+            .expect("valid");
+        async move { backend.send::<_, Bytes>(request).await?.into_body().await }
+            .with_subscriber(NoSubscriber::default())
+            .await?;
+        adapter(AgentModelProviderKind::Gemini, Logging(unreadable_by_rig()))
+            .call_with(&self::request(), Some(&key()))
+            .with_subscriber(NoSubscriber::default())
+            .await
+            .expect_err("rig cannot read the answer");
+        Ok(())
+    })
+    .await;
+    assert_logged(&logged, &[]);
 }
 
 /// `tracing` settles whether a line is on when it is first reached, for the whole

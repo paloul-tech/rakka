@@ -37,6 +37,16 @@ tokio::task_local! {
     static OUTSIDE: Dispatch;
 }
 
+/// The subscriber to give back, when the current one is [`SILENCE`]. A model may
+/// have set another for its own work, and that one stands.
+fn outside() -> Option<Dispatch> {
+    if dispatcher::get_default(Dispatch::is::<Silence>) {
+        OUTSIDE.try_with(Dispatch::clone).ok()
+    } else {
+        None
+    }
+}
+
 /// Runs `call` with every log line and span in it dropped, but for what runs
 /// under [`Loud`].
 ///
@@ -48,10 +58,7 @@ pub(super) async fn quietly<F: Future>(call: F) -> F::Output {
     if !dispatcher::has_been_set() {
         return call.await;
     }
-    // Inside another quiet call the current one is `SILENCE`.
-    let outside = OUTSIDE
-        .try_with(Dispatch::clone)
-        .unwrap_or_else(|_| dispatcher::get_default(Dispatch::clone));
+    let outside = outside().unwrap_or_else(|| dispatcher::get_default(Dispatch::clone));
     OUTSIDE
         .scope(outside, call.with_subscriber(SILENCE.clone()))
         .await
@@ -65,7 +72,7 @@ pub(super) struct Loud(Option<Dispatch>);
 impl Loud {
     /// What to log to from here, when the current call is a quiet one.
     pub(super) fn here() -> Self {
-        Self(OUTSIDE.try_with(Dispatch::clone).ok())
+        Self(outside())
     }
 
     /// Runs `work`, and lets what it logs through.
@@ -144,7 +151,7 @@ impl Subscriber for Silence {
     }
 
     fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-        // Never asked for: no span is enabled.
+        // No span is enabled, so none is made here. Nothing would come of one.
         span::Id::from_u64(1)
     }
 

@@ -33,7 +33,8 @@ tasks of its own that this cannot reach.
 
 - `rig/quiet.rs`: `quietly(call)` runs a future under a subscriber that wants
   nothing, and keeps the one that was current in a task-local. `Loud` gives it
-  back to what must still log. A call inside a call keeps the outermost one.
+  back to what must still log. A call inside a call gives back the outermost
+  one, and a subscriber the model set for its own work stands.
 - `RigModelAdapter::call` runs rig's completion under `quietly`.
   `RigProviderAdapter` goes through it, so both are covered. The future is boxed:
   the scope would otherwise keep a second copy of rig's whole future on the stack
@@ -56,6 +57,12 @@ tasks of its own that this cannot reach.
   statement. The cost is that a statement that is on is asked about each time it
   is reached.
 
+## What is still wrong
+
+- An HTTP client that leaves its span in a response's extensions keeps the
+  caller's span open, because rig drops those during the call. Taking them out
+  would change the response a model sees. No client we know of does this.
+
 ## What still reaches a log
 
 - Rig's lines in a process with only a `log` logger.
@@ -70,9 +77,11 @@ tasks of its own that this cannot reach.
 3. An HTTP client's lines all arrive, in the caller's span, under both adapters,
    for all three kinds of request, and in a call made inside another.
 4. Every span closes, the caller's included, also when a call is dropped at any
-   point, or a request or a body is dropped unread.
+   point, or a request or a body is dropped unread. The one exception is above.
 5. A line first reached during a call is logged after it, and rig called by the
    application itself logs as before. That also shows the log would hear a leak.
-6. With no subscriber in the process, a call sets none.
+6. With no subscriber in the process, a call sets none. With one, calls leave its
+   level as it was, so a line below it still costs nothing.
+7. A subscriber a model sets for its own client is the one that client logs to.
 
 Each piece of the change was broken in turn, and a test failed each time.

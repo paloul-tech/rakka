@@ -11,17 +11,30 @@ mod rig_answers;
 
 use rakka_agent::AgentModelAdapter;
 use rig_answers::*;
+use tracing::level_filters::LevelFilter;
 
-#[tokio::test]
-async fn a_call_sets_no_subscriber_where_there_is_none() {
+async fn call_every_provider() {
     for answers in every_provider() {
         adapter(answers.provider, Canned::answering(&answers.text))
             .call_with(&request(), Some(&key()))
             .await
             .expect("the answer is taken");
     }
+}
+
+/// One test, because its second half sets the process's subscriber: calls made
+/// under it leave its level as it is, so what is below it still costs nothing.
+#[tokio::test]
+async fn a_call_leaves_the_process_as_it_finds_it() {
+    call_every_provider().await;
     assert!(
         !tracing::dispatcher::has_been_set(),
         "`tracing` stops handing its lines to `log` from here on"
     );
+
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    call_every_provider().await;
+    assert_eq!(LevelFilter::current(), LevelFilter::INFO);
 }
