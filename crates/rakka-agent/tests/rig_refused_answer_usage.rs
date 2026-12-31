@@ -2,8 +2,9 @@
 //!
 //! Rig refuses some answers before Rakka's adapter sees them, most often one
 //! with no text and no tool call, and its error has no place for a usage. The
-//! provider bills them all the same. The adapter reads what the response said it
-//! billed beside rig, through the HTTP backend it wraps.
+//! provider bills most of them all the same. The adapter reads the tokens from the
+//! response beside rig, through the HTTP backend it wraps, and leaves out what the
+//! provider's published rules say it does not bill.
 //!
 //! The backend here answers from memory; `rig_provider_fake_endpoint.rs` proves
 //! the same over rig's own client. How a failure's usage reaches the run is in
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use common::*;
-use rakka_agent::rig::{RigMeteredBackend, RigProviderAdapter};
+use rakka_agent::rig::{agent_model_usage, RigMeteredBackend, RigProviderAdapter};
 use rakka_agent::testkit::DeterministicModelAdapter;
 use rakka_agent::{
     load_agent_run_state, load_agent_task_state, AgentContextSnapshotId, AgentContextSnapshotRef,
@@ -255,8 +256,12 @@ fn every_provider() -> Vec<Answers> {
         chat_completion(
             json!({ "role": "assistant", "content": content }),
             finish_reason,
-            // No `completion_tokens`, which rig takes as 0.
-            json!({ "prompt_tokens": 10, "total_tokens": 15, "cost": 0.01 }),
+            // No `completion_tokens`, which rig takes as 0, and cached ones,
+            // which it does not read from this provider.
+            json!({
+                "prompt_tokens": 10, "total_tokens": 15, "cost": 0.01,
+                "prompt_tokens_details": { "cached_tokens": 3 },
+            }),
         )
     };
     let gemini = |candidate: Value| {
@@ -368,18 +373,281 @@ async fn tool_arguments_cut_off_by_the_output_limit_are_billed() {
     assert_eq!(error.usage(), Some(tokens(10, 256, 0, 0)));
 }
 
-/// Gemini answers a prompt it blocks with no candidate, and bills the prompt.
+/// The Responses API fails the same way.
 #[tokio::test]
-async fn a_blocked_prompt_is_billed() {
+async fn a_response_with_arguments_cut_off_is_billed() {
     let answer = json!({
-        "responseId": "r1", "candidates": [],
-        "promptFeedback": { "blockReason": "SAFETY" },
-        "usageMetadata": { "promptTokenCount": 10, "totalTokenCount": 10 },
+        "id": "resp_1", "object": "response", "created_at": 1, "status": "incomplete",
+        "model": "fake-model",
+        "output": [{
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "status": "incomplete",
+            "name": "search_kb", "arguments": "{\"q\":\"refu",
+        }],
+        "usage": {
+            "input_tokens": 10, "output_tokens": 256, "total_tokens": 266,
+            "output_tokens_details": { "reasoning_tokens": 0 },
+        },
     });
 
-    let error = failure(&AgentModelProviderKind::Gemini, Canned::answering(&answer)).await;
+    let error = failure(
+        &AgentModelProviderKind::OpenAiResponses,
+        Canned::answering(&answer),
+    )
+    .await;
 
-    assert_eq!(error.usage(), Some(tokens(10, 0, 0, 0)));
+    assert_eq!(error.usage(), Some(tokens(10, 256, 0, 0)));
+}
+
+const NOTHING: AgentModelUsage = tokens(0, 0, 0, 0);
+
+/// Anthropic states a refusal's tokens whether or not it bills them. Which it
+/// bills is on its "Refusals and fallback pricing" page.
+#[tokio::test]
+async fn a_refusal_is_charged_only_in_the_categories_anthropic_bills() {
+    let billed = tokens(20_000, 1, 0, 0);
+    let categories = [
+        (json!({ "type": "refusal", "category": "cyber" }), NOTHING),
+        (
+            json!({ "type": "refusal", "category": "cryptanalysis" }),
+            NOTHING,
+        ),
+        (
+            json!({ "type": "refusal", "category": "general_harms" }),
+            NOTHING,
+        ),
+        (json!({ "type": "refusal", "category": null }), NOTHING),
+        (Value::Null, NOTHING),
+        (json!({ "type": "refusal", "category": "bio" }), billed),
+        (
+            json!({ "type": "refusal", "category": "frontier_llm" }),
+            billed,
+        ),
+        (
+            json!({ "type": "refusal", "category": "reasoning_extraction" }),
+            billed,
+        ),
+        (
+            json!({ "type": "refusal", "category": "one-of-next-year" }),
+            billed,
+        ),
+    ];
+    for (stop_details, expected) in categories {
+        let answer = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "fake-model",
+            "content": [], "stop_reason": "refusal", "stop_sequence": null,
+            "stop_details": stop_details,
+            "usage": { "input_tokens": 20_000, "output_tokens": 1 },
+        });
+        let error = failure(
+            &AgentModelProviderKind::Anthropic,
+            Canned::answering(&answer),
+        )
+        .await;
+        assert_eq!(error.usage(), Some(expected), "{stop_details}");
+    }
+}
+
+/// A refusal partway through is billed in every category. Rig takes this one,
+/// and the adapter refuses it, because all it holds is a thought.
+#[tokio::test]
+async fn a_refusal_partway_through_an_answer_is_charged() {
+    let answer = json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "fake-model",
+        "content": [{ "type": "thinking", "thinking": "hm", "signature": "s" }],
+        "stop_reason": "refusal", "stop_sequence": null,
+        "stop_details": { "type": "refusal", "category": "cyber" },
+        "usage": { "input_tokens": 10, "output_tokens": 5 },
+    });
+
+    let error = failure(
+        &AgentModelProviderKind::Anthropic,
+        Canned::answering(&answer),
+    )
+    .await;
+
+    assert_eq!(error.usage(), Some(tokens(10, 5, 0, 0)));
+}
+
+/// Google's billing page: "Am I charged for failed, blocked, or canceled
+/// requests?".
+#[tokio::test]
+async fn a_gemini_answer_is_charged_as_its_finish_reason_is_billed() {
+    let reasons = [
+        ("STOP", tokens(14, 1, 3, 4)),
+        ("MAX_TOKENS", tokens(14, 1, 3, 4)),
+        ("CONTINUATION", tokens(14, 1, 3, 4)),
+        // The prompt, and nothing the model wrote or thought.
+        ("SAFETY", tokens(10, 0, 3, 0)),
+        ("PROHIBITED_CONTENT", NOTHING),
+        ("RECITATION", NOTHING),
+        ("MALFORMED_FUNCTION_CALL", NOTHING),
+        ("OTHER", NOTHING),
+        ("ONE_OF_NEXT_YEAR", NOTHING),
+    ];
+    let usage = json!({
+        "promptTokenCount": 10, "cachedContentTokenCount": 3,
+        "candidatesTokenCount": 1, "thoughtsTokenCount": 4, "totalTokenCount": 15,
+    });
+    for (reason, expected) in reasons {
+        let answer = json!({
+            "responseId": "r1", "candidates": [{ "finishReason": reason, "index": 0 }],
+            "usageMetadata": usage,
+        });
+        let error = failure(&AgentModelProviderKind::Gemini, Canned::answering(&answer)).await;
+        assert_eq!(error.usage(), Some(expected), "{reason}");
+    }
+
+    let blocked = json!({
+        "responseId": "r1", "candidates": [],
+        "promptFeedback": { "blockReason": "SAFETY" }, "usageMetadata": usage,
+    });
+    let error = failure(&AgentModelProviderKind::Gemini, Canned::answering(&blocked)).await;
+    assert_eq!(error.usage(), Some(NOTHING), "the prompt was blocked");
+}
+
+/// Rig takes this answer, and Rakka's adapter refuses it: it only thinks. What
+/// it billed is the same question.
+#[tokio::test]
+async fn an_answer_the_adapter_refuses_is_charged_by_the_same_rules() {
+    for (reason, expected) in [("MAX_TOKENS", tokens(14, 1, 0, 4)), ("OTHER", NOTHING)] {
+        let answer = json!({
+            "responseId": "r1",
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "hm", "thought": true }] },
+                "finishReason": reason, "index": 0,
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 10, "candidatesTokenCount": 1, "thoughtsTokenCount": 4,
+                "totalTokenCount": 15,
+            },
+        });
+        let error = failure(&AgentModelProviderKind::Gemini, Canned::answering(&answer)).await;
+        assert!(
+            error.to_string().contains("does not record"),
+            "{reason}: the adapter refused it: {error}"
+        );
+        assert_eq!(error.usage(), Some(expected), "{reason}");
+    }
+}
+
+/// OpenRouter's "Zero Completion Insurance" page.
+#[tokio::test]
+async fn an_openrouter_answer_it_insures_is_not_charged() {
+    let cases = [
+        (json!("error"), 0, NOTHING),
+        (json!("error"), 5, NOTHING),
+        (Value::Null, 0, NOTHING),
+        (json!(""), 0, NOTHING),
+        (Value::Null, 5, tokens(10, 5, 0, 0)),
+        (json!("length"), 0, tokens(10, 0, 0, 0)),
+    ];
+    for (finish_reason, output, expected) in cases {
+        let answer = json!({
+            "id": "gen-1", "object": "chat.completion", "created": 1, "model": "fake-model",
+            "choices": [{
+                "index": 0, "message": { "role": "assistant", "content": null },
+                "finish_reason": finish_reason,
+            }],
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": output, "total_tokens": 10 + output,
+            },
+        });
+        let error = failure(
+            &AgentModelProviderKind::OpenRouter,
+            Canned::answering(&answer),
+        )
+        .await;
+        assert_eq!(
+            error.usage(),
+            Some(expected),
+            "{finish_reason} after {output}"
+        );
+    }
+}
+
+/// Rig cannot read these for something beside the counts, or for a count it
+/// wants and the provider left out. The tokens are stated all the same.
+#[tokio::test]
+async fn a_field_rig_cannot_read_does_not_hide_the_counts() {
+    let gemini = |usage: Value| {
+        let mut answer = json!({
+            "responseId": "r1", "candidates": [{ "finishReason": "MAX_TOKENS", "index": 0 }],
+        });
+        for (key, value) in usage.as_object().expect("an object") {
+            answer[key] = value.clone();
+        }
+        (AgentModelProviderKind::Gemini, answer)
+    };
+    let cases = [
+        gemini(json!({ "usageMetadata": {
+            "promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15,
+            "trafficType": "ON_DEMAND_PRIORITY",
+        }})),
+        gemini(json!({ "usageMetadata": {
+            "promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15,
+        }, "usage": {} })),
+        gemini(json!({ "usageMetadata": {
+            "promptTokenCount": 10, "candidatesTokenCount": 5,
+        }})),
+        (
+            AgentModelProviderKind::OpenRouter,
+            chat_completion(
+                json!({ "role": "assistant", "content": null }),
+                "length",
+                json!({ "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": null }),
+            ),
+        ),
+        (
+            AgentModelProviderKind::OpenAiCompletions,
+            chat_completion(
+                json!({ "role": "assistant", "content": "" }),
+                "length",
+                json!({ "prompt_tokens": 10, "completion_tokens": 5 }),
+            ),
+        ),
+        (
+            AgentModelProviderKind::OpenAiResponses,
+            json!({
+                "id": "resp_1", "object": "response", "created_at": 1, "status": "incomplete",
+                "model": "fake-model", "output": [],
+                "usage": { "input_tokens": 10, "output_tokens": 5 },
+            }),
+        ),
+    ];
+    for (provider, answer) in cases {
+        let error = failure(&provider, Canned::answering(&answer)).await;
+        assert_eq!(error.usage(), Some(tokens(10, 5, 0, 0)), "{answer}");
+
+        let (provider, answer) = gemini(json!({ "usageMetadata": {
+            "promptTokenCount": 10, "candidatesTokenCount": 1, "thoughtsTokenCount": 4,
+        }}));
+        let error = failure(&provider, Canned::answering(&answer)).await;
+        assert_eq!(
+            error.usage(),
+            Some(tokens(14, 1, 0, 4)),
+            "thoughts, no total"
+        );
+    }
+}
+
+/// An application that calls rig itself charges through the same conversion,
+/// or it would miss what a provider counts outside its input and output.
+#[tokio::test]
+async fn the_public_conversion_charges_every_billed_token() {
+    let answer = json!({
+        "candidates": [{ "finishReason": "MAX_TOKENS" }],
+        "usageMetadata": {
+            "promptTokenCount": 10, "thoughtsTokenCount": 4000, "totalTokenCount": 4010,
+        },
+    });
+    let metered = RigMeteredBackend::new(Canned::answering(&answer));
+    exchange(&metered, "one").await.expect("answers");
+
+    let usage = metered
+        .billed_usage(&AgentModelProviderKind::Gemini)
+        .expect("the answer states its usage");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (10, 0));
+    assert_eq!(agent_model_usage(&usage), tokens(4010, 0, 0, 4000));
 }
 
 /// A call that no provider billed, or none that says so, claims no bill.
@@ -549,7 +817,10 @@ async fn counts_that_make_no_sense_do_not_panic() {
         ),
         (
             AgentModelProviderKind::OpenRouter,
-            json!({ "usage": { "prompt_tokens": 10, "total_tokens": 4 } }),
+            json!({
+                "choices": [{ "finish_reason": "length" }],
+                "usage": { "prompt_tokens": 10, "total_tokens": 4 },
+            }),
             Some((10, 0)),
         ),
         (
@@ -559,8 +830,11 @@ async fn counts_that_make_no_sense_do_not_panic() {
         ),
         (
             AgentModelProviderKind::Gemini,
-            json!({ "usageMetadata": { "promptTokenCount": -1, "totalTokenCount": -1 } }),
-            Some((0, 0)),
+            json!({
+                "candidates": [{ "finishReason": "STOP" }],
+                "usageMetadata": { "promptTokenCount": -1, "candidatesTokenCount": 5 },
+            }),
+            Some((0, 5)),
         ),
         (
             AgentModelProviderKind::Ollama,
@@ -569,7 +843,7 @@ async fn counts_that_make_no_sense_do_not_panic() {
         ),
         (
             AgentModelProviderKind::Anthropic,
-            json!({ "usage": { "input_tokens": -1, "output_tokens": 5 } }),
+            json!({ "usage": { "input_tokens": -1, "output_tokens": "5" } }),
             None,
         ),
         (AgentModelProviderKind::Anthropic, json!([1, 2]), None),

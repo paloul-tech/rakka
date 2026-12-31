@@ -380,13 +380,21 @@ leaves behind is the same either way.
    - **So is an answer the `rig` library refuses** (issue #360). Rig refuses
      some answers before Rakka's adapter sees them, and its error has no usage.
      Which ones depends on the provider: an answer with no text and no tool call
-     is one for most, as when a model spends its whole output limit thinking.
-     `RigProviderAdapter` reads what such an answer billed from the response
-     itself. A response that was cut off or states no usage is not charged.
-     `RigModelAdapter` over a model you build yourself cannot see the response,
-     so it reports no usage for these. Build the model over a
-     `rakka_agent::rig::RigMeteredBackend`, one for each call, and ask it for
-     `billed_usage` when the call fails.
+     is one for most, as when the output limit runs out before the model writes
+     anything. `RigProviderAdapter` reads the tokens from the response itself. A
+     response that was cut off or states no usage is not charged.
+   - **A refused answer the provider does not bill is not charged.** Its response
+     states tokens all the same, so `RigProviderAdapter` applies the rules the
+     providers publish: Anthropic's for a refusal before any output, Gemini's for
+     each finish reason and a blocked prompt, and OpenRouter's for an answer that
+     ended in an error or with nothing. A provider can change its rules after a
+     Rakka release. An answer that becomes a turn is charged the tokens it states.
+   - **An application that calls rig itself does the same with
+     `rakka_agent::rig::RigMeteredBackend`.** So does one that gives
+     `RigModelAdapter` a model of its own, which cannot see the response. Build
+     the model over one for each call, ask it for `billed_usage` when the call
+     fails, and charge what `agent_model_usage` makes of it: the input and output
+     alone miss the thinking or cached tokens of some providers.
    - **Of a call tried several times, one try at most is charged:** the one the
      run is told the result of. The default is one try. An earlier refused try
      is in no total. Its dispatch span has its tokens, and nothing exported has

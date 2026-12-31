@@ -1,4 +1,4 @@
-//! What a provider said an answer billed, read beside rig (issue #360).
+//! What a provider billed for an answer, read beside rig (issue #360).
 //!
 //! Rig 0.37 reads a provider's whole response, usage included, and then refuses
 //! some of them: most often one with no text and no tool call. Its error has no
@@ -15,44 +15,52 @@ use rig_core::completion::Usage;
 use rig_core::http_client::{
     self, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
 };
-use rig_core::providers::gemini::completion::gemini_api_types;
-use rig_core::providers::openai::responses_api::ResponsesUsage;
-use rig_core::providers::{anthropic, openai, openrouter};
 use rig_core::wasm_compat::WasmCompatSend;
-use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde_json::Value;
 
 use crate::model_profile::AgentModelProviderKind;
 
 /// A rig HTTP backend that can say what the last answer it carried billed.
 ///
-/// Rig refuses some answers a provider billed for, and its error does not say
-/// what they cost. Build the provider's client over this wrapper, and read
+/// Rig refuses some answers a provider bills for, and its error does not say
+/// what they used. Build the provider's client over this wrapper, and read
 /// [`Self::billed_usage`] when the call fails:
 ///
 /// ```no_run
-/// # use rakka_agent::rig::{ReqwestClient, RigMeteredBackend};
-/// # use rakka_agent::AgentModelProviderKind;
+/// # use rakka_agent::rig::{agent_model_usage, ReqwestClient, RigMeteredBackend};
+/// # use rakka_agent::{AgentModelError, AgentModelProviderKind};
 /// # use rig_core::client::CompletionClient as _;
 /// # use rig_core::completion::{CompletionModel as _, CompletionRequest};
 /// # use rig_core::providers::anthropic;
-/// # async fn call(key: &str, request: CompletionRequest) -> Result<(), Box<dyn std::error::Error>> {
+/// # async fn call(
+/// #     key: &str,
+/// #     request: CompletionRequest,
+/// #     refused: impl Fn(rig_core::completion::CompletionError) -> AgentModelError,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
 /// let backend = RigMeteredBackend::new(ReqwestClient::new());
 /// let client = anthropic::Client::builder()
 ///     .api_key(key)
 ///     .http_client(backend.clone())
 ///     .build()?;
-/// if let Err(refused) = client.completion_model("a-model").completion(request).await {
-///     // The tokens to charge for the refused answer, when it stated them.
-///     let billed = backend.billed_usage(&AgentModelProviderKind::Anthropic);
-/// }
+/// let answer = client.completion_model("a-model").completion(request).await;
+/// let answer = answer.map_err(|error| {
+///     let error = refused(error);
+///     match backend.billed_usage(&AgentModelProviderKind::Anthropic) {
+///         Some(usage) => error.billed(agent_model_usage(&usage)),
+///         None => error,
+///     }
+/// })?;
+/// # let _ = answer;
 /// # Ok(())
 /// # }
 /// ```
 ///
 /// [`RigProviderAdapter`](super::RigProviderAdapter) does this for its own
-/// calls. An [`AgentModelAdapter`](crate::AgentModelAdapter) of your own reports
-/// what it read with [`AgentModelError::billed`](crate::AgentModelError::billed).
+/// calls.
+///
+/// **Charge what [`agent_model_usage`](super::agent_model_usage) makes of it**,
+/// not its input and output alone. Some providers count cached or thinking
+/// tokens in neither.
 ///
 /// **Use one for each call.** Clones share the answer they hold, because rig
 /// clones its backend, so two calls at once over one wrapper would read each
@@ -61,7 +69,8 @@ use crate::model_profile::AgentModelProviderKind;
 /// It holds the body of the last successful response until another request is
 /// sent or it is dropped, and changes no request and no response. The answer to
 /// a streamed or a multipart request is not held. The body is the model's own
-/// words: it is never logged, and `Debug` prints neither it nor the backend.
+/// words: this type never logs it, and its `Debug` prints neither it nor the
+/// backend.
 #[derive(Clone, Default)]
 pub struct RigMeteredBackend<H> {
     inner: H,
@@ -103,16 +112,23 @@ impl<H> RigMeteredBackend<H> {
         }
     }
 
-    /// The tokens the last answer said it billed, read as `provider` states
-    /// them: the same `Usage` rig gives for an answer it accepts.
+    /// The tokens `provider` bills for the last answer, as the `Usage` rig gives
+    /// for an answer it accepts.
     ///
-    /// `None` when there is no answer, or it states no usage in that provider's
-    /// form: nothing was sent, the provider refused the request, or the response
-    /// was cut off. Only the counts are read, so an answer that is otherwise
-    /// unreadable still says what it billed.
+    /// They are the tokens the response states, unless the provider's published
+    /// rules say it bills fewer for such an answer. All zeros is an answer it
+    /// bills nothing for: some refusals by Anthropic, a prompt Gemini blocked, an
+    /// answer OpenRouter insures. Those rules can change after a release of this
+    /// crate.
+    ///
+    /// `None` is a response that does not say: nothing was sent, the provider
+    /// rejected the request, the response was cut off, or it states no usage in
+    /// that provider's form. [`AgentModelProviderKind::Custom`] reads the form of
+    /// OpenAI's Chat Completions.
     #[must_use]
     pub fn billed_usage(&self, provider: &AgentModelProviderKind) -> Option<Usage> {
-        stated_usage(&self.answer.get()?, provider)
+        let body = serde_json::from_slice(&self.answer.get()?).ok()?;
+        billed(&body, provider)
     }
 }
 
@@ -132,7 +148,7 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
         let sent = self.inner.send::<T, Bytes>(req);
         async move {
             let response = sent.await?;
-            // A provider bills an answer, not a request it refused.
+            // A provider bills an answer, not a request it rejected.
             let succeeded = response.status().is_success();
             Ok(response.map(|body| -> LazyBody<U> {
                 Box::pin(async move {
@@ -170,90 +186,143 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
     }
 }
 
-/// The one field read of a response that states its usage in an object of its
-/// own. Everything else in it is ignored, whatever its shape.
-#[derive(Deserialize)]
-struct Stated<T> {
-    #[serde(alias = "usageMetadata")]
-    usage: T,
-}
-
-/// The two counts Ollama states beside its answer.
-#[derive(Deserialize)]
-struct OllamaCounts {
-    prompt_eval_count: Option<u64>,
-    eval_count: Option<u64>,
-}
-
-fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
-    serde_json::from_slice(body).ok()
-}
-
-/// Reads the usage `provider` states in a response body, into the numbers rig
-/// 0.37's own conversion gives for an answer it accepts.
+/// The tokens `provider` bills for the answer in `body`, or `None` when it
+/// states none.
 ///
-/// The types are rig's. The arithmetic is not: rig's panics in a debug build,
-/// and wraps in a release one, on counts that do not add up, and these come from
-/// outside.
-fn stated_usage(body: &[u8], provider: &AgentModelProviderKind) -> Option<Usage> {
+/// A response states what it used, which is not always what is billed. Each rule
+/// here is on the provider's own page, as read on 2026-12-30. An answer under
+/// none of them is billed what it states.
+fn billed(body: &Value, provider: &AgentModelProviderKind) -> Option<Usage> {
     use AgentModelProviderKind as Kind;
-    let mut usage = Usage::new();
-    match provider {
+    let stated = stated(body, provider)?;
+    let bills_nothing = match provider {
+        Kind::Anthropic => anthropic_bills_nothing(body),
+        Kind::OpenRouter => openrouter_bills_nothing(body, &stated),
+        Kind::Gemini => return Some(gemini_billed(body, stated)),
+        Kind::OpenAiResponses
+        | Kind::OpenAiCompletions
+        | Kind::AzureOpenAi
+        | Kind::Custom(_)
+        | Kind::Ollama => false,
+    };
+    Some(if bills_nothing { Usage::new() } else { stated })
+}
+
+/// Whether this is a refusal Anthropic does not bill: one before any output, in
+/// a category it names as not billed, or in none. A category this does not know
+/// is billed.
+/// <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing>
+fn anthropic_bills_nothing(body: &Value) -> bool {
+    body["stop_reason"] == "refusal"
+        && body["content"].as_array().is_none_or(Vec::is_empty)
+        && matches!(
+            body["stop_details"]["category"].as_str(),
+            None | Some("cyber" | "cryptanalysis" | "general_harms")
+        )
+}
+
+/// Whether OpenRouter insures this answer: one that ended in an error, or one
+/// with no output and no finish reason.
+/// <https://openrouter.ai/docs/guides/features/zero-completion-insurance>
+fn openrouter_bills_nothing(body: &Value, stated: &Usage) -> bool {
+    match body["choices"][0]["finish_reason"].as_str() {
+        Some("error") => true,
+        None | Some("") => stated.output_tokens == 0,
+        Some(_) => false,
+    }
+}
+
+/// What Gemini bills of `stated`: all of an answer that ended in one of its
+/// standard ways, the prompt alone of one stopped for safety, and nothing of a
+/// blocked prompt, which has no candidate, or of any other end.
+/// <https://aistudio.google.com/docs/billing>
+fn gemini_billed(body: &Value, stated: Usage) -> Usage {
+    match body["candidates"][0]["finishReason"].as_str() {
+        Some("STOP" | "MAX_TOKENS" | "CONTINUATION") => stated,
+        Some("SAFETY") => Usage {
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: stated.input_tokens,
+            ..stated
+        },
+        _ => Usage::new(),
+    }
+}
+
+/// The counts `provider` states in `body`, as the numbers rig 0.37 gives for an
+/// answer it accepts, or `None` when it states neither an input, an output nor a
+/// total.
+///
+/// Only the counts are read, one by one, so nothing else in a response can hide
+/// them. They come from outside, so the arithmetic saturates: rig's own panics
+/// in a debug build on counts that do not add up.
+fn stated(body: &Value, provider: &AgentModelProviderKind) -> Option<Usage> {
+    use AgentModelProviderKind as Kind;
+    let usage = match provider {
+        Kind::Gemini => &body["usageMetadata"],
+        // Beside its answer, in no object of their own.
+        Kind::Ollama => body,
+        _ => &body["usage"],
+    };
+    let count = |field: &str| usage[field].as_u64();
+    let detail = |group: &str, field: &str| usage[group][field].as_u64().unwrap_or(0);
+    let mut read = Usage::new();
+    let (input, output, total) = match provider {
         Kind::Anthropic => {
-            let stated = decode::<Stated<anthropic::completion::Usage>>(body)?.usage;
-            usage.input_tokens = stated.input_tokens;
-            usage.output_tokens = stated.output_tokens;
-            usage.cached_input_tokens = stated.cache_read_input_tokens.unwrap_or(0);
-            usage.cache_creation_input_tokens = stated.cache_creation_input_tokens.unwrap_or(0);
-            usage.total_tokens = usage
-                .input_tokens
-                .saturating_add(usage.cached_input_tokens)
-                .saturating_add(usage.cache_creation_input_tokens)
-                .saturating_add(usage.output_tokens);
+            read.cached_input_tokens = count("cache_read_input_tokens").unwrap_or(0);
+            read.cache_creation_input_tokens = count("cache_creation_input_tokens").unwrap_or(0);
+            (count("input_tokens"), count("output_tokens"), None)
         }
         Kind::OpenAiResponses => {
-            let stated = decode::<Stated<ResponsesUsage>>(body)?.usage;
-            usage.input_tokens = stated.input_tokens;
-            usage.output_tokens = stated.output_tokens;
-            usage.total_tokens = stated.total_tokens;
-            usage.cached_input_tokens = stated
-                .input_tokens_details
-                .map_or(0, |details| details.cached_tokens);
-            usage.reasoning_tokens = stated.output_tokens_details.reasoning_tokens;
+            read.cached_input_tokens = detail("input_tokens_details", "cached_tokens");
+            read.reasoning_tokens = detail("output_tokens_details", "reasoning_tokens");
+            (
+                count("input_tokens"),
+                count("output_tokens"),
+                count("total_tokens"),
+            )
         }
-        Kind::OpenAiCompletions | Kind::AzureOpenAi | Kind::Custom(_) => {
-            let stated = decode::<Stated<openai::completion::Usage>>(body)?.usage;
-            usage.input_tokens = stated.prompt_tokens as u64;
-            usage.total_tokens = stated.total_tokens as u64;
-            usage.output_tokens = usage.total_tokens.saturating_sub(usage.input_tokens);
-            usage.cached_input_tokens = stated
-                .prompt_tokens_details
-                .map_or(0, |details| details.cached_tokens as u64);
-        }
-        Kind::OpenRouter => {
-            let stated = decode::<Stated<openrouter::Usage>>(body)?.usage;
-            usage.input_tokens = stated.prompt_tokens as u64;
-            usage.total_tokens = stated.total_tokens as u64;
-            usage.output_tokens = usage.total_tokens.saturating_sub(usage.input_tokens);
+        Kind::OpenAiCompletions | Kind::AzureOpenAi | Kind::Custom(_) | Kind::OpenRouter => {
+            // Rig reads no cached tokens from OpenRouter.
+            if *provider != Kind::OpenRouter {
+                read.cached_input_tokens = detail("prompt_tokens_details", "cached_tokens");
+            }
+            let (input, total) = (count("prompt_tokens"), count("total_tokens"));
+            // Rig's output is what the total leaves over the prompt.
+            let output = match total {
+                Some(total) => Some(total.saturating_sub(input.unwrap_or(0))),
+                None => count("completion_tokens"),
+            };
+            (input, output, total)
         }
         Kind::Gemini => {
-            let stated = decode::<Stated<gemini_api_types::UsageMetadata>>(body)?.usage;
-            let count = |stated: i32| u64::try_from(stated).unwrap_or(0);
-            usage.input_tokens = count(stated.prompt_token_count);
-            usage.output_tokens = stated.candidates_token_count.map_or(0, count);
-            usage.cached_input_tokens = stated.cached_content_token_count.map_or(0, count);
-            usage.reasoning_tokens = stated.thoughts_token_count.map_or(0, count);
-            usage.total_tokens = count(stated.total_token_count);
+            read.cached_input_tokens = count("cachedContentTokenCount").unwrap_or(0);
+            read.reasoning_tokens = count("thoughtsTokenCount").unwrap_or(0);
+            (
+                count("promptTokenCount"),
+                count("candidatesTokenCount"),
+                count("totalTokenCount"),
+            )
         }
-        Kind::Ollama => {
-            let stated = decode::<OllamaCounts>(body)?;
-            if stated.prompt_eval_count.is_none() && stated.eval_count.is_none() {
-                return None;
-            }
-            usage.input_tokens = stated.prompt_eval_count.unwrap_or(0);
-            usage.output_tokens = stated.eval_count.unwrap_or(0);
-            usage.total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
-        }
+        Kind::Ollama => (count("prompt_eval_count"), count("eval_count"), None),
+    };
+    if input.is_none() && output.is_none() && total.is_none() {
+        return None;
     }
-    Some(usage)
+    read.input_tokens = input.unwrap_or(0);
+    read.output_tokens = output.unwrap_or(0);
+    // The two that count some tokens outside their input and output.
+    let beside = match provider {
+        Kind::Anthropic => read
+            .cached_input_tokens
+            .saturating_add(read.cache_creation_input_tokens),
+        Kind::Gemini => read.reasoning_tokens,
+        _ => 0,
+    };
+    read.total_tokens = total.unwrap_or_else(|| {
+        read.input_tokens
+            .saturating_add(read.output_tokens)
+            .saturating_add(beside)
+    });
+    Some(read)
 }
