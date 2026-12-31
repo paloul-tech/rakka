@@ -22,6 +22,7 @@
 //!   through.
 //! - `launcher`: the child-process seam and (feature `child-process`) the
 //!   unsandboxed reference launcher.
+//! - `quiet`: what a server says, taken out where rmcp would log it.
 //! - `testkit` (feature `testkit`): the in-process fake server and counting
 //!   client.
 //!
@@ -38,6 +39,7 @@ pub mod client;
 pub mod executor;
 pub mod launcher;
 pub mod listing;
+mod quiet;
 pub mod sync;
 #[cfg(feature = "testkit")]
 pub mod testkit;
