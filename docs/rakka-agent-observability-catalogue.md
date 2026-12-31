@@ -472,19 +472,26 @@ their own, with content in them:
   `EnvFilter`): a process that has only a `log` logger and no `tracing`
   subscriber, and an application that calls rig itself.
 - **`rmcp`**, the MCP library under `rakka-agent-mcp`, logs what a server sends.
-  Rakka takes most of it out before rmcp sees it (issue #367): the text of an
-  answer that cannot be used, which can repeat the credential the server was
+  Rakka takes most of it out before rmcp sees it (issue #367): a page or any
+  other answer that is not MCP, which can repeat the credential the server was
   sent, the server's notifications and instructions, and the path and query of
   an address that cannot be reached. What still comes through:
-  - at `ERROR`, the value of a `Content-Type` header that is not one of MCP's;
+  - at `ERROR`, the value of a `Content-Type` header that is not one of MCP's,
+    and the id of a session that could not be ended;
   - at `WARN`, the name of a tool whose `x-mcp-header` annotation is not valid,
-    with that annotation, and the id of the last event before a stream broke;
-  - at `INFO`, the server's name and version, and its session's id at the end;
-  - at `DEBUG`, a request the server makes, and a notification it sends over
-    HTTP before it answers the handshake;
-  - at `TRACE`, a tool's arguments and answers.
+    with that annotation, the id of a request the server made and rmcp refused,
+    the id of the last event before a stream broke, and the id of a session that
+    took too long to end;
+  - at `INFO`, the server's name and version, without the credential, and the id
+    of a session that has ended;
+  - at `DEBUG`, a request the server makes, an error or a notification it sends
+    as an event before it answers the handshake, and a line a child process
+    prints that is not a message;
+  - at `TRACE`, a tool's arguments and answers, and an MCP error the server
+    answers with.
 
-  To drop these too, drop the target `rmcp` in the subscriber's filter
+  An MCP error can repeat the credential as a page can, so `DEBUG` and `TRACE`
+  can still show it. To drop all of these, drop the target `rmcp` in the subscriber's filter
   (`rmcp=off` in an `EnvFilter`).
 
 A class with no call site is not a silent gap in the suite:

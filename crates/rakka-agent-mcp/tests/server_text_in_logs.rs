@@ -10,10 +10,13 @@
 //! what it logs in this process could not be told from what the client does.
 #![cfg(feature = "testkit")]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt as _;
 use rakka_agent::testkit::CapturingSubscriber;
 use rakka_agent::{
     AgentCredentialBindingRef, AgentDispatchToolExecutor, AgentEffectSafetyClass,
@@ -122,11 +125,16 @@ fn ask() -> Value {
     json!({"jsonrpc": "2.0", "id": "s1", "method": SAID, "params": {"why": SAID}})
 }
 
-/// Events that break off in the middle of a page.
+/// Events that break off in the middle of a page, once the client reads them.
 fn cut_off(asked: &Asked) -> Response {
     let begun = format!("event: message\ndata: {}", asked.page());
-    let parts = [Ok(begun), Err(std::io::Error::other("gone"))];
-    let body = axum::body::Body::from_stream(futures_util::stream::iter(parts));
+    let gone = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(std::io::Error::other("gone"))
+    };
+    let begun = futures_util::stream::iter([Ok(begun)]);
+    let body = begun.chain(futures_util::stream::once(gone));
+    let body = axum::body::Body::from_stream(body);
     ([("content-type", "text/event-stream")], body).into_response()
 }
 
@@ -144,7 +152,7 @@ fn events<const N: usize>(messages: [&dyn ToString; N]) -> Response {
 type Fault = fn(&Asked) -> Response;
 
 /// Every way a server's text came through, and what each is.
-const FAULTS: [(&str, Fault); 9] = [
+const FAULTS: [(&str, Fault); 10] = [
     ("an error page", |asked| {
         (StatusCode::BAD_GATEWAY, asked.page()).into_response()
     }),
@@ -156,6 +164,11 @@ const FAULTS: [(&str, Fault); 9] = [
     }),
     ("JSON cut off", |asked| {
         sent_as("application/json", format!("{{\"page\":\"{}", asked.page()))
+    }),
+    ("an error that is answered to no one", |asked| {
+        let error = json!({"code": -32603, "message": asked.page()});
+        let error = json!({"jsonrpc": "2.0", "error": error});
+        (StatusCode::BAD_GATEWAY, axum::Json(error)).into_response()
     }),
     ("a page as an answer", |asked| {
         sent_as("text/plain", asked.page())
@@ -180,11 +193,16 @@ async fn serve(answer: impl Fn(&Asked) -> Response + Clone + Send + Sync + 'stat
         let answer = answer.clone();
         async move {
             let (parts, body) = request.into_parts();
-            if parts.method != axum::http::Method::POST {
-                return StatusCode::METHOD_NOT_ALLOWED.into_response();
-            }
             let authorization = parts.headers.get("authorization");
             let authorization = authorization.and_then(|value| value.to_str().ok());
+            if parts.method != axum::http::Method::POST {
+                // A session's own stream, and its end, fail with a page too.
+                let asked = Asked::read(b"", authorization.unwrap_or_default());
+                return match parts.headers.contains_key("mcp-session-id") {
+                    true => (StatusCode::BAD_GATEWAY, asked.page()).into_response(),
+                    false => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                };
+            }
             let body = axum::body::to_bytes(body, usize::MAX).await.expect("read");
             let asked = Asked::read(&body, authorization.unwrap_or_default());
             if asked.id.is_null() || asked.method.is_empty() {
@@ -208,6 +226,11 @@ fn echo() -> McpToolPolicy {
 
 /// Syncs the server at `url` and calls its tool.
 async fn used(url: &str) -> Result<(), String> {
+    used_within(url, 5_000).await
+}
+
+/// The same, with this long for the call.
+async fn used_within(url: &str, timeout_ms: u64) -> Result<(), String> {
     let binding = McpServerBinding::streamable_http(McpServerId::new("crm").expect("id"), url)
         .with_credential_binding(AgentCredentialBindingRef::new("crm-key").expect("ref"))
         .with_tool("echo", echo())
@@ -235,7 +258,7 @@ async fn used(url: &str) -> Result<(), String> {
     executor
         .execute(
             &run_scope(),
-            &tool_intent_with_timeout("mcp.crm.echo", Some(5_000)),
+            &tool_intent_with_timeout("mcp.crm.echo", Some(timeout_ms)),
             &tool_call("mcp.crm.echo"),
             Some(&credential),
         )
@@ -246,7 +269,7 @@ async fn used(url: &str) -> Result<(), String> {
 
 /// What was logged, once the tasks rmcp left behind have had their say.
 async fn logged(log: &CapturingSubscriber) -> Vec<String> {
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let events = log.events();
     log.clear();
     events
@@ -273,7 +296,7 @@ async fn an_answer_that_cannot_be_used_stays_out_of_the_log() {
     let log = CapturingSubscriber::install_global();
     log.clear();
     for (what, fault) in FAULTS {
-        let url = serve(move |asked| fault(asked)).await;
+        let url = serve(fault).await;
         assert!(
             used(&url).await.is_err(),
             "{what}, to the handshake, is refused"
@@ -285,7 +308,9 @@ async fn an_answer_that_cannot_be_used_stays_out_of_the_log() {
             _ => sent_as("application/json", asked.answer()),
         })
         .await;
-        assert!(used(&url).await.is_err(), "{what}, to the call, is refused");
+        // An error answered to no one leaves the call waiting for its deadline.
+        let refused = used_within(&url, 1_000).await.is_err();
+        assert!(refused, "{what}, to the call, is refused");
         assert_private(&logged(&log).await, &format!("{what}, to the call"));
     }
 }
@@ -302,6 +327,10 @@ async fn notifications_and_instructions_stay_out_of_the_log() {
         let url = serve(move |asked| match asked.method.as_str() {
             "server/discover" if legacy => sent_as("application/json", asked.refusal()),
             "tools/call" => events([&note(), &ask(), &asked.answer(), &note()]),
+            "initialize" => {
+                let answer = events([&note(), &asked.answer(), &note()]);
+                ([("mcp-session-id", "s")], answer).into_response()
+            }
             _ => events([&note(), &asked.answer(), &note()]),
         })
         .await;
@@ -355,6 +384,45 @@ async fn a_version_that_is_none_stays_out_of_the_log() {
     assert_private(&logged(&log).await, "a version that is none");
 }
 
+/// rmcp keeps each page of a list for as long as the server says, until it hears
+/// that the list changed. So that one notification still counts: these pages
+/// share a cursor, and without it the second would be read for good.
+#[tokio::test]
+async fn a_changed_list_is_still_read_again() {
+    let _turn = TURN.lock().await;
+    let log = CapturingSubscriber::install_global();
+    log.clear();
+    let pages = Arc::new(AtomicUsize::new(0));
+    let url = serve(move |asked| {
+        let mut answer = asked.answer();
+        match asked.method.as_str() {
+            "server/discover" => pages.store(0, Ordering::SeqCst),
+            "tools/list" => {
+                let page = pages.fetch_add(1, Ordering::SeqCst);
+                let result = &mut answer["result"];
+                result["ttlMs"] = json!(60_000);
+                if page > 0 {
+                    result["tools"] = json!([]);
+                }
+                if page < 2 {
+                    result["nextCursor"] = json!("more");
+                }
+                let changed = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                    "params": {"_meta": {"why": SAID}},
+                });
+                return events([&changed, &answer]);
+            }
+            _ => {}
+        }
+        sent_as("application/json", answer)
+    })
+    .await;
+    assert_eq!(used(&url).await, Ok(()));
+    assert_private(&logged(&log).await, "a changed list");
+}
+
 /// The key a server's address can hold is not logged when it cannot be reached.
 #[tokio::test]
 async fn a_server_that_is_down_keeps_its_address_private() {
@@ -366,44 +434,63 @@ async fn a_server_that_is_down_keeps_its_address_private() {
     let events = logged(&log).await;
     assert_private(&events, "a server that is down");
     assert!(
-        events.iter().any(|event| event.contains("127.0.0.1")),
+        events
+            .iter()
+            .any(|event| event.starts_with("rmcp") && event.contains("127.0.0.1")),
         "an operator still reads which server it was: {events:#?}"
     );
 }
 
-/// A child process's text is held to the same, and it can speak first.
+/// A child process's text is held to the same, and it can speak first. What it
+/// asks once the handshake is over is answered: here it lists its tools only
+/// then.
 #[tokio::test]
 async fn a_child_process_keeps_its_text_out_of_the_log() {
     let _turn = TURN.lock().await;
     let log = CapturingSubscriber::install_global();
     log.clear();
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
+    let child = tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(theirs);
         let mut lines = BufReader::new(read).lines();
+        let ping = json!({"jsonrpc": "2.0", "id": "s2", "method": "ping"});
+        let mut owed = Value::Null;
+        let mut replies = Vec::new();
         while let Ok(Some(line)) = lines.next_line().await {
             let asked = Asked::read(line.as_bytes(), "");
-            let mut says = vec![note(), ask()];
-            if !asked.method.is_empty() && !asked.id.is_null() {
-                says.push(asked.answer());
+            let mut says = Vec::new();
+            if asked.method.is_empty() {
+                replies.push(serde_json::from_str::<Value>(&line).expect("a reply"));
+                if replies.len() == 2 {
+                    says.push(owed.take());
+                }
+            } else if asked.method == "tools/list" {
+                owed = asked.answer();
+                says = vec![note(), ask(), ping.clone()];
+            } else if !asked.id.is_null() {
+                says = vec![note(), ask(), asked.answer()];
             }
             for said in says {
                 let said = format!("{said}\n");
                 write.write_all(said.as_bytes()).await.expect("it is read");
             }
         }
+        replies
     });
     let (read, write) = tokio::io::split(ours);
     let id = McpServerId::new("local").expect("id");
     let binding = McpServerBinding::child_process(id, spec_artifact_ref())
         .with_tool("echo", echo())
         .expect("the tool name is valid");
-    sync_mcp_descriptors_over(
-        McpChildTransport::new(Box::new(read), Box::new(write)),
-        &binding,
-        AgentTimestampMillis::new(1),
-    )
-    .await
-    .expect("the child is in order");
+    let transport = McpChildTransport::new(Box::new(read), Box::new(write));
+    let synced = sync_mcp_descriptors_over(transport, &binding, AgentTimestampMillis::new(1));
+    tokio::time::timeout(Duration::from_secs(10), synced)
+        .await
+        .expect("the child's requests are answered")
+        .expect("the child is in order");
+    let mut replies = child.await.expect("the child ends");
+    replies.sort_by_key(|reply| reply["id"].to_string());
+    assert_eq!(replies[0]["error"]["code"], -32601, "{replies:?}");
+    assert_eq!(replies[1]["result"], json!({}), "{replies:?}");
     assert_private(&logged(&log).await, "a child process");
 }

@@ -65,7 +65,7 @@ use crate::binding::{
     MCP_LIST_PAGES_MAX, MCP_PEER_AGENT_SERVER_PREFIX, MCP_SESSION_CLOSE_BOUND_MS,
 };
 use crate::launcher::{concrete_pair, McpChildTransport};
-use crate::quiet::{Identity, QuietClient, QuietTransport, Secrets};
+use crate::quiet::{self, Identity, QuietClient, QuietTransport, Secrets};
 
 /// Why a client session could not be established, or could not be trusted.
 ///
@@ -585,7 +585,7 @@ where
     config.auth_header = auth_header;
     config.custom_headers = custom_headers;
     let secrets = credential_secrets(credential);
-    let hidden: Secrets = secrets.iter().map(ToString::to_string).collect();
+    let hidden = quiet::hidden(&secrets);
     let http = QuietClient::new(http.clone(), Secrets::clone(&hidden));
     let transport = StreamableHttpClientTransport::with_client(http, config);
     // The server now holds the credential, so whatever it reports back into a

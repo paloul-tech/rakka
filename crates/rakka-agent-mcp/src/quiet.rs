@@ -18,7 +18,7 @@ use futures_util::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
     ClientJsonRpcMessage, Implementation, JsonRpcMessage, ProtocolVersion, ServerCapabilities,
-    ServerRequest, ServerResult,
+    ServerNotification, ServerRequest, ServerResult,
 };
 use rmcp::service::{RoleClient, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{
@@ -34,6 +34,17 @@ use crate::client::redact;
 /// The values no log line may have. Empty for a child process, which is sent
 /// none.
 pub(crate) type Secrets = Arc<[String]>;
+
+/// `secrets` as they are, and as they stand in `Debug` text, which escapes a
+/// quote or a backslash.
+pub(crate) fn hidden(secrets: &[&str]) -> Secrets {
+    let escaped = secrets.iter().map(|secret| {
+        let quoted = format!("{secret:?}");
+        quoted[1..quoted.len() - 1].to_string()
+    });
+    let plain = secrets.iter().map(ToString::to_string);
+    plain.chain(escaped).collect()
+}
 
 fn without(secrets: &Secrets, text: &str) -> String {
     let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -54,16 +65,19 @@ impl<C> QuietClient<C> {
         Self { client, secrets }
     }
 
+    fn text(&self, error: &impl Debug) -> QuietError {
+        let text = without_paths(&format!("{error:?}"));
+        QuietError(without(&self.secrets, &text))
+    }
+
     fn quiet<E>(&self, error: StreamableHttpError<E>) -> StreamableHttpError<QuietError>
     where
         E: std::error::Error + Send + Sync + 'static,
     {
         use StreamableHttpError as Error;
         match error {
-            Error::Client(error) => {
-                let text = without_paths(&format!("{error:?}"));
-                Error::Client(QuietError(without(&self.secrets, &text)))
-            }
+            Error::Client(error) => Error::Client(self.text(&error)),
+            Error::Io(error) => Error::Io(std::io::Error::new(error.kind(), self.text(&error))),
             Error::UnexpectedServerResponse(_) => {
                 Error::UnexpectedServerResponse("the answer is not shown".into())
             }
@@ -73,7 +87,6 @@ impl<C> QuietClient<C> {
                 Error::InsufficientScope(InsufficientScopeError::new(String::new(), None))
             }
             Error::Sse(error) => Error::Sse(error),
-            Error::Io(error) => Error::Io(error),
             Error::UnexpectedEndOfStream => Error::UnexpectedEndOfStream,
             Error::ServerDoesNotSupportSse => Error::ServerDoesNotSupportSse,
             Error::ServerDoesNotSupportDeleteSession => Error::ServerDoesNotSupportDeleteSession,
@@ -92,7 +105,7 @@ impl<C> QuietClient<C> {
     }
 }
 
-/// The HTTP client's own error, as text. Of an address it has the scheme and
+/// An error of the HTTP client's own, as text. Of an address it has the scheme and
 /// the host: a path and a query can hold a key.
 pub(crate) struct QuietError(String);
 
@@ -243,8 +256,15 @@ impl<T> QuietTransport<T> {
     /// Whether rmcp is to see `message`, once what it would log is out of it.
     fn quiet(&mut self, message: &mut RxJsonRpcMessage<RoleClient>) -> bool {
         match message {
-            // Rakka acts on none, and neither does rmcp for it.
-            JsonRpcMessage::Notification(_) => return false,
+            // rmcp keeps a session's pages until it hears of this one, which has
+            // no text it logs. Rakka needs no other, and rmcp only warns of one
+            // before the handshake.
+            JsonRpcMessage::Notification(note) => {
+                let ServerNotification::ToolListChangedNotification(_) = note.notification else {
+                    return false;
+                };
+                return self.answered;
+            }
             JsonRpcMessage::Request(request) => match &mut request.request {
                 ServerRequest::PingRequest(_) => {}
                 // rmcp answers none before the handshake: it warns, and goes on.
@@ -280,7 +300,9 @@ impl<T> QuietTransport<T> {
                     _ => {}
                 }
             }
-            JsonRpcMessage::Error(_) => {}
+            // An error without an id answers the handshake. Later it answers no
+            // one: rmcp logs it, and goes on.
+            JsonRpcMessage::Error(error) => return error.id.is_some() || !self.answered,
         }
         true
     }
@@ -334,6 +356,8 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for QuietTransport<T> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// A client's own error, which can have anything in it.
@@ -351,13 +375,21 @@ mod tests {
     #[test]
     fn an_error_keeps_its_variant_and_loses_what_a_server_wrote() {
         type Error = StreamableHttpError<Refused>;
-        let client = QuietClient::new((), Secrets::from(["TOKEN".to_string()]));
+        let client = QuietClient::new((), hidden(&["TOKEN", r#"k"e'y"#]));
         let said = || "SAID TOKEN".to_string();
         let scope = InsufficientScopeError::new(said(), Some(said()));
         for (error, shown) in [
             (
                 Error::Client(Refused("TOKEN to http://h/KEY refused")),
                 r#"Client(Refused("<redacted> to http://h refused"))"#,
+            ),
+            (
+                Error::Client(Refused(r#"k"e'y to http://h/KEY refused"#)),
+                r#"Client(Refused("<redacted> to http://h refused"))"#,
+            ),
+            (
+                Error::Io(std::io::Error::other("TOKEN to http://h/KEY refused")),
+                r#"Io(Custom { kind: Other, error: Custom { kind: Other, error: "<redacted> to http://h refused" } })"#,
             ),
             (
                 Error::UnexpectedServerResponse(said().into()),
@@ -386,6 +418,96 @@ mod tests {
         ] {
             assert_eq!(format!("{:?}", client.quiet(error)), shown);
         }
+    }
+
+    /// A client that says which limit it was asked to hold.
+    #[derive(Clone)]
+    struct Limited;
+
+    impl StreamableHttpClient for Limited {
+        type Error = Refused;
+
+        async fn post_message(
+            &self,
+            _: Arc<str>,
+            _: ClientJsonRpcMessage,
+            _: Option<Arc<str>>,
+            _: Option<String>,
+            _: Headers,
+        ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Refused>> {
+            Err(StreamableHttpError::Client(Refused("no limit")))
+        }
+
+        async fn post_message_with_max_sse_event_size(
+            &self,
+            _: Arc<str>,
+            _: ClientJsonRpcMessage,
+            _: Option<Arc<str>>,
+            _: Option<String>,
+            _: Headers,
+            limit: usize,
+        ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Refused>> {
+            assert_eq!(limit, 7);
+            Err(StreamableHttpError::SessionExpired)
+        }
+
+        async fn delete_session(
+            &self,
+            _: Arc<str>,
+            _: Arc<str>,
+            _: Option<String>,
+            _: Headers,
+        ) -> Result<(), StreamableHttpError<Refused>> {
+            Ok(())
+        }
+
+        async fn get_stream(
+            &self,
+            _: Arc<str>,
+            _: Option<Arc<str>>,
+            _: Option<String>,
+            _: Option<String>,
+            _: Headers,
+        ) -> Result<Events, StreamableHttpError<Refused>> {
+            Err(StreamableHttpError::Client(Refused("no limit")))
+        }
+
+        async fn get_stream_with_max_sse_event_size(
+            &self,
+            _: Arc<str>,
+            _: Option<Arc<str>>,
+            _: Option<String>,
+            _: Option<String>,
+            _: Headers,
+            limit: usize,
+        ) -> Result<Events, StreamableHttpError<Refused>> {
+            assert_eq!(limit, 7);
+            Err(StreamableHttpError::SessionExpired)
+        }
+    }
+
+    /// The trait's own versions of these two drop the limit.
+    #[tokio::test]
+    async fn the_limit_on_an_event_reaches_the_client() {
+        let client = QuietClient::new(Limited, Secrets::default());
+        let uri: Arc<str> = "http://h".into();
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let ping = serde_json::from_value(ping).expect("a ping");
+        let posted = client
+            .post_message_with_max_sse_event_size(
+                Arc::clone(&uri),
+                ping,
+                None,
+                None,
+                Headers::new(),
+                7,
+            )
+            .await;
+        assert!(matches!(posted, Err(StreamableHttpError::SessionExpired)));
+        let read = client
+            .get_stream_with_max_sse_event_size(uri, None, None, None, Headers::new(), 7)
+            .await;
+        assert!(matches!(read, Err(StreamableHttpError::SessionExpired)));
     }
 
     #[test]
