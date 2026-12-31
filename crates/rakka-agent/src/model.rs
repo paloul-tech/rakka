@@ -774,7 +774,7 @@ pub trait AgentModelAdapter: Send + Sync {
     ///
     /// # A failed call can still be billed
     ///
-    /// A provider bills an answer whether or not the adapter can use it. An
+    /// A provider bills most answers whether or not the adapter can use them. An
     /// adapter that fails a call after a provider answered attaches what was
     /// billed ([`AgentModelError::billed`]), and the run is charged for it. An
     /// error without a usage charges nothing.

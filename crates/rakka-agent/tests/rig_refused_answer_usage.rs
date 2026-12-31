@@ -37,11 +37,14 @@ use rig_core::http_client::{
 use rig_core::wasm_compat::WasmCompatSend;
 use serde_json::{json, Value};
 
+/// A response's status and body.
+type Reply = (u16, Vec<u8>);
+
 /// A provider that answers every request with the next of its responses, and
 /// the last of them from then on.
 #[derive(Clone, Default, Debug)]
 struct Canned {
-    responses: Arc<Mutex<Vec<(u16, String)>>>,
+    responses: Arc<Mutex<Vec<Reply>>>,
     /// The body of each request that was sent.
     sent: Arc<Mutex<Vec<Bytes>>>,
     multipart: Arc<AtomicUsize>,
@@ -53,7 +56,8 @@ impl Canned {
         Self::then([(200, body.to_string())])
     }
 
-    fn then<const N: usize>(responses: [(u16, String); N]) -> Self {
+    fn then<const N: usize>(responses: [(u16, impl Into<Vec<u8>>); N]) -> Self {
+        let responses = responses.map(|(status, body)| (status, body.into()));
         Self {
             responses: Arc::new(Mutex::new(responses.into())),
             ..Self::default()
@@ -503,6 +507,15 @@ async fn a_gemini_answer_is_charged_as_its_finish_reason_is_billed() {
     });
     let error = failure(&AgentModelProviderKind::Gemini, Canned::answering(&blocked)).await;
     assert_eq!(error.usage(), Some(NOTHING), "the prompt was blocked");
+
+    // Google's rule names no such answer, so it is charged as stated.
+    for candidates in [json!([]), Value::Null, json!([{ "index": 0 }])] {
+        let answer = json!({
+            "responseId": "r1", "candidates": candidates, "usageMetadata": usage,
+        });
+        let error = failure(&AgentModelProviderKind::Gemini, Canned::answering(&answer)).await;
+        assert_eq!(error.usage(), Some(tokens(14, 1, 3, 4)), "{answer}");
+    }
 }
 
 /// Rig takes this answer, and Rakka's adapter refuses it: it only thinks. What
@@ -627,6 +640,60 @@ async fn a_field_rig_cannot_read_does_not_hide_the_counts() {
             Some(tokens(14, 1, 0, 4)),
             "thoughts, no total"
         );
+    }
+}
+
+/// Text JSON allows and Rust's strings do not, as when an answer is cut in the
+/// middle of an emoji, a number too large, and a text that is not UTF-8. Rig
+/// refuses each of them from OpenRouter, and none is in the usage.
+#[tokio::test]
+async fn an_unreadable_text_does_not_hide_the_counts() {
+    let usage = r#""usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}"#;
+    let texts: [&[u8]; 3] = [br#""half an emoji \ud83d""#, b"1e999", b"\"not \xff text\""];
+    for text in texts {
+        let body = [
+            br#"{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"#,
+            text,
+            br#"},"finish_reason":"length"}],"#,
+            usage.as_bytes(),
+            b"}",
+        ]
+        .concat();
+        let shown = String::from_utf8_lossy(text).to_string();
+        let backend = Canned::then([(200, body)]);
+        for provider in [
+            AgentModelProviderKind::OpenAiCompletions,
+            AgentModelProviderKind::OpenRouter,
+        ] {
+            let metered = RigMeteredBackend::new(backend.clone());
+            exchange(&metered, "one").await.expect("answers");
+            assert_eq!(
+                stated(&metered, &provider),
+                Some((10, 5)),
+                "{provider:?}: {shown}"
+            );
+        }
+        let error = failure(&AgentModelProviderKind::OpenRouter, backend).await;
+        assert_eq!(error.usage(), Some(tokens(10, 5, 0, 0)), "{shown}");
+    }
+}
+
+/// Some gateways send `null` for an empty list.
+#[tokio::test]
+async fn a_list_that_is_null_does_not_hide_the_counts() {
+    let cases = [
+        (
+            AgentModelProviderKind::OpenRouter,
+            json!({ "choices": null, "usage": { "prompt_tokens": 10, "total_tokens": 15 } }),
+        ),
+        (
+            AgentModelProviderKind::Anthropic,
+            json!({ "content": null, "usage": { "input_tokens": 10, "output_tokens": 5 } }),
+        ),
+    ];
+    for (provider, answer) in cases {
+        let error = failure(&provider, Canned::answering(&answer)).await;
+        assert_eq!(error.usage(), Some(tokens(10, 5, 0, 0)), "{answer}");
     }
 }
 

@@ -41,13 +41,14 @@ answer (the adapters stream none), and a newer rig.
   is sent. Clones share it, because rig clones its backend; so it is for one
   call.
 - `billed_usage(&AgentModelProviderKind)` reads the token counts from that body
-  as rig's own `Usage`, or `None` when it states none. It reads each count by its
-  name and nothing else, so a field rig cannot read does not hide them. The
-  arithmetic saturates: a count that makes no sense must not panic.
+  as rig's own `Usage`, or `None` when it states none. It decodes the counts and
+  the few fields the rules below need, and skips the rest, so a text or a field
+  rig cannot read does not hide them. The arithmetic saturates: a count that makes
+  no sense must not panic.
 - A response states tokens for an answer the provider does not bill too. The
   rules Anthropic, Google and OpenRouter publish are applied, and an answer they
   do not bill reads as all zeros, which is not `None`. What no rule names is
-  charged as stated, except for Gemini, whose page says any other end is free.
+  charged as stated.
 - `RigProviderAdapter` wraps its backend for each call. When the call fails, it
   asks for the usage and attaches it with `AgentModelError::billed`, also in
   place of the one the adapter set for an answer it refused itself. The rest of
@@ -66,6 +67,8 @@ answer (the adapters stream none), and a newer rig.
 - A `RigModelAdapter` over a model of the deployment's own, unless it does the
   above.
 - A provider's rule that changes after a release.
+- With Anthropic's server-side fallback, every attempt but the last. Rakka's
+  adapter never turns it on.
 - An answer that becomes a turn is charged as stated, as before, whatever its
   provider bills.
 

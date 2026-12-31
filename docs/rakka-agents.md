@@ -387,7 +387,7 @@ leaves behind is the same either way.
      states tokens all the same, so `RigProviderAdapter` applies the rules the
      providers publish: Anthropic's for a refusal before any output, Gemini's for
      each finish reason and a blocked prompt, and OpenRouter's for an answer that
-     ended in an error or with nothing. A provider can change its rules after a
+     ended in an error, or with no output and no finish reason. A provider can change its rules after a
      Rakka release. An answer that becomes a turn is charged the tokens it states.
    - **An application that calls rig itself does the same with
      `rakka_agent::rig::RigMeteredBackend`.** So does one that gives

@@ -16,6 +16,8 @@ use rig_core::http_client::{
     self, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
 };
 use rig_core::wasm_compat::WasmCompatSend;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model_profile::AgentModelProviderKind;
@@ -125,10 +127,12 @@ impl<H> RigMeteredBackend<H> {
     /// rejected the request, the response was cut off, or it states no usage in
     /// that provider's form. [`AgentModelProviderKind::Custom`] reads the form of
     /// OpenAI's Chat Completions.
+    ///
+    /// A request that turns on Anthropic's server-side fallback can bill several
+    /// attempts, and this reads the last. Rakka's own adapter never does.
     #[must_use]
     pub fn billed_usage(&self, provider: &AgentModelProviderKind) -> Option<Usage> {
-        let body = serde_json::from_slice(&self.answer.get()?).ok()?;
-        billed(&body, provider)
+        billed(&self.answer.get()?, provider)
     }
 }
 
@@ -186,37 +190,133 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
     }
 }
 
+/// What is read of an Anthropic response.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct AnthropicAnswer {
+    usage: Value,
+    content: Option<Vec<IgnoredAny>>,
+    stop_reason: Value,
+    stop_details: Option<AnthropicStopDetails>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct AnthropicStopDetails {
+    category: Value,
+}
+
+/// What is read of an OpenAI response, in either of its two forms.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OpenAiAnswer {
+    usage: Value,
+}
+
+/// What is read of an OpenRouter response.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OpenRouterAnswer {
+    usage: Value,
+    choices: Option<Vec<OpenRouterChoice>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OpenRouterChoice {
+    finish_reason: Value,
+}
+
+/// What is read of a Gemini response.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GeminiAnswer {
+    usage_metadata: Value,
+    candidates: Option<Vec<GeminiCandidate>>,
+    prompt_feedback: Option<GeminiPromptFeedback>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GeminiCandidate {
+    finish_reason: Value,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GeminiPromptFeedback {
+    block_reason: Value,
+}
+
+/// What is read of an Ollama response, which states its counts beside its
+/// answer.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct OllamaAnswer {
+    prompt_eval_count: Value,
+    eval_count: Value,
+}
+
 /// The tokens `provider` bills for the answer in `body`, or `None` when it
 /// states none.
 ///
 /// A response states what it used, which is not always what is billed. Each rule
 /// here is on the provider's own page, as read on 2026-12-30. An answer under
 /// none of them is billed what it states.
-fn billed(body: &Value, provider: &AgentModelProviderKind) -> Option<Usage> {
+///
+/// Only the fields the counts and the rules need are decoded. The rest of a
+/// response is skipped, so a text or a field nothing can read does not hide what
+/// it used.
+fn billed(body: &[u8], provider: &AgentModelProviderKind) -> Option<Usage> {
     use AgentModelProviderKind as Kind;
-    let stated = stated(body, provider)?;
-    let bills_nothing = match provider {
-        Kind::Anthropic => anthropic_bills_nothing(body),
-        Kind::OpenRouter => openrouter_bills_nothing(body, &stated),
-        Kind::Gemini => return Some(gemini_billed(body, stated)),
-        Kind::OpenAiResponses
-        | Kind::OpenAiCompletions
-        | Kind::AzureOpenAi
-        | Kind::Custom(_)
-        | Kind::Ollama => false,
-    };
-    Some(if bills_nothing { Usage::new() } else { stated })
+    match provider {
+        Kind::Anthropic => {
+            let answer: AnthropicAnswer = serde_json::from_slice(body).ok()?;
+            let stated = stated(&answer.usage, provider)?;
+            Some(if anthropic_bills_nothing(&answer) {
+                Usage::new()
+            } else {
+                stated
+            })
+        }
+        Kind::OpenAiResponses | Kind::OpenAiCompletions | Kind::AzureOpenAi | Kind::Custom(_) => {
+            let answer: OpenAiAnswer = serde_json::from_slice(body).ok()?;
+            stated(&answer.usage, provider)
+        }
+        Kind::OpenRouter => {
+            let answer: OpenRouterAnswer = serde_json::from_slice(body).ok()?;
+            let stated = stated(&answer.usage, provider)?;
+            Some(if openrouter_bills_nothing(&answer, &stated) {
+                Usage::new()
+            } else {
+                stated
+            })
+        }
+        Kind::Gemini => {
+            let answer: GeminiAnswer = serde_json::from_slice(body).ok()?;
+            let stated = stated(&answer.usage_metadata, provider)?;
+            Some(gemini_billed(&answer, stated))
+        }
+        Kind::Ollama => {
+            let answer: OllamaAnswer = serde_json::from_slice(body).ok()?;
+            stated(&serde_json::to_value(answer).ok()?, provider)
+        }
+    }
 }
 
 /// Whether this is a refusal Anthropic does not bill: one before any output, in
 /// a category it names as not billed, or in none. A category this does not know
 /// is billed.
 /// <https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing>
-fn anthropic_bills_nothing(body: &Value) -> bool {
-    body["stop_reason"] == "refusal"
-        && body["content"].as_array().is_none_or(Vec::is_empty)
+fn anthropic_bills_nothing(answer: &AnthropicAnswer) -> bool {
+    let category = answer
+        .stop_details
+        .as_ref()
+        .and_then(|details| details.category.as_str());
+    answer.stop_reason == "refusal"
+        && answer.content.as_ref().is_none_or(Vec::is_empty)
         && matches!(
-            body["stop_details"]["category"].as_str(),
+            category,
             None | Some("cyber" | "cryptanalysis" | "general_harms")
         )
 }
@@ -224,8 +324,13 @@ fn anthropic_bills_nothing(body: &Value) -> bool {
 /// Whether OpenRouter insures this answer: one that ended in an error, or one
 /// with no output and no finish reason.
 /// <https://openrouter.ai/docs/guides/features/zero-completion-insurance>
-fn openrouter_bills_nothing(body: &Value, stated: &Usage) -> bool {
-    match body["choices"][0]["finish_reason"].as_str() {
+fn openrouter_bills_nothing(answer: &OpenRouterAnswer, stated: &Usage) -> bool {
+    let finish_reason = answer
+        .choices
+        .as_ref()
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.finish_reason.as_str());
+    match finish_reason {
         Some("error") => true,
         None | Some("") => stated.output_tokens == 0,
         Some(_) => false,
@@ -233,37 +338,44 @@ fn openrouter_bills_nothing(body: &Value, stated: &Usage) -> bool {
 }
 
 /// What Gemini bills of `stated`: all of an answer that ended in one of its
-/// standard ways, the prompt alone of one stopped for safety, and nothing of a
-/// blocked prompt, which has no candidate, or of any other end.
+/// standard ways, the prompt alone of one stopped for safety, and nothing of one
+/// that ended in any other way, or of a prompt it blocked. Its rules name no
+/// answer that gives neither reason, which is billed what it states.
 /// <https://aistudio.google.com/docs/billing>
-fn gemini_billed(body: &Value, stated: Usage) -> Usage {
-    match body["candidates"][0]["finishReason"].as_str() {
-        Some("STOP" | "MAX_TOKENS" | "CONTINUATION") => stated,
-        Some("SAFETY") => Usage {
-            output_tokens: 0,
-            reasoning_tokens: 0,
-            total_tokens: stated.input_tokens,
-            ..stated
+fn gemini_billed(answer: &GeminiAnswer, stated: Usage) -> Usage {
+    let blocked = answer
+        .prompt_feedback
+        .as_ref()
+        .is_some_and(|feedback| feedback.block_reason.is_string());
+    let candidate = answer
+        .candidates
+        .as_ref()
+        .and_then(|candidates| candidates.first());
+    match candidate {
+        Some(candidate) => match candidate.finish_reason.as_str() {
+            None | Some("STOP" | "MAX_TOKENS" | "CONTINUATION") => stated,
+            Some("SAFETY") => Usage {
+                output_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: stated.input_tokens,
+                ..stated
+            },
+            Some(_) => Usage::new(),
         },
-        _ => Usage::new(),
+        None if blocked => Usage::new(),
+        None => stated,
     }
 }
 
-/// The counts `provider` states in `body`, as the numbers rig 0.37 gives for an
-/// answer it accepts, or `None` when it states neither an input, an output nor a
-/// total.
+/// The counts in the `usage` that `provider` states, as the numbers rig 0.37
+/// gives for an answer it accepts, or `None` when it states neither an input, an
+/// output nor a total.
 ///
-/// Only the counts are read, one by one, so nothing else in a response can hide
-/// them. They come from outside, so the arithmetic saturates: rig's own panics
-/// in a debug build on counts that do not add up.
-fn stated(body: &Value, provider: &AgentModelProviderKind) -> Option<Usage> {
+/// Each is read on its own, so one that is missing or malformed does not hide
+/// the others. They come from outside, so the arithmetic saturates: rig's own
+/// panics in a debug build on counts that do not add up.
+fn stated(usage: &Value, provider: &AgentModelProviderKind) -> Option<Usage> {
     use AgentModelProviderKind as Kind;
-    let usage = match provider {
-        Kind::Gemini => &body["usageMetadata"],
-        // Beside its answer, in no object of their own.
-        Kind::Ollama => body,
-        _ => &body["usage"],
-    };
     let count = |field: &str| usage[field].as_u64();
     let detail = |group: &str, field: &str| usage[group][field].as_u64().unwrap_or(0);
     let mut read = Usage::new();

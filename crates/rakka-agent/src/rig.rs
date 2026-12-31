@@ -213,9 +213,9 @@ fn completion_error(error: CompletionError) -> AgentModelError {
 /// nor persists them. The turn it produces is the only durable format for what
 /// the model returned — no Rig type crosses this boundary.
 ///
-/// An error for an answer this adapter refused says what the answer billed. Rig
-/// refuses some answers itself, and an error for one of those says nothing: a
-/// model does not show its HTTP backend. [`RigProviderAdapter`] covers them; an
+/// An error for an answer this adapter refused carries the tokens the answer
+/// states. Rig refuses some answers itself, and an error for one of those says
+/// nothing: a model does not show its HTTP backend. [`RigProviderAdapter`] covers them; an
 /// application that builds its own model reads them with [`RigMeteredBackend`].
 #[derive(Debug, Clone)]
 pub struct RigModelAdapter<M>
@@ -601,7 +601,7 @@ where
                 .completion(rig_request)
                 .await
                 .map_err(completion_error)?;
-            // The provider has billed the answer, whether or not it maps.
+            // The answer used these tokens, whether or not it maps.
             let usage = agent_model_usage(&response.usage);
             self.turn_from_response(response, request, &names)
                 .map_err(|error| error.billed(usage))
