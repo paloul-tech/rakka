@@ -21,8 +21,10 @@
 //! (`Client::builder`, `http_client`, `base_url`, `build`), the two raw
 //! response types the response-metadata extractors read
 //! (`providers::anthropic::completion::CompletionResponse`,
-//! `providers::openai::completion::CompletionResponse`), and `Usage`'s cached
-//! and reasoning fields.
+//! `providers::openai::completion::CompletionResponse`), `Usage`'s cached and
+//! reasoning fields, and the usage types and conversions [`RigMeteredBackend`]
+//! repeats for an answer Rig refuses (`rig_refused_answer_usage.rs` holds them to
+//! Rig's own numbers; a Rig whose error carries the usage makes it unneeded).
 //!
 //! # What the adapter maps
 //!
@@ -80,6 +82,10 @@ use crate::model::{
 use crate::model_profile::{AgentModelProfile, AgentModelProfileError, AgentModelProviderKind};
 use crate::task::AgentTaskContent;
 use crate::tool_names::{provider_tool_name, AgentProviderToolNames};
+
+mod metered;
+
+pub use metered::RigMeteredBackend;
 
 /// The default name of the tool a model calls to propose its typed task result.
 ///
@@ -206,6 +212,11 @@ fn completion_error(error: CompletionError) -> AgentModelError {
 /// chooses the provider and supplies its credentials; the adapter neither knows
 /// nor persists them. The turn it produces is the only durable format for what
 /// the model returned — no Rig type crosses this boundary.
+///
+/// An error for an answer this adapter refused says what the answer billed. Rig
+/// refuses some answers itself, and an error for one of those says nothing: a
+/// model does not show its HTTP backend. [`RigProviderAdapter`] covers them; an
+/// application that builds its own model reads them with [`RigMeteredBackend`].
 #[derive(Debug, Clone)]
 pub struct RigModelAdapter<M>
 where
@@ -626,6 +637,15 @@ where
 /// them; rig 0.37's Chat Completions conversion always reports zero reasoning
 /// tokens, so a reasoning model behind that endpoint reports none.
 ///
+/// # What a refused answer billed
+///
+/// A provider bills an answer whether or not it is used. An error from this
+/// adapter carries what the response said it billed
+/// ([`AgentModelError::usage`]), also when Rig refused the answer first, as it
+/// does most answers with no text and no tool call: each call goes through a
+/// [`RigMeteredBackend`]. A response that was cut off, or that states no usage,
+/// says nothing.
+///
 /// # Provider error text
 ///
 /// A failing call's error is durable, so this adapter records a stable reason
@@ -805,18 +825,20 @@ where
         Ok(adapter)
     }
 
-    /// Builds the provider client for one attempt and runs the request through it.
+    /// Builds the provider client for one attempt over `backend`, and runs the
+    /// request through it.
     async fn call_provider(
         &self,
         request: &AgentModelRequest,
         credential: Option<&AgentEphemeralCredential>,
+        backend: &RigMeteredBackend<H>,
     ) -> AgentModelResult<AgentModelTurn> {
         use rig_core::client::CompletionClient as _;
         use rig_core::providers::{anthropic, azure, gemini, ollama, openai, openrouter};
 
         let key = Self::provider_key(credential)?;
         let profile = &self.profile;
-        let http = self.http.clone();
+        let http = backend.clone();
         match &profile.provider {
             AgentModelProviderKind::Anthropic => {
                 let mut builder = anthropic::Client::builder()
@@ -957,7 +979,15 @@ where
         request: &'a AgentModelRequest,
         credential: Option<&'a AgentEphemeralCredential>,
     ) -> AgentModelFuture<'a> {
-        Box::pin(async move { self.call_provider(request, credential).await })
+        Box::pin(async move {
+            let backend = RigMeteredBackend::new(self.http.clone());
+            self.call_provider(request, credential, &backend)
+                .await
+                .map_err(|error| match backend.billed_usage(&self.profile.provider) {
+                    Some(usage) => error.billed(model_usage(&usage)),
+                    None => error,
+                })
+        })
     }
 }
 

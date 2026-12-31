@@ -377,11 +377,16 @@ leaves behind is the same either way.
      It is charged as the run records the failure. An adapter that fails a call
      after a provider answered says what was billed with
      `AgentModelError::billed`; an error without it charges nothing.
-   - **An answer the `rig` library refuses is not charged.** The Rig adapters
-     say what an answer billed when they refuse it. Rig itself refuses some
-     first, and its error has no usage. Which ones depends on the provider: an
-     answer with no text and no tool call is one for most, as when a model
-     spends its whole output limit thinking.
+   - **So is an answer the `rig` library refuses** (issue #360). Rig refuses
+     some answers before Rakka's adapter sees them, and its error has no usage.
+     Which ones depends on the provider: an answer with no text and no tool call
+     is one for most, as when a model spends its whole output limit thinking.
+     `RigProviderAdapter` reads what such an answer billed from the response
+     itself. A response that was cut off or states no usage is not charged.
+     `RigModelAdapter` over a model you build yourself cannot see the response,
+     so it reports no usage for these. Build the model over a
+     `rakka_agent::rig::RigMeteredBackend`, one for each call, and ask it for
+     `billed_usage` when the call fails.
    - **Of a call tried several times, one try at most is charged:** the one the
      run is told the result of. The default is one try. An earlier refused try
      is in no total. Its dispatch span has its tokens, and nothing exported has

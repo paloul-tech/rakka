@@ -21,12 +21,15 @@ default = ["rig"]
 # Rig-backed implementation of the Rakka-owned model adapter trait. The crate
 # must build and test without it; the pinned Rig dependency is activated by the
 # feature and its types never appear outside the `rig` module.
-rig = ["dep:rig-core"]
+# `bytes` comes with it: the usage-reading HTTP backend implements rig's own
+# `HttpClientExt`, whose signatures name it.
+rig = ["dep:bytes", "dep:rig-core"]
 # Mapping from the Rakka telemetry domain to a pinned OpenTelemetry GenAI
 # semantic-convention revision, composed over the agent-workflow OTLP bridge.
 otel = []
 
 [dependencies]
+bytes = { workspace = true, optional = true }
 futures-util.workspace = true
 rakka-agent-workflow = { path = "../rakka-agent-workflow", version = "0.2.0" }
 rakka-core = { path = "../rakka-core", version = "0.2.0" }

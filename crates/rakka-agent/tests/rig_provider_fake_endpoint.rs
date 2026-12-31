@@ -643,11 +643,10 @@ async fn a_providers_refusal_body_never_reaches_the_durable_error() {
     assert_eq!(seen.hits.load(Ordering::SeqCst), 1, "the fake did refuse");
 }
 
-/// A limit, not a goal (issue #358). Rig refuses this answer itself, and its
-/// error has no place for a usage, so what the answer billed never reaches the
-/// adapter. When this fails, rig has begun to say it: attach it.
+/// Rig refuses this answer itself, and its error has no place for a usage. The
+/// adapter reads it beside rig (issue #360), here over rig's own client.
 #[tokio::test]
-async fn an_answer_rig_itself_refuses_says_no_bill() {
+async fn an_answer_rig_itself_refuses_says_what_it_billed() {
     let seen = Seen::default();
     let addr = serve(seen.clone()).await;
     let adapter = RigProviderAdapter::new(
@@ -670,7 +669,8 @@ async fn an_answer_rig_itself_refuses_says_no_bill() {
 
     assert_eq!(seen.hits.load(Ordering::SeqCst), 1, "the provider answered");
     assert_eq!(error.code(), "model-provider-failed");
-    assert_eq!(error.usage(), None);
+    let billed = error.usage().expect("the answer said what it billed");
+    assert_eq!((billed.input_tokens, billed.output_tokens), (10, 4000));
 }
 
 #[tokio::test]
