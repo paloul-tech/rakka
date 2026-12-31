@@ -14,6 +14,13 @@
 //! ```
 //!
 //! Each test works in schemas of its own, which it drops when it passes.
+//!
+//! The tests take turns. The migration builds two indexes `CONCURRENTLY`, and
+//! such a build waits for the whole transaction of any session it caught
+//! reading, in whatever schema. One test here holds a write open while it
+//! migrates. Beside another test's build, that write could wait for the
+//! migration lock the build holds while the build waited for the write, until
+//! the lock timeout failed one of them.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,6 +33,9 @@ use tokio_postgres::{error::SqlState, Client, NoTls};
 
 /// Serialises this file's `CREATE EXTENSION`, as the crate's other suites do.
 const EXTENSION_LOCK_KEY: i64 = 982_451_929;
+
+/// One test at a time: see the file's own notes.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whether the database can provide the `vector` extension, which is created
 /// in the default schema where it can: created from a session on a private
@@ -180,6 +190,7 @@ async fn shape(admin: &Client, schema: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_re_run_waits_for_no_open_write() {
     let Some(dsn) = dsn() else { return };
+    let _turn = TURN.lock().await;
     let admin = connect(&dsn).await;
     let schema = private_schema(&admin, "beside").await;
     migrate(&dsn, &schema).await;
@@ -221,6 +232,7 @@ async fn a_re_run_waits_for_no_open_write() {
 #[tokio::test]
 async fn a_re_run_still_makes_what_is_missing() {
     let Some(dsn) = dsn() else { return };
+    let _turn = TURN.lock().await;
     let admin = connect(&dsn).await;
     let schema = private_schema(&admin, "missing").await;
     migrate(&dsn, &schema).await;
@@ -252,6 +264,7 @@ async fn a_re_run_still_makes_what_is_missing() {
 #[tokio::test]
 async fn a_namesake_in_another_schema_hides_nothing() {
     let Some(dsn) = dsn() else { return };
+    let _turn = TURN.lock().await;
     let admin = connect(&dsn).await;
     let other = private_schema(&admin, "other").await;
     migrate(&dsn, &other).await;
