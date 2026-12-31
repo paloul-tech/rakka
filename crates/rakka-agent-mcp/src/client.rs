@@ -13,7 +13,9 @@
 //!   preview). What a refusal does carry from the server — its reported name,
 //!   the versions it listed — is text the server chose, and the server holds
 //!   the credential, so every refusal `connect` returns has the credential's
-//!   material replaced by `<redacted>` first.
+//!   material replaced by `<redacted>` first. rmcp logs on its own, so it is
+//!   handed a client and a transport that take the server's text out
+//!   (`quiet`).
 //! - Protocol versions are negotiated from the binding's declared list, newest
 //!   first, and an unknown version is refused rather than sent. A binding that
 //!   lists a revision older than 2026-07-28 is reached through rmcp's `Auto`
@@ -63,6 +65,7 @@ use crate::binding::{
     MCP_LIST_PAGES_MAX, MCP_PEER_AGENT_SERVER_PREFIX, MCP_SESSION_CLOSE_BOUND_MS,
 };
 use crate::launcher::{concrete_pair, McpChildTransport};
+use crate::quiet::{self, Identity, QuietClient, QuietTransport, Secrets};
 
 /// Why a client session could not be established, or could not be trusted.
 ///
@@ -581,12 +584,15 @@ where
     config.allow_stateless = true;
     config.auth_header = auth_header;
     config.custom_headers = custom_headers;
-    let transport = StreamableHttpClientTransport::with_client(http.clone(), config);
+    let secrets = credential_secrets(credential);
+    let hidden = quiet::hidden(&secrets);
+    let http = QuietClient::new(http.clone(), Secrets::clone(&hidden));
+    let transport = StreamableHttpClientTransport::with_client(http, config);
     // The server now holds the credential, so whatever it reports back into a
     // refusal is scrubbed of it.
-    open_session(transport, binding)
+    open_session(transport, binding, hidden)
         .await
-        .map_err(|error| error.redacted(&credential_secrets(credential)))
+        .map_err(|error| error.redacted(&secrets))
 }
 
 /// Opens a session to a child-process binding's server over the stdio a
@@ -621,19 +627,23 @@ pub(crate) async fn connect_over(
         // makes each half concrete; see its own documentation for why that is
         // load-bearing.
         McpChildTransport::Pair { reader, writer } => {
-            open_session(concrete_pair(reader, writer), binding).await
+            open_session(concrete_pair(reader, writer), binding, Secrets::default()).await
         }
         #[cfg(feature = "child-process")]
-        McpChildTransport::Process(process) => open_session(process, binding).await,
+        McpChildTransport::Process(process) => {
+            open_session(process, binding, Secrets::default()).await
+        }
     }
 }
 
 /// The handshake every session shares, over whichever transport the caller
 /// built: negotiate from the binding's declared versions under the lifecycle
-/// they call for ([`lifecycle`]), then [`finish`].
+/// they call for ([`lifecycle`]), then [`finish`]. rmcp works over a
+/// [`QuietTransport`], and logs none of `secrets`.
 async fn open_session<T, E, A>(
     transport: T,
     binding: &McpServerBinding,
+    secrets: Secrets,
 ) -> Result<McpClientSession, McpClientError>
 where
     T: IntoTransport<RoleClient, E, A>,
@@ -641,10 +651,16 @@ where
 {
     let server = binding.server_id.to_string();
     let offered = preferred_versions(binding)?;
+    let identity = Identity::default();
+    let transport = QuietTransport::new(
+        transport.into_transport(),
+        secrets,
+        Identity::clone(&identity),
+    );
     let running = serve_client_with_lifecycle(client_info(), transport, lifecycle(offered.clone()))
         .await
         .map_err(|error| initialize_error(&server, &offered, &error))?;
-    finish(running, &server, &offered).await
+    finish(running, &server, &offered, identity.get()).await
 }
 
 /// The first MCP revision that has no `initialize` handshake: from it on, a
@@ -695,7 +711,8 @@ fn lifecycle(preferred_versions: Vec<ProtocolVersion>) -> ClientLifecycleMode {
 ///
 /// The identity check reads what the server reported: `serverInfo` from the
 /// `initialize` result, or from the `_meta` of a `server/discover` result
-/// (`rmcp-3.4.0/src/model.rs:1290`–`1295`, `:1373`). A server that reports no
+/// (`rmcp-3.4.0/src/model.rs:1290`–`1295`, `:1373`), as [`QuietTransport`] kept
+/// it: rmcp's own copy is made for its log. A server that reports no
 /// `serverInfo` at all reads as an empty name and passes. That is the
 /// cooperative threat model the rule is written for — it keeps a Rakka agent
 /// served over MCP, which identifies itself, from becoming a side channel
@@ -704,6 +721,7 @@ async fn finish(
     running: RunningService<RoleClient, ClientConfig>,
     server: &str,
     offered: &[ProtocolVersion],
+    identity: Option<&Implementation>,
 ) -> Result<McpClientSession, McpClientError> {
     let Some(peer_info) = running.peer_info() else {
         let _ = running.cancel().await;
@@ -721,11 +739,7 @@ async fn finish(
             server_versions: reported_versions([negotiated.as_str()]),
         });
     }
-    let server_name = peer_info
-        .server_info
-        .as_ref()
-        .map(|info| info.name.clone())
-        .unwrap_or_default();
+    let server_name = identity.map(|info| info.name.clone()).unwrap_or_default();
     if server_name.starts_with(MCP_PEER_AGENT_SERVER_PREFIX) {
         let _ = running.cancel().await;
         return Err(McpClientError::PeerAgentChannel {
@@ -735,9 +749,7 @@ async fn finish(
     }
     // An empty version is no version: the field is required on the wire, so
     // a server with nothing to say sends "".
-    let server_version = peer_info
-        .server_info
-        .as_ref()
+    let server_version = identity
         .map(|info| info.version.clone())
         .filter(|version| !version.is_empty());
     Ok(McpClientSession {

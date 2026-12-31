@@ -471,11 +471,30 @@ their own, with content in them:
   filter that drops every target that starts with `rig` (`rig=off` in an
   `EnvFilter`): a process that has only a `log` logger and no `tracing`
   subscriber, and an application that calls rig itself.
-- **`rmcp`**, the MCP library under `rakka-agent-mcp`, logs what a server sends:
-  at `ERROR` the text of a failed handshake, which can repeat the credential it
-  was sent, at `INFO` notifications and the server's instructions, and at
-  `TRACE` a tool's arguments and answers. Rakka does not stop these yet
-  (issue #367). Until it does, drop the target `rmcp` in the subscriber's filter.
+- **`rmcp`**, the MCP library under `rakka-agent-mcp`, logs what a server sends.
+  Rakka takes most of it out before rmcp sees it (issue #367): a page or any
+  other answer that is not MCP, which can repeat the credential the server was
+  sent, the server's notifications and instructions, and the path and query of
+  an address that cannot be reached. What still comes through:
+  - at `ERROR`, the value of a `Content-Type` header that is not one of MCP's,
+    and the id of a session that could not be ended;
+  - at `WARN`, the name of a tool whose `x-mcp-header` annotation is not valid,
+    with that annotation, the id of a request the server made and rmcp refused,
+    the id of the last event before a stream broke, and the id of a session that
+    took too long to end;
+  - at `INFO`, the server's name and version, without the credential, and the id
+    of a session that has ended;
+  - at `DEBUG`, a request the server makes, an error or a notification it sends
+    as an event before it answers the handshake, the id of the last event before
+    one that is not a message, and a line a child process prints that is not a
+    message;
+  - at `TRACE`, every other message of a session: its list of tools, a tool's
+    arguments and answers, the server's requests, and its MCP errors.
+
+  Only the server's name and version have the credential taken out. A server
+  that repeats it in anything else on this list, most likely an MCP error, still
+  puts it in the log at that level. To drop all of these, drop the target `rmcp` in the subscriber's filter
+  (`rmcp=off` in an `EnvFilter`).
 
 A class with no call site is not a silent gap in the suite:
 `tests/telemetry_segments.rs` asserts the classes above against a real run and

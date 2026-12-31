@@ -25,7 +25,7 @@ default = []
 child-process = ["rmcp/transport-child-process"]
 # The in-process fake MCP server and counting client the crate's own tests and
 # `rakka-agent`'s dispatcher proofs drive. Pulls rmcp's server side and axum.
-testkit = ["rmcp/server", "rmcp/transport-streamable-http-server", "dep:axum", "dep:reqwest", "dep:sse-stream"]
+testkit = ["rmcp/server", "rmcp/transport-streamable-http-server", "dep:axum", "dep:reqwest"]
 
 [dependencies]
 # Exact pin (docs/rakka-compatibility.md). `client` + the Streamable HTTP
@@ -60,10 +60,11 @@ axum = { workspace = true, optional = true }
 # unifies the result with the `reqwest?/rustls` rmcp itself enables. Proxies
 # and redirects are turned off by the client's build, not by this line.
 reqwest = { version = "0.13", default-features = false, optional = true }
-# The testkit's `CountingClient` has to spell `StreamableHttpClient::get_stream`'s
-# return type, and rmcp re-exports only `sse_stream::Error` (as `SseError`,
-# `rmcp-3.4.0/src/transport/streamable_http_client.rs:14`) — not `Sse` itself.
-sse-stream = { version = "0.2", optional = true }
+# A `StreamableHttpClient` (`quiet`'s, and the testkit's `CountingClient`) has to
+# spell `get_stream`'s return type, and rmcp re-exports only `sse_stream::Error`
+# (as `SseError`, `rmcp-3.4.0/src/transport/streamable_http_client.rs:14`) — not
+# `Sse` itself.
+sse-stream = "0.2"
 
 [dev-dependencies]
 axum.workspace = true
