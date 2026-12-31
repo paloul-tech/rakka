@@ -21,8 +21,10 @@
 //! (`Client::builder`, `http_client`, `base_url`, `build`), the two raw
 //! response types the response-metadata extractors read
 //! (`providers::anthropic::completion::CompletionResponse`,
-//! `providers::openai::completion::CompletionResponse`), and `Usage`'s cached
-//! and reasoning fields.
+//! `providers::openai::completion::CompletionResponse`), `Usage`'s cached and
+//! reasoning fields, and which answers Rig refuses without saying what they used,
+//! which [`RigMeteredBackend`] reads instead (`rig_refused_answer_usage.rs` holds
+//! its numbers to the ones Rig gives for an answer it accepts).
 //!
 //! # What the adapter maps
 //!
@@ -80,6 +82,10 @@ use crate::model::{
 use crate::model_profile::{AgentModelProfile, AgentModelProfileError, AgentModelProviderKind};
 use crate::task::AgentTaskContent;
 use crate::tool_names::{provider_tool_name, AgentProviderToolNames};
+
+mod metered;
+
+pub use metered::RigMeteredBackend;
 
 /// The default name of the tool a model calls to propose its typed task result.
 ///
@@ -206,6 +212,11 @@ fn completion_error(error: CompletionError) -> AgentModelError {
 /// chooses the provider and supplies its credentials; the adapter neither knows
 /// nor persists them. The turn it produces is the only durable format for what
 /// the model returned — no Rig type crosses this boundary.
+///
+/// An error for an answer this adapter refused carries the tokens the answer
+/// states. Rig refuses some answers itself, and an error for one of those says
+/// nothing: a model does not show its HTTP backend. [`RigProviderAdapter`] covers them; an
+/// application that builds its own model reads them with [`RigMeteredBackend`].
 #[derive(Debug, Clone)]
 pub struct RigModelAdapter<M>
 where
@@ -398,8 +409,8 @@ where
         request: &AgentModelRequest,
         names: &AgentProviderToolNames,
     ) -> AgentModelResult<AgentModelTurn> {
-        let mut turn =
-            AgentModelTurn::new(self.adapter_version).with_usage(model_usage(&response.usage));
+        let mut turn = AgentModelTurn::new(self.adapter_version)
+            .with_usage(agent_model_usage(&response.usage));
         if let Some(profile) = &request.profile {
             turn = turn.with_model_profile(profile.clone());
         }
@@ -500,7 +511,11 @@ where
 /// side is therefore recovered as total minus output, which charges cached and
 /// reasoning tokens exactly once either way; a usage with no total falls back to
 /// summing the dedicated fields.
-fn model_usage(usage: &Usage) -> AgentModelUsage {
+///
+/// An application that calls rig itself charges its answers through this, and
+/// the usage a [`RigMeteredBackend`] reads.
+#[must_use]
+pub fn agent_model_usage(usage: &Usage) -> AgentModelUsage {
     let input_tokens = if usage.total_tokens > 0 {
         usage.total_tokens.saturating_sub(usage.output_tokens)
     } else {
@@ -586,8 +601,8 @@ where
                 .completion(rig_request)
                 .await
                 .map_err(completion_error)?;
-            // The provider has billed the answer, whether or not it maps.
-            let usage = model_usage(&response.usage);
+            // The answer used these tokens, whether or not it maps.
+            let usage = agent_model_usage(&response.usage);
             self.turn_from_response(response, request, &names)
                 .map_err(|error| error.billed(usage))
         })
@@ -625,6 +640,16 @@ where
 /// likewise ride the turn only where rig's own `Usage` conversion surfaces
 /// them; rig 0.37's Chat Completions conversion always reports zero reasoning
 /// tokens, so a reasoning model behind that endpoint reports none.
+///
+/// # What a refused answer billed
+///
+/// An error from this adapter carries what the provider bills for the answer it
+/// refused ([`AgentModelError::usage`]), also when Rig refused the answer first,
+/// as it does most answers with no text and no tool call: each call goes through
+/// a [`RigMeteredBackend`]. A response states tokens for an answer the provider
+/// does not bill too, so the rules the providers publish are applied; see
+/// [`RigMeteredBackend::billed_usage`]. A response that was cut off, or that
+/// states no usage, says nothing.
 ///
 /// # Provider error text
 ///
@@ -805,18 +830,20 @@ where
         Ok(adapter)
     }
 
-    /// Builds the provider client for one attempt and runs the request through it.
+    /// Builds the provider client for one attempt over `backend`, and runs the
+    /// request through it.
     async fn call_provider(
         &self,
         request: &AgentModelRequest,
         credential: Option<&AgentEphemeralCredential>,
+        backend: &RigMeteredBackend<H>,
     ) -> AgentModelResult<AgentModelTurn> {
         use rig_core::client::CompletionClient as _;
         use rig_core::providers::{anthropic, azure, gemini, ollama, openai, openrouter};
 
         let key = Self::provider_key(credential)?;
         let profile = &self.profile;
-        let http = self.http.clone();
+        let http = backend.clone();
         match &profile.provider {
             AgentModelProviderKind::Anthropic => {
                 let mut builder = anthropic::Client::builder()
@@ -957,7 +984,15 @@ where
         request: &'a AgentModelRequest,
         credential: Option<&'a AgentEphemeralCredential>,
     ) -> AgentModelFuture<'a> {
-        Box::pin(async move { self.call_provider(request, credential).await })
+        Box::pin(async move {
+            let backend = RigMeteredBackend::new(self.http.clone());
+            self.call_provider(request, credential, &backend)
+                .await
+                .map_err(|error| match backend.billed_usage(&self.profile.provider) {
+                    Some(usage) => error.billed(agent_model_usage(&usage)),
+                    None => error,
+                })
+        })
     }
 }
 
@@ -1391,10 +1426,10 @@ mod tests {
             cache_creation_input_tokens: 0,
             reasoning_tokens: 2,
         };
-        let mapped = model_usage(&usage);
+        let mapped = agent_model_usage(&usage);
         assert_eq!(mapped.cached_input_tokens, Some(3));
         assert_eq!(mapped.reasoning_tokens, Some(2));
-        let silent = model_usage(&Usage {
+        let silent = agent_model_usage(&Usage {
             cached_input_tokens: 0,
             reasoning_tokens: 0,
             ..usage
@@ -1577,7 +1612,7 @@ mod tests {
             cache_creation_input_tokens: 100,
             reasoning_tokens: 0,
         };
-        assert_eq!(model_usage(&anthropic).total_tokens(), 5220);
+        assert_eq!(agent_model_usage(&anthropic).total_tokens(), 5220);
 
         // OpenAI-style: cached input already folded into input_tokens, so the
         // total-based recovery must not double-count it.
@@ -1589,7 +1624,7 @@ mod tests {
             cache_creation_input_tokens: 0,
             reasoning_tokens: 30,
         };
-        assert_eq!(model_usage(&openai).total_tokens(), 1050);
+        assert_eq!(agent_model_usage(&openai).total_tokens(), 1050);
 
         // A provider that reports only a total still bills it.
         let total_only = Usage {
@@ -1600,7 +1635,7 @@ mod tests {
             cache_creation_input_tokens: 0,
             reasoning_tokens: 0,
         };
-        assert_eq!(model_usage(&total_only).total_tokens(), 5000);
+        assert_eq!(agent_model_usage(&total_only).total_tokens(), 5000);
     }
 
     #[test]
