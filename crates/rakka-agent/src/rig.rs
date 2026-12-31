@@ -24,7 +24,9 @@
 //! `providers::openai::completion::CompletionResponse`), `Usage`'s cached and
 //! reasoning fields, and which answers Rig refuses without saying what they used,
 //! which [`RigMeteredBackend`] reads instead (`rig_refused_answer_usage.rs` holds
-//! its numbers to the ones Rig gives for an answer it accepts).
+//! its numbers to the ones Rig gives for an answer it accepts). Rig writes
+//! prompts and answers to the log itself, so each call runs with its lines turned
+//! off; `rig_logs.rs` holds that for every provider.
 //!
 //! # What the adapter maps
 //!
@@ -84,6 +86,7 @@ use crate::task::AgentTaskContent;
 use crate::tool_names::{provider_tool_name, AgentProviderToolNames};
 
 mod metered;
+mod quiet;
 
 pub use metered::RigMeteredBackend;
 
@@ -217,6 +220,18 @@ fn completion_error(error: CompletionError) -> AgentModelError {
 /// states. Rig refuses some answers itself, and an error for one of those says
 /// nothing: a model does not show its HTTP backend. [`RigProviderAdapter`] covers them; an
 /// application that builds its own model reads them with [`RigMeteredBackend`].
+///
+/// # What a call logs
+///
+/// Rig logs prompts and answers, some of them at `ERROR`, so what the model logs
+/// through `tracing` while a call runs is dropped, and so are its spans. That
+/// includes the lines of the HTTP client under it, unless the model is built over
+/// a [`RigMeteredBackend`]: its backend logs as before, as it does under
+/// [`RigProviderAdapter`].
+///
+/// A call that starts where no `tracing` subscriber was ever set drops nothing.
+/// `tracing` can hand its lines to the `log` crate there: filter out every target
+/// that starts with `rig`.
 #[derive(Debug, Clone)]
 pub struct RigModelAdapter<M>
 where
@@ -596,9 +611,9 @@ where
     fn call<'a>(&'a self, request: &'a AgentModelRequest) -> AgentModelFuture<'a> {
         Box::pin(async move {
             let (rig_request, names) = self.build_request(request)?;
-            let response = self
-                .model
-                .completion(rig_request)
+            // Rig logs prompts and answers itself. Boxed, because the scope around
+            // it would keep a second copy of rig's whole future.
+            let response = quiet::quietly(Box::pin(self.model.completion(rig_request)))
                 .await
                 .map_err(completion_error)?;
             // The answer used these tokens, whether or not it maps.
