@@ -390,9 +390,9 @@ leaves behind is the same either way.
      ended in an error, or with no output and no finish reason. A provider can change its rules after a
      Rakka release. An answer that becomes a turn is charged the tokens it states.
    - **A token total below its own parts is raised to their sum** (issue #365),
-     in an answer in the form of OpenAI's Chat Completions. Rig would take the
-     prompt from it unchecked and charge about 2^64 tokens. `RigProviderAdapter`
-     corrects it before rig reads it.
+     in an answer in the form of OpenAI's Chat Completions. Rig takes the
+     prompt from it unchecked, so a total below the prompt would be charged as
+     about 2^64 tokens. `RigProviderAdapter` corrects it before rig reads it.
    - **An application that calls rig itself does the same with
      `rakka_agent::rig::RigMeteredBackend`.** So does one that gives
      `RigModelAdapter` a model of its own, which cannot see the response. Build

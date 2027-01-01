@@ -23,9 +23,7 @@ default = ["rig"]
 # feature and its types never appear outside the `rig` module.
 # `bytes` comes with it: the usage-reading HTTP backend implements rig's own
 # `HttpClientExt`, whose signatures name it.
-# `raw_value` finds a number's place in a response, so that one can be corrected
-# and the rest passed on untouched.
-rig = ["dep:bytes", "dep:rig-core", "serde_json/raw_value"]
+rig = ["dep:bytes", "dep:rig-core"]
 # Mapping from the Rakka telemetry domain to a pinned OpenTelemetry GenAI
 # semantic-convention revision, composed over the agent-workflow OTLP bridge.
 otel = []

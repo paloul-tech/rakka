@@ -123,6 +123,20 @@ async fn only_the_digits_of_a_low_total_change() {
         assert_eq!(read(200, &body(0)).await, body(10));
     }
 
+    // Rig ignores a second count of the answer, and reads an escaped name.
+    for (low, right) in [
+        (
+            r#"{"usage":{"completion_tokens":5,"completion_tokens":5,"prompt_tokens":10,"total_tokens":0}}"#,
+            r#"{"usage":{"completion_tokens":5,"completion_tokens":5,"prompt_tokens":10,"total_tokens":15}}"#,
+        ),
+        (
+            r#"{"id":{"usage":1},"us\u0061ge":{"prompt_tokens":10,"total_tokens":0}}"#,
+            r#"{"id":{"usage":1},"us\u0061ge":{"prompt_tokens":10,"total_tokens":10}}"#,
+        ),
+    ] {
+        assert_eq!(read(200, low).await, right);
+    }
+
     for untouched in [
         right.as_str(),
         r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":20}}"#,
@@ -131,6 +145,10 @@ async fn only_the_digits_of_a_low_total_change() {
         r#"{"usage":{"completion_tokens":5,"total_tokens":0}}"#,
         r#"{"usage":{"prompt_tokens":-10,"completion_tokens":5,"total_tokens":0}}"#,
         r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":"0"}}"#,
+        // A count that fits no sum says nothing against the total.
+        r#"{"usage":{"prompt_tokens":10,"completion_tokens":18446744073709551615,"total_tokens":15}}"#,
+        // Cut off, so rig refuses it.
+        r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":0},"id":1"#,
         // Shapes rig subtracts nothing in.
         r#"{"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":0}}"#,
         r#"{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":0}}"#,
@@ -142,9 +160,9 @@ async fn only_the_digits_of_a_low_total_change() {
     assert_eq!(read(500, low).await, low, "no answer, so no bill");
 }
 
-/// A largest prompt leaves no room to add to.
+/// A largest prompt leaves no room to add to, and the total is still below it.
 #[tokio::test]
-async fn a_sum_that_does_not_fit_stops_at_the_largest_count() {
+async fn a_sum_that_does_not_fit_is_the_prompt() {
     let max = u64::MAX;
     let body = |total: u64| {
         format!(

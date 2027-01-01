@@ -7,11 +7,12 @@
 //! the counts from there.
 //!
 //! It also corrects one number before rig reads it: a token total below its own
-//! parts, which rig's unchecked subtraction turns into a count near 2^64, or a
-//! panic (issue #365).
+//! parts (issue #365). Rig subtracts the prompt from it unchecked, so a total
+//! below the prompt came out as a count near 2^64, or a panic.
 
 use std::fmt;
 use std::future::Future;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -23,7 +24,6 @@ use rig_core::http_client::{
 use rig_core::wasm_compat::WasmCompatSend;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::quiet::Loud;
@@ -220,47 +220,73 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
     }
 }
 
-/// What is read of a response to correct its total.
-#[derive(Deserialize)]
-struct ChatAnswer<'a> {
-    #[serde(borrow)]
-    usage: ChatUsage<'a>,
-}
-
-/// The counts of OpenAI's Chat Completions, as rig needs them to be there: it
-/// refuses an answer without a prompt or a total.
-#[derive(Deserialize)]
-struct ChatUsage<'a> {
-    prompt_tokens: u64,
-    #[serde(borrow)]
-    completion_tokens: Option<&'a RawValue>,
-    #[serde(borrow)]
-    total_tokens: &'a RawValue,
-}
-
 /// `body` with a total of its prompt and completion where it states a lower one,
 /// and as it came otherwise.
 ///
 /// The digits are replaced in place, so nothing else in the response has to be
 /// read or written back.
 fn with_a_whole_total(body: Bytes) -> Bytes {
-    let Ok(ChatAnswer { usage }) = serde_json::from_slice(&body) else {
-        return body;
+    let corrected = || {
+        let usage = member(&body, "usage")?;
+        let count = |name: &str| {
+            let place = member(&body[usage.clone()], name)?;
+            let place = usage.start + place.start..usage.start + place.end;
+            let count = serde_json::from_slice::<u64>(&body[place.clone()]).ok()?;
+            Some((count, place))
+        };
+        let ((prompt, _), (total, place)) = (count("prompt_tokens")?, count("total_tokens")?);
+        // Rig needs the other two and reads no completion, so an answer can come
+        // without one. One too large to add is no reason to doubt the total.
+        let completion = count("completion_tokens").map_or(0, |(count, _)| count);
+        let parts = prompt.checked_add(completion).unwrap_or(prompt);
+        (total < parts).then(|| {
+            let parts = parts.to_string();
+            [&body[..place.start], parts.as_bytes(), &body[place.end..]].concat()
+        })
     };
-    let count = |raw: &RawValue| raw.get().parse::<u64>().ok();
-    let Some(total) = count(usage.total_tokens) else {
-        return body;
-    };
-    let completion = usage.completion_tokens.and_then(count).unwrap_or(0);
-    let parts = usage.prompt_tokens.saturating_add(completion);
-    if total >= parts {
-        return body;
+    corrected().map_or_else(|| body.clone(), Bytes::from)
+}
+
+/// The place in `json` of the value an object there has under `name`. `None` is
+/// no such name, or no whole object.
+fn member(json: &[u8], name: &str) -> Option<Range<usize>> {
+    let mut found = None;
+    let mut at = after(json, 0, b"{")?.0;
+    loop {
+        let key = next_value(json, at)?;
+        let value = next_value(json, after(json, key.end, b":")?.0)?;
+        let (next, mark) = after(json, value.end, b",}")?;
+        // A name can be written with escapes.
+        let named = || serde_json::from_slice::<String>(&json[key]).is_ok_and(|key| key == name);
+        if found.is_none() && named() {
+            found = Some(value);
+        }
+        if mark == b'}' {
+            return found;
+        }
+        at = next;
     }
-    // The raw value borrows from the body, so its address is its place there.
-    let digits = usage.total_tokens.get();
-    let start = digits.as_ptr() as usize - body.as_ptr() as usize;
-    let end = start + digits.len();
-    Bytes::from([&body[..start], parts.to_string().as_bytes(), &body[end..]].concat())
+}
+
+/// The place after the next mark from `at`, and the mark, if it is one of
+/// `marks`.
+fn after(json: &[u8], at: usize, marks: &[u8]) -> Option<(usize, u8)> {
+    let at = at
+        + json[at..]
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())?;
+    marks.contains(&json[at]).then_some((at + 1, json[at]))
+}
+
+/// The place of the next JSON value from `at`.
+fn next_value(json: &[u8], at: usize) -> Option<Range<usize>> {
+    let start = at
+        + json[at..]
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())?;
+    let mut values = serde_json::Deserializer::from_slice(&json[start..]).into_iter::<IgnoredAny>();
+    values.next()?.ok()?;
+    Some(start..start + values.byte_offset())
 }
 
 /// What is read of an Anthropic response.
