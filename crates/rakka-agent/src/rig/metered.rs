@@ -5,9 +5,14 @@
 //! place for a usage, so an answer the provider billed would be charged to no
 //! run. [`RigMeteredBackend`] keeps the response where rig got it, and reads
 //! the counts from there.
+//!
+//! It also corrects one number before rig reads it: a token total below its own
+//! parts (issue #365). Rig subtracts the prompt from it unchecked, so a total
+//! below the prompt came out as a count near 2^64, or a panic.
 
 use std::fmt;
 use std::future::Future;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -71,10 +76,16 @@ use crate::model_profile::AgentModelProviderKind;
 /// other's.
 ///
 /// It holds the body of the last successful response until another request is
-/// sent or it is dropped, and changes no request and no response. The answer to
-/// a streamed or a multipart request is not held. The body is the model's own
-/// words: this type never logs it, and its `Debug` prints neither it nor the
-/// backend.
+/// sent or it is dropped. The answer to a streamed or a multipart request is not
+/// held. The body is the model's own words: this type never logs it, and its
+/// `Debug` prints neither it nor the backend.
+///
+/// It changes no request, and one thing in a response: **a total that is below
+/// its own parts becomes their sum**, in the usage of a successful answer in the
+/// form of OpenAI's Chat Completions. Rig 0.37 takes the output to be that total
+/// less the prompt, unchecked, so a gateway that leaves the total at 0 would be
+/// charged for about 2^64 tokens, or panic the call in a debug build. Only the
+/// total's digits change. A streamed answer is passed on as it came.
 ///
 /// The backend it wraps logs as before, also in a call that
 /// [`RigModelAdapter`](super::RigModelAdapter) makes with rig's own lines turned
@@ -164,8 +175,9 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
             Ok(response.map(|body| -> LazyBody<U> {
                 let body = loud.follow(body);
                 Box::pin(async move {
-                    let body = body.await?;
+                    let mut body = body.await?;
                     if succeeded {
+                        body = with_a_whole_total(body);
                         answer.set(Some(body.clone()));
                     }
                     Ok(U::from(body))
@@ -206,6 +218,75 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
             Ok(response.map(|body| -> BoxedStream { Box::pin(loud.follow(body)) }))
         }
     }
+}
+
+/// `body` with a total of its prompt and completion where it states a lower one,
+/// and as it came otherwise.
+///
+/// The digits are replaced in place, so nothing else in the response has to be
+/// read or written back.
+fn with_a_whole_total(body: Bytes) -> Bytes {
+    let corrected = || {
+        let usage = member(&body, "usage")?;
+        let count = |name: &str| {
+            let place = member(&body[usage.clone()], name)?;
+            let place = usage.start + place.start..usage.start + place.end;
+            let count = serde_json::from_slice::<u64>(&body[place.clone()]).ok()?;
+            Some((count, place))
+        };
+        let ((prompt, _), (total, place)) = (count("prompt_tokens")?, count("total_tokens")?);
+        // Rig needs the other two and reads no completion, so an answer can come
+        // without one. One too large to add is no reason to doubt the total.
+        let completion = count("completion_tokens").map_or(0, |(count, _)| count);
+        let parts = prompt.checked_add(completion).unwrap_or(prompt);
+        (total < parts).then(|| {
+            let parts = parts.to_string();
+            [&body[..place.start], parts.as_bytes(), &body[place.end..]].concat()
+        })
+    };
+    corrected().map_or_else(|| body.clone(), Bytes::from)
+}
+
+/// The place in `json` of the value an object there has under `name`. `None` is
+/// no such name, or no whole object.
+fn member(json: &[u8], name: &str) -> Option<Range<usize>> {
+    let mut found = None;
+    let mut at = after(json, 0, b"{")?.0;
+    loop {
+        let key = next_value(json, at)?;
+        let value = next_value(json, after(json, key.end, b":")?.0)?;
+        let (next, mark) = after(json, value.end, b",}")?;
+        // A name can be written with escapes.
+        let named = || serde_json::from_slice::<String>(&json[key]).is_ok_and(|key| key == name);
+        if found.is_none() && named() {
+            found = Some(value);
+        }
+        if mark == b'}' {
+            return found;
+        }
+        at = next;
+    }
+}
+
+/// The place after the next mark from `at`, and the mark, if it is one of
+/// `marks`.
+fn after(json: &[u8], at: usize, marks: &[u8]) -> Option<(usize, u8)> {
+    let at = at
+        + json[at..]
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())?;
+    marks.contains(&json[at]).then_some((at + 1, json[at]))
+}
+
+/// The place of the next JSON value from `at`.
+fn next_value(json: &[u8], at: usize) -> Option<Range<usize>> {
+    let start = at
+        + json[at..]
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())?;
+    let mut values = serde_json::Deserializer::from_slice(&json[start..]).into_iter::<IgnoredAny>();
+    values.next()?.ok()?;
+    Some(start..start + values.byte_offset())
 }
 
 /// What is read of an Anthropic response.
