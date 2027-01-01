@@ -5,6 +5,10 @@
 //! place for a usage, so an answer the provider billed would be charged to no
 //! run. [`RigMeteredBackend`] keeps the response where rig got it, and reads
 //! the counts from there.
+//!
+//! It also corrects one number before rig reads it: a token total below its own
+//! parts, which rig's unchecked subtraction turns into a count near 2^64, or a
+//! panic (issue #365).
 
 use std::fmt;
 use std::future::Future;
@@ -19,6 +23,7 @@ use rig_core::http_client::{
 use rig_core::wasm_compat::WasmCompatSend;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::quiet::Loud;
@@ -71,10 +76,16 @@ use crate::model_profile::AgentModelProviderKind;
 /// other's.
 ///
 /// It holds the body of the last successful response until another request is
-/// sent or it is dropped, and changes no request and no response. The answer to
-/// a streamed or a multipart request is not held. The body is the model's own
-/// words: this type never logs it, and its `Debug` prints neither it nor the
-/// backend.
+/// sent or it is dropped. The answer to a streamed or a multipart request is not
+/// held. The body is the model's own words: this type never logs it, and its
+/// `Debug` prints neither it nor the backend.
+///
+/// It changes no request, and one thing in a response: **a total that is below
+/// its own parts becomes their sum**, in the usage of a successful answer in the
+/// form of OpenAI's Chat Completions. Rig 0.37 takes the output to be that total
+/// less the prompt, unchecked, so a gateway that leaves the total at 0 would be
+/// charged for about 2^64 tokens, or panic the call in a debug build. Only the
+/// total's digits change. A streamed answer is passed on as it came.
 ///
 /// The backend it wraps logs as before, also in a call that
 /// [`RigModelAdapter`](super::RigModelAdapter) makes with rig's own lines turned
@@ -164,8 +175,9 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
             Ok(response.map(|body| -> LazyBody<U> {
                 let body = loud.follow(body);
                 Box::pin(async move {
-                    let body = body.await?;
+                    let mut body = body.await?;
                     if succeeded {
+                        body = with_a_whole_total(body);
                         answer.set(Some(body.clone()));
                     }
                     Ok(U::from(body))
@@ -206,6 +218,49 @@ impl<H: HttpClientExt> HttpClientExt for RigMeteredBackend<H> {
             Ok(response.map(|body| -> BoxedStream { Box::pin(loud.follow(body)) }))
         }
     }
+}
+
+/// What is read of a response to correct its total.
+#[derive(Deserialize)]
+struct ChatAnswer<'a> {
+    #[serde(borrow)]
+    usage: ChatUsage<'a>,
+}
+
+/// The counts of OpenAI's Chat Completions, as rig needs them to be there: it
+/// refuses an answer without a prompt or a total.
+#[derive(Deserialize)]
+struct ChatUsage<'a> {
+    prompt_tokens: u64,
+    #[serde(borrow)]
+    completion_tokens: Option<&'a RawValue>,
+    #[serde(borrow)]
+    total_tokens: &'a RawValue,
+}
+
+/// `body` with a total of its prompt and completion where it states a lower one,
+/// and as it came otherwise.
+///
+/// The digits are replaced in place, so nothing else in the response has to be
+/// read or written back.
+fn with_a_whole_total(body: Bytes) -> Bytes {
+    let Ok(ChatAnswer { usage }) = serde_json::from_slice(&body) else {
+        return body;
+    };
+    let count = |raw: &RawValue| raw.get().parse::<u64>().ok();
+    let Some(total) = count(usage.total_tokens) else {
+        return body;
+    };
+    let completion = usage.completion_tokens.and_then(count).unwrap_or(0);
+    let parts = usage.prompt_tokens.saturating_add(completion);
+    if total >= parts {
+        return body;
+    }
+    // The raw value borrows from the body, so its address is its place there.
+    let digits = usage.total_tokens.get();
+    let start = digits.as_ptr() as usize - body.as_ptr() as usize;
+    let end = start + digits.len();
+    Bytes::from([&body[..start], parts.to_string().as_bytes(), &body[end..]].concat())
 }
 
 /// What is read of an Anthropic response.

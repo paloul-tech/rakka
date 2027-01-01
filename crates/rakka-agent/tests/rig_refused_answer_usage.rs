@@ -498,7 +498,7 @@ async fn exchange<H: HttpClientExt>(
 }
 
 #[tokio::test]
-async fn the_wrapper_changes_no_request_and_no_response() {
+async fn the_wrapper_passes_on_the_request_and_the_response() {
     let canned = Canned::then([(200, "first".to_string()), (429, "second".to_string())]);
     let metered = RigMeteredBackend::new(canned.clone());
 

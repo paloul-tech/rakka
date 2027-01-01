@@ -527,12 +527,23 @@ where
 /// reasoning tokens exactly once either way; a usage with no total falls back to
 /// summing the dedicated fields.
 ///
+/// Rig 0.37 works out the output of OpenAI's Chat Completions as the total less
+/// the prompt, unchecked. A total below the prompt makes that a count near 2^64
+/// (or a panic in a debug build, before this is reached). Such a usage is charged
+/// its prompt alone, which is all that is left of it. A [`RigMeteredBackend`]
+/// corrects the total before rig reads it, and then nothing is lost.
+///
 /// An application that calls rig itself charges its answers through this, and
 /// the usage a [`RigMeteredBackend`] reads.
 #[must_use]
 pub fn agent_model_usage(usage: &Usage) -> AgentModelUsage {
-    let input_tokens = if usage.total_tokens > 0 {
-        usage.total_tokens.saturating_sub(usage.output_tokens)
+    let below_zero = usage.total_tokens < usage.input_tokens
+        && usage.output_tokens == usage.total_tokens.wrapping_sub(usage.input_tokens);
+    let output_tokens = if below_zero { 0 } else { usage.output_tokens };
+    let input_tokens = if below_zero {
+        usage.input_tokens
+    } else if usage.total_tokens > 0 {
+        usage.total_tokens.saturating_sub(output_tokens)
     } else {
         usage
             .input_tokens
@@ -542,7 +553,7 @@ pub fn agent_model_usage(usage: &Usage) -> AgentModelUsage {
     };
     AgentModelUsage {
         input_tokens,
-        output_tokens: usage.output_tokens,
+        output_tokens,
         cost_micros: 0,
         cached_input_tokens: (usage.cached_input_tokens > 0).then_some(usage.cached_input_tokens),
         reasoning_tokens: (usage.reasoning_tokens > 0).then_some(usage.reasoning_tokens),
@@ -1651,6 +1662,36 @@ mod tests {
             reasoning_tokens: 0,
         };
         assert_eq!(agent_model_usage(&total_only).total_tokens(), 5000);
+    }
+
+    /// Rig's subtraction went below zero and came out near 2^64. What is left to
+    /// charge is the prompt (issue #365).
+    #[test]
+    fn an_output_rig_got_from_a_total_below_the_prompt_is_not_charged() {
+        for total_tokens in [0, 9] {
+            let wrapped = Usage {
+                input_tokens: 1000,
+                output_tokens: u64::wrapping_sub(total_tokens, 1000),
+                total_tokens,
+                cached_input_tokens: 400,
+                cache_creation_input_tokens: 0,
+                reasoning_tokens: 0,
+            };
+            let charged = agent_model_usage(&wrapped);
+            assert_eq!((charged.input_tokens, charged.output_tokens), (1000, 0));
+            assert_eq!(charged.cached_input_tokens, Some(400));
+        }
+
+        // A low total beside an output the provider counted is not that.
+        let counted = Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 9,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(agent_model_usage(&counted).output_tokens, 5);
     }
 
     #[test]
